@@ -435,6 +435,11 @@ mod tests {
             "const ia = new Int32Array(new SharedArrayBuffer(16)); Atomics.store(ia, 0, 10); const prev = Atomics.add(ia, 0, 5); const cas = Atomics.compareExchange(ia, 0, 15, 99); const w = Atomics.wait(ia, 0, 1); const wa = Atomics.waitAsync(ia, 0, 1); Atomics.pause(); [prev, cas, Atomics.load(ia, 0), Atomics.isLockFree(4), w, wa.value].join(',');",
         );
         assert_eq!(out, "10,15,99,true,not-equal,not-equal");
+
+        let out = run_js(
+            "let negErr = '', bigErr = ''; try { new ArrayBuffer(-1); } catch (e) { negErr = e.name; } try { new ArrayBuffer(2 ** 53); } catch (e) { bigErr = e.name; } [new ArrayBuffer(-0.5).byteLength, new Uint8Array(-0.9).length, negErr, bigErr].join(',');",
+        );
+        assert_eq!(out, "0,0,RangeError,RangeError");
     }
 
     #[test]

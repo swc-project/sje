@@ -804,10 +804,14 @@ fn parse_byte_len(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) ->
     if n.is_nan() {
         return Ok(0);
     }
-    if n < 0.0 || !n.is_finite() {
-        return Err(JsError::range_error("Invalid ArrayBuffer byte length"));
+    if !n.is_finite() {
+        return Err(JsError::range_error("Invalid index or byte length"));
     }
-    Ok(n.trunc() as usize)
+    let t = n.trunc();
+    if t < 0.0 || t > 9_007_199_254_740_991.0 {
+        return Err(JsError::range_error("Invalid index or byte length"));
+    }
+    Ok(t as usize)
 }
 
 fn parse_max_byte_len(
