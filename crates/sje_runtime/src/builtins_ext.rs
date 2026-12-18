@@ -1456,21 +1456,38 @@ fn map_group_by(
     _: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let items = h.collect_iterable(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let items = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if items.is_nullish() {
+        return Err(JsError::type_error(
+            "Map.groupBy requires an iterable object",
+        ));
+    }
     let cb = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !h.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Map.groupBy callback must be a function",
         ));
     }
+    let iter = h.get_iterator(inv, items, false)?;
     let mid = h.alloc_map();
-    for (i, item) in items.into_iter().enumerate() {
-        let key = inv.invoke(
+    let mut i: u64 = 0;
+    loop {
+        let (item, done) = h.iterator_step(inv, iter)?;
+        if done {
+            break;
+        }
+        let key = match inv.invoke(
             h,
             cb,
             JsValue::UNDEFINED,
-            &[item, JsValue::from_i32(i as i32)],
-        )?;
+            &[item, JsValue::from_number(i as f64)],
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = h.iterator_close(inv, iter);
+                return Err(err);
+            }
+        };
         let ck = h.to_collection_key(key);
         let existing_aid = h
             .get_map(mid)
@@ -1488,6 +1505,7 @@ fn map_group_by(
             map.index.insert(ck, slot);
             map.len += 1;
         }
+        i += 1;
     }
     Ok(JsValue::from_map_id(mid))
 }

@@ -3792,35 +3792,49 @@ fn object_group_by(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let items = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if items.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.groupBy requires an iterable object",
+        ));
+    }
     let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Object.groupBy callback must be a function",
         ));
     }
+    let iter = heap.get_iterator(invoker, items, false)?;
     let result = heap.alloc_object_with_proto(None);
-    let elems: Vec<JsValue> = if let Some(aid) = items.as_arr_id() {
-        heap.get_array(aid).elements.clone()
-    } else if let Some(sid) = items.as_str_id() {
-        let chars: Vec<char> = heap.get_str(sid).chars().collect();
-        chars
-            .into_iter()
-            .map(|c| {
-                let mut buf = [0u8; 4];
-                JsValue::from_str_id(heap.intern(c.encode_utf8(&mut buf)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for (i, item) in elems.into_iter().enumerate() {
-        let key_val = invoker.invoke(
+    let mut i: u64 = 0;
+    loop {
+        let (item, done) = heap.iterator_step(invoker, iter)?;
+        if done {
+            break;
+        }
+        let key_val = match invoker.invoke(
             heap,
             cb,
             JsValue::UNDEFINED,
             &[item, JsValue::from_number(i as f64)],
-        )?;
-        let pkey = heap.to_prop_key(key_val);
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = heap.iterator_close(invoker, iter);
+                return Err(err);
+            }
+        };
+        let key_prim = if key_val.is_object_like() {
+            match heap.to_primitive(invoker, key_val, PrimitiveHint::String) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = heap.iterator_close(invoker, iter);
+                    return Err(err);
+                }
+            }
+        } else {
+            key_val
+        };
+        let pkey = heap.to_prop_key(key_prim);
         let existing = heap.get_own_raw_value(result, pkey);
         if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
             heap.get_array_mut(arr_id).elements.push(item);
@@ -3829,6 +3843,7 @@ fn object_group_by(
             let arr_id = heap.alloc_array(vec![item]);
             heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
         }
+        i += 1;
     }
     Ok(JsValue::from_obj_id(result))
 }

@@ -270,6 +270,34 @@ mod tests {
             ),
             "1-3|2-4"
         );
+
+        assert_eq!(
+            run_js(
+                "const a = [1]; Object.groupBy(a, x => { if (x === 1) a.push(2); return 'k'; }).k.join(',');"
+            ),
+            "1,2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const a = [1, 2, 3]; Object.groupBy(a, x => { if (x === 1) { a.pop(); a[1] = 20; } return 'k'; }).k.join(',');"
+            ),
+            "1,20"
+        );
+
+        assert_eq!(
+            run_js(
+                "let closed = false; const it = { [Symbol.iterator]() { let i = 0; return { next() { return i++ < 3 ? { value: i, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; try { Object.groupBy(it, () => { throw 1; }); } catch (e) {}\nclosed;"
+            ),
+            "true"
+        );
+
+        assert_eq!(
+            run_js(
+                "const a = [1]; Map.groupBy(a, x => { if (x === 1) a.push(2); return 'k'; }).get('k').join(',');"
+            ),
+            "1,2"
+        );
     }
 
     #[test]
