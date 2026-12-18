@@ -3328,11 +3328,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // Evaluate heritage (`extends`) before computed element keys (ECMA-262).
-        let super_reg = if let Some(super_cls) = cls.super_class(self.ast) {
-            let r = self.cur_mut().alloc_reg();
-            self.compile_expr_into(super_cls, r)?;
-            Some(r)
+        // Evaluate heritage (`extends`) and capture its `prototype` before computed
+        // element keys run (ECMA-262 ClassDefinitionEvaluation).
+        let proto_key = self.intern_str("prototype");
+        let super_info = if let Some(super_cls) = cls.super_class(self.ast) {
+            let super_reg = self.cur_mut().alloc_reg();
+            self.compile_expr_into(super_cls, super_reg)?;
+            let super_proto_reg = self.cur_mut().alloc_reg();
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: super_proto_reg,
+                obj: super_reg,
+                key: proto_key,
+                ic,
+            });
+            Some((super_reg, super_proto_reg))
         } else {
             None
         };
@@ -3519,7 +3529,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
 
         let proto_reg = self.cur_mut().alloc_reg();
-        let proto_key = self.intern_str("prototype");
         let ic = self.cur_mut().alloc_ic();
         self.cur_mut().emit(Instr::GetProp {
             dst: proto_reg,
@@ -3549,15 +3558,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
-        if let Some(super_reg) = super_reg {
-            let super_proto_reg = self.cur_mut().alloc_reg();
-            let ic2 = self.cur_mut().alloc_ic();
-            self.cur_mut().emit(Instr::GetProp {
-                dst: super_proto_reg,
-                obj: super_reg,
-                key: proto_key,
-                ic: ic2,
-            });
+        if let Some((super_reg, super_proto_reg)) = super_info {
             self.cur_mut().emit(Instr::SetProto {
                 obj: proto_reg,
                 proto: super_proto_reg,
@@ -3566,7 +3567,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: dst,
                 super_ctor: super_reg,
             });
-            self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Install instance public methods & getters/setters on prototype.

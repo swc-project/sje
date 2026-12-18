@@ -287,6 +287,16 @@ mod tests {
         assert_eq!(out, "0,10,20");
 
         let out = run_js(
+            "function A() {} const p = A.prototype; class B extends A { [(A.prototype = {}, 'm')]() { return 1; } }\nObject.getPrototypeOf(B.prototype) === p;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; function Base() {} const P = new Proxy(Base, { get(t, k) { if (k === 'prototype') log.push('proto'); return Reflect.get(t, k); } });\nclass B extends P { [(log.push('key'), 'm')]() {} }\n[Object.getPrototypeOf(B.prototype) === Base.prototype, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "true|proto,key");
+
+        let out = run_js(
             "let caught = ''; try { class C { [{ toString() { throw 'method-key'; } }]() {} } } catch (e) { caught = e; }\ncaught;",
         );
         assert_eq!(out, "method-key");
