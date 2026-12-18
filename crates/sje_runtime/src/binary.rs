@@ -2945,6 +2945,35 @@ fn validate_atomic_access(
     Ok((oid, kind, idx))
 }
 
+fn write_ta_raw_bytes(heap: &mut Heap, oid: ObjId, kind: TypedArrayKind, idx: usize, bytes: &[u8]) {
+    let (buf_oid, byte_offset) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => return,
+    };
+    let sz = kind.elem_size();
+    let off = byte_offset + idx * sz;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf_oid).exotic_mut()
+        && !ab.detached
+        && off + sz <= ab.data.len()
+    {
+        ab.data[off..off + sz].copy_from_slice(&bytes[..sz]);
+    }
+}
+
+fn encode_atomic_int(kind: TypedArrayKind, v: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    match kind {
+        TypedArrayKind::Int8 => b[0] = (v as i8) as u8,
+        TypedArrayKind::Uint8 => b[0] = v as u8,
+        TypedArrayKind::Int16 => b[..2].copy_from_slice(&(v as i16).to_ne_bytes()),
+        TypedArrayKind::Uint16 => b[..2].copy_from_slice(&(v as u16).to_ne_bytes()),
+        TypedArrayKind::Int32 => b[..4].copy_from_slice(&v.to_ne_bytes()),
+        TypedArrayKind::Uint32 => b[..4].copy_from_slice(&(v as u32).to_ne_bytes()),
+        _ => unreachable!(),
+    }
+    b
+}
+
 fn atomics_rmw(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2953,22 +2982,60 @@ fn atomics_rmw(
 ) -> JsResult<JsValue> {
     let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
     let arg_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let old = heap.typed_array_get_elem(oid, idx);
-    let new_val = if kind.is_bigint() {
-        let a = heap.to_bigint_checked(invoker, old)?;
+    if kind.is_bigint() {
         let b = heap.to_bigint_checked(invoker, arg_val)?;
-        let res = match op {
-            0 => a + b,
-            1 => a - b,
-            2 => a & b,
-            3 => a | b,
-            4 => a ^ b,
-            _ => b,
+        let Some(cur_len) = heap.typed_array_len_checked(oid) else {
+            return Err(JsError::type_error(
+                "TypedArray buffer is detached or out of bounds",
+            ));
         };
-        JsValue::from_bigint_id(heap.alloc_bigint(res))
+        if idx >= cur_len {
+            return Err(JsError::range_error("Atomics index out of bounds"));
+        }
+        let old = heap.typed_array_get_elem(oid, idx);
+        let a_bi = old
+            .as_bigint_id()
+            .map(|id| heap.get_bigint(id).clone())
+            .unwrap_or_default();
+        let bytes = if kind == TypedArrayKind::BigInt64 {
+            let a = bigint_to_i64_wrap(&a_bi);
+            let bv = bigint_to_i64_wrap(&b);
+            let res = match op {
+                0 => a.wrapping_add(bv),
+                1 => a.wrapping_sub(bv),
+                2 => a & bv,
+                3 => a | bv,
+                4 => a ^ bv,
+                _ => bv,
+            };
+            res.to_ne_bytes()
+        } else {
+            let a = bigint_to_u64_wrap(&a_bi);
+            let bv = bigint_to_u64_wrap(&b);
+            let res = match op {
+                0 => a.wrapping_add(bv),
+                1 => a.wrapping_sub(bv),
+                2 => a & bv,
+                3 => a | bv,
+                4 => a ^ bv,
+                _ => bv,
+            };
+            res.to_ne_bytes()
+        };
+        write_ta_raw_bytes(heap, oid, kind, idx, &bytes);
+        Ok(old)
     } else {
-        let a = f64_to_i32_wrap(heap.to_number(old));
         let b = f64_to_i32_wrap(heap.to_number_checked(invoker, arg_val)?);
+        let Some(cur_len) = heap.typed_array_len_checked(oid) else {
+            return Err(JsError::type_error(
+                "TypedArray buffer is detached or out of bounds",
+            ));
+        };
+        if idx >= cur_len {
+            return Err(JsError::range_error("Atomics index out of bounds"));
+        }
+        let old = heap.typed_array_get_elem(oid, idx);
+        let a = f64_to_i32_wrap(heap.to_number(old));
         let res = match op {
             0 => a.wrapping_add(b),
             1 => a.wrapping_sub(b),
@@ -2977,10 +3044,10 @@ fn atomics_rmw(
             4 => a ^ b,
             _ => b,
         };
-        JsValue::from_i32(res)
-    };
-    heap.typed_array_set_elem(invoker, oid, idx, new_val)?;
-    Ok(old)
+        let bytes = encode_atomic_int(kind, res);
+        write_ta_raw_bytes(heap, oid, kind, idx, &bytes);
+        Ok(old)
+    }
 }
 
 fn atomics_add(
