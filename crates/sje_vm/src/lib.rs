@@ -471,6 +471,11 @@ mod tests {
             out,
             "TypeError:TypeError:TypeError:TypeError:TypeError:TypeError:TypeError|TypeError|0|0|"
         );
+
+        let out = run_js(
+            "let e1 = '', e2 = '', e3 = ''; try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]() { throw new Error('stop'); } }); } catch (e) { e1 = e.message; } try { new Uint8Array({ length: 1, 0: 7, get [Symbol.iterator]() { throw new Error('getter'); } }); } catch (e) { e2 = e.message; } try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]: 42 }); } catch (e) { e3 = e.name; } [e1, e2, e3, new Uint8Array({ length: 2, 0: 7, 1: 9 }).join(',')].join('|');",
+        );
+        assert_eq!(out, "stop|getter|TypeError|7,9");
     }
 
     #[test]
