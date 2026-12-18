@@ -642,6 +642,10 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
+    pub(crate) active_array_joins: Vec<ArrId>,
+    /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
+    pub(crate) error_to_string_depth: u32,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
@@ -867,6 +871,8 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            active_array_joins: Vec::new(),
+            error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
     }

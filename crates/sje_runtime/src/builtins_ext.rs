@@ -2368,35 +2368,48 @@ fn error_proto_to_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    const MAX_ERROR_TO_STRING_DEPTH: u32 = 64;
+
     if !this_val.is_object_like() {
         return Err(JsError::type_error(
             "Error.prototype.toString called on non-object",
         ));
     }
-    let k_name = heap.well_known.name;
-    let name_prop = heap.get_property_invoker(invoker, this_val, k_name)?;
-    let name = if name_prop.is_undefined() {
-        "Error".to_owned()
-    } else {
-        let sid = heap.to_string_checked(invoker, name_prop)?;
-        heap.get_str(sid).to_owned()
-    };
-    let k_msg = heap.well_known.message;
-    let msg_prop = heap.get_property_invoker(invoker, this_val, k_msg)?;
-    let msg = if msg_prop.is_undefined() {
-        String::new()
-    } else {
-        let sid = heap.to_string_checked(invoker, msg_prop)?;
-        heap.get_str(sid).to_owned()
-    };
-    let out = if name.is_empty() {
-        msg
-    } else if msg.is_empty() {
-        name
-    } else {
-        format!("{name}: {msg}")
-    };
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    if heap.error_to_string_depth >= MAX_ERROR_TO_STRING_DEPTH {
+        return Err(JsError::range_error("Maximum call stack size exceeded"));
+    }
+    heap.error_to_string_depth += 1;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(this_val);
+    let res = (|| -> JsResult<JsValue> {
+        let k_name = heap.well_known.name;
+        let name_prop = heap.get_property_invoker(invoker, this_val, k_name)?;
+        let name = if name_prop.is_undefined() {
+            "Error".to_owned()
+        } else {
+            let sid = heap.to_string_checked(invoker, name_prop)?;
+            heap.get_str(sid).to_owned()
+        };
+        let k_msg = heap.well_known.message;
+        let msg_prop = heap.get_property_invoker(invoker, this_val, k_msg)?;
+        let msg = if msg_prop.is_undefined() {
+            String::new()
+        } else {
+            let sid = heap.to_string_checked(invoker, msg_prop)?;
+            heap.get_str(sid).to_owned()
+        };
+        let out = if name.is_empty() {
+            msg
+        } else if msg.is_empty() {
+            name
+        } else {
+            format!("{name}: {msg}")
+        };
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    })();
+    heap.truncate_temp_roots(root_mark);
+    heap.error_to_string_depth -= 1;
+    res
 }
 
 fn error_ctor_with_cause(

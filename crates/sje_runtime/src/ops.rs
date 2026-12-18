@@ -215,8 +215,23 @@ impl Heap {
         to_uint32(self.to_number(val))
     }
 
-    /// Evaluates ECMAScript `ToString` into an owned Rust `String`.
+    /// Formats a `JsValue` into an owned Rust `String` without invoking JS callbacks.
+    ///
+    /// Protects recursive array and object-backed error formatting against cycles and
+    /// excessive nesting depth so diagnostic formatting cannot overflow the host stack.
     pub fn value_to_string(&self, val: JsValue) -> String {
+        let mut visited = smallvec::SmallVec::<[u64; 8]>::new();
+        self.value_to_string_inner(val, &mut visited, 0)
+    }
+
+    fn value_to_string_inner(
+        &self,
+        val: JsValue,
+        visited: &mut smallvec::SmallVec<[u64; 8]>,
+        depth: usize,
+    ) -> String {
+        const MAX_DEPTH: usize = 32;
+
         if let Some(sid) = val.as_str_id() {
             return self.get_str(sid).to_owned();
         }
@@ -236,6 +251,11 @@ impl Heap {
             return if b { "true" } else { "false" }.to_owned();
         }
         if let Some(aid) = val.as_arr_id() {
+            let bits = val.raw_bits();
+            if depth >= MAX_DEPTH || visited.contains(&bits) {
+                return String::new();
+            }
+            visited.push(bits);
             let elems = &self.get_array(aid).elements;
             let mut out = String::new();
             for (idx, &el) in elems.iter().enumerate() {
@@ -243,9 +263,10 @@ impl Heap {
                     out.push(',');
                 }
                 if !el.is_nullish() && !el.is_empty() {
-                    out.push_str(&self.value_to_string(el));
+                    out.push_str(&self.value_to_string_inner(el, visited, depth + 1));
                 }
             }
+            visited.pop();
             return out;
         }
         if let Some(eid) = val.as_err_id() {
@@ -285,18 +306,24 @@ impl Heap {
         if let Some(oid) = val.as_obj_id()
             && self.is_error_object(oid)
         {
+            let bits = val.raw_bits();
+            if depth >= MAX_DEPTH || visited.contains(&bits) {
+                return "[object Error]".to_owned();
+            }
+            visited.push(bits);
             let name_val = self.get_object_prop(oid, self.well_known.name);
             let name = if name_val.is_undefined() {
                 "Error".to_owned()
             } else {
-                self.value_to_string(name_val)
+                self.value_to_string_inner(name_val, visited, depth + 1)
             };
             let msg_val = self.get_object_prop(oid, self.well_known.message);
             let msg = if msg_val.is_undefined() {
                 String::new()
             } else {
-                self.value_to_string(msg_val)
+                self.value_to_string_inner(msg_val, visited, depth + 1)
             };
+            visited.pop();
             if name.is_empty() {
                 return msg;
             }

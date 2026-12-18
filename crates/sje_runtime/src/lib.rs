@@ -412,4 +412,27 @@ mod tests {
             hole_arr
         );
     }
+
+    #[test]
+    fn cyclic_value_to_string_guards_stack() {
+        let mut heap = Heap::new();
+        let err_oid = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+        heap.get_object_mut(err_oid).is_error = true;
+        let err_val = JsValue::from_obj_id(err_oid);
+        let k_name = heap.well_known.name;
+        let k_msg = heap.well_known.message;
+        let err_name = JsValue::from_str_id(heap.well_known.error);
+        heap.set_object_prop(err_oid, k_name, err_name);
+        heap.set_object_prop(err_oid, k_msg, err_val);
+        assert_eq!(heap.value_to_string(err_val), "Error: [object Error]");
+
+        heap.set_object_prop(err_oid, k_name, err_val);
+        heap.set_object_prop(err_oid, k_msg, JsValue::UNDEFINED);
+        assert_eq!(heap.value_to_string(err_val), "[object Error]");
+
+        let arr_id = heap.alloc_array(vec![JsValue::UNDEFINED]);
+        let arr_val = JsValue::from_arr_id(arr_id);
+        heap.get_array_mut(arr_id).elements[0] = arr_val;
+        assert_eq!(heap.value_to_string(arr_val), "");
+    }
 }

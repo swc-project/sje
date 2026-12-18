@@ -2041,6 +2041,26 @@ mod tests {
         );
         assert_eq!(out, "[object Error]|[object Error]");
 
+        let run_cyclic_err = |body: &str| run_js(&format!("const e = new Error(); {body}"));
+
+        let out = run_cyclic_err("e.message = e; e.toString = () => 'safe'; [e].join();");
+        assert_eq!(out, "safe");
+
+        let out = run_cyclic_err("e.message = e; try { String(e); } catch (err) { err.name; }");
+        assert_eq!(out, "RangeError");
+
+        let out = run_cyclic_err("e.name = e; try { String(e); } catch (err) { err.name; }");
+        assert_eq!(out, "RangeError");
+
+        let out = run_cyclic_err("e.message = e; try { [e].join(); } catch (err) { err.name; }");
+        assert_eq!(out, "RangeError");
+
+        let out = run_cyclic_err("e.message = e; e;");
+        assert_eq!(out, "Error: [object Error]");
+
+        let out = run_js("const a = []; a[0] = a; a.join();");
+        assert_eq!(out, "");
+
         let out = run_js(
             "const enc = encodeURIComponent('a b&c=한'); const dec = decodeURIComponent(enc); const uri = encodeURI('https://ex.com/a b?x=1'); [enc, dec, decodeURI(uri)].join('|');",
         );
