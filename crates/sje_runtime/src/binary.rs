@@ -1637,47 +1637,49 @@ fn dv_set_bu64(
 // TypedArray Constructors & Prototype Methods
 // ============================================================================
 
-fn collect_iterable_or_array_like(
+fn try_collect_iterable(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     src: JsValue,
-) -> JsResult<Vec<JsValue>> {
+) -> JsResult<Option<Vec<JsValue>>> {
     let sym_iter = heap.well_known_symbols.iterator;
     let method = heap.get_prop_key_invoker(invoker, src, crate::heap::PropKey::Sym(sym_iter))?;
-    if !method.is_undefined() && !method.is_null() {
-        if !heap.is_callable_val(method) {
-            return Err(JsError::type_error("@@iterator is not a function"));
-        }
-        let iter = invoker.invoke(heap, method, src, &[])?;
-        if !iter.is_object_like() {
-            return Err(JsError::type_error("Iterator result is not an object"));
-        }
-        let mut out = Vec::new();
-        loop {
-            let (val, done) = heap.iterator_step(invoker, iter)?;
-            if done {
-                break;
-            }
-            out.push(val);
-        }
-        return Ok(out);
+    if method.is_undefined() || method.is_null() {
+        return Ok(None);
     }
+    if !heap.is_callable_val(method) {
+        return Err(JsError::type_error("@@iterator is not a function"));
+    }
+    let iter = invoker.invoke(heap, method, src, &[])?;
+    if !iter.is_object_like() {
+        return Err(JsError::type_error("Iterator result is not an object"));
+    }
+    let mut out = Vec::new();
+    loop {
+        let (val, done) = heap.iterator_step(invoker, iter)?;
+        if done {
+            break;
+        }
+        out.push(val);
+    }
+    Ok(Some(out))
+}
 
+fn length_of_array_like(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    src: JsValue,
+) -> JsResult<usize> {
     let k_len = heap.well_known.length;
     let len_v = heap.get_property_invoker(invoker, src, k_len)?;
     let n = heap.to_number_checked(invoker, len_v)?;
-    let len = if n.is_nan() || n <= 0.0 {
+    Ok(if n.is_nan() || n <= 0.0 {
         0usize
     } else if !n.is_finite() {
         9_007_199_254_740_991
     } else {
         n.trunc().min(9_007_199_254_740_991.0) as usize
-    };
-    let mut out = Vec::with_capacity(len.min(1024));
-    for i in 0..len {
-        out.push(heap.get_element_invoker(invoker, src, JsValue::from_number(i as f64))?);
-    }
-    Ok(out)
+    })
 }
 
 fn ta_ctor_dispatch(
@@ -1789,10 +1791,22 @@ fn ta_ctor_dispatch(
 
     // Overload 3: new TypedArray(iterable or array-like)
     if first.is_object_like() {
-        let items = collect_iterable_or_array_like(heap, invoker, first)?;
-        let buf = heap.alloc_array_buffer(items.len() * elem_sz, None, false)?;
-        let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
-        for (i, v) in items.into_iter().enumerate() {
+        if let Some(items) = try_collect_iterable(heap, invoker, first)? {
+            let buf = heap.alloc_array_buffer(items.len() * elem_sz, None, false)?;
+            let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+            for (i, v) in items.into_iter().enumerate() {
+                heap.typed_array_set_elem(invoker, dst, i, v)?;
+            }
+            return Ok(JsValue::from_obj_id(dst));
+        }
+        let len = length_of_array_like(heap, invoker, first)?;
+        let byte_len = len
+            .checked_mul(elem_sz)
+            .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
+        let buf = heap.alloc_array_buffer(byte_len, None, false)?;
+        let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
+        for i in 0..len {
+            let v = heap.get_element_invoker(invoker, first, JsValue::from_number(i as f64))?;
             heap.typed_array_set_elem(invoker, dst, i, v)?;
         }
         return Ok(JsValue::from_obj_id(dst));
@@ -1835,16 +1849,33 @@ fn ta_static_from(
             "Cannot convert undefined or null to object",
         ));
     }
-    let mut items = collect_iterable_or_array_like(heap, invoker, src)?;
-    if let Some(cb) = map_fn {
-        for (i, item) in items.iter_mut().enumerate() {
-            *item = invoker.invoke(heap, cb, this_arg, &[*item, JsValue::from_i32(i as i32)])?;
+    if let Some(items) = try_collect_iterable(heap, invoker, src)? {
+        let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
+        let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+        for (i, item) in items.into_iter().enumerate() {
+            let mapped = if let Some(cb) = map_fn {
+                invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
+            } else {
+                item
+            };
+            heap.typed_array_set_elem(invoker, dst, i, mapped)?;
         }
+        return Ok(JsValue::from_obj_id(dst));
     }
-    let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
-    let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
-    for (i, v) in items.into_iter().enumerate() {
-        heap.typed_array_set_elem(invoker, dst, i, v)?;
+    let len = length_of_array_like(heap, invoker, src)?;
+    let byte_len = len
+        .checked_mul(kind.elem_size())
+        .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
+    let buf = heap.alloc_array_buffer(byte_len, None, false)?;
+    let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
+    for i in 0..len {
+        let item = heap.get_element_invoker(invoker, src, JsValue::from_number(i as f64))?;
+        let mapped = if let Some(cb) = map_fn {
+            invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
+        } else {
+            item
+        };
+        heap.typed_array_set_elem(invoker, dst, i, mapped)?;
     }
     Ok(JsValue::from_obj_id(dst))
 }

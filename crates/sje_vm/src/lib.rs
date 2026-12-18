@@ -487,6 +487,16 @@ mod tests {
         assert_eq!(out, "7|21,13|TypeError|TypeError");
 
         let out = run_js(
+            "const src = { length: 2, 0: 1, 1: 2 }; Uint8Array.from(src, (v, i) => { if (i === 0) src[1] = 9; return v; }).join(',');",
+        );
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "const src = [1, 2]; Uint8Array.from(src, (v, i) => { if (i === 0) src[1] = 9; return v; }).join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
             "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const u = new Uint8Array(b); const s1 = u.subarray(1); const s2 = u.subarray(1, undefined); const s3 = u.subarray(1, 3); b.resize(6); [s1.length, s2.length, s3.length].join(',');",
         );
         assert_eq!(out, "5,5,2");
