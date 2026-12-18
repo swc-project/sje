@@ -1,0 +1,18 @@
+[package]
+description = "SWC Next frontend, register bytecode IR, optimizer, and .sjec AOT serializer for SJE"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_compiler"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+rustc-hash             = { workspace = true }
+sje_value              = { workspace = true }
+swc_next_allocator     = { workspace = true }
+swc_next_ecma_ast      = { workspace = true }
+swc_next_ecma_parser   = { workspace = true }
+swc_next_ecma_semantic = { workspace = true }

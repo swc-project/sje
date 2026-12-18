@@ -1,0 +1,865 @@
+//! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
+
+use crate::ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+
+const MAGIC: &[u8; 4] = b"SJEC";
+const FORMAT_VERSION: u32 = 1;
+
+/// Serializes a compiled module into the `.sjec` binary format.
+pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(MAGIC);
+    write_u32(&mut out, FORMAT_VERSION);
+
+    // String pool
+    write_u32(&mut out, module.strings.len() as u32);
+    for s in &module.strings {
+        let bytes = s.as_bytes();
+        write_u32(&mut out, bytes.len() as u32);
+        out.extend_from_slice(bytes);
+    }
+
+    // Constant pool
+    write_u32(&mut out, module.constants.len() as u32);
+    for c in &module.constants {
+        match *c {
+            ConstValue::Int(v) => {
+                out.push(0);
+                write_i32(&mut out, v);
+            }
+            ConstValue::Float(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            ConstValue::Str(idx) => {
+                out.push(2);
+                write_u32(&mut out, idx);
+            }
+            ConstValue::Bool(b) => {
+                out.push(3);
+                out.push(b as u8);
+            }
+            ConstValue::Null => out.push(4),
+            ConstValue::Undefined => out.push(5),
+        }
+    }
+
+    // Functions
+    write_u32(&mut out, module.functions.len() as u32);
+    for func in &module.functions {
+        encode_function(&mut out, func);
+    }
+
+    out
+}
+
+/// Deserializes a `.sjec` binary artifact back into a `CompiledModule`.
+pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
+    let mut cur = Reader { bytes, pos: 0 };
+    if cur.read_bytes(4)? != MAGIC {
+        return Err("invalid .sjec magic header".to_owned());
+    }
+    let version = cur.read_u32()?;
+    if version != FORMAT_VERSION {
+        return Err(format!("unsupported .sjec format version {version}"));
+    }
+
+    let str_count = cur.read_u32()? as usize;
+    let mut strings = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        let len = cur.read_u32()? as usize;
+        let slice = cur.read_bytes(len)?;
+        let s = std::str::from_utf8(slice)
+            .map_err(|_| "invalid UTF-8 in .sjec string pool".to_owned())?
+            .to_owned();
+        strings.push(s);
+    }
+
+    let const_count = cur.read_u32()? as usize;
+    let mut constants = Vec::with_capacity(const_count);
+    for _ in 0..const_count {
+        let tag = cur.read_u8()?;
+        let val = match tag {
+            0 => ConstValue::Int(cur.read_i32()?),
+            1 => ConstValue::Float(f64::from_le_bytes(cur.read_bytes(8)?.try_into().unwrap())),
+            2 => ConstValue::Str(cur.read_u32()?),
+            3 => ConstValue::Bool(cur.read_u8()? != 0),
+            4 => ConstValue::Null,
+            5 => ConstValue::Undefined,
+            _ => return Err(format!("unknown constant tag {tag}")),
+        };
+        constants.push(val);
+    }
+
+    let fn_count = cur.read_u32()? as usize;
+    let mut functions = Vec::with_capacity(fn_count);
+    for _ in 0..fn_count {
+        functions.push(decode_function(&mut cur)?);
+    }
+
+    Ok(CompiledModule {
+        strings,
+        constants,
+        functions,
+    })
+}
+
+fn encode_function(out: &mut Vec<u8>, f: &FunctionProto) {
+    write_u32(out, f.name_str);
+    write_u16(out, f.arity);
+    out.push(f.has_rest as u8);
+    out.push(f.is_arrow as u8);
+    write_u16(out, f.num_regs);
+    write_u16(out, f.num_local_cells);
+    write_u32(out, f.ic_count);
+
+    write_u32(out, f.captured_params.len() as u32);
+    for &(param, cell) in &f.captured_params {
+        write_u16(out, param);
+        write_u16(out, cell);
+    }
+
+    write_u32(out, f.upvalues.len() as u32);
+    for uv in &f.upvalues {
+        out.push(uv.is_local as u8);
+        write_u16(out, uv.index);
+    }
+
+    write_u32(out, f.handlers.len() as u32);
+    for h in &f.handlers {
+        write_u32(out, h.try_start);
+        write_u32(out, h.try_end);
+        write_u32(out, h.catch_pc);
+        write_u16(out, h.catch_reg);
+    }
+
+    write_u32(out, f.code.len() as u32);
+    for instr in &f.code {
+        encode_instr(out, *instr);
+    }
+}
+
+fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
+    let name_str = cur.read_u32()?;
+    let arity = cur.read_u16()?;
+    let has_rest = cur.read_u8()? != 0;
+    let is_arrow = cur.read_u8()? != 0;
+    let num_regs = cur.read_u16()?;
+    let num_local_cells = cur.read_u16()?;
+    let ic_count = cur.read_u32()?;
+
+    let cp_len = cur.read_u32()? as usize;
+    let mut captured_params = Vec::with_capacity(cp_len);
+    for _ in 0..cp_len {
+        captured_params.push((cur.read_u16()?, cur.read_u16()?));
+    }
+
+    let uv_len = cur.read_u32()? as usize;
+    let mut upvalues = Vec::with_capacity(uv_len);
+    for _ in 0..uv_len {
+        upvalues.push(UpvalueDesc {
+            is_local: cur.read_u8()? != 0,
+            index: cur.read_u16()?,
+        });
+    }
+
+    let h_len = cur.read_u32()? as usize;
+    let mut handlers = Vec::with_capacity(h_len);
+    for _ in 0..h_len {
+        handlers.push(ExceptionHandler {
+            try_start: cur.read_u32()?,
+            try_end: cur.read_u32()?,
+            catch_pc: cur.read_u32()?,
+            catch_reg: cur.read_u16()?,
+        });
+    }
+
+    let code_len = cur.read_u32()? as usize;
+    let mut code = Vec::with_capacity(code_len);
+    for _ in 0..code_len {
+        code.push(decode_instr(cur)?);
+    }
+
+    Ok(FunctionProto {
+        name_str,
+        arity,
+        has_rest,
+        is_arrow,
+        num_regs,
+        num_local_cells,
+        captured_params,
+        upvalues,
+        ic_count,
+        handlers,
+        code,
+    })
+}
+
+fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
+    match instr {
+        Instr::LoadConst { dst, idx } => {
+            out.push(0);
+            write_u16(out, dst);
+            write_u32(out, idx);
+        }
+        Instr::LoadInt { dst, imm } => {
+            out.push(1);
+            write_u16(out, dst);
+            write_i32(out, imm);
+        }
+        Instr::LoadUndef { dst } => {
+            out.push(2);
+            write_u16(out, dst);
+        }
+        Instr::LoadNull { dst } => {
+            out.push(3);
+            write_u16(out, dst);
+        }
+        Instr::LoadTrue { dst } => {
+            out.push(4);
+            write_u16(out, dst);
+        }
+        Instr::LoadFalse { dst } => {
+            out.push(5);
+            write_u16(out, dst);
+        }
+        Instr::LoadThis { dst } => {
+            out.push(6);
+            write_u16(out, dst);
+        }
+        Instr::Move { dst, src } => {
+            out.push(7);
+            write_u16(out, dst);
+            write_u16(out, src);
+        }
+        Instr::GetGlobal { dst, name } => {
+            out.push(8);
+            write_u16(out, dst);
+            write_u32(out, name);
+        }
+        Instr::SetGlobal { name, src } => {
+            out.push(9);
+            write_u32(out, name);
+            write_u16(out, src);
+        }
+        Instr::GetUpval { dst, idx } => {
+            out.push(10);
+            write_u16(out, dst);
+            write_u16(out, idx);
+        }
+        Instr::SetUpval { idx, src } => {
+            out.push(11);
+            write_u16(out, idx);
+            write_u16(out, src);
+        }
+        Instr::GetLocalCell { dst, slot } => {
+            out.push(12);
+            write_u16(out, dst);
+            write_u16(out, slot);
+        }
+        Instr::SetLocalCell { slot, src } => {
+            out.push(13);
+            write_u16(out, slot);
+            write_u16(out, src);
+        }
+        Instr::Add { dst, lhs, rhs } => write_rrr(out, 14, dst, lhs, rhs),
+        Instr::AddIntImm { dst, lhs, imm } => {
+            out.push(15);
+            write_u16(out, dst);
+            write_u16(out, lhs);
+            write_i16(out, imm);
+        }
+        Instr::Sub { dst, lhs, rhs } => write_rrr(out, 16, dst, lhs, rhs),
+        Instr::SubIntImm { dst, lhs, imm } => {
+            out.push(17);
+            write_u16(out, dst);
+            write_u16(out, lhs);
+            write_i16(out, imm);
+        }
+        Instr::Mul { dst, lhs, rhs } => write_rrr(out, 18, dst, lhs, rhs),
+        Instr::Div { dst, lhs, rhs } => write_rrr(out, 19, dst, lhs, rhs),
+        Instr::Rem { dst, lhs, rhs } => write_rrr(out, 20, dst, lhs, rhs),
+        Instr::Pow { dst, lhs, rhs } => write_rrr(out, 21, dst, lhs, rhs),
+        Instr::Neg { dst, src } => write_rr(out, 22, dst, src),
+        Instr::BitNot { dst, src } => write_rr(out, 23, dst, src),
+        Instr::BitAnd { dst, lhs, rhs } => write_rrr(out, 24, dst, lhs, rhs),
+        Instr::BitOr { dst, lhs, rhs } => write_rrr(out, 25, dst, lhs, rhs),
+        Instr::BitXor { dst, lhs, rhs } => write_rrr(out, 26, dst, lhs, rhs),
+        Instr::Shl { dst, lhs, rhs } => write_rrr(out, 27, dst, lhs, rhs),
+        Instr::Shr { dst, lhs, rhs } => write_rrr(out, 28, dst, lhs, rhs),
+        Instr::Ushr { dst, lhs, rhs } => write_rrr(out, 29, dst, lhs, rhs),
+        Instr::Inc { reg } => {
+            out.push(30);
+            write_u16(out, reg);
+        }
+        Instr::Dec { reg } => {
+            out.push(31);
+            write_u16(out, reg);
+        }
+        Instr::ToNumber { dst, src } => write_rr(out, 32, dst, src),
+        Instr::Not { dst, src } => write_rr(out, 33, dst, src),
+        Instr::TypeOf { dst, src } => write_rr(out, 34, dst, src),
+        Instr::StrictEq { dst, lhs, rhs } => write_rrr(out, 35, dst, lhs, rhs),
+        Instr::StrictNe { dst, lhs, rhs } => write_rrr(out, 36, dst, lhs, rhs),
+        Instr::Eq { dst, lhs, rhs } => write_rrr(out, 37, dst, lhs, rhs),
+        Instr::Ne { dst, lhs, rhs } => write_rrr(out, 38, dst, lhs, rhs),
+        Instr::Lt { dst, lhs, rhs } => write_rrr(out, 39, dst, lhs, rhs),
+        Instr::Le { dst, lhs, rhs } => write_rrr(out, 40, dst, lhs, rhs),
+        Instr::Gt { dst, lhs, rhs } => write_rrr(out, 41, dst, lhs, rhs),
+        Instr::Ge { dst, lhs, rhs } => write_rrr(out, 42, dst, lhs, rhs),
+        Instr::In { dst, lhs, rhs } => write_rrr(out, 43, dst, lhs, rhs),
+        Instr::InstanceOf { dst, lhs, rhs } => write_rrr(out, 44, dst, lhs, rhs),
+        Instr::Jump { target } => {
+            out.push(45);
+            write_u32(out, target);
+        }
+        Instr::JumpIfFalse { cond, target } => {
+            out.push(46);
+            write_u16(out, cond);
+            write_u32(out, target);
+        }
+        Instr::JumpIfTrue { cond, target } => {
+            out.push(47);
+            write_u16(out, cond);
+            write_u32(out, target);
+        }
+        Instr::JumpIfNullish { val, target } => {
+            out.push(48);
+            write_u16(out, val);
+            write_u32(out, target);
+        }
+        Instr::JumpIfNotNullish { val, target } => {
+            out.push(49);
+            write_u16(out, val);
+            write_u32(out, target);
+        }
+        Instr::LtJumpFalse { lhs, rhs, target } => {
+            out.push(50);
+            write_u16(out, lhs);
+            write_u16(out, rhs);
+            write_u32(out, target);
+        }
+        Instr::LeJumpFalse { lhs, rhs, target } => {
+            out.push(51);
+            write_u16(out, lhs);
+            write_u16(out, rhs);
+            write_u32(out, target);
+        }
+        Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+            out.push(52);
+            write_u16(out, lhs);
+            write_i16(out, imm);
+            write_u32(out, target);
+        }
+        Instr::NewObject { dst, cap } => write_rr(out, 53, dst, cap),
+        Instr::NewArray { dst, start, count } => write_rrr(out, 54, dst, start, count),
+        Instr::ArrayPush { arr, val } => write_rr(out, 55, arr, val),
+        Instr::ArraySpread { arr, src } => write_rr(out, 56, arr, src),
+        Instr::ObjectSpread { obj, src } => write_rr(out, 57, obj, src),
+        Instr::GetProp { dst, obj, key, ic } => {
+            out.push(58);
+            write_u16(out, dst);
+            write_u16(out, obj);
+            write_u32(out, key);
+            write_u32(out, ic);
+        }
+        Instr::SetProp { obj, key, val, ic } => {
+            out.push(59);
+            write_u16(out, obj);
+            write_u32(out, key);
+            write_u16(out, val);
+            write_u32(out, ic);
+        }
+        Instr::GetElem { dst, obj, key } => write_rrr(out, 60, dst, obj, key),
+        Instr::SetElem { obj, key, val } => write_rrr(out, 61, obj, key, val),
+        Instr::DeleteElem { dst, obj, key } => write_rrr(out, 62, dst, obj, key),
+        Instr::ObjectKeys { dst, obj } => write_rr(out, 63, dst, obj),
+        Instr::SetProto { obj, proto } => write_rr(out, 64, obj, proto),
+        Instr::MakeClosure { dst, proto_id } => {
+            out.push(65);
+            write_u16(out, dst);
+            write_u32(out, proto_id);
+        }
+        Instr::Call {
+            dst,
+            callee,
+            args_start,
+            argc,
+        } => {
+            out.push(66);
+            write_u16(out, dst);
+            write_u16(out, callee);
+            write_u16(out, args_start);
+            write_u16(out, argc);
+        }
+        Instr::CallMethod {
+            dst,
+            obj,
+            key,
+            args_start,
+            argc,
+            ic,
+        } => {
+            out.push(67);
+            write_u16(out, dst);
+            write_u16(out, obj);
+            write_u32(out, key);
+            write_u16(out, args_start);
+            write_u16(out, argc);
+            write_u32(out, ic);
+        }
+        Instr::CallKnown {
+            dst,
+            proto_id,
+            args_start,
+            argc,
+        } => {
+            out.push(68);
+            write_u16(out, dst);
+            write_u32(out, proto_id);
+            write_u16(out, args_start);
+            write_u16(out, argc);
+        }
+        Instr::CallSpread {
+            dst,
+            callee,
+            this_reg,
+            args_arr,
+        } => {
+            out.push(69);
+            write_u16(out, dst);
+            write_u16(out, callee);
+            write_u16(out, this_reg);
+            write_u16(out, args_arr);
+        }
+        Instr::Construct {
+            dst,
+            callee,
+            args_start,
+            argc,
+        } => {
+            out.push(70);
+            write_u16(out, dst);
+            write_u16(out, callee);
+            write_u16(out, args_start);
+            write_u16(out, argc);
+        }
+        Instr::Return { val } => {
+            out.push(71);
+            write_u16(out, val);
+        }
+        Instr::Throw { val } => {
+            out.push(72);
+            write_u16(out, val);
+        }
+        Instr::Nop => out.push(73),
+    }
+}
+
+fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
+    let op = cur.read_u8()?;
+    Ok(match op {
+        0 => Instr::LoadConst {
+            dst: cur.read_u16()?,
+            idx: cur.read_u32()?,
+        },
+        1 => Instr::LoadInt {
+            dst: cur.read_u16()?,
+            imm: cur.read_i32()?,
+        },
+        2 => Instr::LoadUndef {
+            dst: cur.read_u16()?,
+        },
+        3 => Instr::LoadNull {
+            dst: cur.read_u16()?,
+        },
+        4 => Instr::LoadTrue {
+            dst: cur.read_u16()?,
+        },
+        5 => Instr::LoadFalse {
+            dst: cur.read_u16()?,
+        },
+        6 => Instr::LoadThis {
+            dst: cur.read_u16()?,
+        },
+        7 => Instr::Move {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        8 => Instr::GetGlobal {
+            dst: cur.read_u16()?,
+            name: cur.read_u32()?,
+        },
+        9 => Instr::SetGlobal {
+            name: cur.read_u32()?,
+            src: cur.read_u16()?,
+        },
+        10 => Instr::GetUpval {
+            dst: cur.read_u16()?,
+            idx: cur.read_u16()?,
+        },
+        11 => Instr::SetUpval {
+            idx: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        12 => Instr::GetLocalCell {
+            dst: cur.read_u16()?,
+            slot: cur.read_u16()?,
+        },
+        13 => Instr::SetLocalCell {
+            slot: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        14 => Instr::Add {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        15 => Instr::AddIntImm {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            imm: cur.read_i16()?,
+        },
+        16 => Instr::Sub {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        17 => Instr::SubIntImm {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            imm: cur.read_i16()?,
+        },
+        18 => Instr::Mul {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        19 => Instr::Div {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        20 => Instr::Rem {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        21 => Instr::Pow {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        22 => Instr::Neg {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        23 => Instr::BitNot {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        24 => Instr::BitAnd {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        25 => Instr::BitOr {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        26 => Instr::BitXor {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        27 => Instr::Shl {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        28 => Instr::Shr {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        29 => Instr::Ushr {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        30 => Instr::Inc {
+            reg: cur.read_u16()?,
+        },
+        31 => Instr::Dec {
+            reg: cur.read_u16()?,
+        },
+        32 => Instr::ToNumber {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        33 => Instr::Not {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        34 => Instr::TypeOf {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        35 => Instr::StrictEq {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        36 => Instr::StrictNe {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        37 => Instr::Eq {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        38 => Instr::Ne {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        39 => Instr::Lt {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        40 => Instr::Le {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        41 => Instr::Gt {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        42 => Instr::Ge {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        43 => Instr::In {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        44 => Instr::InstanceOf {
+            dst: cur.read_u16()?,
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+        },
+        45 => Instr::Jump {
+            target: cur.read_u32()?,
+        },
+        46 => Instr::JumpIfFalse {
+            cond: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        47 => Instr::JumpIfTrue {
+            cond: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        48 => Instr::JumpIfNullish {
+            val: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        49 => Instr::JumpIfNotNullish {
+            val: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        50 => Instr::LtJumpFalse {
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        51 => Instr::LeJumpFalse {
+            lhs: cur.read_u16()?,
+            rhs: cur.read_u16()?,
+            target: cur.read_u32()?,
+        },
+        52 => Instr::LtIntImmJumpFalse {
+            lhs: cur.read_u16()?,
+            imm: cur.read_i16()?,
+            target: cur.read_u32()?,
+        },
+        53 => Instr::NewObject {
+            dst: cur.read_u16()?,
+            cap: cur.read_u16()?,
+        },
+        54 => Instr::NewArray {
+            dst: cur.read_u16()?,
+            start: cur.read_u16()?,
+            count: cur.read_u16()?,
+        },
+        55 => Instr::ArrayPush {
+            arr: cur.read_u16()?,
+            val: cur.read_u16()?,
+        },
+        56 => Instr::ArraySpread {
+            arr: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        57 => Instr::ObjectSpread {
+            obj: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        58 => Instr::GetProp {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            key: cur.read_u32()?,
+            ic: cur.read_u32()?,
+        },
+        59 => Instr::SetProp {
+            obj: cur.read_u16()?,
+            key: cur.read_u32()?,
+            val: cur.read_u16()?,
+            ic: cur.read_u32()?,
+        },
+        60 => Instr::GetElem {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            key: cur.read_u16()?,
+        },
+        61 => Instr::SetElem {
+            obj: cur.read_u16()?,
+            key: cur.read_u16()?,
+            val: cur.read_u16()?,
+        },
+        62 => Instr::DeleteElem {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            key: cur.read_u16()?,
+        },
+        63 => Instr::ObjectKeys {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+        },
+        64 => Instr::SetProto {
+            obj: cur.read_u16()?,
+            proto: cur.read_u16()?,
+        },
+        65 => Instr::MakeClosure {
+            dst: cur.read_u16()?,
+            proto_id: cur.read_u32()?,
+        },
+        66 => Instr::Call {
+            dst: cur.read_u16()?,
+            callee: cur.read_u16()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
+        },
+        67 => Instr::CallMethod {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            key: cur.read_u32()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
+            ic: cur.read_u32()?,
+        },
+        68 => Instr::CallKnown {
+            dst: cur.read_u16()?,
+            proto_id: cur.read_u32()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
+        },
+        69 => Instr::CallSpread {
+            dst: cur.read_u16()?,
+            callee: cur.read_u16()?,
+            this_reg: cur.read_u16()?,
+            args_arr: cur.read_u16()?,
+        },
+        70 => Instr::Construct {
+            dst: cur.read_u16()?,
+            callee: cur.read_u16()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
+        },
+        71 => Instr::Return {
+            val: cur.read_u16()?,
+        },
+        72 => Instr::Throw {
+            val: cur.read_u16()?,
+        },
+        73 => Instr::Nop,
+        _ => return Err(format!("unknown instruction opcode {op}")),
+    })
+}
+
+#[inline]
+fn write_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_rr(out: &mut Vec<u8>, op: u8, a: u16, b: u16) {
+    out.push(op);
+    write_u16(out, a);
+    write_u16(out, b);
+}
+
+#[inline]
+fn write_rrr(out: &mut Vec<u8>, op: u8, a: u16, b: u16, c: u16) {
+    out.push(op);
+    write_u16(out, a);
+    write_u16(out, b);
+    write_u16(out, c);
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.bytes.len() {
+            return Err("unexpected EOF in .sjec stream".to_owned());
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        Ok(i16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+}
