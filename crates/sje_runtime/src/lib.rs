@@ -37,9 +37,30 @@ pub use weak::{
 
 #[cfg(test)]
 mod tests {
-    use sje_value::JsValue;
+    use num_bigint::BigInt;
+    use sje_value::{JsValue, ObjId};
 
     use super::*;
+
+    fn alloc_weak_map(heap: &mut Heap) -> ObjId {
+        heap.alloc_exotic_object(
+            Some(heap.protos.weak_map_proto),
+            ExoticObject::WeakMap(Box::default()),
+        )
+    }
+
+    fn weak_map_set(heap: &mut Heap, wm: ObjId, key: JsValue, val: JsValue) {
+        if let Some(ExoticObject::WeakMap(m)) = heap.get_object_mut(wm).exotic_mut() {
+            m.entries.insert(key.raw_bits(), val);
+        }
+    }
+
+    fn weak_map_get(heap: &Heap, wm: ObjId, key: JsValue) -> Option<JsValue> {
+        match heap.get_object(wm).exotic() {
+            Some(ExoticObject::WeakMap(m)) => m.entries.get(&key.raw_bits()).copied(),
+            _ => None,
+        }
+    }
 
     #[test]
     fn shape_transitions_and_inline_cache() {
@@ -101,14 +122,8 @@ mod tests {
                 target: Some(target_val),
             })),
         );
-        let wm = heap.alloc_exotic_object(
-            Some(heap.protos.weak_map_proto),
-            ExoticObject::WeakMap(Box::default()),
-        );
-        if let Some(ExoticObject::WeakMap(m)) = heap.get_object_mut(wm).exotic_mut() {
-            m.entries
-                .insert(target_val.raw_bits(), JsValue::from_i32(42));
-        }
+        let wm = alloc_weak_map(&mut heap);
+        weak_map_set(&mut heap, wm, target_val, JsValue::from_i32(42));
 
         // Collect with only `wr` and `wm` rooted (not `target`): both must drop `target`.
         heap.collect_garbage(&[JsValue::from_obj_id(wr), JsValue::from_obj_id(wm)]);
@@ -116,9 +131,47 @@ mod tests {
             Some(ExoticObject::WeakRef(r)) => assert!(r.target.is_none()),
             _ => panic!("expected WeakRef"),
         }
-        match heap.get_object(wm).exotic() {
-            Some(ExoticObject::WeakMap(m)) => assert!(m.entries.is_empty()),
-            _ => panic!("expected WeakMap"),
-        }
+        assert!(weak_map_get(&heap, wm, target_val).is_none());
+
+        // Non-interned string and BigInt values for live WeakMap keys survive GC and slot reuse.
+        let live_key = JsValue::from_obj_id(heap.alloc_object());
+        let dead_key = JsValue::from_obj_id(heap.alloc_object());
+        let live_str = heap.alloc_string("non-interned-weakmap-live-string".to_string());
+        let dead_str = heap.alloc_string("non-interned-weakmap-dead-string".to_string());
+        let live_bi = heap.alloc_bigint(BigInt::from(9_007_199_254_740_993i64));
+        let dead_bi = heap.alloc_bigint(BigInt::from(12_345_678_901_234_567i64));
+        assert!(!heap.get_string(live_str).interned);
+        assert!(!heap.get_string(dead_str).interned);
+        let wm_str = alloc_weak_map(&mut heap);
+        let wm_bi = alloc_weak_map(&mut heap);
+        weak_map_set(&mut heap, wm_str, live_key, JsValue::from_str_id(live_str));
+        weak_map_set(&mut heap, wm_str, dead_key, JsValue::from_str_id(dead_str));
+        weak_map_set(&mut heap, wm_bi, live_key, JsValue::from_bigint_id(live_bi));
+        weak_map_set(&mut heap, wm_bi, dead_key, JsValue::from_bigint_id(dead_bi));
+
+        heap.collect_garbage(&[
+            live_key,
+            JsValue::from_obj_id(wm_str),
+            JsValue::from_obj_id(wm_bi),
+        ]);
+        let reused_str = heap.alloc_string("overwritten-reclaimed-string-slot".to_string());
+        let reused_bi = heap.alloc_bigint(BigInt::from(42));
+        assert_eq!(reused_str, dead_str);
+        assert_eq!(reused_bi, dead_bi);
+        assert_eq!(
+            weak_map_get(&heap, wm_str, live_key),
+            Some(JsValue::from_str_id(live_str))
+        );
+        assert_eq!(heap.get_str(live_str), "non-interned-weakmap-live-string");
+        assert!(weak_map_get(&heap, wm_str, dead_key).is_none());
+        assert_eq!(
+            weak_map_get(&heap, wm_bi, live_key),
+            Some(JsValue::from_bigint_id(live_bi))
+        );
+        assert_eq!(
+            heap.get_bigint(live_bi),
+            &BigInt::from(9_007_199_254_740_993i64)
+        );
+        assert!(weak_map_get(&heap, wm_bi, dead_key).is_none());
     }
 }

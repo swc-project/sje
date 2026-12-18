@@ -581,4 +581,32 @@ mod tests {
         );
         assert_eq!(out, "77:true");
     }
+
+    fn run_js_with_gc(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = 1;
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections > 0);
+        if !heap.captured_output().is_empty() {
+            heap.captured_output().join("\n")
+        } else {
+            heap.value_to_string(val)
+        }
+    }
+
+    #[test]
+    fn weak_map_ephemeron_gc() {
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 'non-interned-prefix-' + 'weakmap-value'); })(); for (let i = 0; i < 8; i++) { const junk = 'reused-string-slot-padding-' + i; }\nwm.get(k);",
+        );
+        assert_eq!(out, "non-interned-prefix-weakmap-value");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 9007199254740993n + 100n); })(); for (let i = 0; i < 8; i++) { const junk = 10000000000000000n + BigInt(i); }\nwm.get(k).toString();",
+        );
+        assert_eq!(out, "9007199254741093");
+    }
 }

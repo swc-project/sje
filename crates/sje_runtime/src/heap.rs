@@ -2274,15 +2274,7 @@ impl Heap {
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots` and
     /// built-in globals/prototypes. Returns the number of reclaimed heap slots.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
-        let mut marked_objs = FxHashSet::default();
-        let mut marked_arrs = FxHashSet::default();
-        let mut marked_funcs = FxHashSet::default();
-        let mut marked_upvals = FxHashSet::default();
-        let mut marked_maps = FxHashSet::default();
-        let mut marked_sets = FxHashSet::default();
-        let mut marked_errs = FxHashSet::default();
-        let mut marked_strs = FxHashSet::default();
-        let mut marked_bigints = FxHashSet::default();
+        let mut marked = GcMarkSets::default();
 
         let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
@@ -2372,11 +2364,11 @@ impl Heap {
                 continue;
             }
             if let Some(sid) = val.as_str_id() {
-                marked_strs.insert(sid.0);
+                marked.strs.insert(sid.0);
             } else if let Some(bid) = val.as_bigint_id() {
-                marked_bigints.insert(bid.0);
+                marked.bigints.insert(bid.0);
             } else if let Some(oid) = val.as_obj_id() {
-                if !marked_objs.insert(oid.0) {
+                if !marked.objs.insert(oid.0) {
                     continue;
                 }
                 if let Some(obj) = &self.objects[oid.index()] {
@@ -2390,7 +2382,7 @@ impl Heap {
                         }
                         if let Some(dict) = &rare.dict {
                             for (&k, &v) in dict {
-                                marked_strs.insert(k.0);
+                                marked.strs.insert(k.0);
                                 worklist.push(v);
                             }
                         }
@@ -2429,7 +2421,7 @@ impl Heap {
                                     worklist.push(g.this_val);
                                     worklist.extend(g.regs.iter().copied());
                                     for &uv in &g.local_cells {
-                                        if marked_upvals.insert(uv.0)
+                                        if marked.upvals.insert(uv.0)
                                             && let Some(cell) = &self.upvalues[uv.index()]
                                         {
                                             worklist.push(cell.value);
@@ -2478,7 +2470,7 @@ impl Heap {
                                     worklist.push(*target);
                                 }
                                 ExoticObject::StringIterator { target, .. } => {
-                                    marked_strs.insert(target.0);
+                                    marked.strs.insert(target.0);
                                 }
                                 ExoticObject::MapIterator { target, .. } => {
                                     worklist.push(JsValue::from_map_id(*target));
@@ -2559,7 +2551,7 @@ impl Heap {
                     }
                 }
             } else if let Some(aid) = val.as_arr_id() {
-                if !marked_arrs.insert(aid.0) {
+                if !marked.arrs.insert(aid.0) {
                     continue;
                 }
                 if let Some(arr) = &self.arrays[aid.index()] {
@@ -2569,11 +2561,11 @@ impl Heap {
                     }
                 }
             } else if let Some(fid) = val.as_func_id() {
-                if !marked_funcs.insert(fid.0) {
+                if !marked.funcs.insert(fid.0) {
                     continue;
                 }
                 if let Some(cl) = &self.closures[fid.index()] {
-                    marked_strs.insert(cl.name.0);
+                    marked.strs.insert(cl.name.0);
                     if let Some(proto) = cl.prototype {
                         worklist.push(JsValue::from_obj_id(proto));
                     }
@@ -2596,7 +2588,7 @@ impl Heap {
                         worklist.push(JsValue::from_obj_id(me));
                     }
                     for &uid in &cl.upvalues {
-                        if marked_upvals.insert(uid.0)
+                        if marked.upvals.insert(uid.0)
                             && let Some(cell) = &self.upvalues[uid.index()]
                         {
                             worklist.push(cell.value);
@@ -2604,7 +2596,7 @@ impl Heap {
                     }
                 }
             } else if let Some(mid) = val.as_map_id() {
-                if !marked_maps.insert(mid.0) {
+                if !marked.maps.insert(mid.0) {
                     continue;
                 }
                 if let Some(map) = &self.maps[mid.index()] {
@@ -2614,7 +2606,7 @@ impl Heap {
                     }
                 }
             } else if let Some(sid) = val.as_set_id() {
-                if !marked_sets.insert(sid.0) {
+                if !marked.sets.insert(sid.0) {
                     continue;
                 }
                 if let Some(set) = &self.sets[sid.index()] {
@@ -2623,42 +2615,17 @@ impl Heap {
                     }
                 }
             } else if let Some(eid) = val.as_err_id() {
-                if !marked_errs.insert(eid.0) {
+                if !marked.errs.insert(eid.0) {
                     continue;
                 }
                 if let Some(err) = &self.errors[eid.index()] {
-                    marked_strs.insert(err.name.0);
-                    marked_strs.insert(err.message.0);
+                    marked.strs.insert(err.name.0);
+                    marked.strs.insert(err.message.0);
                 }
             }
         }
 
         // Ephemeron fixpoint for live WeakMaps: mark values whose keys are live.
-        let is_val_marked = |v: JsValue,
-                             m_objs: &FxHashSet<u32>,
-                             m_arrs: &FxHashSet<u32>,
-                             m_funcs: &FxHashSet<u32>,
-                             m_maps: &FxHashSet<u32>,
-                             m_sets: &FxHashSet<u32>,
-                             m_errs: &FxHashSet<u32>|
-         -> bool {
-            if let Some(o) = v.as_obj_id() {
-                m_objs.contains(&o.0)
-            } else if let Some(a) = v.as_arr_id() {
-                m_arrs.contains(&a.0)
-            } else if let Some(f) = v.as_func_id() {
-                m_funcs.contains(&f.0)
-            } else if let Some(m) = v.as_map_id() {
-                m_maps.contains(&m.0)
-            } else if let Some(s) = v.as_set_id() {
-                m_sets.contains(&s.0)
-            } else if let Some(e) = v.as_err_id() {
-                m_errs.contains(&e.0)
-            } else {
-                true
-            }
-        };
-
         if !live_weak_maps.is_empty() {
             loop {
                 let mut added = false;
@@ -2668,23 +2635,7 @@ impl Heap {
                     {
                         for (&k_bits, &val) in &wm.entries {
                             let k = JsValue::from_raw_bits(k_bits);
-                            if is_val_marked(
-                                k,
-                                &marked_objs,
-                                &marked_arrs,
-                                &marked_funcs,
-                                &marked_maps,
-                                &marked_sets,
-                                &marked_errs,
-                            ) && !is_val_marked(
-                                val,
-                                &marked_objs,
-                                &marked_arrs,
-                                &marked_funcs,
-                                &marked_maps,
-                                &marked_sets,
-                                &marked_errs,
-                            ) {
+                            if marked.is_marked(k) && !marked.is_marked(val) {
                                 worklist.push(val);
                                 added = true;
                             }
@@ -2696,7 +2647,7 @@ impl Heap {
                 }
                 while let Some(val) = worklist.pop() {
                     if let Some(oid) = val.as_obj_id()
-                        && marked_objs.insert(oid.0)
+                        && marked.objs.insert(oid.0)
                         && let Some(obj) = &self.objects[oid.index()]
                     {
                         if let Some(proto) = obj.prototype {
@@ -2704,22 +2655,22 @@ impl Heap {
                         }
                         worklist.extend(obj.slots.iter().copied());
                     } else if let Some(aid) = val.as_arr_id()
-                        && marked_arrs.insert(aid.0)
+                        && marked.arrs.insert(aid.0)
                         && let Some(arr) = &self.arrays[aid.index()]
                     {
                         worklist.extend(arr.elements.iter().copied());
                     } else if let Some(sid) = val.as_str_id() {
-                        marked_strs.insert(sid.0);
+                        marked.strs.insert(sid.0);
                     } else if let Some(bid) = val.as_bigint_id() {
-                        marked_bigints.insert(bid.0);
+                        marked.bigints.insert(bid.0);
                     } else if let Some(fid) = val.as_func_id() {
-                        marked_funcs.insert(fid.0);
+                        marked.funcs.insert(fid.0);
                     } else if let Some(mid) = val.as_map_id() {
-                        marked_maps.insert(mid.0);
+                        marked.maps.insert(mid.0);
                     } else if let Some(set_id) = val.as_set_id() {
-                        marked_sets.insert(set_id.0);
+                        marked.sets.insert(set_id.0);
                     } else if let Some(eid) = val.as_err_id() {
-                        marked_errs.insert(eid.0);
+                        marked.errs.insert(eid.0);
                     }
                 }
             }
@@ -2728,46 +2679,20 @@ impl Heap {
         // Weak cleanup: prune dead WeakMap/WeakSet entries, clear dead WeakRefs, queue FinalizationRegistry callbacks.
         for &wm_oid in &live_weak_maps {
             if let Some(ExoticObject::WeakMap(wm)) = self.get_object_mut(wm_oid).exotic_mut() {
-                wm.entries.retain(|&k_bits, _| {
-                    is_val_marked(
-                        JsValue::from_raw_bits(k_bits),
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    )
-                });
+                wm.entries
+                    .retain(|&k_bits, _| marked.is_marked(JsValue::from_raw_bits(k_bits)));
             }
         }
         for &ws_oid in &live_weak_sets {
             if let Some(ExoticObject::WeakSet(ws)) = self.get_object_mut(ws_oid).exotic_mut() {
-                ws.entries.retain(|&k_bits| {
-                    is_val_marked(
-                        JsValue::from_raw_bits(k_bits),
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    )
-                });
+                ws.entries
+                    .retain(|&k_bits| marked.is_marked(JsValue::from_raw_bits(k_bits)));
             }
         }
         for &wr_oid in &live_weak_refs {
             if let Some(ExoticObject::WeakRef(wr)) = self.get_object_mut(wr_oid).exotic_mut()
                 && let Some(t) = wr.target
-                && !is_val_marked(
-                    t,
-                    &marked_objs,
-                    &marked_arrs,
-                    &marked_funcs,
-                    &marked_maps,
-                    &marked_sets,
-                    &marked_errs,
-                )
+                && !marked.is_marked(t)
             {
                 wr.target = None;
             }
@@ -2779,15 +2704,7 @@ impl Heap {
             {
                 let cb = fr.cleanup_callback;
                 fr.cells.retain(|cell| {
-                    let alive = is_val_marked(
-                        cell.target,
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    );
+                    let alive = marked.is_marked(cell.target);
                     if !alive {
                         fired.push((cb, cell.held_value));
                     }
@@ -2806,7 +2723,7 @@ impl Heap {
         let mut freed = 0usize;
 
         for (i, slot) in self.objects.iter_mut().enumerate() {
-            if slot.is_some() && !marked_objs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.objs.contains(&(i as u32)) {
                 *slot = None;
                 self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
@@ -2814,7 +2731,7 @@ impl Heap {
             }
         }
         for (i, slot) in self.arrays.iter_mut().enumerate() {
-            if slot.is_some() && !marked_arrs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.arrs.contains(&(i as u32)) {
                 *slot = None;
                 self.fast_arrays[i] = FastArrayView::default();
                 self.free_arrays.push(i as u32);
@@ -2822,35 +2739,35 @@ impl Heap {
             }
         }
         for (i, slot) in self.closures.iter_mut().enumerate() {
-            if slot.is_some() && !marked_funcs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.funcs.contains(&(i as u32)) {
                 *slot = None;
                 self.free_closures.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.upvalues.iter_mut().enumerate() {
-            if slot.is_some() && !marked_upvals.contains(&(i as u32)) {
+            if slot.is_some() && !marked.upvals.contains(&(i as u32)) {
                 *slot = None;
                 self.free_upvalues.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.maps.iter_mut().enumerate() {
-            if slot.is_some() && !marked_maps.contains(&(i as u32)) {
+            if slot.is_some() && !marked.maps.contains(&(i as u32)) {
                 *slot = None;
                 self.free_maps.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.sets.iter_mut().enumerate() {
-            if slot.is_some() && !marked_sets.contains(&(i as u32)) {
+            if slot.is_some() && !marked.sets.contains(&(i as u32)) {
                 *slot = None;
                 self.free_sets.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.errors.iter_mut().enumerate() {
-            if slot.is_some() && !marked_errs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.errs.contains(&(i as u32)) {
                 *slot = None;
                 self.free_errors.push(i as u32);
                 freed += 1;
@@ -2859,7 +2776,7 @@ impl Heap {
         for (i, slot) in self.strings.iter_mut().enumerate() {
             if let Some(s) = slot
                 && !s.interned
-                && !marked_strs.contains(&(i as u32))
+                && !marked.strs.contains(&(i as u32))
             {
                 *slot = None;
                 self.free_strings.push(i as u32);
@@ -2867,7 +2784,7 @@ impl Heap {
             }
         }
         for (i, slot) in self.bigints.iter_mut().enumerate() {
-            if slot.is_some() && !marked_bigints.contains(&(i as u32)) {
+            if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;
                 self.free_bigints.push(i as u32);
                 freed += 1;
@@ -2877,6 +2794,47 @@ impl Heap {
         self.alloc_since_gc = 0;
         self.gc_collections += 1;
         freed
+    }
+}
+
+#[derive(Default)]
+struct GcMarkSets {
+    objs: FxHashSet<u32>,
+    arrs: FxHashSet<u32>,
+    funcs: FxHashSet<u32>,
+    upvals: FxHashSet<u32>,
+    maps: FxHashSet<u32>,
+    sets: FxHashSet<u32>,
+    errs: FxHashSet<u32>,
+    strs: FxHashSet<u32>,
+    bigints: FxHashSet<u32>,
+}
+
+impl GcMarkSets {
+    #[inline]
+    fn is_marked(&self, v: JsValue) -> bool {
+        if !v.is_heap_ref() {
+            return true;
+        }
+        if let Some(o) = v.as_obj_id() {
+            self.objs.contains(&o.0)
+        } else if let Some(a) = v.as_arr_id() {
+            self.arrs.contains(&a.0)
+        } else if let Some(f) = v.as_func_id() {
+            self.funcs.contains(&f.0)
+        } else if let Some(m) = v.as_map_id() {
+            self.maps.contains(&m.0)
+        } else if let Some(s) = v.as_set_id() {
+            self.sets.contains(&s.0)
+        } else if let Some(e) = v.as_err_id() {
+            self.errs.contains(&e.0)
+        } else if let Some(s) = v.as_str_id() {
+            self.strs.contains(&s.0)
+        } else if let Some(b) = v.as_bigint_id() {
+            self.bigints.contains(&b.0)
+        } else {
+            true
+        }
     }
 }
 
