@@ -1553,37 +1553,39 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                         VarStorage::LocalCell(slot) => {
-                            let save = self.cur().next_reg;
-                            let tmp = self.cur_mut().alloc_reg();
-                            if let Some(expr) = init {
-                                self.compile_expr_into(expr, tmp)?;
-                            } else if existing.is_none() {
-                                self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
-                            }
-                            self.cur_mut().emit(Instr::SetLocalCell { slot, src: tmp });
-                            if is_using {
-                                let depth = self.cur().scope_depth;
-                                if self
-                                    .cur()
-                                    .using_scopes
-                                    .last()
-                                    .is_none_or(|(d, _)| *d != depth)
-                                {
-                                    self.cur_mut().using_scopes.push((depth, Vec::new()));
+                            if init.is_some() || existing.is_none() {
+                                let save = self.cur().next_reg;
+                                let tmp = self.cur_mut().alloc_reg();
+                                if let Some(expr) = init {
+                                    self.compile_expr_into(expr, tmp)?;
+                                } else {
+                                    self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                                 }
-                                let keep_reg = self.cur_mut().alloc_reg();
-                                self.cur_mut().emit(Instr::Move {
-                                    dst: keep_reg,
-                                    src: tmp,
-                                });
-                                self.cur_mut()
-                                    .using_scopes
-                                    .last_mut()
-                                    .unwrap()
-                                    .1
-                                    .push((keep_reg, is_async_using));
-                            } else {
-                                self.cur_mut().next_reg = save;
+                                self.cur_mut().emit(Instr::SetLocalCell { slot, src: tmp });
+                                if is_using {
+                                    let depth = self.cur().scope_depth;
+                                    if self
+                                        .cur()
+                                        .using_scopes
+                                        .last()
+                                        .is_none_or(|(d, _)| *d != depth)
+                                    {
+                                        self.cur_mut().using_scopes.push((depth, Vec::new()));
+                                    }
+                                    let keep_reg = self.cur_mut().alloc_reg();
+                                    self.cur_mut().emit(Instr::Move {
+                                        dst: keep_reg,
+                                        src: tmp,
+                                    });
+                                    self.cur_mut()
+                                        .using_scopes
+                                        .last_mut()
+                                        .unwrap()
+                                        .1
+                                        .push((keep_reg, is_async_using));
+                                } else {
+                                    self.cur_mut().next_reg = save;
+                                }
                             }
                         }
                         VarStorage::Upvalue(_) => unreachable!(),

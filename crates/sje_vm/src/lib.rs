@@ -212,6 +212,9 @@ mod tests {
             "const fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
         );
         assert_eq!(out, "0,1,2");
+
+        let out = run_js("function f(x) { const get = () => x; 99; var x; return get(); }\nf(1);");
+        assert_eq!(out, "1");
     }
 
     #[test]
