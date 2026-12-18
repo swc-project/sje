@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "enabledManagers": ["cargo", "github-actions"],
+  "timezone": "Asia/Shanghai",
+  "schedule": ["* * * * 1"],
+  "rangeStrategy": "bump",
+  "packageRules": [
+    {
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "cargo non-major dependencies",
+      "groupSlug": "cargo-minor-patch"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "github-actions non-major dependencies",
+      "groupSlug": "github-actions-minor-patch"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["ubuntu"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
+}
