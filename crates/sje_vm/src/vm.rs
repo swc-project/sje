@@ -218,7 +218,7 @@ impl Vm {
             deps: dep_keys,
         });
         self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        if !heap.microtasks.is_empty() {
+        if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
         }
         Ok(ns)
@@ -555,7 +555,7 @@ impl Vm {
     pub fn run(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
         let global_this = JsValue::from_obj_id(heap.global_obj);
         let res = self.call_proto(heap, 0, None, global_this, &[], None)?;
-        if !heap.microtasks.is_empty() {
+        if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
         }
         Ok(res)
@@ -1922,17 +1922,13 @@ impl Vm {
                     }
                 }
                 Instr::ObjectSpread { obj, src } => {
-                    if let (Some(dst_oid), Some(src_oid)) = (
-                        self.regs[base + obj as usize].as_obj_id(),
-                        self.regs[base + src as usize].as_obj_id(),
-                    ) {
-                        let keys = heap.object_own_keys(src_oid);
-                        for k in keys {
-                            let v = heap.get_object_prop(src_oid, k);
-                            heap.set_object_prop(dst_oid, k, v);
-                        }
+                    if let Some(dst_oid) = self.regs[base + obj as usize].as_obj_id() {
+                        let src_val = self.regs[base + src as usize];
+                        heap.copy_data_properties(self, dst_oid, src_val)
+                            .map(|()| None)
+                    } else {
+                        Ok(None)
                     }
-                    Ok(None)
                 }
                 Instr::GetProp { dst, obj, key, ic } => {
                     let target = self.regs[base + obj as usize];
@@ -1993,7 +1989,7 @@ impl Vm {
                 Instr::ObjectKeys { dst, obj } => {
                     let target = self.regs[base + obj as usize];
                     let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-                        heap.object_own_keys(oid)
+                        heap.object_own_keys_mut(oid)
                             .into_iter()
                             .map(JsValue::from_str_id)
                             .collect()

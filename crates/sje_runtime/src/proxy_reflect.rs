@@ -220,7 +220,7 @@ impl Heap {
     pub fn ordinary_own_keys(&mut self, target: JsValue) -> JsResult<Vec<PropKey>> {
         let mut keys = Vec::new();
         if let Some(oid) = target.as_obj_id() {
-            for s in self.object_own_all_keys(oid) {
+            for s in self.object_own_all_keys_mut(oid) {
                 keys.push(PropKey::Str(s));
             }
             for sym in self.object_own_symbols(oid) {
@@ -437,6 +437,31 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
+        if let PropKey::Str(k) = key
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(k))
+        {
+            let Some(len) = self.typed_array_len_checked(oid) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let Some(idx) = crate::binary::valid_integer_index(num, len) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let val = self.typed_array_get_elem(oid, idx);
+            let desc = self.alloc_object_with_capacity(4);
+            let k_val = self.intern("value");
+            let k_w = self.intern("writable");
+            let k_enum = self.intern("enumerable");
+            let k_conf = self.intern("configurable");
+            self.set_object_prop(desc, k_val, val);
+            self.set_object_prop(desc, k_w, JsValue::TRUE);
+            self.set_object_prop(desc, k_enum, JsValue::TRUE);
+            self.set_object_prop(desc, k_conf, JsValue::TRUE);
+            return Ok(JsValue::from_obj_id(desc));
+        }
         let Some(attrs) = self.get_own_prop_attrs(oid, key) else {
             return Ok(JsValue::UNDEFINED);
         };
@@ -499,18 +524,17 @@ impl Heap {
         let set = read_opt(self, invoker, "set")?;
         let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
         let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-        Ok(self
-            .object_define_own_property(
-                oid,
-                key,
-                value,
-                writable,
-                get,
-                set,
-                enumerable,
-                configurable,
-            )
-            .is_ok())
+        self.object_define_own_property_invoker(
+            invoker,
+            oid,
+            key,
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        )
     }
 }
 

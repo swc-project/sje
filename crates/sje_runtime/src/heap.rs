@@ -614,6 +614,8 @@ pub struct Heap {
     pub next_private_brand: u32,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
+    /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
+    pub atomic_waiters: Vec<crate::binary::AtomicWaiter>,
 
     /// Optional captured stdout lines for testing.
     pub captured_output: Option<Vec<String>>,
@@ -630,7 +632,7 @@ pub struct Heap {
     pub gc_threshold: usize,
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
-    temp_roots: Vec<JsValue>,
+    pub(crate) temp_roots: Vec<JsValue>,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
@@ -847,6 +849,7 @@ impl Heap {
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
+            atomic_waiters: Vec::new(),
             captured_output: None,
             timers: FxHashMap::default(),
             start_time: Instant::now(),
@@ -1670,6 +1673,18 @@ impl Heap {
             ));
         }
 
+        if let PropKey::Str(sid) = key
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && crate::binary::canonical_numeric_index_string(self.get_str(sid)).is_some()
+        {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define TypedArray element property",
+            ));
+        }
+
         let current = self.get_own_prop_attrs(obj_id, key);
         if let Some(cur) = current {
             if !cur.configurable {
@@ -1820,6 +1835,74 @@ impl Heap {
         Ok(())
     }
 
+    /// Defines an own property with `TypedArray` exotic integer-index semantics
+    /// per ECMA-262 10.4.5.3 `[[DefineOwnProperty]]`, falling back to
+    /// [`Self::object_define_own_property`] for non-numeric keys or ordinary objects.
+    ///
+    /// Returns `Ok(true)` if the property was defined, `Ok(false)` if rejected by
+    /// exotic or ordinary invariants, or `Err` if descriptor validation or element
+    /// value coercion throws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn object_define_own_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        obj_id: ObjId,
+        key: PropKey,
+        value: Option<JsValue>,
+        writable: Option<bool>,
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+        enumerable: Option<bool>,
+        configurable: Option<bool>,
+    ) -> crate::error::JsResult<bool> {
+        let is_accessor_desc = get.is_some() || set.is_some();
+        let is_data_desc = value.is_some() || writable.is_some();
+        if is_accessor_desc && is_data_desc {
+            return Err(crate::error::JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
+
+        if let PropKey::Str(sid) = key
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(sid))
+        {
+            let Some(len) = self.typed_array_len_checked(obj_id) else {
+                return Ok(false);
+            };
+            if crate::binary::valid_integer_index(num, len).is_none() {
+                return Ok(false);
+            }
+            if configurable == Some(false)
+                || enumerable == Some(false)
+                || is_accessor_desc
+                || writable == Some(false)
+            {
+                return Ok(false);
+            }
+            if let Some(val) = value {
+                self.typed_array_set_canonical_index(invoker, obj_id, num, val)?;
+            }
+            return Ok(true);
+        }
+
+        Ok(self
+            .object_define_own_property(
+                obj_id,
+                key,
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            )
+            .is_ok())
+    }
+
     /// Reads the raw stored slot value for an own property on `obj_id`,
     /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
@@ -1922,6 +2005,13 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
+        if matches!(obj.exotic(), Some(ExoticObject::TypedArray(_)))
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
+        {
+            return self
+                .typed_array_len_checked(obj_id)
+                .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
+        }
         let has_local = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
             dict.contains_key(&key)
         } else {
@@ -2114,6 +2204,60 @@ impl Heap {
         all.into_iter()
             .filter(|&k| attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable))
             .collect()
+    }
+
+    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable),
+    /// prepending integer indices `"0"..len` for `TypedArray` objects.
+    pub fn object_own_all_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        let ta_len = if matches!(
+            self.get_object(obj_id).exotic(),
+            Some(crate::exotic::ExoticObject::TypedArray(_))
+        ) {
+            self.typed_array_len(obj_id)
+        } else {
+            return self.object_own_all_keys(obj_id);
+        };
+        let ordinary = self.object_own_all_keys(obj_id);
+        let mut out = Vec::with_capacity(ta_len + ordinary.len());
+        for i in 0..ta_len {
+            out.push(self.alloc_string(i.to_string()));
+        }
+        for k in ordinary {
+            if crate::binary::canonical_numeric_index_string(self.get_str(k))
+                .and_then(|n| crate::binary::valid_integer_index(n, ta_len))
+                .is_none()
+            {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// Returns own enumerable string keys of `obj_id`, prepending integer
+    /// indices `"0"..len` for `TypedArray` objects.
+    pub fn object_own_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        let ta_len = if matches!(
+            self.get_object(obj_id).exotic(),
+            Some(crate::exotic::ExoticObject::TypedArray(_))
+        ) {
+            self.typed_array_len(obj_id)
+        } else {
+            return self.object_own_keys(obj_id);
+        };
+        let ordinary = self.object_own_keys(obj_id);
+        let mut out = Vec::with_capacity(ta_len + ordinary.len());
+        for i in 0..ta_len {
+            out.push(self.alloc_string(i.to_string()));
+        }
+        for k in ordinary {
+            if crate::binary::canonical_numeric_index_string(self.get_str(k))
+                .and_then(|n| crate::binary::valid_integer_index(n, ta_len))
+                .is_none()
+            {
+                out.push(k);
+            }
+        }
+        out
     }
 
     /// Ensures `target` has an underlying `ObjId` for private field storage.
@@ -2593,6 +2737,11 @@ impl Heap {
         let mut live_weak_sets: Vec<ObjId> = Vec::new();
         let mut live_weak_refs: Vec<ObjId> = Vec::new();
         let mut live_fin_regs: Vec<ObjId> = Vec::new();
+
+        for w in &self.atomic_waiters {
+            worklist.push(JsValue::from_obj_id(w.buffer));
+            worklist.push(JsValue::from_obj_id(w.promise));
+        }
 
         for mt in &self.microtasks {
             match mt {
