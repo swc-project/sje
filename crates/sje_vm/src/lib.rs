@@ -2,7 +2,7 @@
 
 mod vm;
 
-pub use vm::{PreparedModule, Vm, VmIcExt};
+pub use vm::{PreparedFuncMeta, PreparedModule, Vm, VmIcExt};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};
