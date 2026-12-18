@@ -3311,6 +3311,18 @@ impl Heap {
             }
         }
         worklist.extend(self.globals.values().copied());
+        for sym in &self.symbols {
+            if let Some(desc) = sym.description
+                && self.strings[desc.index()]
+                    .as_ref()
+                    .is_some_and(|s| !s.interned)
+            {
+                marked.strs.insert(desc.0);
+            }
+        }
+        for &aid in &self.active_array_joins {
+            worklist.push(JsValue::from_arr_id(aid));
+        }
         for nf in &self.native_fns {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));

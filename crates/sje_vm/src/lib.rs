@@ -2720,6 +2720,21 @@ mod tests {
             "String.raw({ get raw() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return '-'; } });",
         );
         assert_eq!(out, "a-b");
+
+        let out = run_js_with_gc(
+            "const s = Symbol(123456789); for (let i = 0; i < 64; i++) String(i); s.description;",
+        );
+        assert_eq!(out, "123456789");
+
+        let out = run_js_with_gc(
+            "const s = Symbol('x'.repeat(2)); for (let i = 0; i < 64; i++) String(i); String(s);",
+        );
+        assert_eq!(out, "Symbol(xx)");
+
+        let out = run_js_with_gc(
+            "let wr; (function () { wr = new WeakRef(Symbol('a' + 'b')); })(); for (let i = 0; i < 64; i++) String(i); wr.deref().description;",
+        );
+        assert_eq!(out, "ab");
     }
 
     #[test]

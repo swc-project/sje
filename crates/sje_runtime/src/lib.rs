@@ -753,6 +753,15 @@ mod tests {
         assert_eq!(heap.get_str(a), "item42");
         assert_eq!(heap.get_str(interned), "item42");
         assert_eq!(heap.get_str(promoted), "freshKey");
+
+        let sym_desc = heap.alloc_string("symDesc".to_string());
+        let sym = heap.alloc_symbol(Some(sym_desc));
+        heap.collect_garbage(&[]);
+        let _ = heap.alloc_string("overwrite".to_string());
+        assert_eq!(
+            heap.get_str(heap.get_symbol(sym).description.unwrap()),
+            "symDesc"
+        );
     }
 
     #[test]
