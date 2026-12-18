@@ -1680,7 +1680,10 @@ impl Heap {
             }
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
-                    let new_len = self.to_uint32_val(value) as usize;
+                    if !self.get_array(aid).length_writable {
+                        return Ok(());
+                    }
+                    let new_len = self.validate_array_length(invoker, value)?;
                     let _ = self.set_array_length(aid, new_len);
                     return Ok(());
                 }

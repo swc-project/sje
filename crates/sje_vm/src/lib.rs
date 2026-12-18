@@ -2191,6 +2191,31 @@ mod tests {
             "const inner = new Proxy({}, { getOwnPropertyDescriptor() { for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; } return { value: 1, writable: false, enumerable: true, configurable: false }; } }); const outer = new Proxy(inner, { get() { return { label: 'mismatch' }; } }); let err = ''; try { outer.x; } catch (e) { err = e.name; }\nerr;",
         );
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; let err = ''; try { Reflect.defineProperty(a, 'length', { value: 1.5 }); } catch (e) { err = e.name; }\n[err, a.length, a[0], a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,2,1,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { Reflect.defineProperty(a, 'length', { value: -1 }); } catch (e) { err = e.name; }\n[err, a.length, a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,2,2");
+
+        let out = run_js(
+            "const a = [1, 2]; const errs = []; for (const v of [NaN, Infinity, 4294967296, 'bad']) { try { Reflect.defineProperty(a, 'length', { value: v }); } catch (e) { errs.push(e.name); } }\n[errs.join('|'), a.length].join(',');",
+        );
+        assert_eq!(out, "RangeError|RangeError|RangeError|RangeError,2");
+
+        let out = run_js(
+            "const a = [1, 2]; let e1 = '', e2 = ''; try { Reflect.set(a, 'length', 1.5); } catch (e) { e1 = e.name; } try { a.length = -1; } catch (e) { e2 = e.name; }\n[e1, e2, a.length, a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,RangeError,2,2");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const ok1 = Reflect.defineProperty(a, 'length', { value: '1' }); const len1 = a.length; const ok2 = Reflect.defineProperty(a, 'length', { value: -0 });\n[ok1, len1, ok2, a.length].join(',');",
+        );
+        assert_eq!(out, "true,1,true,0");
     }
 
     fn run_js_with_gc(src: &str) -> String {

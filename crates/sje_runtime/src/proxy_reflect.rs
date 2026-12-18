@@ -511,7 +511,7 @@ impl Heap {
         if let Some(aid) = receiver.as_arr_id() {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
-                    let new_len = self.to_uint32_val(val) as usize;
+                    let new_len = self.validate_array_length(invoker, val)?;
                     return Ok(self.set_array_length(aid, new_len));
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
@@ -1175,6 +1175,10 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
+                    let requested_len = match value {
+                        Some(v) => Some(self.validate_array_length(invoker, v)?),
+                        None => None,
+                    };
                     if is_accessor || enumerable == Some(true) || configurable == Some(true) {
                         return Ok(false);
                     }
@@ -1184,8 +1188,8 @@ impl Heap {
                         if writable == Some(true) {
                             return Ok(false);
                         }
-                        if let Some(v) = value
-                            && self.to_uint32_val(v) as usize != old_len
+                        if let Some(requested_len) = requested_len
+                            && requested_len != old_len
                         {
                             return Ok(false);
                         }
@@ -1193,8 +1197,7 @@ impl Heap {
                     }
                     let new_writable = writable.unwrap_or(true);
                     let mut ok = true;
-                    if let Some(v) = value {
-                        let requested_len = self.to_uint32_val(v) as usize;
+                    if let Some(requested_len) = requested_len {
                         ok = self.set_array_length(aid, requested_len);
                     }
                     if !new_writable {
@@ -1345,6 +1348,26 @@ impl Heap {
                 .is_ok());
         }
         Ok(false)
+    }
+
+    /// Validates and converts `val` to an array length (`0..=u32::MAX`) per
+    /// ECMA-262 `ArraySetLength`, throwing `RangeError` for non-uint32 values.
+    pub(crate) fn validate_array_length(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<usize> {
+        let first = self.to_number_checked(invoker, val)?;
+        let new_len = sje_value::to_uint32(first);
+        let number_len = if val.is_object_like() {
+            self.to_number_checked(invoker, val)?
+        } else {
+            first
+        };
+        if !number_len.is_finite() || number_len != new_len as f64 {
+            return Err(JsError::range_error("Invalid array length"));
+        }
+        Ok(new_len as usize)
     }
 
     /// Sets an array's `length` using descriptor-aware truncation.
