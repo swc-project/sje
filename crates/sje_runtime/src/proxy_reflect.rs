@@ -17,6 +17,17 @@ pub struct ProxyState {
     pub revoked: bool,
 }
 
+fn parse_canonical_array_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let idx = s.parse::<u32>().ok()?;
+    (idx < u32::MAX).then_some(idx as usize)
+}
+
 impl Heap {
     /// Returns `(target, handler)` if `oid` is a `Proxy`, returning `TypeError` if revoked.
     pub fn proxy_parts(&self, oid: ObjId) -> JsResult<Option<(JsValue, JsValue)>> {
@@ -233,6 +244,14 @@ impl Heap {
                 keys.push(PropKey::Str(s));
             }
             keys.push(PropKey::Str(self.well_known.length));
+            if let Some(extra) = self.get_array(aid).extra_props {
+                for s in self.object_own_all_keys(extra) {
+                    keys.push(PropKey::Str(s));
+                }
+                for sym in self.object_own_symbols(extra) {
+                    keys.push(PropKey::Sym(sym));
+                }
+            }
         }
         Ok(keys)
     }
@@ -331,7 +350,13 @@ impl Heap {
         };
         if let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")? {
             let k = self.prop_key_to_js(key);
-            return invoker.invoke(self, trap, handler, &[target, k]);
+            let res = invoker.invoke(self, trap, handler, &[target, k])?;
+            if !res.is_undefined() && !res.is_object_like() {
+                return Err(JsError::type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                ));
+            }
+            return Ok(res);
         }
         self.get_own_property_descriptor_val(invoker, target, key)
     }
@@ -431,6 +456,36 @@ impl Heap {
         target: JsValue,
         key: PropKey,
     ) -> JsResult<JsValue> {
+        if let Some(aid) = target.as_arr_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.length {
+                    let len = self.get_array(aid).elements.len();
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_number(len as f64),
+                        true,
+                        false,
+                        false,
+                    )));
+                }
+                if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    let elem = self.get_array(aid).elements.get(idx).copied();
+                    return Ok(match elem {
+                        Some(val) => JsValue::from_obj_id(
+                            self.alloc_data_descriptor_obj(val, true, true, true),
+                        ),
+                        None => JsValue::UNDEFINED,
+                    });
+                }
+            }
+            if let Some(extra) = self.get_array(aid).extra_props {
+                return self.get_own_property_descriptor_val(
+                    invoker,
+                    JsValue::from_obj_id(extra),
+                    key,
+                );
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
         let Some(oid) = target.as_obj_id() else {
             return Ok(JsValue::UNDEFINED);
         };
@@ -463,6 +518,25 @@ impl Heap {
         self.set_object_prop(desc, k_enum, JsValue::from_bool(attrs.enumerable));
         self.set_object_prop(desc, k_conf, JsValue::from_bool(attrs.configurable));
         Ok(JsValue::from_obj_id(desc))
+    }
+
+    fn alloc_data_descriptor_obj(
+        &mut self,
+        value: JsValue,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> ObjId {
+        let desc = self.alloc_object_with_capacity(4);
+        let k_val = self.intern("value");
+        let k_w = self.intern("writable");
+        let k_enum = self.intern("enumerable");
+        let k_conf = self.intern("configurable");
+        self.set_object_prop(desc, k_val, value);
+        self.set_object_prop(desc, k_w, JsValue::from_bool(writable));
+        self.set_object_prop(desc, k_enum, JsValue::from_bool(enumerable));
+        self.set_object_prop(desc, k_conf, JsValue::from_bool(configurable));
+        desc
     }
 
     /// Helper: defines an own property from a JS descriptor object (returning bool success).

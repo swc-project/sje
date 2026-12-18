@@ -581,4 +581,32 @@ mod tests {
         );
         assert_eq!(out, "77:true");
     }
+
+    #[test]
+    fn proxy_and_reflect() {
+        let out = run_js(
+            "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
+        );
+        assert_eq!(out, "a");
+
+        let out = run_js("Object.keys(new Proxy([10, 20], {})).join(',');");
+        assert_eq!(out, "0,1");
+
+        let out = run_js("Object.values(new Proxy([10, 20], {})).join(',');");
+        assert_eq!(out, "10,20");
+
+        let out =
+            run_js("Object.entries(new Proxy([10, 20], {})).map(e => e.join(':')).join(',');");
+        assert_eq!(out, "0:10,1:20");
+
+        let out = run_js(
+            "const d = Reflect.getOwnPropertyDescriptor(new Proxy([10, 20], {}), 'length');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "2,true,false,false");
+
+        let out = run_js(
+            "const p = new Proxy({ a: 1, b: 2, c: 3 }, { ownKeys() { return ['a', 'b', 'c']; }, getOwnPropertyDescriptor(t, k) { if (k === 'a') return { enumerable: true, configurable: true }; if (k === 'b') return { enumerable: false, configurable: true }; return undefined; } });\n[Object.keys(p).join(','), Object.values(p).join(','), Object.entries(p).map(e => e.join(':')).join(',')].join('|');",
+        );
+        assert_eq!(out, "a|1|a:1");
+    }
 }
