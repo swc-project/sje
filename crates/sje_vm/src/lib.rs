@@ -784,6 +784,27 @@ mod tests {
             "const orig = Iterator.prototype.next; Iterator.prototype.next = function() { const r = orig.call(this); return r.done ? r : { value: r.value * 10, done: false }; }; [...[1, 2]].join(',');",
         );
         assert_eq!(out, "10,20");
+
+        let out = run_js("Iterator.from({ next: () => ({ value: 7, done: true }) }).next().value;");
+        assert_eq!(out, "7");
+
+        let out = run_js("Iterator.from({ next: () => ({ value: 42, done: true }) }).next().done;");
+        assert_eq!(out, "true");
+
+        let run_done_val = |expr: &str| {
+            run_js(&format!(
+                "let v = 0; const it = {{ next: () => ({{ done: true, get value() {{ v++; return 42; }} }}) }}; {expr}; v;"
+            ))
+        };
+
+        let out = run_done_val("Iterator.from(it).next().value");
+        assert_eq!(out, "1");
+
+        let out = run_done_val("Object.groupBy(Iterator.from(it), () => 'k')");
+        assert_eq!(out, "0");
+
+        let out = run_done_val("Object.groupBy({ [Symbol.iterator]: () => it }, () => 'k')");
+        assert_eq!(out, "0");
     }
 
     #[test]
