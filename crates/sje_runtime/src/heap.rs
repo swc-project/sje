@@ -2359,320 +2359,297 @@ impl Heap {
             }
         }
 
-        while let Some(val) = worklist.pop() {
-            if !val.is_heap_ref() {
-                continue;
-            }
-            if let Some(sid) = val.as_str_id() {
-                marked.strs.insert(sid.0);
-            } else if let Some(bid) = val.as_bigint_id() {
-                marked.bigints.insert(bid.0);
-            } else if let Some(oid) = val.as_obj_id() {
-                if !marked.objs.insert(oid.0) {
+        loop {
+            while let Some(val) = worklist.pop() {
+                if !val.is_heap_ref() {
                     continue;
                 }
-                if let Some(obj) = &self.objects[oid.index()] {
-                    if let Some(proto) = obj.prototype {
-                        worklist.push(JsValue::from_obj_id(proto));
+                if let Some(sid) = val.as_str_id() {
+                    marked.strs.insert(sid.0);
+                } else if let Some(bid) = val.as_bigint_id() {
+                    marked.bigints.insert(bid.0);
+                } else if let Some(oid) = val.as_obj_id() {
+                    if !marked.objs.insert(oid.0) {
+                        continue;
                     }
-                    worklist.extend(obj.slots.iter().copied());
-                    if let Some(rare) = obj.rare() {
-                        if let Some(ctor) = rare.constructor_tag {
-                            worklist.push(ctor);
+                    if let Some(obj) = &self.objects[oid.index()] {
+                        if let Some(proto) = obj.prototype {
+                            worklist.push(JsValue::from_obj_id(proto));
                         }
-                        if let Some(dict) = &rare.dict {
-                            for (&k, &v) in dict {
-                                marked.strs.insert(k.0);
-                                worklist.push(v);
+                        worklist.extend(obj.slots.iter().copied());
+                        if let Some(rare) = obj.rare() {
+                            if let Some(ctor) = rare.constructor_tag {
+                                worklist.push(ctor);
                             }
-                        }
-                        if let Some(sym_props) = &rare.symbol_props {
-                            for &v in sym_props.values() {
-                                worklist.push(v);
-                            }
-                        }
-                        if let Some(attrs) = &rare.attrs {
-                            for a in attrs.values() {
-                                if let PropKind::Accessor { get, set } = a.kind {
-                                    worklist.push(get);
-                                    worklist.push(set);
+                            if let Some(dict) = &rare.dict {
+                                for (&k, &v) in dict {
+                                    marked.strs.insert(k.0);
+                                    worklist.push(v);
                                 }
                             }
-                        }
-                        if let Some(privs) = &rare.private_fields {
-                            for p in privs.values() {
-                                match *p {
-                                    PrivateSlot::Data(v) | PrivateSlot::Method(v) => {
-                                        worklist.push(v)
-                                    }
-                                    PrivateSlot::Accessor { get, set } => {
+                            if let Some(sym_props) = &rare.symbol_props {
+                                for &v in sym_props.values() {
+                                    worklist.push(v);
+                                }
+                            }
+                            if let Some(attrs) = &rare.attrs {
+                                for a in attrs.values() {
+                                    if let PropKind::Accessor { get, set } = a.kind {
                                         worklist.push(get);
                                         worklist.push(set);
                                     }
                                 }
                             }
-                        }
-                        if let Some(exotic) = &rare.exotic {
-                            match exotic {
-                                ExoticObject::Generator(g) => {
-                                    if let Some(fid) = g.closure_id {
-                                        worklist.push(JsValue::from_func_id(fid));
-                                    }
-                                    worklist.push(g.this_val);
-                                    worklist.extend(g.regs.iter().copied());
-                                    for &uv in &g.local_cells {
-                                        if marked.upvals.insert(uv.0)
-                                            && let Some(cell) = &self.upvalues[uv.index()]
-                                        {
-                                            worklist.push(cell.value);
+                            if let Some(privs) = &rare.private_fields {
+                                for p in privs.values() {
+                                    match *p {
+                                        PrivateSlot::Data(v) | PrivateSlot::Method(v) => {
+                                            worklist.push(v)
                                         }
-                                    }
-                                    if let Some(ao) = g.arguments_obj {
-                                        worklist.push(JsValue::from_obj_id(ao));
-                                    }
-                                    if let Some(pp) = g.pending_promise {
-                                        worklist.push(JsValue::from_obj_id(pp));
-                                    }
-                                }
-                                ExoticObject::Promise(p) => {
-                                    match p.status {
-                                        PromiseStatus::Fulfilled(v)
-                                        | PromiseStatus::Rejected(v) => worklist.push(v),
-                                        PromiseStatus::Pending => {}
-                                    }
-                                    for r in &p.reactions {
-                                        match r {
-                                            PromiseReaction::Then {
-                                                on_fulfilled,
-                                                on_rejected,
-                                                target_promise,
-                                            } => {
-                                                if let Some(f) = on_fulfilled {
-                                                    worklist.push(*f);
-                                                }
-                                                if let Some(f) = on_rejected {
-                                                    worklist.push(*f);
-                                                }
-                                                worklist
-                                                    .push(JsValue::from_obj_id(*target_promise));
-                                            }
-                                            PromiseReaction::ResumeAsync {
-                                                gen_obj,
-                                                promise_id,
-                                            } => {
-                                                worklist.push(JsValue::from_obj_id(*gen_obj));
-                                                worklist.push(JsValue::from_obj_id(*promise_id));
-                                            }
+                                        PrivateSlot::Accessor { get, set } => {
+                                            worklist.push(get);
+                                            worklist.push(set);
                                         }
                                     }
                                 }
-                                ExoticObject::ArrayIterator { target, .. } => {
-                                    worklist.push(*target);
-                                }
-                                ExoticObject::StringIterator { target, .. } => {
-                                    marked.strs.insert(target.0);
-                                }
-                                ExoticObject::MapIterator { target, .. } => {
-                                    worklist.push(JsValue::from_map_id(*target));
-                                }
-                                ExoticObject::SetIterator { target, .. } => {
-                                    worklist.push(JsValue::from_set_id(*target));
-                                }
-                                ExoticObject::IteratorHelper(h) => match h.as_ref() {
-                                    IteratorHelperState::Map {
-                                        inner, callback, ..
+                            }
+                            if let Some(exotic) = &rare.exotic {
+                                match exotic {
+                                    ExoticObject::Generator(g) => {
+                                        if let Some(fid) = g.closure_id {
+                                            worklist.push(JsValue::from_func_id(fid));
+                                        }
+                                        worklist.push(g.this_val);
+                                        worklist.extend(g.regs.iter().copied());
+                                        for &uv in &g.local_cells {
+                                            if marked.upvals.insert(uv.0)
+                                                && let Some(cell) = &self.upvalues[uv.index()]
+                                            {
+                                                worklist.push(cell.value);
+                                            }
+                                        }
+                                        if let Some(ao) = g.arguments_obj {
+                                            worklist.push(JsValue::from_obj_id(ao));
+                                        }
+                                        if let Some(pp) = g.pending_promise {
+                                            worklist.push(JsValue::from_obj_id(pp));
+                                        }
                                     }
-                                    | IteratorHelperState::Filter {
-                                        inner, callback, ..
-                                    } => {
-                                        worklist.push(*inner);
-                                        worklist.push(*callback);
+                                    ExoticObject::Promise(p) => {
+                                        match p.status {
+                                            PromiseStatus::Fulfilled(v)
+                                            | PromiseStatus::Rejected(v) => worklist.push(v),
+                                            PromiseStatus::Pending => {}
+                                        }
+                                        for r in &p.reactions {
+                                            match r {
+                                                PromiseReaction::Then {
+                                                    on_fulfilled,
+                                                    on_rejected,
+                                                    target_promise,
+                                                } => {
+                                                    if let Some(f) = on_fulfilled {
+                                                        worklist.push(*f);
+                                                    }
+                                                    if let Some(f) = on_rejected {
+                                                        worklist.push(*f);
+                                                    }
+                                                    worklist.push(JsValue::from_obj_id(
+                                                        *target_promise,
+                                                    ));
+                                                }
+                                                PromiseReaction::ResumeAsync {
+                                                    gen_obj,
+                                                    promise_id,
+                                                } => {
+                                                    worklist.push(JsValue::from_obj_id(*gen_obj));
+                                                    worklist
+                                                        .push(JsValue::from_obj_id(*promise_id));
+                                                }
+                                            }
+                                        }
                                     }
-                                    IteratorHelperState::Take { inner, .. }
-                                    | IteratorHelperState::Drop { inner, .. }
-                                    | IteratorHelperState::Wrap { inner, .. } => {
-                                        worklist.push(*inner);
+                                    ExoticObject::ArrayIterator { target, .. } => {
+                                        worklist.push(*target);
                                     }
-                                    IteratorHelperState::FlatMap {
-                                        inner,
-                                        callback,
-                                        current_inner,
+                                    ExoticObject::StringIterator { target, .. } => {
+                                        marked.strs.insert(target.0);
+                                    }
+                                    ExoticObject::MapIterator { target, .. } => {
+                                        worklist.push(JsValue::from_map_id(*target));
+                                    }
+                                    ExoticObject::SetIterator { target, .. } => {
+                                        worklist.push(JsValue::from_set_id(*target));
+                                    }
+                                    ExoticObject::IteratorHelper(h) => match h.as_ref() {
+                                        IteratorHelperState::Map {
+                                            inner, callback, ..
+                                        }
+                                        | IteratorHelperState::Filter {
+                                            inner, callback, ..
+                                        } => {
+                                            worklist.push(*inner);
+                                            worklist.push(*callback);
+                                        }
+                                        IteratorHelperState::Take { inner, .. }
+                                        | IteratorHelperState::Drop { inner, .. }
+                                        | IteratorHelperState::Wrap { inner, .. } => {
+                                            worklist.push(*inner);
+                                        }
+                                        IteratorHelperState::FlatMap {
+                                            inner,
+                                            callback,
+                                            current_inner,
+                                            ..
+                                        } => {
+                                            worklist.push(*inner);
+                                            worklist.push(*callback);
+                                            if let Some(ci) = current_inner {
+                                                worklist.push(*ci);
+                                            }
+                                        }
+                                    },
+                                    ExoticObject::PromiseResolver {
+                                        promise_id,
+                                        already_resolved,
                                         ..
                                     } => {
-                                        worklist.push(*inner);
-                                        worklist.push(*callback);
-                                        if let Some(ci) = current_inner {
-                                            worklist.push(*ci);
+                                        worklist.push(JsValue::from_obj_id(*promise_id));
+                                        worklist.push(JsValue::from_obj_id(*already_resolved));
+                                    }
+                                    ExoticObject::BoundNative { state, .. } => {
+                                        worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::RegExp(_) => {}
+                                    ExoticObject::Proxy(p) => {
+                                        worklist.push(p.target);
+                                        worklist.push(p.handler);
+                                    }
+                                    ExoticObject::WeakMap(_) => {
+                                        live_weak_maps.push(oid);
+                                    }
+                                    ExoticObject::WeakSet(_) => {
+                                        live_weak_sets.push(oid);
+                                    }
+                                    ExoticObject::WeakRef(_) => {
+                                        live_weak_refs.push(oid);
+                                    }
+                                    ExoticObject::FinalizationRegistry(fr) => {
+                                        live_fin_regs.push(oid);
+                                        worklist.push(fr.cleanup_callback);
+                                        for c in &fr.cells {
+                                            worklist.push(c.held_value);
                                         }
                                     }
-                                },
-                                ExoticObject::PromiseResolver {
-                                    promise_id,
-                                    already_resolved,
-                                    ..
-                                } => {
-                                    worklist.push(JsValue::from_obj_id(*promise_id));
-                                    worklist.push(JsValue::from_obj_id(*already_resolved));
-                                }
-                                ExoticObject::BoundNative { state, .. } => {
-                                    worklist.push(JsValue::from_obj_id(*state));
-                                }
-                                ExoticObject::RegExp(_) => {}
-                                ExoticObject::Proxy(p) => {
-                                    worklist.push(p.target);
-                                    worklist.push(p.handler);
-                                }
-                                ExoticObject::WeakMap(_) => {
-                                    live_weak_maps.push(oid);
-                                }
-                                ExoticObject::WeakSet(_) => {
-                                    live_weak_sets.push(oid);
-                                }
-                                ExoticObject::WeakRef(_) => {
-                                    live_weak_refs.push(oid);
-                                }
-                                ExoticObject::FinalizationRegistry(fr) => {
-                                    live_fin_regs.push(oid);
-                                    worklist.push(fr.cleanup_callback);
-                                    for c in &fr.cells {
-                                        worklist.push(c.held_value);
+                                    ExoticObject::ArrayBuffer(_) => {}
+                                    ExoticObject::DataView(dv) => {
+                                        worklist.push(JsValue::from_obj_id(dv.buffer));
                                     }
+                                    ExoticObject::TypedArray(ta) => {
+                                        worklist.push(JsValue::from_obj_id(ta.buffer));
+                                    }
+                                    ExoticObject::Date(_) => {}
                                 }
-                                ExoticObject::ArrayBuffer(_) => {}
-                                ExoticObject::DataView(dv) => {
-                                    worklist.push(JsValue::from_obj_id(dv.buffer));
-                                }
-                                ExoticObject::TypedArray(ta) => {
-                                    worklist.push(JsValue::from_obj_id(ta.buffer));
-                                }
-                                ExoticObject::Date(_) => {}
                             }
                         }
                     }
-                }
-            } else if let Some(aid) = val.as_arr_id() {
-                if !marked.arrs.insert(aid.0) {
-                    continue;
-                }
-                if let Some(arr) = &self.arrays[aid.index()] {
-                    worklist.extend(arr.elements.iter().copied());
-                    if let Some(extra) = arr.extra_props {
-                        worklist.push(JsValue::from_obj_id(extra));
+                } else if let Some(aid) = val.as_arr_id() {
+                    if !marked.arrs.insert(aid.0) {
+                        continue;
                     }
-                }
-            } else if let Some(fid) = val.as_func_id() {
-                if !marked.funcs.insert(fid.0) {
-                    continue;
-                }
-                if let Some(cl) = &self.closures[fid.index()] {
-                    marked.strs.insert(cl.name.0);
-                    if let Some(proto) = cl.prototype {
-                        worklist.push(JsValue::from_obj_id(proto));
-                    }
-                    if let Some(bt) = cl.bound_this {
-                        worklist.push(bt);
-                    }
-                    if let Some(extra) = cl.extra_props {
-                        worklist.push(JsValue::from_obj_id(extra));
-                    }
-                    if let Some(home) = cl.home_object {
-                        worklist.push(home);
-                    }
-                    if let Some(sc) = cl.super_ctor {
-                        worklist.push(sc);
-                    }
-                    if let Some(fi) = cl.field_init {
-                        worklist.push(fi);
-                    }
-                    if let Some(me) = cl.module_exports {
-                        worklist.push(JsValue::from_obj_id(me));
-                    }
-                    for &uid in &cl.upvalues {
-                        if marked.upvals.insert(uid.0)
-                            && let Some(cell) = &self.upvalues[uid.index()]
-                        {
-                            worklist.push(cell.value);
+                    if let Some(arr) = &self.arrays[aid.index()] {
+                        worklist.extend(arr.elements.iter().copied());
+                        if let Some(extra) = arr.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
                         }
                     }
-                }
-            } else if let Some(mid) = val.as_map_id() {
-                if !marked.maps.insert(mid.0) {
-                    continue;
-                }
-                if let Some(map) = &self.maps[mid.index()] {
-                    for (k, v) in map.entries.iter().flatten() {
-                        worklist.push(*k);
-                        worklist.push(*v);
+                } else if let Some(fid) = val.as_func_id() {
+                    if !marked.funcs.insert(fid.0) {
+                        continue;
                     }
-                }
-            } else if let Some(sid) = val.as_set_id() {
-                if !marked.sets.insert(sid.0) {
-                    continue;
-                }
-                if let Some(set) = &self.sets[sid.index()] {
-                    for v in set.entries.iter().flatten() {
-                        worklist.push(*v);
-                    }
-                }
-            } else if let Some(eid) = val.as_err_id() {
-                if !marked.errs.insert(eid.0) {
-                    continue;
-                }
-                if let Some(err) = &self.errors[eid.index()] {
-                    marked.strs.insert(err.name.0);
-                    marked.strs.insert(err.message.0);
-                }
-            }
-        }
-
-        // Ephemeron fixpoint for live WeakMaps: mark values whose keys are live.
-        if !live_weak_maps.is_empty() {
-            loop {
-                let mut added = false;
-                for &wm_oid in &live_weak_maps {
-                    if let Some(Some(obj)) = self.objects.get(wm_oid.index())
-                        && let Some(ExoticObject::WeakMap(wm)) = obj.exotic()
-                    {
-                        for (&k_bits, &val) in &wm.entries {
-                            let k = JsValue::from_raw_bits(k_bits);
-                            if marked.is_marked(k) && !marked.is_marked(val) {
-                                worklist.push(val);
-                                added = true;
-                            }
-                        }
-                    }
-                }
-                if !added {
-                    break;
-                }
-                while let Some(val) = worklist.pop() {
-                    if let Some(oid) = val.as_obj_id()
-                        && marked.objs.insert(oid.0)
-                        && let Some(obj) = &self.objects[oid.index()]
-                    {
-                        if let Some(proto) = obj.prototype {
+                    if let Some(cl) = &self.closures[fid.index()] {
+                        marked.strs.insert(cl.name.0);
+                        if let Some(proto) = cl.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
                         }
-                        worklist.extend(obj.slots.iter().copied());
-                    } else if let Some(aid) = val.as_arr_id()
-                        && marked.arrs.insert(aid.0)
-                        && let Some(arr) = &self.arrays[aid.index()]
-                    {
-                        worklist.extend(arr.elements.iter().copied());
-                    } else if let Some(sid) = val.as_str_id() {
-                        marked.strs.insert(sid.0);
-                    } else if let Some(bid) = val.as_bigint_id() {
-                        marked.bigints.insert(bid.0);
-                    } else if let Some(fid) = val.as_func_id() {
-                        marked.funcs.insert(fid.0);
-                    } else if let Some(mid) = val.as_map_id() {
-                        marked.maps.insert(mid.0);
-                    } else if let Some(set_id) = val.as_set_id() {
-                        marked.sets.insert(set_id.0);
-                    } else if let Some(eid) = val.as_err_id() {
-                        marked.errs.insert(eid.0);
+                        if let Some(bt) = cl.bound_this {
+                            worklist.push(bt);
+                        }
+                        if let Some(extra) = cl.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
+                        if let Some(home) = cl.home_object {
+                            worklist.push(home);
+                        }
+                        if let Some(sc) = cl.super_ctor {
+                            worklist.push(sc);
+                        }
+                        if let Some(fi) = cl.field_init {
+                            worklist.push(fi);
+                        }
+                        if let Some(me) = cl.module_exports {
+                            worklist.push(JsValue::from_obj_id(me));
+                        }
+                        for &uid in &cl.upvalues {
+                            if marked.upvals.insert(uid.0)
+                                && let Some(cell) = &self.upvalues[uid.index()]
+                            {
+                                worklist.push(cell.value);
+                            }
+                        }
+                    }
+                } else if let Some(mid) = val.as_map_id() {
+                    if !marked.maps.insert(mid.0) {
+                        continue;
+                    }
+                    if let Some(map) = &self.maps[mid.index()] {
+                        for (k, v) in map.entries.iter().flatten() {
+                            worklist.push(*k);
+                            worklist.push(*v);
+                        }
+                    }
+                } else if let Some(sid) = val.as_set_id() {
+                    if !marked.sets.insert(sid.0) {
+                        continue;
+                    }
+                    if let Some(set) = &self.sets[sid.index()] {
+                        for v in set.entries.iter().flatten() {
+                            worklist.push(*v);
+                        }
+                    }
+                } else if let Some(eid) = val.as_err_id() {
+                    if !marked.errs.insert(eid.0) {
+                        continue;
+                    }
+                    if let Some(err) = &self.errors[eid.index()] {
+                        marked.strs.insert(err.name.0);
+                        marked.strs.insert(err.message.0);
                     }
                 }
+            }
+
+            if live_weak_maps.is_empty() {
+                break;
+            }
+
+            // Ephemeron fixpoint for live WeakMaps: queue unmarked values whose keys are live
+            // so they pass through the full tracer above (including newly discovered weak collections).
+            let mut added = false;
+            for &wm_oid in &live_weak_maps {
+                if let Some(Some(obj)) = self.objects.get(wm_oid.index())
+                    && let Some(ExoticObject::WeakMap(wm)) = obj.exotic()
+                {
+                    for (&k_bits, &val) in &wm.entries {
+                        let k = JsValue::from_raw_bits(k_bits);
+                        if marked.is_marked(k) && !marked.is_marked(val) {
+                            worklist.push(val);
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
             }
         }
 

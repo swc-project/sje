@@ -174,4 +174,178 @@ mod tests {
         );
         assert!(weak_map_get(&heap, wm_bi, dead_key).is_none());
     }
+
+    #[test]
+    fn weak_map_ephemeron_tracing() {
+        let mut heap = Heap::new();
+        let live_key = JsValue::from_obj_id(heap.alloc_object());
+        let dead_key = JsValue::from_obj_id(heap.alloc_object());
+        let wm = alloc_weak_map(&mut heap);
+
+        // Object with rare data (accessors, private fields, symbol props, dict) and an Error.
+        let holder = heap.alloc_object();
+        let getter_uv = heap.alloc_upvalue(JsValue::from_i32(77));
+        let getter_name = heap.alloc_string("ephemeron-getter-closure-name".to_string());
+        let getter = heap.alloc_closure(JsClosure {
+            proto_id: 0,
+            upvalues: smallvec::smallvec![getter_uv],
+            name: getter_name,
+            arity: 0,
+            prototype: None,
+            bound_this: None,
+            is_arrow: false,
+            extra_props: None,
+            home_object: None,
+            super_ctor: None,
+            field_init: None,
+            module_exports: None,
+        });
+        let priv_val = heap.alloc_string("ephemeron-private-field-value".to_string());
+        let sym_val = heap.alloc_string("ephemeron-symbol-prop-value".to_string());
+        let dict_key = heap.alloc_string("ephemeron-dict-key-non-interned".to_string());
+        let dict_val = heap.alloc_string("ephemeron-dict-val-non-interned".to_string());
+        let sym = heap.alloc_symbol(None);
+        let acc_key = heap.intern("acc");
+        heap.set_object_symbol_prop(holder, sym, JsValue::from_str_id(sym_val));
+        {
+            let rare = heap.get_object_mut(holder).rare_mut();
+            rare.attrs.get_or_insert_default().insert(
+                PropKey::Str(acc_key),
+                PropAttrs {
+                    kind: PropKind::Accessor {
+                        get: JsValue::from_func_id(getter),
+                        set: JsValue::UNDEFINED,
+                    },
+                    enumerable: true,
+                    configurable: true,
+                },
+            );
+            rare.private_fields
+                .get_or_insert_default()
+                .insert(1, PrivateSlot::Data(JsValue::from_str_id(priv_val)));
+            rare.dict
+                .get_or_insert_default()
+                .insert(dict_key, JsValue::from_str_id(dict_val));
+        }
+        weak_map_set(&mut heap, wm, live_key, JsValue::from_obj_id(holder));
+
+        // Array with extra_props, Map, Set, Error, and nested WeakMap + WeakRef chains.
+        let arr_key = JsValue::from_obj_id(heap.alloc_object());
+        let arr_extra = heap.alloc_object();
+        let tag_prop = heap.intern("tag");
+        let arr_extra_str = heap.alloc_string("ephemeron-array-extra-prop-str".to_string());
+        heap.set_object_prop(arr_extra, tag_prop, JsValue::from_str_id(arr_extra_str));
+        let arr = heap.alloc_array(vec![JsValue::from_i32(1)]);
+        heap.get_array_mut(arr).extra_props = Some(arr_extra);
+        weak_map_set(&mut heap, wm, arr_key, JsValue::from_arr_id(arr));
+
+        let err_key = JsValue::from_obj_id(heap.alloc_object());
+        let err_name = heap.alloc_string("EphemeronCustomErrorName".to_string());
+        let err_msg = heap.alloc_string("ephemeron-custom-error-message".to_string());
+        let err_id = heap.alloc_error(err_name, err_msg);
+        weak_map_set(&mut heap, wm, err_key, JsValue::from_err_id(err_id));
+
+        // Nested WeakMap discovered only through `wm`, plus a WeakRef whose target is dead.
+        let chain_k1 = JsValue::from_obj_id(heap.alloc_object());
+        let chain_k2 = JsValue::from_obj_id(heap.alloc_object());
+        let nested_wm = alloc_weak_map(&mut heap);
+        let nested_payload = heap.alloc_string("nested-ephemeron-payload-value".to_string());
+        weak_map_set(&mut heap, wm, chain_k1, JsValue::from_obj_id(nested_wm));
+        weak_map_set(
+            &mut heap,
+            nested_wm,
+            chain_k1,
+            JsValue::from_str_id(nested_payload),
+        );
+        // Multi-hop ephemeron chain: wm1(hop_k1) -> hop_k2, wm2(hop_k2) -> hop_payload.
+        let hop_k1 = JsValue::from_obj_id(heap.alloc_object());
+        let hop_k2 = JsValue::from_obj_id(heap.alloc_object());
+        let wm2 = alloc_weak_map(&mut heap);
+        let hop_payload = heap.alloc_string("multi-hop-ephemeron-payload-value".to_string());
+        weak_map_set(&mut heap, wm, hop_k1, hop_k2);
+        weak_map_set(&mut heap, wm2, hop_k2, JsValue::from_str_id(hop_payload));
+
+        let wr_key = JsValue::from_obj_id(heap.alloc_object());
+        let dead_wr_target = JsValue::from_obj_id(heap.alloc_object());
+        let nested_wr = heap.alloc_exotic_object(
+            Some(heap.protos.weak_ref_proto),
+            ExoticObject::WeakRef(Box::new(WeakRefState {
+                target: Some(dead_wr_target),
+            })),
+        );
+        weak_map_set(&mut heap, wm, wr_key, JsValue::from_obj_id(nested_wr));
+        weak_map_set(&mut heap, nested_wm, chain_k2, JsValue::from_i32(99));
+
+        // Dead key holding an unreachable payload must still be collected.
+        let dead_payload = heap.alloc_object();
+        let dead_payload_str = heap.alloc_string("unreachable-dead-key-payload-str".to_string());
+        heap.set_object_prop(
+            dead_payload,
+            tag_prop,
+            JsValue::from_str_id(dead_payload_str),
+        );
+        weak_map_set(&mut heap, wm, dead_key, JsValue::from_obj_id(dead_payload));
+
+        heap.collect_garbage(&[
+            JsValue::from_obj_id(wm),
+            JsValue::from_obj_id(wm2),
+            live_key,
+            arr_key,
+            err_key,
+            chain_k1,
+            hop_k1,
+            wr_key,
+        ]);
+
+        // Reallocate to ensure dead slots were reclaimed and live slots were not overwritten.
+        let reused_dead_str = heap.alloc_string("overwrite-freed-string-slot-00001".to_string());
+        assert_eq!(reused_dead_str, dead_payload_str);
+        let _ = heap.alloc_upvalue(JsValue::from_i32(-1));
+        let _ = heap.alloc_object();
+
+        assert_eq!(heap.get_upvalue(getter_uv), JsValue::from_i32(77));
+        assert_eq!(heap.get_str(getter_name), "ephemeron-getter-closure-name");
+        assert_eq!(heap.get_str(priv_val), "ephemeron-private-field-value");
+        assert_eq!(heap.get_str(sym_val), "ephemeron-symbol-prop-value");
+        assert_eq!(heap.get_str(dict_key), "ephemeron-dict-key-non-interned");
+        assert_eq!(heap.get_str(dict_val), "ephemeron-dict-val-non-interned");
+        assert_eq!(
+            heap.get_object_prop(arr_extra, tag_prop),
+            JsValue::from_str_id(arr_extra_str)
+        );
+        assert_eq!(
+            heap.get_str(arr_extra_str),
+            "ephemeron-array-extra-prop-str"
+        );
+        assert_eq!(
+            heap.get_str(heap.get_error(err_id).name),
+            "EphemeronCustomErrorName"
+        );
+        assert_eq!(
+            heap.get_str(heap.get_error(err_id).message),
+            "ephemeron-custom-error-message"
+        );
+        assert_eq!(
+            weak_map_get(&heap, nested_wm, chain_k1),
+            Some(JsValue::from_str_id(nested_payload))
+        );
+        assert_eq!(
+            heap.get_str(nested_payload),
+            "nested-ephemeron-payload-value"
+        );
+        assert!(weak_map_get(&heap, nested_wm, chain_k2).is_none());
+        assert_eq!(
+            weak_map_get(&heap, wm2, hop_k2),
+            Some(JsValue::from_str_id(hop_payload))
+        );
+        assert_eq!(
+            heap.get_str(hop_payload),
+            "multi-hop-ephemeron-payload-value"
+        );
+        match heap.get_object(nested_wr).exotic() {
+            Some(ExoticObject::WeakRef(r)) => assert!(r.target.is_none()),
+            _ => panic!("expected WeakRef"),
+        }
+        assert!(weak_map_get(&heap, wm, dead_key).is_none());
+    }
 }
