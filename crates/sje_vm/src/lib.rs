@@ -126,6 +126,16 @@ mod tests {
         assert_eq!(run_js("[1n].includes(2n + 0n);"), "false");
 
         assert_eq!(
+            run_js("BigInt(2 ** 128) === 340282366920938463463374607431768211456n;"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("BigInt(-(2 ** 128)) === -340282366920938463463374607431768211456n;"),
+            "true"
+        );
+
+        assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
             "TypeError"
         );

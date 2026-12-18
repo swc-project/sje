@@ -3,6 +3,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
+use num_traits::FromPrimitive;
 use sje_value::{JsValue, simd_str};
 
 use crate::{
@@ -1056,7 +1057,11 @@ fn builtin_bigint_call(
                 "The number cannot be converted to a BigInt because it is not an integer",
             ));
         }
-        let bi = BigInt::from(n as i128);
+        let bi = BigInt::from_f64(n).ok_or_else(|| {
+            JsError::range_error(
+                "The number cannot be converted to a BigInt because it is not an integer",
+            )
+        })?;
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
     }
     if let Some(b) = val.as_bool() {
