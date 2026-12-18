@@ -29,7 +29,7 @@ use sje_value::{
 };
 
 use crate::{
-    liveness::{self, RegSetTable},
+    liveness::{LivenessScratch, RegSetTable},
     rt_helpers::{AotContext, EXCEPTION_SENTINEL},
 };
 
@@ -117,24 +117,23 @@ fn may_run_js(instr: Instr) -> bool {
 /// it into this [`NativeRootFrame`]. Value slot `0` holds `this`, and the
 /// registers fill the next slots in ascending order. Calls that cannot run
 /// JavaScript do not store the registers.
-struct RootFrame {
+struct RootFrame<'a> {
     slot: Option<StackSlot>,
-    vars: Vec<Variable>,
+    vars: &'a [Variable],
     ptr_ty: types::Type,
     head_offset: i32,
-    /// `false` when no instruction can run JavaScript, so the frame is not linked.
-    enabled: bool,
     /// Registers to root for a runtime call made by each instruction.
-    call_roots: RegSetTable,
+    /// `None` when no instruction can run JavaScript, so the frame is not linked.
+    call_roots: Option<&'a RegSetTable>,
     /// Values of the registers to root for the instruction being lowered.
     ///
     /// [`RootFrame::begin`] reads them in the block where the instruction
     /// starts. Reading them again in each slow-path block would add a block
     /// parameter per register to that block.
-    values: RefCell<Vec<Value>>,
+    values: RefCell<&'a mut Vec<Value>>,
 }
 
-impl RootFrame {
+impl<'a> RootFrame<'a> {
     const HEADER: i32 = core::mem::size_of::<NativeRootFrame>() as i32;
     const PREV: i32 = core::mem::offset_of!(NativeRootFrame, prev) as i32;
     const LEN: i32 = core::mem::offset_of!(NativeRootFrame, len) as i32;
@@ -143,30 +142,28 @@ impl RootFrame {
         b: &mut FunctionBuilder<'_>,
         proto: &FunctionProto,
         constants: &[ConstValue],
-        vars: &[Variable],
+        vars: &'a [Variable],
+        liveness: &'a mut LivenessScratch,
+        values: &'a mut Vec<Value>,
         ptr_ty: types::Type,
     ) -> Self {
+        values.clear();
         let enabled = proto.code.iter().any(|&instr| may_run_js(instr));
-        let (slot, root_vars, call_roots) = if enabled {
+        let (slot, call_roots) = if enabled {
             let size = Self::HEADER as u32 + (1 + vars.len() as u32) * 8;
             let slot =
                 b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
-            (
-                Some(slot),
-                vars.to_vec(),
-                liveness::call_roots(proto, constants),
-            )
+            (Some(slot), Some(liveness.call_roots(proto, constants)))
         } else {
-            (None, Vec::new(), RegSetTable::empty())
+            (None, None)
         };
         Self {
             slot,
-            vars: root_vars,
+            vars,
             ptr_ty,
             head_offset: 7 * ptr_ty.bytes() as i32,
-            enabled,
             call_roots,
-            values: RefCell::new(Vec::new()),
+            values: RefCell::new(values),
         }
     }
 
@@ -204,13 +201,13 @@ impl RootFrame {
     /// Reads the registers that runtime calls of the instruction at `pc` root.
     /// Call at the start of each instruction.
     fn begin(&self, b: &mut FunctionBuilder<'_>, pc: usize, instr: Instr) {
-        if !self.enabled {
+        let Some(call_roots) = self.call_roots else {
             return;
-        }
+        };
         let mut values = self.values.borrow_mut();
         values.clear();
         if may_run_js(instr) {
-            for r in self.call_roots.iter_row(pc, self.vars.len()) {
+            for r in call_roots.iter_row(pc, self.vars.len()) {
                 values.push(b.use_var(self.vars[r]));
             }
         }
@@ -219,7 +216,10 @@ impl RootFrame {
     /// Stores the registers to root for the current instruction into the
     /// frame. Emit before each runtime call that can run JavaScript.
     fn spill(&self, b: &mut FunctionBuilder<'_>) {
-        debug_assert!(self.enabled, "spill in a function without a root frame");
+        debug_assert!(
+            self.call_roots.is_some(),
+            "spill in a function without a root frame"
+        );
         let Some(slot) = self.slot else {
             return;
         };
@@ -652,7 +652,7 @@ struct FuncRefs<'a, M: Module> {
     fn_ids: &'a [Option<ClFuncId>],
     cl_module: &'a mut M,
     helper_refs: [Option<FuncRef>; HELPER_COUNT],
-    direct_refs: Vec<Option<FuncRef>>,
+    direct_refs: &'a mut Vec<Option<FuncRef>>,
 }
 
 impl<'a, M: Module> FuncRefs<'a, M> {
@@ -660,13 +660,15 @@ impl<'a, M: Module> FuncRefs<'a, M> {
         helpers: &'a mut HelperTable,
         fn_ids: &'a [Option<ClFuncId>],
         cl_module: &'a mut M,
+        direct_refs: &'a mut Vec<Option<FuncRef>>,
     ) -> Self {
+        direct_refs.clear();
         Self {
             helpers,
             fn_ids,
             cl_module,
             helper_refs: [None; HELPER_COUNT],
-            direct_refs: Vec::new(),
+            direct_refs,
         }
     }
 
@@ -697,6 +699,94 @@ impl<'a, M: Module> FuncRefs<'a, M> {
     }
 }
 
+/// Reusable per-thread Cranelift and lowering scratch buffers.
+struct CompilerScratch {
+    ctx: Context,
+    fb_ctx: FunctionBuilderContext,
+    liveness: LivenessScratch,
+    pc_blocks: Vec<Option<Block>>,
+    vars: Vec<Variable>,
+    root_values: Vec<Value>,
+    direct_refs: Vec<Option<FuncRef>>,
+}
+
+impl CompilerScratch {
+    fn new() -> Self {
+        Self {
+            ctx: Context::new(),
+            fb_ctx: FunctionBuilderContext::new(),
+            liveness: LivenessScratch::default(),
+            pc_blocks: Vec::new(),
+            vars: Vec::new(),
+            root_values: Vec::new(),
+            direct_refs: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static COMPILER_SCRATCH: RefCell<Option<CompilerScratch>> = const { RefCell::new(None) };
+}
+
+/// RAII checkout guard for [`COMPILER_SCRATCH`].
+///
+/// Takes the thread-local scratch buffers on entry (or allocates fresh ones
+/// when absent or re-entrant) and returns them cleanly on drop. If lowering
+/// returned early before [`FunctionBuilder::finalize`], `fb_ctx` is replaced
+/// with an empty instance; if unwinding from a panic, the buffers are dropped
+/// so the thread-local stays empty and unpoisoned.
+struct CompilerScratchGuard {
+    scratch: Option<CompilerScratch>,
+    fb_ctx_clean: bool,
+}
+
+impl CompilerScratchGuard {
+    fn take() -> Self {
+        let scratch = COMPILER_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(CompilerScratch::new);
+        Self {
+            scratch: Some(scratch),
+            fb_ctx_clean: true,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut CompilerScratch {
+        self.scratch
+            .as_mut()
+            .expect("CompilerScratchGuard is live until drop")
+    }
+}
+
+impl Drop for CompilerScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.scratch.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        scratch.ctx.clear();
+        if !self.fb_ctx_clean {
+            scratch.fb_ctx = FunctionBuilderContext::new();
+        }
+        scratch.pc_blocks.clear();
+        scratch.vars.clear();
+        scratch.root_values.clear();
+        scratch.direct_refs.clear();
+        let _ = COMPILER_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(scratch);
+            }
+        });
+    }
+}
+
 /// Compiles all eligible functions of `compiled` into the Cranelift `Module`
 /// (either a `JITModule` or an `ObjectModule`). Returns `Vec<Option<ClFuncId>>`
 /// indexed by `proto_id`.
@@ -712,11 +802,13 @@ pub fn compile_to_cranelift<M: Module>(
     let mut i32_fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
     let mut sig = cl_module.make_signature();
     let mut sym_name = String::with_capacity(24);
+    let mut any_eligible = false;
 
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
         if !is_native_eligible(compiled, proto) {
             continue;
         }
+        any_eligible = true;
         cl_module.clear_signature(&mut sig);
         sig.params.push(AbiParam::new(ptr_ty)); // ctx
         sig.params.push(AbiParam::new(types::I64)); // this_val
@@ -747,23 +839,41 @@ pub fn compile_to_cranelift<M: Module>(
         }
     }
 
-    let mut ctx = cl_module.make_context();
-    let mut fb_ctx = FunctionBuilderContext::new();
+    if !any_eligible {
+        return Ok(fn_ids);
+    }
+
+    let mut guard = CompilerScratchGuard::take();
 
     // Pass 2a: Define unboxed `i32` twin functions.
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
         let Some(cl_ifid) = i32_fn_ids[proto_id] else {
             continue;
         };
-        cl_module.clear_context(&mut ctx);
-        for _ in 0..proto.arity {
-            ctx.func.signature.params.push(AbiParam::new(types::I32));
-        }
-        ctx.func.signature.returns.push(AbiParam::new(types::I64));
+        guard.fb_ctx_clean = false;
+        {
+            let scratch = guard.get_mut();
+            cl_module.clear_context(&mut scratch.ctx);
+            for _ in 0..proto.arity {
+                scratch
+                    .ctx
+                    .func
+                    .signature
+                    .params
+                    .push(AbiParam::new(types::I32));
+            }
+            scratch
+                .ctx
+                .func
+                .signature
+                .returns
+                .push(AbiParam::new(types::I64));
 
-        lower_pure_i32_function(proto, cl_ifid, cl_module, &mut ctx, &mut fb_ctx);
+            lower_pure_i32_function(proto, cl_ifid, cl_module, scratch);
+        }
+        guard.fb_ctx_clean = true;
         cl_module
-            .define_function(cl_ifid, &mut ctx)
+            .define_function(cl_ifid, &mut guard.get_mut().ctx)
             .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e:?}"))?;
     }
 
@@ -772,29 +882,53 @@ pub fn compile_to_cranelift<M: Module>(
         let Some(cl_fid) = fn_ids[proto_id] else {
             continue;
         };
-        cl_module.clear_context(&mut ctx);
-        ctx.func.signature.params.push(AbiParam::new(ptr_ty));
-        ctx.func.signature.params.push(AbiParam::new(types::I64));
-        for _ in 0..proto.arity {
-            ctx.func.signature.params.push(AbiParam::new(types::I64));
-        }
-        ctx.func.signature.returns.push(AbiParam::new(types::I64));
+        guard.fb_ctx_clean = false;
+        {
+            let scratch = guard.get_mut();
+            cl_module.clear_context(&mut scratch.ctx);
+            scratch
+                .ctx
+                .func
+                .signature
+                .params
+                .push(AbiParam::new(ptr_ty));
+            scratch
+                .ctx
+                .func
+                .signature
+                .params
+                .push(AbiParam::new(types::I64));
+            for _ in 0..proto.arity {
+                scratch
+                    .ctx
+                    .func
+                    .signature
+                    .params
+                    .push(AbiParam::new(types::I64));
+            }
+            scratch
+                .ctx
+                .func
+                .signature
+                .returns
+                .push(AbiParam::new(types::I64));
 
-        lower_function(
-            compiled,
-            proto_id as u32,
-            proto,
-            &fn_ids,
-            i32_fn_ids[proto_id],
-            &mut helpers,
-            cl_module,
-            &mut ctx,
-            &mut fb_ctx,
-            ptr_ty,
-        )?;
+            lower_function(
+                compiled,
+                proto_id as u32,
+                proto,
+                &fn_ids,
+                i32_fn_ids[proto_id],
+                &mut helpers,
+                cl_module,
+                scratch,
+                ptr_ty,
+            )?;
+        }
+        guard.fb_ctx_clean = true;
 
         cl_module
-            .define_function(cl_fid, &mut ctx)
+            .define_function(cl_fid, &mut guard.get_mut().ctx)
             .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e:?}"))?;
     }
 
@@ -807,13 +941,15 @@ fn lower_pure_i32_function<M: Module>(
     proto: &FunctionProto,
     self_ifid: ClFuncId,
     cl_module: &mut M,
-    ctx: &mut Context,
-    fb_ctx: &mut FunctionBuilderContext,
+    scratch: &mut CompilerScratch,
 ) {
-    let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
+    let pc_blocks = &mut scratch.pc_blocks;
+    let vars = &mut scratch.vars;
     let mut self_ref: Option<FuncRef> = None;
 
-    let mut pc_blocks: Vec<Option<Block>> = vec![None; proto.code.len() + 1];
+    pc_blocks.clear();
+    pc_blocks.resize(proto.code.len() + 1, None);
     let entry_block = b.create_block();
     pc_blocks[0] = Some(entry_block);
     for &instr in &proto.code {
@@ -835,7 +971,8 @@ fn lower_pure_i32_function<M: Module>(
     let mut entry_params = [params_slice[0]; MAX_DIRECT_ARITY as usize];
     entry_params[..params_slice.len()].copy_from_slice(params_slice);
     let zero_i32 = b.ins().iconst(types::I32, 0);
-    let mut vars: Vec<Variable> = Vec::with_capacity(proto.num_regs as usize);
+    vars.clear();
+    vars.reserve(proto.num_regs as usize);
     for r in 0..proto.num_regs {
         let var = b.declare_var(types::I32);
         let init = if r < proto.arity {
@@ -1155,13 +1292,13 @@ fn lower_function<M: Module>(
     i32_twin: Option<ClFuncId>,
     helpers: &mut HelperTable,
     cl_module: &mut M,
-    ctx: &mut Context,
-    fb_ctx: &mut FunctionBuilderContext,
+    scratch: &mut CompilerScratch,
     ptr_ty: types::Type,
 ) -> Result<(), String> {
-    let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
     let i32_twin_ref = i32_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
-    let mut refs = FuncRefs::new(helpers, fn_ids, cl_module);
+    let mut refs = FuncRefs::new(helpers, fn_ids, cl_module, &mut scratch.direct_refs);
+    let pc_blocks = &mut scratch.pc_blocks;
 
     let max_args = max_stack_args(proto);
     let args_slot: Option<StackSlot> = if max_args > 0 {
@@ -1174,7 +1311,8 @@ fn lower_function<M: Module>(
         None
     };
 
-    let mut pc_blocks: Vec<Option<Block>> = vec![None; proto.code.len() + 1];
+    pc_blocks.clear();
+    pc_blocks.resize(proto.code.len() + 1, None);
     let entry_block = b.create_block();
     // `init_block` defines the registers and links the root frame once per call.
     // `body_block` holds the first instruction, which a loop can jump back to.
@@ -1238,7 +1376,8 @@ fn lower_function<M: Module>(
     let undef_val = b
         .ins()
         .iconst(types::I64, JsValue::UNDEFINED.raw_bits() as i64);
-    let mut vars: Vec<Variable> = Vec::with_capacity(proto.num_regs as usize);
+    scratch.vars.clear();
+    scratch.vars.reserve(proto.num_regs as usize);
     for r in 0..proto.num_regs {
         let var = b.declare_var(types::I64);
         let init = if r < proto.arity {
@@ -1247,10 +1386,19 @@ fn lower_function<M: Module>(
             undef_val
         };
         b.def_var(var, init);
-        vars.push(var);
+        scratch.vars.push(var);
     }
+    let vars: &[Variable] = scratch.vars.as_slice();
 
-    let roots = RootFrame::new(&mut b, proto, &compiled.constants, &vars, ptr_ty);
+    let roots = RootFrame::new(
+        &mut b,
+        proto,
+        &compiled.constants,
+        vars,
+        &mut scratch.liveness,
+        &mut scratch.root_values,
+        ptr_ty,
+    );
     roots.link(&mut b, ctx_val, this_val);
 
     let ptr_bytes = ptr_ty.bytes() as i32;
@@ -1824,7 +1972,7 @@ fn lower_function<M: Module>(
             }
             Instr::NewArray { dst, start, count } => {
                 let h = refs.helper(b.func, Helper::NewArray)?;
-                let ptr = store_args_to_slot(&mut b, args_slot, &vars, start, count, ptr_ty);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, start, count, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, count as i64);
                 let call = b.ins().call(h, &[ctx_val, ptr, cnt]);
                 b.def_var(vars[dst as usize], b.inst_results(call)[0]);
@@ -2020,8 +2168,7 @@ fn lower_function<M: Module>(
                     b.def_var(vars[dst as usize], res);
                 } else {
                     let h = refs.helper(b.func, Helper::CallKnown)?;
-                    let ptr =
-                        store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
                     let pid = b.ins().iconst(types::I32, target_proto as i64);
                     let cnt = b.ins().iconst(types::I32, argc as i64);
                     roots.spill(&mut b);
@@ -2039,7 +2186,7 @@ fn lower_function<M: Module>(
             } => {
                 let h = refs.helper(b.func, Helper::Call)?;
                 let c = b.use_var(vars[callee as usize]);
-                let ptr = store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
@@ -2058,7 +2205,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::CallMethod)?;
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.ins().iconst(types::I32, key as i64);
-                let ptr = store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 let p = b.ins().iconst(types::I32, proto_id as i64);
                 let ic_v = b.ins().iconst(types::I32, ic as i64);
@@ -2092,7 +2239,7 @@ fn lower_function<M: Module>(
             } => {
                 let h = refs.helper(b.func, Helper::Construct)?;
                 let c = b.use_var(vars[callee as usize]);
-                let ptr = store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
@@ -2185,7 +2332,7 @@ fn lower_function<M: Module>(
 #[allow(clippy::too_many_arguments)]
 fn emit_get_prop_ic_inline(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     obj: Value,
     key: u32,
@@ -2280,7 +2427,7 @@ fn emit_get_prop_ic_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_set_prop_ic_inline(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     obj: Value,
     key: u32,
@@ -2370,7 +2517,7 @@ fn emit_set_prop_ic_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_get_elem_inline(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     obj: Value,
     key: Value,
@@ -2438,7 +2585,7 @@ fn emit_get_elem_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_set_elem_inline(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     obj: Value,
     key: Value,
@@ -2602,7 +2749,7 @@ enum FloatArithOp {
 #[allow(clippy::too_many_arguments)]
 fn emit_float_arith_binop(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -2645,7 +2792,7 @@ fn emit_float_arith_binop(
 #[allow(clippy::too_many_arguments)]
 fn emit_float_arith_imm(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     imm: i32,
@@ -2689,7 +2836,7 @@ fn emit_float_arith_imm(
 
 fn emit_float_neg(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
@@ -2724,7 +2871,7 @@ fn emit_float_neg(
 #[allow(clippy::too_many_arguments)]
 fn emit_int_rem(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -2777,7 +2924,7 @@ fn emit_int_rem(
 #[allow(clippy::too_many_arguments)]
 fn emit_int_arith_binop(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -2845,7 +2992,7 @@ fn emit_int_arith_binop(
 #[allow(clippy::too_many_arguments)]
 fn emit_int_arith_imm(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     imm: i32,
@@ -2907,7 +3054,7 @@ fn emit_int_arith_imm(
 
 fn emit_int_inc_dec(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     is_inc: bool,
@@ -2975,7 +3122,7 @@ enum BitOp {
 #[allow(clippy::too_many_arguments)]
 fn emit_bit_binop(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -3067,7 +3214,7 @@ fn emit_bit_binop(
 
 fn emit_bitnot_fast(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
+    roots: &RootFrame<'_>,
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
