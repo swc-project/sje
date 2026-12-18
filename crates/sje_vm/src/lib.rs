@@ -1878,6 +1878,16 @@ mod tests {
             "const seen = []; JSON.parse('{\"a\":1,\"b\":2}', function(k, v, ctx) { if (k === 'a') this.b = 99; seen.push(k + ':' + ('source' in ctx) + ':' + ctx.source); return v; }); seen.join('|');",
         );
         assert_eq!(out, "a:true:1|b:false:undefined|:false:undefined");
+
+        let out = run_js_with_gc(
+            "const seen = []; JSON.parse('{\"a\":0,\"b\":\"abcdefghijklmnopq\"}', function(k, v, ctx) { if (k === 'a') { this.b = 'replacement'; for (let i = 0; i < 64; i++) { const junk = 'z'.repeat(24) + i; } } seen.push(k + ':' + ('source' in ctx) + ':' + v); return v; }); seen.join('|');",
+        );
+        assert_eq!(out, "a:true:0|b:false:replacement|:false:[object Object]");
+
+        let out = run_js_with_gc(
+            "let caught = ''; try { JSON.parse('{\"a\":0,\"b\":\"abcdefghijklmnopq\"}', function(k, v) { if (k === 'a') { this.b = 'replacement'; for (let i = 0; i < 64; i++) { const junk = 'z'.repeat(24) + i; } throw new Error('stop'); } return v; }); } catch (e) { caught = e.name; } caught;",
+        );
+        assert_eq!(out, "Error");
     }
 
     fn run_esm_with_gc(

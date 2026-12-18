@@ -2790,6 +2790,27 @@ fn json_is_raw_json(
     Ok(JsValue::from_bool(ok))
 }
 
+fn push_json_parse_node_roots(heap: &mut Heap, node: &JsonParseNode) {
+    match node {
+        JsonParseNode::Primitive(val, _) => {
+            heap.push_gc_root(*val);
+        }
+        JsonParseNode::Array(aid, children) => {
+            heap.push_gc_root(JsValue::from_arr_id(*aid));
+            for child in children {
+                push_json_parse_node_roots(heap, child);
+            }
+        }
+        JsonParseNode::Object(oid, children) => {
+            heap.push_gc_root(JsValue::from_obj_id(*oid));
+            for (&key, child) in children {
+                heap.push_gc_root(JsValue::from_str_id(key));
+                push_json_parse_node_roots(heap, child);
+            }
+        }
+    }
+}
+
 fn json_parse_full(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2807,15 +2828,22 @@ fn json_parse_full(
     let root = heap.alloc_object();
     let empty_key = heap.well_known.empty;
     heap.set_object_prop(root, empty_key, parsed);
-    internalize_json_property(
+    let root_val = JsValue::from_obj_id(root);
+    let root_mark = heap.push_gc_root(root_val);
+    heap.push_gc_root(parsed);
+    heap.push_gc_root(reviver);
+    push_json_parse_node_roots(heap, &root_node);
+    let result = internalize_json_property(
         heap,
         invoker,
         &text,
-        JsValue::from_obj_id(root),
+        root_val,
         empty_key,
         reviver,
         Some(&root_node),
-    )
+    );
+    heap.truncate_gc_roots(root_mark);
+    result
 }
 
 fn internalize_json_property(
@@ -2828,56 +2856,74 @@ fn internalize_json_property(
     snapshot: Option<&JsonParseNode>,
 ) -> JsResult<JsValue> {
     let val = heap.get_property_invoker(invoker, holder, name)?;
-    if let Some(aid) = val.as_arr_id() {
-        let child_nodes = match snapshot {
-            Some(JsonParseNode::Array(orig_aid, children)) if *orig_aid == aid => {
-                Some(children.as_slice())
+    let root_mark = heap.push_gc_root(val);
+    let result = (|| -> JsResult<JsValue> {
+        if let Some(aid) = val.as_arr_id() {
+            let child_nodes = match snapshot {
+                Some(JsonParseNode::Array(orig_aid, children)) if *orig_aid == aid => {
+                    Some(children.as_slice())
+                }
+                _ => None,
+            };
+            let len = heap.get_array(aid).elements.len();
+            for i in 0..len {
+                let k = heap.alloc_string(i.to_string());
+                let elem_mark = heap.push_gc_root(JsValue::from_str_id(k));
+                let step = (|| -> JsResult<()> {
+                    let child_snap = child_nodes.and_then(|c| c.get(i));
+                    let new_el = internalize_json_property(
+                        heap, invoker, text, val, k, reviver, child_snap,
+                    )?;
+                    heap.push_gc_root(new_el);
+                    if new_el.is_undefined() {
+                        heap.delete_element(val, JsValue::from_i32(i as i32));
+                    } else {
+                        heap.set_element_invoker(invoker, val, JsValue::from_i32(i as i32), new_el)?;
+                    }
+                    Ok(())
+                })();
+                heap.truncate_gc_roots(elem_mark);
+                step?;
             }
-            _ => None,
-        };
-        let len = heap.get_array(aid).elements.len();
-        for i in 0..len {
-            let k = heap.alloc_string(i.to_string());
-            let child_snap = child_nodes.and_then(|c| c.get(i));
-            let new_el =
-                internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
-            if new_el.is_undefined() {
-                heap.delete_element(val, JsValue::from_i32(i as i32));
-            } else {
-                heap.set_element_invoker(invoker, val, JsValue::from_i32(i as i32), new_el)?;
+        } else if let Some(oid) = val.as_obj_id() {
+            let child_nodes = match snapshot {
+                Some(JsonParseNode::Object(orig_oid, children)) if *orig_oid == oid => {
+                    Some(children)
+                }
+                _ => None,
+            };
+            let keys = heap.object_own_keys(oid);
+            for &k in &keys {
+                heap.push_gc_root(JsValue::from_str_id(k));
+            }
+            for k in keys {
+                let child_snap = child_nodes.and_then(|c| c.get(&k));
+                let new_el =
+                    internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
+                if new_el.is_undefined() {
+                    heap.delete_object_prop(oid, k);
+                } else {
+                    heap.set_object_prop(oid, k, new_el);
+                }
             }
         }
-    } else if let Some(oid) = val.as_obj_id() {
-        let child_nodes = match snapshot {
-            Some(JsonParseNode::Object(orig_oid, children)) if *orig_oid == oid => Some(children),
-            _ => None,
-        };
-        let keys = heap.object_own_keys(oid);
-        for k in keys {
-            let child_snap = child_nodes.and_then(|c| c.get(&k));
-            let new_el =
-                internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
-            if new_el.is_undefined() {
-                heap.delete_object_prop(oid, k);
-            } else {
-                heap.set_object_prop(oid, k, new_el);
-            }
+        let ctx = heap.alloc_object();
+        if let Some(JsonParseNode::Primitive(orig, span)) = snapshot
+            && heap.same_value(val, *orig)
+        {
+            let k_src = heap.intern("source");
+            let sv = JsValue::from_str_id(heap.alloc_string(text[span.clone()].to_owned()));
+            heap.set_object_prop(ctx, k_src, sv);
         }
-    }
-    let ctx = heap.alloc_object();
-    if let Some(JsonParseNode::Primitive(orig, span)) = snapshot
-        && heap.same_value(val, *orig)
-    {
-        let k_src = heap.intern("source");
-        let sv = JsValue::from_str_id(heap.alloc_string(text[span.clone()].to_owned()));
-        heap.set_object_prop(ctx, k_src, sv);
-    }
-    invoker.invoke(
-        heap,
-        reviver,
-        holder,
-        &[JsValue::from_str_id(name), val, JsValue::from_obj_id(ctx)],
-    )
+        invoker.invoke(
+            heap,
+            reviver,
+            holder,
+            &[JsValue::from_str_id(name), val, JsValue::from_obj_id(ctx)],
+        )
+    })();
+    heap.truncate_gc_roots(root_mark);
+    result
 }
 
 enum JsonReplacer {
