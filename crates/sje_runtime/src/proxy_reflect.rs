@@ -420,7 +420,7 @@ impl Heap {
             }
             cur = self.get_object(p).prototype;
         }
-        self.get_object_mut(oid).prototype = new_proto;
+        self.set_object_prototype(oid, new_proto);
         Ok(true)
     }
 
@@ -788,7 +788,7 @@ fn reflect_construct(
         let proto_key = heap.well_known.prototype;
         let nt_proto = heap.get_property_invoker(invoker, new_target, proto_key)?;
         if let Some(pid) = nt_proto.as_obj_id() {
-            heap.get_object_mut(inst_oid).prototype = Some(pid);
+            heap.set_object_prototype(inst_oid, Some(pid));
         }
     }
     Ok(inst)

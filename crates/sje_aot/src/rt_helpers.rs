@@ -812,7 +812,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
         if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
-            (*ctx).heap().get_object_mut(oid).prototype = Some(pid);
+            (*ctx).heap().set_object_prototype(oid, Some(pid));
         }
     }
 }

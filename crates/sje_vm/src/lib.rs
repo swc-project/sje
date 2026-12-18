@@ -2,7 +2,7 @@
 
 mod vm;
 
-pub use vm::{PreparedModule, Vm, VmIcExt};
+pub use vm::{PreparedModule, Vm, VmIc};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};
@@ -2873,6 +2873,75 @@ mod tests {
             1,
         );
         assert_eq!(out, "310");
+        assert!(gcs > 0);
+    }
+
+    #[test]
+    fn vm_transition_store_proto_set_version_invalidation() {
+        let run_js_inspect = |src: &str| -> (String, Vm, Heap) {
+            let module = compile_source(src, "test.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let val = vm.run(&mut heap).unwrap();
+            let out = heap.value_to_string(val);
+            (out, vm, heap)
+        };
+
+        let out = run_js(
+            "function setX(o, v) { o.x = v; }\nconst proto = {};\nconst a = Object.create(proto);\nconst b = Object.create(proto);\nsetX(a, 1);\nsetX(b, 2);\nlet hits = 0;\nObject.defineProperty(proto, 'x', { set(v) { hits += v; }, get() { return -1; } });\nconst c = Object.create(proto);\nsetX(c, 7);\n[a.x, b.x, c.x, hits, c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,2,-1,7,false");
+
+        let out = run_js(
+            "function setX(o, v) { o.x = v; }\nconst proto = {};\nconst a = Object.create(proto);\nconst b = Object.create(proto);\nsetX(a, 1);\nsetX(b, 2);\nObject.defineProperty(proto, 'x', { value: 42, writable: false, configurable: true });\nconst c = Object.create(proto);\nsetX(c, 9);\n[a.x, b.x, c.x, c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,2,42,false");
+
+        let out = run_js(
+            "function setX(o, v) { o.x = v; }\nconst proto = { x: 10 };\nconst a = Object.create(proto);\nconst b = Object.create(proto);\nsetX(a, 1);\nsetX(b, 2);\nObject.freeze(proto);\nconst c = Object.create(proto);\nsetX(c, 3);\n[a.x, b.x, c.x, a.hasOwnProperty('x'), b.hasOwnProperty('x'), c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,2,10,true,true,false");
+
+        let out = run_js(
+            "function setX(o, v) { o.x = v; }\nconst p1 = {};\nconst p2 = {};\nlet hits = 0;\nObject.defineProperty(p2, 'x', { set(v) { hits += v; } });\nconst a = Object.create(p1);\nconst b = Object.create(p1);\nsetX(a, 1);\nsetX(b, 2);\nconst c = Object.create(p1);\nObject.setPrototypeOf(c, p2);\nsetX(c, 5);\nconst d = Object.create(p1);\nReflect.setPrototypeOf(d, p2);\nsetX(d, 6);\n[a.x, b.x, hits, c.hasOwnProperty('x'), d.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,2,11,false,false");
+
+        let (out, vm, heap) = run_js_inspect(
+            "function Holder(v) { this.x = v; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
+        );
+        assert_eq!(out, "1,2");
+        let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::TransitionStore {
+                    proto_set_version,
+                    ..
+                } if proto_set_version == heap.proto_set_version
+            )
+        });
+        assert!(has_active_transition);
+
+        let (out, vm, heap) = run_js_inspect(
+            "function Holder(v) { this.x = v; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\nconst proxy = new Proxy({}, {});\nObject.setPrototypeOf(Holder.prototype, proxy);\nconst h3 = new Holder(9);\n[h1.x, h2.x, h3.x].join(',');",
+        );
+        assert_eq!(out, "1,2,9");
+        let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::TransitionStore {
+                    proto_set_version,
+                    ..
+                } if proto_set_version == heap.proto_set_version
+            )
+        });
+        assert!(!has_active_transition);
+
+        let (out, gcs) = run_js_gc(
+            "function init(o, v) { o.x = v; }\nlet sum = 0;\nfor (let i = 0; i < 20; i++) {\n  let p = {};\n  let a = Object.create(p);\n  let b = Object.create(p);\n  init(a, i);\n  init(b, i + 1);\n  sum += a.x + b.x;\n  p = null;\n  a = null;\n  b = null;\n}\nlet intercepted = 0;\nfor (let i = 0; i < 20; i++) {\n  const fp = { x: 100 };\n  Object.freeze(fp);\n  const inst = Object.create(fp);\n  init(inst, i);\n  if (!inst.hasOwnProperty('x') && inst.x === 100) intercepted++;\n}\n[sum, intercepted].join(',');",
+            1,
+        );
+        assert_eq!(out, "400,20");
         assert!(gcs > 0);
     }
 }
