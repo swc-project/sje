@@ -6,24 +6,17 @@
 use sje_compiler::{ConstValue, FunctionProto, Instr};
 
 /// Flat table of fixed-size register bit sets, one row per bytecode instruction.
+#[derive(Default)]
 pub(crate) struct RegSetTable {
     words: Vec<u64>,
     stride: usize,
 }
 
 impl RegSetTable {
-    pub(crate) fn empty() -> Self {
-        Self {
-            words: Vec::new(),
-            stride: 0,
-        }
-    }
-
-    fn zeroed(rows: usize, stride: usize) -> Self {
-        Self {
-            words: vec![0; rows * stride],
-            stride,
-        }
+    fn reset_zeroed(&mut self, rows: usize, stride: usize) {
+        self.words.clear();
+        self.words.resize(rows * stride, 0);
+        self.stride = stride;
     }
 
     #[inline]
@@ -469,73 +462,104 @@ fn forward_must_into<F>(
     }
 }
 
-/// For each instruction, the registers that must be rooted during a runtime
-/// call it makes: the registers it reads and the registers live after it,
-/// except the registers that cannot hold a heap reference or still hold an
-/// unchanged argument (which the caller roots for the duration of the call).
-pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> RegSetTable {
-    let code = &proto.code;
-    let num_regs = proto.num_regs as usize;
-    let stride = num_regs.div_ceil(64);
-    let mut uses = RegSetTable::zeroed(code.len(), stride);
-    let mut defs = Vec::with_capacity(code.len());
-    for (pc, &instr) in code.iter().enumerate() {
-        defs.push(uses_and_def(instr, uses.row_mut(pc)));
-    }
+/// Reusable scratch storage for [`LivenessScratch::call_roots`].
+#[derive(Default)]
+pub(crate) struct LivenessScratch {
+    uses: RegSetTable,
+    defs: Vec<InstrDef>,
+    live_in: RegSetTable,
+    live_out: RegSetTable,
+    buf: Vec<u64>,
+}
 
-    let mut live_in = RegSetTable::zeroed(code.len(), stride);
-    let mut live_out = RegSetTable::zeroed(code.len(), stride);
-    let mut buf = vec![0u64; stride * 2];
-    let (entry, scratch) = buf.split_at_mut(stride);
+impl LivenessScratch {
+    /// For each instruction, computes the registers that must be rooted during
+    /// a runtime call it makes: the registers it reads and the registers live
+    /// after it, except the registers that cannot hold a heap reference or
+    /// still hold an unchanged argument (which the caller roots for the
+    /// duration of the call).
+    pub(crate) fn call_roots(
+        &mut self,
+        proto: &FunctionProto,
+        constants: &[ConstValue],
+    ) -> &RegSetTable {
+        let code = &proto.code;
+        let num_regs = proto.num_regs as usize;
+        let stride = num_regs.div_ceil(64);
+        self.uses.reset_zeroed(code.len(), stride);
+        self.defs.clear();
+        self.defs.reserve(code.len());
+        for (pc, &instr) in code.iter().enumerate() {
+            self.defs.push(uses_and_def(instr, self.uses.row_mut(pc)));
+        }
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for pc in (0..code.len()).rev() {
-            let out = live_out.row_mut(pc);
-            out.fill(0);
-            for succ in successors(code, pc).into_iter().flatten() {
-                if succ < code.len() {
-                    slice_union_with(out, live_in.row(succ));
+        self.live_in.reset_zeroed(code.len(), stride);
+        self.live_out.reset_zeroed(code.len(), stride);
+        self.buf.clear();
+        self.buf.resize(stride * 2, 0);
+        let (entry, scratch) = self.buf.split_at_mut(stride);
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pc in (0..code.len()).rev() {
+                let out = self.live_out.row_mut(pc);
+                out.fill(0);
+                for succ in successors(code, pc).into_iter().flatten() {
+                    if succ < code.len() {
+                        slice_union_with(out, self.live_in.row(succ));
+                    }
+                }
+                scratch.copy_from_slice(out);
+                if let InstrDef::Reg(r) = self.defs[pc] {
+                    slice_set(scratch, r, false);
+                }
+                slice_union_with(scratch, self.uses.row(pc));
+                if slice_copy_from(self.live_in.row_mut(pc), scratch) {
+                    changed = true;
                 }
             }
-            scratch.copy_from_slice(out);
-            if let InstrDef::Reg(r) = defs[pc] {
-                slice_set(scratch, r, false);
-            }
-            slice_union_with(scratch, uses.row(pc));
-            if slice_copy_from(live_in.row_mut(pc), scratch) {
-                changed = true;
-            }
         }
-    }
 
-    // Start with registers read by the instruction or live after it.
-    slice_union_with(&mut live_out.words, &uses.words);
+        // Start with registers read by the instruction or live after it.
+        slice_union_with(&mut self.live_out.words, &self.uses.words);
 
-    // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
-    // Registers other than the parameters start as `undefined`.
-    for r in proto.arity..proto.num_regs {
-        slice_insert(entry, r);
-    }
-    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, known| {
-        transfer_non_heap(instr, defs[pc], constants, known);
-    });
-    for (out_w, &nh_w) in live_out.words.iter_mut().zip(&live_in.words) {
-        *out_w &= !nh_w;
-    }
+        // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
+        // Registers other than the parameters start as `undefined`.
+        for r in proto.arity..proto.num_regs {
+            slice_insert(entry, r);
+        }
+        forward_must_into(
+            code,
+            &mut self.live_in,
+            entry,
+            scratch,
+            |pc, instr, known| {
+                transfer_non_heap(instr, self.defs[pc], constants, known);
+            },
+        );
+        for (out_w, &nh_w) in self.live_out.words.iter_mut().zip(&self.live_in.words) {
+            *out_w &= !nh_w;
+        }
 
-    // Exclude registers known to still hold an unchanged argument.
-    entry.fill(0);
-    for r in 0..proto.arity.min(proto.num_regs) {
-        slice_insert(entry, r);
-    }
-    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, args| {
-        transfer_args(instr, defs[pc], args);
-    });
-    for (out_w, &arg_w) in live_out.words.iter_mut().zip(&live_in.words) {
-        *out_w &= !arg_w;
-    }
+        // Exclude registers known to still hold an unchanged argument.
+        entry.fill(0);
+        for r in 0..proto.arity.min(proto.num_regs) {
+            slice_insert(entry, r);
+        }
+        forward_must_into(
+            code,
+            &mut self.live_in,
+            entry,
+            scratch,
+            |pc, instr, args| {
+                transfer_args(instr, self.defs[pc], args);
+            },
+        );
+        for (out_w, &arg_w) in self.live_out.words.iter_mut().zip(&self.live_in.words) {
+            *out_w &= !arg_w;
+        }
 
-    live_out
+        &self.live_out
+    }
 }

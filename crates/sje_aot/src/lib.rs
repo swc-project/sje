@@ -1352,6 +1352,85 @@ mod tests {
         assert!(native_roots_unlinked(&mut heap));
     }
 
+    fn compile_and_run_aot(src: &str) -> String {
+        let module = compile_source(src, "reuse.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        heap.value_to_string(val)
+    }
+
+    fn compile_object(src: &str, name: &str) -> Vec<u8> {
+        let module = compile_source(src, "reuse_obj.js").unwrap();
+        emit_object_bytes(&module, name).unwrap()
+    }
+
+    fn fail_during_lowering(src: &str) -> bool {
+        use cranelift_module::{Linkage, Module};
+
+        let module = compile_source(src, "reuse_err.js").unwrap();
+        let isa = build_host_isa(true).unwrap();
+        let builder =
+            ObjectBuilder::new(isa, "err_lower", cranelift_module::default_libcall_names())
+                .unwrap();
+        let mut obj = ObjectModule::new(builder);
+        let wrong_sig = obj.make_signature();
+        obj.declare_function("sje_rt_add", Linkage::Import, &wrong_sig)
+            .unwrap();
+        compile_to_cranelift(&module, &mut obj).is_err()
+    }
+
+    fn fail_during_define(src: &str) -> bool {
+        let module = compile_source(src, "reuse_dup.js").unwrap();
+        let isa = build_host_isa(true).unwrap();
+        let builder =
+            ObjectBuilder::new(isa, "err_def", cranelift_module::default_libcall_names()).unwrap();
+        let mut obj = ObjectModule::new(builder);
+        compile_to_cranelift(&module, &mut obj).unwrap();
+        compile_to_cranelift(&module, &mut obj).is_err()
+    }
+
+    #[test]
+    fn compiler_scratch_reuse_across_compilations() {
+        let fib_src =
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(12);";
+        let obj_src =
+            "function sum(a, b) { const o = { x: a, y: b }; return o.x + o.y; }\nsum(19, 23);";
+
+        let first_fib = compile_and_run_aot(fib_src);
+        let first_obj = compile_object(fib_src, "fib");
+        assert_eq!(first_fib, "144");
+        assert!(!first_obj.is_empty());
+
+        let obj_res = compile_and_run_aot(obj_src);
+        let obj_bytes = compile_object(obj_src, "obj");
+        assert_eq!(obj_res, "42");
+        assert!(!obj_bytes.is_empty());
+
+        let lower_failed = fail_during_lowering(obj_src);
+        assert!(lower_failed);
+
+        let after_lower_err_fib = compile_and_run_aot(fib_src);
+        let after_lower_err_obj = compile_object(fib_src, "fib");
+        assert_eq!(after_lower_err_fib, first_fib);
+        assert_eq!(after_lower_err_obj, first_obj);
+
+        let define_failed = fail_during_define(fib_src);
+        assert!(define_failed);
+
+        let after_def_err_res = compile_and_run_aot(obj_src);
+        let after_def_err_bytes = compile_object(obj_src, "obj");
+        assert_eq!(after_def_err_res, obj_res);
+        assert_eq!(after_def_err_bytes, obj_bytes);
+
+        let repeated_fib = compile_and_run_aot(fib_src);
+        let repeated_obj = compile_object(fib_src, "fib");
+        assert_eq!(repeated_fib, first_fib);
+        assert_eq!(repeated_obj, first_obj);
+    }
+
     fn assert_pure_f64(src: &str, expected: bool) {
         let module = compile_source(src, "pure_f64.js").unwrap();
         assert_eq!(
