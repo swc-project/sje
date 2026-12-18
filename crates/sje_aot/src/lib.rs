@@ -13,44 +13,51 @@ use sje_value::JsValue;
 use sje_vm::Vm;
 
 use crate::{
-    codegen::{build_host_isa, compile_to_cranelift},
+    codegen::{build_host_isa, compile_to_cranelift, estimate_native_frame_bytes},
     rt_helpers::{
-        AotContext, EXCEPTION_SENTINEL, MAX_NATIVE_DEPTH, NativeFnEntry, lookup_runtime_symbol,
+        AotContext, EXCEPTION_SENTINEL, MAX_NATIVE_STACK_BYTES, NativeFnEntry,
+        lookup_runtime_symbol,
     },
 };
 
 #[derive(Clone, Copy)]
-enum DirectDepthState {
+enum DirectStackState {
     Unvisited,
     Visiting,
-    Done(Option<u16>),
+    Done(Option<u32>),
 }
 
-/// Computes the maximum nested direct native `CallKnown` depth reachable from each
-/// compiled function, returning `None` when a function is not compiled, can reach a
-/// direct native recursion cycle, or exceeds `MAX_NATIVE_DEPTH - 1`.
-fn compute_direct_call_depths(
+/// Computes the conservative maximum native stack bytes required by each
+/// compiled function and any nested direct native `CallKnown` chain reachable
+/// from it, returning `None` when a function is not compiled, can reach a
+/// direct native recursion cycle, or exceeds `MAX_NATIVE_STACK_BYTES`.
+fn compute_direct_stack_bytes(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
-) -> Vec<Option<u16>> {
+) -> Vec<Option<u32>> {
     let n = module.functions.len();
-    let mut state = vec![DirectDepthState::Unvisited; n];
+    let own_bytes: Vec<u32> = module
+        .functions
+        .iter()
+        .map(estimate_native_frame_bytes)
+        .collect();
+    let mut state = vec![DirectStackState::Unvisited; n];
     let mut stack: Vec<(usize, usize, u32, bool)> = Vec::new();
 
     for start in 0..n {
-        if !matches!(state[start], DirectDepthState::Unvisited) {
+        if !matches!(state[start], DirectStackState::Unvisited) {
             continue;
         }
-        if fn_ids[start].is_none() {
-            state[start] = DirectDepthState::Done(None);
+        if fn_ids[start].is_none() || own_bytes[start] > MAX_NATIVE_STACK_BYTES {
+            state[start] = DirectStackState::Done(None);
             continue;
         }
-        state[start] = DirectDepthState::Visiting;
+        state[start] = DirectStackState::Visiting;
         stack.push((start, 0, 0, false));
 
-        while let Some((u, pc, max_depth, unsafe_path)) = stack.pop() {
+        while let Some((u, pc, max_callee_bytes, unsafe_path)) = stack.pop() {
             if unsafe_path {
-                state[u] = DirectDepthState::Done(None);
+                state[u] = DirectStackState::Done(None);
                 if let Some(parent) = stack.last_mut() {
                     parent.3 = true;
                 }
@@ -60,7 +67,7 @@ fn compute_direct_call_depths(
             let code = &module.functions[u].code;
             let mut idx = pc;
             let mut paused = false;
-            let mut cur_max = max_depth;
+            let mut cur_max = max_callee_bytes;
             let mut cur_unsafe = false;
 
             while idx < code.len() {
@@ -74,21 +81,25 @@ fn compute_direct_call_depths(
                     continue;
                 }
                 match state[v] {
-                    DirectDepthState::Visiting | DirectDepthState::Done(None) => {
+                    DirectStackState::Visiting | DirectStackState::Done(None) => {
                         cur_unsafe = true;
                         break;
                     }
-                    DirectDepthState::Done(Some(d)) => {
-                        let needed = u32::from(d) + 1;
-                        if needed >= MAX_NATIVE_DEPTH {
+                    DirectStackState::Done(Some(callee_bytes)) => {
+                        if own_bytes[u].saturating_add(callee_bytes) > MAX_NATIVE_STACK_BYTES {
                             cur_unsafe = true;
                             break;
                         }
-                        cur_max = cur_max.max(needed);
+                        cur_max = cur_max.max(callee_bytes);
                     }
-                    DirectDepthState::Unvisited => {
+                    DirectStackState::Unvisited => {
+                        if own_bytes[v] > MAX_NATIVE_STACK_BYTES {
+                            state[v] = DirectStackState::Done(None);
+                            cur_unsafe = true;
+                            break;
+                        }
                         stack.push((u, idx, cur_max, false));
-                        state[v] = DirectDepthState::Visiting;
+                        state[v] = DirectStackState::Visiting;
                         stack.push((v, 0, 0, false));
                         paused = true;
                         break;
@@ -100,21 +111,21 @@ fn compute_direct_call_depths(
                 continue;
             }
 
-            let res = if cur_unsafe || cur_max >= MAX_NATIVE_DEPTH {
+            let total = own_bytes[u].saturating_add(cur_max);
+            let res = if cur_unsafe || total > MAX_NATIVE_STACK_BYTES {
                 None
             } else {
-                Some(cur_max as u16)
+                Some(total)
             };
-            state[u] = DirectDepthState::Done(res);
+            state[u] = DirectStackState::Done(res);
             if let Some(parent) = stack.last_mut() {
                 match res {
                     None => parent.3 = true,
-                    Some(d) => {
-                        let needed = u32::from(d) + 1;
-                        if needed >= MAX_NATIVE_DEPTH {
+                    Some(bytes) => {
+                        if own_bytes[parent.0].saturating_add(bytes) > MAX_NATIVE_STACK_BYTES {
                             parent.3 = true;
                         } else {
-                            parent.2 = parent.2.max(needed);
+                            parent.2 = parent.2.max(bytes);
                         }
                     }
                 }
@@ -125,7 +136,7 @@ fn compute_direct_call_depths(
     state
         .into_iter()
         .map(|s| match s {
-            DirectDepthState::Done(d) => d,
+            DirectStackState::Done(bytes) => bytes,
             _ => None,
         })
         .collect()
@@ -153,20 +164,20 @@ impl AotEngine {
 
         let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
         let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
-        let direct_depths = compute_direct_call_depths(module, &fn_ids);
+        let direct_stack_bytes = compute_direct_stack_bytes(module, &fn_ids);
         let native_fns: Vec<NativeFnEntry> = fn_ids
             .iter()
             .enumerate()
-            .map(|(idx, id)| match (*id, direct_depths[idx]) {
-                (Some(fid), Some(direct_call_depth)) => NativeFnEntry {
+            .map(|(idx, id)| match (*id, direct_stack_bytes[idx]) {
+                (Some(fid), Some(stack_bytes)) => NativeFnEntry {
                     ptr: jit.get_finalized_function(fid),
                     arity: module.functions[idx].arity,
-                    direct_call_depth,
+                    stack_bytes,
                 },
                 _ => NativeFnEntry {
                     ptr: std::ptr::null(),
                     arity: module.functions[idx].arity,
-                    direct_call_depth: 0,
+                    stack_bytes: 0,
                 },
             })
             .collect();
@@ -208,7 +219,7 @@ impl AotEngine {
             last_error: None,
             native_fns_ptr: self.native_fns.as_ptr(),
             native_fns_len: self.native_fns.len(),
-            native_depth: 0,
+            native_stack_bytes: 0,
         };
 
         let entry_fn: extern "C" fn(*mut AotContext, u64) -> u64 =
@@ -674,6 +685,28 @@ mod tests {
         (err, native_roots_unlinked(&mut heap))
     }
 
+    fn large_arg_method_src(extra_args: usize, depth: usize) -> String {
+        let mut args = String::with_capacity(extra_args * 2 + 8);
+        args.push_str("n - 1");
+        for _ in 0..extra_args {
+            args.push_str(",0");
+        }
+        format!(
+            "const o = {{ m(n) {{ return n <= 0 ? 0 : 1 + this.m({args}); }} }};\no.m({depth});"
+        )
+    }
+
+    fn large_arg_direct_helper_src(extra_args: usize, depth: usize) -> String {
+        let mut args = String::with_capacity(extra_args * 2 + 8);
+        args.push_str("n - 1");
+        for _ in 0..extra_args {
+            args.push_str(",0");
+        }
+        format!(
+            "function step(o, n) {{ return n <= 0 ? 0 : 1 + o.m({args}); }}\nconst o = {{ m(n) {{ return step(this, n); }} }};\no.m({depth});"
+        )
+    }
+
     #[test]
     fn native_dispatch_parity() {
         let (vm, aot) = run_both_all_native(
@@ -839,6 +872,28 @@ mod tests {
         );
         assert_eq!(vm, "1500");
         assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(&large_arg_method_src(8191, 200));
+        assert_eq!(vm, "200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(&large_arg_method_src(511, 200));
+        assert_eq!(vm, "200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(&large_arg_direct_helper_src(1023, 200));
+        assert_eq!(vm, "200");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) = run_native_aot_err(&large_arg_method_src(511, 100000));
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
     }
 
     #[test]

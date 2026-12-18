@@ -15,22 +15,24 @@ use crate::codegen::MAX_DIRECT_ARITY;
 /// stored in [`AotContext::last_error`].
 pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 
-/// Maximum nested native helper-dispatched calls before falling back to [`Vm`]
-/// to preserve deep JavaScript recursion limits without risking host stack overflow.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 256;
+/// Maximum conservative native stack bytes allowed for helper-dispatched calls
+/// before falling back to [`Vm`] so deep or wide-frame JavaScript recursion
+/// uses the VM's heap-backed stack without exhausting the host thread stack.
+pub(crate) const MAX_NATIVE_STACK_BYTES: u32 = 256 * 1024;
 
 const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
 
-/// Compiled native entry point, declared fixed parameter count, and maximum
-/// nested direct native `CallKnown` depth reachable from a module function.
+/// Compiled native entry point, declared fixed parameter count, and conservative
+/// maximum native stack bytes required by the function and any direct native
+/// `CallKnown` chain reachable from it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFnEntry {
     pub ptr: *const u8,
     pub arity: u16,
-    pub direct_call_depth: u16,
+    pub stack_bytes: u32,
 }
 
 #[repr(C)]
@@ -100,7 +102,7 @@ pub struct AotContext {
     pub last_error: Option<JsError>,
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
-    pub native_depth: u32,
+    pub native_stack_bytes: u32,
 }
 
 impl AotContext {
@@ -845,7 +847,8 @@ unsafe fn lookup_native_entry(
     callee_fid: FuncId,
     for_construct: bool,
 ) -> Option<NativeFnEntry> {
-    if unsafe { (*ctx).native_depth } >= MAX_NATIVE_DEPTH {
+    let used_stack = unsafe { (*ctx).native_stack_bytes };
+    if used_stack >= MAX_NATIVE_STACK_BYTES {
         return None;
     }
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
@@ -863,8 +866,7 @@ unsafe fn lookup_native_entry(
     if entry.ptr.is_null() || entry.arity > MAX_DIRECT_ARITY {
         return None;
     }
-    let depth_needed = 1 + u32::from(entry.direct_call_depth);
-    if unsafe { (*ctx).native_depth }.saturating_add(depth_needed) > MAX_NATIVE_DEPTH {
+    if used_stack.saturating_add(entry.stack_bytes) > MAX_NATIVE_STACK_BYTES {
         return None;
     }
     Some(entry)
@@ -891,8 +893,8 @@ unsafe fn invoke_native_entry(
     if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
         unsafe { run_gc_safepoint(ctx) };
     }
-    let depth = unsafe { (*ctx).native_depth };
-    unsafe { (*ctx).native_depth = depth + 1 + u32::from(entry.direct_call_depth) };
+    let stack_bytes = unsafe { (*ctx).native_stack_bytes };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
     let raw = match entry.arity {
         0 => {
             let f: extern "C" fn(*mut AotContext, u64) -> u64 =
@@ -934,7 +936,7 @@ unsafe fn invoke_native_entry(
         }
         _ => unreachable!("validated by lookup_native_entry"),
     };
-    unsafe { (*ctx).native_depth = depth };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes };
     raw
 }
 
