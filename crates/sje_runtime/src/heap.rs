@@ -512,6 +512,23 @@ impl Default for FastObjectView {
     }
 }
 
+/// Header of a GC root frame that native code links into the heap.
+///
+/// Native code keeps JavaScript registers in machine registers, where the
+/// garbage collector cannot see them. Each native function therefore owns one
+/// frame on its machine stack: the header is followed by `len` raw
+/// [`JsValue`] bits. The function links the frame on entry, stores its live
+/// values into it before each call that can run JavaScript, and unlinks it on
+/// every exit. [`Heap::collect_garbage`] marks the values of every linked frame.
+#[repr(C)]
+#[derive(Debug)]
+pub struct NativeRootFrame {
+    /// The frame linked before this one, or null.
+    pub prev: *const NativeRootFrame,
+    /// Number of `u64` value slots after the header.
+    pub len: usize,
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -587,6 +604,9 @@ pub struct Heap {
     pub alloc_since_gc: usize,
     pub gc_threshold: usize,
     pub gc_collections: usize,
+
+    /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
+    native_roots: *const NativeRootFrame,
 }
 
 impl Default for Heap {
@@ -806,7 +826,18 @@ impl Heap {
             alloc_since_gc: 0,
             gc_threshold: 100_000,
             gc_collections: 0,
+            native_roots: core::ptr::null(),
         }
+    }
+
+    /// Returns the address of the head of the native GC root frame list.
+    ///
+    /// Native code pushes and pops [`NativeRootFrame`]s through this address.
+    /// A frame may stay linked only while its memory is live and its first
+    /// `len` value slots hold valid `JsValue`s, because
+    /// [`Heap::collect_garbage`] reads and marks every linked frame.
+    pub fn native_roots_head(&mut self) -> *mut *const NativeRootFrame {
+        &raw mut self.native_roots
     }
 
     /// Enables capturing `console.log` output into memory instead of stdout.
@@ -2319,6 +2350,18 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        let mut frame = self.native_roots;
+        while !frame.is_null() {
+            // SAFETY: Native code links a frame only while the frame is live and
+            // its first `len` value slots hold valid values; see `native_roots_head`.
+            unsafe {
+                let values = frame.add(1).cast::<u64>();
+                for i in 0..(*frame).len {
+                    worklist.push(JsValue::from_raw_bits(*values.add(i)));
+                }
+                frame = (*frame).prev;
+            }
+        }
 
         let mut live_weak_maps: Vec<ObjId> = Vec::new();
         let mut live_weak_sets: Vec<ObjId> = Vec::new();

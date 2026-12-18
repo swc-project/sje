@@ -23,9 +23,9 @@ pub use exotic::{
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
-    JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker,
-    ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId,
-    WellKnownStrings, WellKnownSymbols,
+    JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
+    NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
+    UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use ops::PrimitiveHint;
 pub use proxy_reflect::ProxyState;
