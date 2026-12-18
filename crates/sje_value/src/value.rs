@@ -792,10 +792,50 @@ pub fn format_js_number(n: f64) -> String {
     n.to_string()
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Formats an `i32` into a caller-provided stack buffer in base 10 without allocating.
+#[inline]
+pub fn format_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {
+    let mut mag = n.unsigned_abs();
+    let mut pos = buf.len();
+
+    while mag >= 100 {
+        let rem = ((mag % 100) * 2) as usize;
+        mag /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+
+    if mag < 10 {
+        pos -= 1;
+        buf[pos] = b'0' + (mag as u8);
+    } else {
+        let rem = (mag * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+
+    core::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits")
+}
+
 /// Formats an `i32` directly into a string without float conversion.
 #[inline]
 pub fn format_js_i32(n: i32) -> String {
-    n.to_string()
+    let mut buf = [0u8; 12];
+    format_i32_buf(n, &mut buf).to_owned()
 }
 
 impl fmt::Debug for JsValue {

@@ -205,7 +205,7 @@ impl Heap {
                 if let Some(sym) = item.as_sym_id() {
                     out.push(PropKey::Sym(sym));
                 } else if let Some(s) = item.as_str_id() {
-                    out.push(PropKey::Str(s));
+                    out.push(PropKey::Str(self.intern_str_id(s)));
                 } else {
                     return Err(JsError::type_error(
                         "Proxy ownKeys trap must return strings or symbols",
@@ -229,7 +229,7 @@ impl Heap {
         } else if let Some(aid) = target.as_arr_id() {
             let len = self.get_array(aid).elements.len();
             for i in 0..len {
-                let s = self.alloc_string(i.to_string());
+                let s = self.intern(&i.to_string());
                 keys.push(PropKey::Str(s));
             }
             keys.push(PropKey::Str(self.well_known.length));

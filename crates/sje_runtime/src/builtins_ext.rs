@@ -2248,7 +2248,7 @@ fn internalize_json_property(
     if let Some(aid) = val.as_arr_id() {
         let len = heap.get_array(aid).elements.len();
         for i in 0..len {
-            let k = heap.alloc_string(i.to_string());
+            let k = heap.intern(&i.to_string());
             let new_el = internalize_json_property(heap, invoker, val, k, reviver)?;
             if new_el.is_undefined() {
                 heap.delete_element(val, JsValue::from_i32(i as i32));

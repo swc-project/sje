@@ -162,12 +162,11 @@ pub struct UpvalueCell {
     pub value: JsValue,
 }
 
-/// Heap-allocated JavaScript string with cached ASCII flag and hash.
+/// Heap-allocated JavaScript string with cached ASCII flag.
 #[derive(Clone, Debug)]
 pub struct JsString {
     pub data: String,
     pub is_ascii: bool,
-    pub hash: u64,
     pub interned: bool,
 }
 
@@ -175,11 +174,9 @@ impl JsString {
     #[inline]
     pub fn new(data: String, interned: bool) -> Self {
         let is_ascii = simd_str::is_ascii(data.as_bytes());
-        let hash = hash_bytes(data.as_bytes());
         Self {
             data,
             is_ascii,
-            hash,
             interned,
         }
     }
@@ -899,20 +896,31 @@ impl Heap {
         id
     }
 
-    /// Allocates a runtime string. Short strings (`<= 16` bytes) are interned to
-    /// maximize pointer equality and reduce heap churn.
+    /// Ensures an existing `StrId` is interned, returning the canonical pinned `StrId`.
+    #[inline]
+    pub fn intern_str_id(&mut self, sid: StrId) -> StrId {
+        let s = self.get_string(sid);
+        if s.interned {
+            return sid;
+        }
+        if let Some(&id) = self.intern_map.get(s.data.as_str()) {
+            return id;
+        }
+        let key = s.data.clone();
+        self.strings[sid.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .interned = true;
+        self.intern_map.insert(key, sid);
+        sid
+    }
+
+    /// Allocates a runtime string without interning so dynamic strings stay
+    /// garbage-collectible and avoid `intern_map` probes and clones.
     #[inline]
     pub fn alloc_string(&mut self, s: String) -> StrId {
         if s.is_empty() {
             return self.well_known.empty;
-        }
-        if s.len() <= 16 {
-            if let Some(&id) = self.intern_map.get(s.as_str()) {
-                return id;
-            }
-            let id = self.alloc_string_raw(JsString::new(s.clone(), true));
-            self.intern_map.insert(s, id);
-            return id;
         }
         self.alloc_string_raw(JsString::new(s, false))
     }
@@ -923,25 +931,9 @@ impl Heap {
         if s.is_empty() {
             return self.well_known.empty;
         }
-        if s.len() <= 16 {
-            if let Some(&id) = self.intern_map.get(s.as_str()) {
-                return id;
-            }
-            let hash = hash_bytes(s.as_bytes());
-            let id = self.alloc_string_raw(JsString {
-                data: s.clone(),
-                is_ascii,
-                hash,
-                interned: true,
-            });
-            self.intern_map.insert(s, id);
-            return id;
-        }
-        let hash = hash_bytes(s.as_bytes());
         self.alloc_string_raw(JsString {
             data: s,
             is_ascii,
-            hash,
             interned: false,
         })
     }
@@ -969,15 +961,10 @@ impl Heap {
         self.get_string(id).as_str()
     }
 
-    /// Fast string equality checking `StrId` identity, cached hash, length, then bytes.
+    /// Fast string equality checking `StrId` identity before comparing bytes.
     #[inline]
     pub fn strings_eq(&self, a: StrId, b: StrId) -> bool {
-        if a == b {
-            return true;
-        }
-        let sa = self.get_string(a);
-        let sb = self.get_string(b);
-        sa.hash == sb.hash && sa.data.len() == sb.data.len() && sa.data == sb.data
+        a == b || self.get_str(a) == self.get_str(b)
     }
 
     /// Allocates a new plain object inheriting from `Object.prototype`.
@@ -2460,7 +2447,13 @@ impl Heap {
         let ordinary = self.object_own_all_keys(obj_id);
         let mut out = Vec::with_capacity(ta_len + ordinary.len());
         for i in 0..ta_len {
-            out.push(self.alloc_string(i.to_string()));
+            let mut buf = [0u8; 12];
+            let key = if let Ok(n) = i32::try_from(i) {
+                self.intern(sje_value::format_i32_buf(n, &mut buf))
+            } else {
+                self.intern(&i.to_string())
+            };
+            out.push(key);
         }
         for k in ordinary {
             if crate::binary::canonical_numeric_index_string(self.get_str(k))
@@ -2487,7 +2480,13 @@ impl Heap {
         let ordinary = self.object_own_keys(obj_id);
         let mut out = Vec::with_capacity(ta_len + ordinary.len());
         for i in 0..ta_len {
-            out.push(self.alloc_string(i.to_string()));
+            let mut buf = [0u8; 12];
+            let key = if let Ok(n) = i32::try_from(i) {
+                self.intern(sje_value::format_i32_buf(n, &mut buf))
+            } else {
+                self.intern(&i.to_string())
+            };
+            out.push(key);
         }
         for k in ordinary {
             if crate::binary::canonical_numeric_index_string(self.get_str(k))
@@ -3515,19 +3514,4 @@ fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     } else {
         None
     }
-}
-
-#[inline]
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut hash: u64 = bytes.len() as u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
-    }
-    hash
 }

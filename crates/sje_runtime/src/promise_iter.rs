@@ -974,7 +974,7 @@ impl Heap {
             let k_len = self.well_known.length;
             let len = self.to_number(self.get_object_prop(toid, k_len)) as usize;
             if idx < len {
-                let k = self.alloc_string(idx.to_string());
+                let k = self.intern(&idx.to_string());
                 (len, self.get_object_prop(toid, k))
             } else {
                 (len, JsValue::UNDEFINED)
