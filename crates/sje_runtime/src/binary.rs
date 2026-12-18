@@ -1,0 +1,2982 @@
+//! ECMAScript binary data: `ArrayBuffer` (with resize/transfer), `SharedArrayBuffer`,
+//! `DataView` (including ES2025 `Float16`), all 12 `TypedArray`s (including `Float16Array`
+//! and ES2025 `Uint8Array` base64/hex methods), and `Atomics` (including `Atomics.pause`).
+
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
+use sje_value::{JsValue, ObjId};
+
+use crate::{
+    error::{JsError, JsResult},
+    exotic::{ExoticObject, IterKind},
+    heap::{Heap, JsInvoker},
+};
+
+/// Backing storage of an `ArrayBuffer` or `SharedArrayBuffer`.
+#[derive(Clone, Debug)]
+pub struct ArrayBufferState {
+    pub data: Vec<u8>,
+    pub max_byte_length: Option<usize>,
+    pub detached: bool,
+    pub shared: bool,
+}
+
+/// Internal slots of a `DataView`.
+#[derive(Clone, Copy, Debug)]
+pub struct DataViewState {
+    pub buffer: ObjId,
+    pub byte_offset: usize,
+    /// `None` means length-tracking on a resizable/growable buffer.
+    pub byte_length: Option<usize>,
+}
+
+/// Element type of an ECMAScript TypedArray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    #[inline(always)]
+    pub const fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    #[inline(always)]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_integer_atomic(self) -> bool {
+        matches!(
+            self,
+            Self::Int8
+                | Self::Uint8
+                | Self::Int16
+                | Self::Uint16
+                | Self::Int32
+                | Self::Uint32
+                | Self::BigInt64
+                | Self::BigUint64
+        )
+    }
+}
+
+/// Internal slots of a `TypedArray`.
+#[derive(Clone, Copy, Debug)]
+pub struct TypedArrayState {
+    pub kind: TypedArrayKind,
+    pub buffer: ObjId,
+    pub byte_offset: usize,
+    /// `None` means length-tracking on a resizable/growable buffer.
+    pub length: Option<usize>,
+}
+
+// ============================================================================
+// IEEE 754 binary16 (Float16) Exact Conversion (ES2025)
+// ============================================================================
+
+/// Converts IEEE 754 binary16 (`u16` bits) to `f64`.
+#[inline]
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // Subnormal binary16 -> normalized f32
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            (sign << 31) | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            (sign << 31) | (0xFF << 23)
+        } else {
+            (sign << 31) | (0xFF << 23) | (mant << 13) | 0x0040_0000
+        }
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits) as f64
+}
+
+/// Converts `f64` to IEEE 754 binary16 (`u16` bits) using round-to-nearest-even.
+#[inline]
+pub fn f64_to_f16_bits(val: f64) -> u16 {
+    let f = val as f32;
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        // Inf or NaN
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7E00 | ((mant >> 13) as u16);
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7C00; // Overflow to infinity
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign; // Underflow to signed zero
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_mant = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let rounded = if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+    let half_mant = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let mut result = sign | ((half_exp as u16) << 10) | (half_mant as u16);
+    if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
+        result += 1;
+    }
+    result
+}
+
+// ============================================================================
+// Heap Helpers for Binary Data Objects
+// ============================================================================
+
+impl Heap {
+    /// Allocates an `ArrayBuffer` or `SharedArrayBuffer`.
+    pub fn alloc_array_buffer(
+        &mut self,
+        byte_len: usize,
+        max_byte_length: Option<usize>,
+        shared: bool,
+    ) -> JsResult<ObjId> {
+        if let Some(max_len) = max_byte_length
+            && byte_len > max_len
+        {
+            return Err(JsError::range_error("byteLength exceeds maxByteLength"));
+        }
+        let proto = if shared {
+            self.protos.shared_array_buffer_proto
+        } else {
+            self.protos.array_buffer_proto
+        };
+        let state = ArrayBufferState {
+            data: vec![0u8; byte_len],
+            max_byte_length,
+            detached: false,
+            shared,
+        };
+        Ok(self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state))))
+    }
+
+    /// Allocates a `TypedArray` viewing `buffer`.
+    pub fn alloc_typed_array(
+        &mut self,
+        kind: TypedArrayKind,
+        buffer: ObjId,
+        byte_offset: usize,
+        length: Option<usize>,
+    ) -> ObjId {
+        let proto = self.typed_array_proto(kind);
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::TypedArray(Box::new(TypedArrayState {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            })),
+        )
+    }
+
+    pub fn typed_array_proto(&self, kind: TypedArrayKind) -> ObjId {
+        let idx = kind as usize;
+        self.protos.typed_array_protos[idx]
+    }
+
+    /// Returns effective element length of a `TypedArray` (0 if underlying buffer detached or OOB).
+    pub fn typed_array_len(&self, ta_oid: ObjId) -> usize {
+        let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
+            return 0;
+        };
+        let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object(ta.buffer).exotic() else {
+            return 0;
+        };
+        if ab.detached || ta.byte_offset > ab.data.len() {
+            return 0;
+        }
+        let avail_bytes = ab.data.len() - ta.byte_offset;
+        match ta.length {
+            Some(len) => {
+                if len * ta.kind.elem_size() <= avail_bytes {
+                    len
+                } else {
+                    0
+                }
+            }
+            None => avail_bytes / ta.kind.elem_size(),
+        }
+    }
+
+    /// Returns effective byte length of a `DataView`.
+    pub fn data_view_byte_len(&self, dv_oid: ObjId) -> Option<usize> {
+        let Some(ExoticObject::DataView(dv)) = self.get_object(dv_oid).exotic() else {
+            return None;
+        };
+        let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object(dv.buffer).exotic() else {
+            return None;
+        };
+        if ab.detached || dv.byte_offset > ab.data.len() {
+            return None;
+        }
+        let avail = ab.data.len() - dv.byte_offset;
+        match dv.byte_length {
+            Some(l) if l <= avail => Some(l),
+            Some(_) => None,
+            None => Some(avail),
+        }
+    }
+
+    /// Fast indexed element read on a `TypedArray`.
+    pub fn typed_array_get_elem(&mut self, ta_oid: ObjId, idx: usize) -> JsValue {
+        let (kind, buf_oid, byte_offset, len) = {
+            let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
+                return JsValue::UNDEFINED;
+            };
+            let len = self.typed_array_len(ta_oid);
+            (ta.kind, ta.buffer, ta.byte_offset, len)
+        };
+        if idx >= len {
+            return JsValue::UNDEFINED;
+        }
+        let off = byte_offset + idx * kind.elem_size();
+        let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object(buf_oid).exotic() else {
+            return JsValue::UNDEFINED;
+        };
+        let slice = &ab.data[off..off + kind.elem_size()];
+        match kind {
+            TypedArrayKind::Int8 => JsValue::from_i32(slice[0] as i8 as i32),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+                JsValue::from_i32(slice[0] as i32)
+            }
+            TypedArrayKind::Int16 => {
+                JsValue::from_i32(i16::from_ne_bytes(slice.try_into().unwrap()) as i32)
+            }
+            TypedArrayKind::Uint16 => {
+                JsValue::from_i32(u16::from_ne_bytes(slice.try_into().unwrap()) as i32)
+            }
+            TypedArrayKind::Int32 => {
+                JsValue::from_i32(i32::from_ne_bytes(slice.try_into().unwrap()))
+            }
+            TypedArrayKind::Uint32 => {
+                JsValue::from_number(u32::from_ne_bytes(slice.try_into().unwrap()) as f64)
+            }
+            TypedArrayKind::Float16 => {
+                let bits = u16::from_ne_bytes(slice.try_into().unwrap());
+                JsValue::from_number(f16_bits_to_f64(bits))
+            }
+            TypedArrayKind::Float32 => {
+                JsValue::from_number(f32::from_ne_bytes(slice.try_into().unwrap()) as f64)
+            }
+            TypedArrayKind::Float64 => {
+                JsValue::from_number(f64::from_ne_bytes(slice.try_into().unwrap()))
+            }
+            TypedArrayKind::BigInt64 => {
+                let v = i64::from_ne_bytes(slice.try_into().unwrap());
+                JsValue::from_bigint_id(self.alloc_bigint(BigInt::from(v)))
+            }
+            TypedArrayKind::BigUint64 => {
+                let v = u64::from_ne_bytes(slice.try_into().unwrap());
+                JsValue::from_bigint_id(self.alloc_bigint(BigInt::from(v)))
+            }
+        }
+    }
+
+    /// Converts a JS value to `BigInt` per ECMA-262 `ToBigInt` abstract operation.
+    pub fn to_bigint_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<BigInt> {
+        let prim = self.to_primitive(invoker, val, crate::ops::PrimitiveHint::Number)?;
+        if let Some(bid) = prim.as_bigint_id() {
+            return Ok(self.get_bigint(bid).clone());
+        }
+        if let Some(b) = prim.as_bool() {
+            return Ok(BigInt::from(if b { 1 } else { 0 }));
+        }
+        if let Some(sid) = prim.as_str_id() {
+            let s = self.get_str(sid).trim().to_owned();
+            if s.is_empty() {
+                return Ok(BigInt::from(0));
+            }
+            return crate::ops::parse_js_bigint_str(&s)
+                .ok_or_else(|| JsError::syntax_error(format!("Cannot convert '{s}' to a BigInt")));
+        }
+        Err(JsError::type_error("Cannot convert value to a BigInt"))
+    }
+
+    /// Fast indexed element write on a `TypedArray`.
+    pub fn typed_array_set_elem(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        ta_oid: ObjId,
+        idx: usize,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let (kind, buf_oid, byte_offset) = {
+            let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
+                return Ok(());
+            };
+            (ta.kind, ta.buffer, ta.byte_offset)
+        };
+        let bytes_to_write: [u8; 8] = if kind.is_bigint() {
+            let bi = self.to_bigint_checked(invoker, val)?;
+            match kind {
+                TypedArrayKind::BigInt64 => {
+                    let v = bigint_to_i64_wrap(&bi);
+                    v.to_ne_bytes()
+                }
+                TypedArrayKind::BigUint64 => {
+                    let v = bigint_to_u64_wrap(&bi);
+                    v.to_ne_bytes()
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let n = self.to_number_checked(invoker, val)?;
+            let mut b = [0u8; 8];
+            match kind {
+                TypedArrayKind::Int8 => b[0] = (f64_to_i32_wrap(n) as i8) as u8,
+                TypedArrayKind::Uint8 => b[0] = f64_to_u32_wrap(n) as u8,
+                TypedArrayKind::Uint8Clamped => b[0] = f64_to_uint8_clamped(n),
+                TypedArrayKind::Int16 => {
+                    b[..2].copy_from_slice(&(f64_to_i32_wrap(n) as i16).to_ne_bytes());
+                }
+                TypedArrayKind::Uint16 => {
+                    b[..2].copy_from_slice(&(f64_to_u32_wrap(n) as u16).to_ne_bytes());
+                }
+                TypedArrayKind::Int32 => {
+                    b[..4].copy_from_slice(&f64_to_i32_wrap(n).to_ne_bytes());
+                }
+                TypedArrayKind::Uint32 => {
+                    b[..4].copy_from_slice(&f64_to_u32_wrap(n).to_ne_bytes());
+                }
+                TypedArrayKind::Float16 => {
+                    b[..2].copy_from_slice(&f64_to_f16_bits(n).to_ne_bytes());
+                }
+                TypedArrayKind::Float32 => {
+                    b[..4].copy_from_slice(&(n as f32).to_ne_bytes());
+                }
+                TypedArrayKind::Float64 => {
+                    b.copy_from_slice(&n.to_ne_bytes());
+                }
+                TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
+            }
+            b
+        };
+
+        let len = self.typed_array_len(ta_oid);
+        if idx >= len {
+            return Ok(());
+        }
+        let sz = kind.elem_size();
+        let off = byte_offset + idx * sz;
+        if let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object_mut(buf_oid).exotic_mut()
+            && !ab.detached
+            && off + sz <= ab.data.len()
+        {
+            ab.data[off..off + sz].copy_from_slice(&bytes_to_write[..sz]);
+        }
+        Ok(())
+    }
+
+    /// Reads dynamic exotic properties (`byteLength`, `length`, `buffer`, `byteOffset`, etc.)
+    /// on `ArrayBuffer`, `DataView`, and `TypedArray` objects.
+    pub fn binary_get_prop(&mut self, oid: ObjId, key_str: &str) -> Option<JsValue> {
+        match self.get_object(oid).exotic() {
+            Some(ExoticObject::ArrayBuffer(ab)) => match key_str {
+                "byteLength" => Some(JsValue::from_number(if ab.detached {
+                    0.0
+                } else {
+                    ab.data.len() as f64
+                })),
+                "maxByteLength" => Some(JsValue::from_number(if ab.detached {
+                    0.0
+                } else {
+                    ab.max_byte_length.unwrap_or(ab.data.len()) as f64
+                })),
+                "resizable" if !ab.shared => Some(JsValue::from_bool(ab.max_byte_length.is_some())),
+                "growable" if ab.shared => Some(JsValue::from_bool(ab.max_byte_length.is_some())),
+                "detached" if !ab.shared => Some(JsValue::from_bool(ab.detached)),
+                _ => None,
+            },
+            Some(ExoticObject::DataView(dv)) => {
+                let (buf, off) = (dv.buffer, dv.byte_offset);
+                match key_str {
+                    "buffer" => Some(JsValue::from_obj_id(buf)),
+                    "byteOffset" => Some(JsValue::from_number(off as f64)),
+                    "byteLength" => Some(JsValue::from_number(
+                        self.data_view_byte_len(oid).unwrap_or(0) as f64,
+                    )),
+                    _ => None,
+                }
+            }
+            Some(ExoticObject::TypedArray(ta)) => {
+                let (kind, buf, off) = (ta.kind, ta.buffer, ta.byte_offset);
+                match key_str {
+                    "buffer" => Some(JsValue::from_obj_id(buf)),
+                    "byteOffset" => Some(JsValue::from_number(off as f64)),
+                    "length" => Some(JsValue::from_number(self.typed_array_len(oid) as f64)),
+                    "byteLength" => Some(JsValue::from_number(
+                        (self.typed_array_len(oid) * kind.elem_size()) as f64,
+                    )),
+                    "BYTES_PER_ELEMENT" => Some(JsValue::from_i32(kind.elem_size() as i32)),
+                    _ => {
+                        if let Ok(idx) = key_str.parse::<usize>() {
+                            return Some(self.typed_array_get_elem(oid, idx));
+                        }
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn f64_to_i32_wrap(n: f64) -> i32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let m = n.trunc().rem_euclid(4294967296.0) as u32;
+    m as i32
+}
+
+#[inline]
+fn f64_to_u32_wrap(n: f64) -> u32 {
+    f64_to_i32_wrap(n) as u32
+}
+
+#[inline]
+fn f64_to_uint8_clamped(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        return 0;
+    }
+    if n >= 255.0 {
+        return 255;
+    }
+    // Round half to even per ECMA-262 ToUint8Clamp
+    let f = n.floor();
+    let frac = n - f;
+    if frac < 0.5 {
+        f as u8
+    } else if frac > 0.5 {
+        (f + 1.0) as u8
+    } else if (f as u8).is_multiple_of(2) {
+        f as u8
+    } else {
+        (f + 1.0) as u8
+    }
+}
+
+fn bigint_to_u64_wrap(bi: &BigInt) -> u64 {
+    let modulus = BigInt::from(1u128 << 64);
+    let mut rem = bi % &modulus;
+    if rem.sign() == num_bigint::Sign::Minus {
+        rem += &modulus;
+    }
+    rem.to_u64().unwrap_or(0)
+}
+
+fn bigint_to_i64_wrap(bi: &BigInt) -> i64 {
+    bigint_to_u64_wrap(bi) as i64
+}
+
+// ============================================================================
+// Built-in Installation: ArrayBuffer, SharedArrayBuffer, DataView, TypedArrays, Atomics
+// ============================================================================
+
+pub fn install_binary_builtins(heap: &mut Heap) {
+    let proto_key = heap.well_known.prototype;
+    let call_key = heap.intern("__call__");
+    let sym_tag = heap.well_known_symbols.to_string_tag;
+    let sym_iter = heap.well_known_symbols.iterator;
+
+    // --- ArrayBuffer ---
+    let ab_proto = heap.protos.array_buffer_proto;
+    install_method(heap, ab_proto, "slice", 2, ab_slice);
+    install_method(heap, ab_proto, "resize", 1, ab_resize);
+    install_method(heap, ab_proto, "transfer", 1, ab_transfer);
+    install_method(
+        heap,
+        ab_proto,
+        "transferToFixedLength",
+        1,
+        ab_transfer_fixed,
+    );
+    let ab_tag = JsValue::from_str_id(heap.intern("ArrayBuffer"));
+    heap.set_object_symbol_prop(ab_proto, sym_tag, ab_tag);
+    let ab_ctor = heap.alloc_object();
+    heap.set_object_prop(ab_ctor, proto_key, JsValue::from_obj_id(ab_proto));
+    let ab_fn = heap.register_native_fn("ArrayBuffer", 1, ab_ctor_fn);
+    heap.set_object_prop(ab_ctor, call_key, JsValue::from_native_fn_id(ab_fn));
+    install_method(heap, ab_ctor, "isView", 1, ab_is_view);
+    heap.set_global("ArrayBuffer", JsValue::from_obj_id(ab_ctor));
+
+    // --- SharedArrayBuffer ---
+    let sab_proto = heap.protos.shared_array_buffer_proto;
+    install_method(heap, sab_proto, "slice", 2, ab_slice);
+    install_method(heap, sab_proto, "grow", 1, sab_grow);
+    let sab_tag = JsValue::from_str_id(heap.intern("SharedArrayBuffer"));
+    heap.set_object_symbol_prop(sab_proto, sym_tag, sab_tag);
+    let sab_ctor = heap.alloc_object();
+    heap.set_object_prop(sab_ctor, proto_key, JsValue::from_obj_id(sab_proto));
+    let sab_fn = heap.register_native_fn("SharedArrayBuffer", 1, sab_ctor_fn);
+    heap.set_object_prop(sab_ctor, call_key, JsValue::from_native_fn_id(sab_fn));
+    heap.set_global("SharedArrayBuffer", JsValue::from_obj_id(sab_ctor));
+
+    // --- DataView ---
+    let dv_proto = heap.protos.data_view_proto;
+    let dv_methods: &[(&str, u16, crate::heap::NativeFn)] = &[
+        ("getInt8", 1, dv_get_i8),
+        ("setInt8", 2, dv_set_i8),
+        ("getUint8", 1, dv_get_u8),
+        ("setUint8", 2, dv_set_u8),
+        ("getInt16", 1, dv_get_i16),
+        ("setInt16", 2, dv_set_i16),
+        ("getUint16", 1, dv_get_u16),
+        ("setUint16", 2, dv_set_u16),
+        ("getInt32", 1, dv_get_i32),
+        ("setInt32", 2, dv_set_i32),
+        ("getUint32", 1, dv_get_u32),
+        ("setUint32", 2, dv_set_u32),
+        ("getFloat16", 1, dv_get_f16),
+        ("setFloat16", 2, dv_set_f16),
+        ("getFloat32", 1, dv_get_f32),
+        ("setFloat32", 2, dv_set_f32),
+        ("getFloat64", 1, dv_get_f64),
+        ("setFloat64", 2, dv_set_f64),
+        ("getBigInt64", 1, dv_get_bi64),
+        ("setBigInt64", 2, dv_set_bi64),
+        ("getBigUint64", 1, dv_get_bu64),
+        ("setBigUint64", 2, dv_set_bu64),
+    ];
+    for &(name, arity, f) in dv_methods {
+        install_method(heap, dv_proto, name, arity, f);
+    }
+    let dv_tag = JsValue::from_str_id(heap.intern("DataView"));
+    heap.set_object_symbol_prop(dv_proto, sym_tag, dv_tag);
+    let dv_ctor = heap.alloc_object();
+    heap.set_object_prop(dv_ctor, proto_key, JsValue::from_obj_id(dv_proto));
+    let dv_fn = heap.register_native_fn("DataView", 1, dv_ctor_fn);
+    heap.set_object_prop(dv_ctor, call_key, JsValue::from_native_fn_id(dv_fn));
+    heap.set_global("DataView", JsValue::from_obj_id(dv_ctor));
+
+    // --- %TypedArray%.prototype (shared base prototype) ---
+    let ta_base = heap.protos.typed_array_base_proto;
+    let ta_methods: &[(&str, u16, crate::heap::NativeFn)] = &[
+        ("at", 1, ta_at),
+        ("set", 1, ta_set),
+        ("subarray", 2, ta_subarray),
+        ("slice", 2, ta_slice),
+        ("fill", 1, ta_fill),
+        ("copyWithin", 2, ta_copy_within),
+        ("reverse", 0, ta_reverse),
+        ("toReversed", 0, ta_to_reversed),
+        ("sort", 1, ta_sort),
+        ("toSorted", 1, ta_to_sorted),
+        ("with", 2, ta_with),
+        ("map", 1, ta_map),
+        ("filter", 1, ta_filter),
+        ("forEach", 1, ta_for_each),
+        ("reduce", 1, ta_reduce),
+        ("reduceRight", 1, ta_reduce_right),
+        ("every", 1, ta_every),
+        ("some", 1, ta_some),
+        ("find", 1, ta_find),
+        ("findIndex", 1, ta_find_index),
+        ("findLast", 1, ta_find_last),
+        ("findLastIndex", 1, ta_find_last_index),
+        ("includes", 1, ta_includes),
+        ("indexOf", 1, ta_index_of),
+        ("lastIndexOf", 1, ta_last_index_of),
+        ("join", 1, ta_join),
+        ("toString", 0, ta_to_string),
+        ("values", 0, ta_values),
+        ("keys", 0, ta_keys),
+        ("entries", 0, ta_entries),
+    ];
+    for &(name, arity, f) in ta_methods {
+        install_method(heap, ta_base, name, arity, f);
+    }
+    let k_values = heap.intern("values");
+    let ta_val_fn = heap.get_object_prop(ta_base, k_values);
+    heap.set_object_symbol_prop(ta_base, sym_iter, ta_val_fn);
+
+    // Install all 12 TypedArray constructors
+    let kinds = [
+        TypedArrayKind::Int8,
+        TypedArrayKind::Uint8,
+        TypedArrayKind::Uint8Clamped,
+        TypedArrayKind::Int16,
+        TypedArrayKind::Uint16,
+        TypedArrayKind::Int32,
+        TypedArrayKind::Uint32,
+        TypedArrayKind::Float16,
+        TypedArrayKind::Float32,
+        TypedArrayKind::Float64,
+        TypedArrayKind::BigInt64,
+        TypedArrayKind::BigUint64,
+    ];
+    for kind in kinds {
+        let proto = heap.typed_array_proto(kind);
+        let k_bpe = heap.intern("BYTES_PER_ELEMENT");
+        let bpe = JsValue::from_i32(kind.elem_size() as i32);
+        heap.set_object_prop(proto, k_bpe, bpe);
+        let tag_v = JsValue::from_str_id(heap.intern(kind.name()));
+        heap.set_object_symbol_prop(proto, sym_tag, tag_v);
+
+        let ctor_state = heap.alloc_object();
+        let k_kind = heap.intern("__ta_kind__");
+        heap.set_object_prop(ctor_state, k_kind, JsValue::from_i32(kind as i32));
+        let ctor = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: ta_ctor_dispatch,
+                state: ctor_state,
+            },
+        );
+        heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
+        heap.set_object_prop(ctor, k_bpe, bpe);
+        let k_ctor = heap.well_known.constructor;
+        heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
+
+        // Static `from` and `of`
+        let from_fn = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: ta_static_from,
+                state: ctor_state,
+            },
+        );
+        let of_fn = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: ta_static_of,
+                state: ctor_state,
+            },
+        );
+        let k_from = heap.intern("from");
+        let k_of = heap.intern("of");
+        heap.set_object_prop(ctor, k_from, JsValue::from_obj_id(from_fn));
+        heap.set_object_prop(ctor, k_of, JsValue::from_obj_id(of_fn));
+
+        // ES2025 Uint8Array base64/hex methods
+        if kind == TypedArrayKind::Uint8 {
+            install_method(heap, ctor, "fromBase64", 1, u8_from_base64);
+            install_method(heap, ctor, "fromHex", 1, u8_from_hex);
+            install_method(heap, proto, "toBase64", 0, u8_to_base64);
+            install_method(heap, proto, "toHex", 0, u8_to_hex);
+            install_method(heap, proto, "setFromBase64", 1, u8_set_from_base64);
+            install_method(heap, proto, "setFromHex", 1, u8_set_from_hex);
+        }
+
+        heap.set_global(kind.name(), JsValue::from_obj_id(ctor));
+    }
+
+    // --- Atomics ---
+    let atomics = heap.alloc_object();
+    install_method(heap, atomics, "add", 3, atomics_add);
+    install_method(heap, atomics, "sub", 3, atomics_sub);
+    install_method(heap, atomics, "and", 3, atomics_and);
+    install_method(heap, atomics, "or", 3, atomics_or);
+    install_method(heap, atomics, "xor", 3, atomics_xor);
+    install_method(heap, atomics, "exchange", 3, atomics_exchange);
+    install_method(
+        heap,
+        atomics,
+        "compareExchange",
+        4,
+        atomics_compare_exchange,
+    );
+    install_method(heap, atomics, "load", 2, atomics_load);
+    install_method(heap, atomics, "store", 3, atomics_store);
+    install_method(heap, atomics, "isLockFree", 1, atomics_is_lock_free);
+    install_method(heap, atomics, "wait", 4, atomics_wait);
+    install_method(heap, atomics, "waitAsync", 4, atomics_wait_async);
+    install_method(heap, atomics, "notify", 3, atomics_notify);
+    install_method(heap, atomics, "pause", 0, atomics_pause);
+    let at_tag = JsValue::from_str_id(heap.intern("Atomics"));
+    heap.set_object_symbol_prop(atomics, sym_tag, at_tag);
+    heap.set_global("Atomics", JsValue::from_obj_id(atomics));
+}
+
+fn install_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    name: &str,
+    arity: u16,
+    func: crate::heap::NativeFn,
+) {
+    let key = heap.intern(name);
+    let fid = heap.register_native_fn(name, arity, func);
+    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+}
+
+fn kind_from_i32(v: i32) -> TypedArrayKind {
+    match v {
+        0 => TypedArrayKind::Int8,
+        1 => TypedArrayKind::Uint8,
+        2 => TypedArrayKind::Uint8Clamped,
+        3 => TypedArrayKind::Int16,
+        4 => TypedArrayKind::Uint16,
+        5 => TypedArrayKind::Int32,
+        6 => TypedArrayKind::Uint32,
+        7 => TypedArrayKind::Float16,
+        8 => TypedArrayKind::Float32,
+        9 => TypedArrayKind::Float64,
+        10 => TypedArrayKind::BigInt64,
+        _ => TypedArrayKind::BigUint64,
+    }
+}
+
+// ============================================================================
+// ArrayBuffer & SharedArrayBuffer Methods
+// ============================================================================
+
+fn parse_byte_len(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<usize> {
+    if val.is_undefined() {
+        return Ok(0);
+    }
+    let n = heap.to_number_checked(invoker, val)?;
+    if n.is_nan() {
+        return Ok(0);
+    }
+    if n < 0.0 || !n.is_finite() {
+        return Err(JsError::range_error("Invalid ArrayBuffer byte length"));
+    }
+    Ok(n.trunc() as usize)
+}
+
+fn parse_max_byte_len(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    opts: JsValue,
+) -> JsResult<Option<usize>> {
+    if !opts.is_object_like() {
+        return Ok(None);
+    }
+    let k = heap.intern("maxByteLength");
+    let v = heap.get_property_invoker(invoker, opts, k)?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    Ok(Some(parse_byte_len(heap, invoker, v)?))
+}
+
+fn ab_ctor_fn(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let len = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let max_len = parse_max_byte_len(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    Ok(JsValue::from_obj_id(
+        heap.alloc_array_buffer(len, max_len, false)?,
+    ))
+}
+
+fn sab_ctor_fn(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let len = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let max_len = parse_max_byte_len(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    Ok(JsValue::from_obj_id(
+        heap.alloc_array_buffer(len, max_len, true)?,
+    ))
+}
+
+fn ab_is_view(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ok = v.as_obj_id().is_some_and(|oid| {
+        matches!(
+            heap.get_object(oid).exotic(),
+            Some(ExoticObject::TypedArray(_) | ExoticObject::DataView(_))
+        )
+    });
+    Ok(JsValue::from_bool(ok))
+}
+
+fn clamp_slice_index(n: f64, len: usize) -> usize {
+    if n.is_nan() {
+        return 0;
+    }
+    let t = n.trunc();
+    if t < 0.0 {
+        (len as f64 + t).max(0.0) as usize
+    } else {
+        (t as usize).min(len)
+    }
+}
+
+fn ab_slice(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "slice requires an ArrayBuffer receiver",
+        ));
+    };
+    let (len, shared, detached) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) => (ab.data.len(), ab.shared, ab.detached),
+        _ => {
+            return Err(JsError::type_error(
+                "slice requires an ArrayBuffer receiver",
+            ));
+        }
+    };
+    if detached {
+        return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
+    }
+    let start = args
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| heap.to_number_checked(invoker, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    let end = args
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| heap.to_number_checked(invoker, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(len);
+    let new_len = end.saturating_sub(start);
+    let copied = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) => ab.data[start..start + new_len].to_vec(),
+        _ => Vec::new(),
+    };
+    let dst = heap.alloc_array_buffer(new_len, None, shared)?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
+        ab.data.copy_from_slice(&copied);
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ab_resize(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("resize requires an ArrayBuffer"));
+    };
+    let new_len = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
+        return Err(JsError::type_error("resize requires an ArrayBuffer"));
+    };
+    if ab.shared {
+        return Err(JsError::type_error("Cannot resize a SharedArrayBuffer"));
+    }
+    if ab.detached {
+        return Err(JsError::type_error("Cannot resize a detached ArrayBuffer"));
+    }
+    let Some(max_len) = ab.max_byte_length else {
+        return Err(JsError::type_error("ArrayBuffer is not resizable"));
+    };
+    if new_len > max_len {
+        return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
+    }
+    ab.data.resize(new_len, 0);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn sab_grow(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("grow requires a SharedArrayBuffer"));
+    };
+    let new_len = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
+        return Err(JsError::type_error("grow requires a SharedArrayBuffer"));
+    };
+    if !ab.shared {
+        return Err(JsError::type_error("grow requires a SharedArrayBuffer"));
+    }
+    let Some(max_len) = ab.max_byte_length else {
+        return Err(JsError::type_error("SharedArrayBuffer is not growable"));
+    };
+    if new_len < ab.data.len() || new_len > max_len {
+        return Err(JsError::range_error(
+            "New byteLength must be between current byteLength and maxByteLength",
+        ));
+    }
+    ab.data.resize(new_len, 0);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ab_transfer_impl(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    preserve_resizable: bool,
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("transfer requires an ArrayBuffer"));
+    };
+    let req_len = args
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| parse_byte_len(heap, invoker, v))
+        .transpose()?;
+    let (mut old_data, old_max) = {
+        let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
+            return Err(JsError::type_error("transfer requires an ArrayBuffer"));
+        };
+        if ab.shared {
+            return Err(JsError::type_error("Cannot transfer a SharedArrayBuffer"));
+        }
+        if ab.detached {
+            return Err(JsError::type_error(
+                "Cannot transfer a detached ArrayBuffer",
+            ));
+        }
+        ab.detached = true;
+        (std::mem::take(&mut ab.data), ab.max_byte_length)
+    };
+    let new_len = req_len.unwrap_or(old_data.len());
+    let new_max = if preserve_resizable {
+        old_max.map(|m| m.max(new_len))
+    } else {
+        None
+    };
+    old_data.resize(new_len, 0);
+    let dst = heap.alloc_array_buffer(0, new_max, false)?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
+        ab.data = old_data;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ab_transfer(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    ab_transfer_impl(heap, invoker, this_val, args, true)
+}
+
+fn ab_transfer_fixed(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    ab_transfer_impl(heap, invoker, this_val, args, false)
+}
+
+// ============================================================================
+// DataView Constructor & Getters/Setters
+// ============================================================================
+
+fn dv_ctor_fn(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let buf_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(buf_oid) = buf_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "First argument to DataView constructor must be an ArrayBuffer",
+        ));
+    };
+    let (buf_len, detached) = match heap.get_object(buf_oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) => (ab.data.len(), ab.detached),
+        _ => {
+            return Err(JsError::type_error(
+                "First argument to DataView constructor must be an ArrayBuffer",
+            ));
+        }
+    };
+    if detached {
+        return Err(JsError::type_error(
+            "Cannot create DataView on detached ArrayBuffer",
+        ));
+    }
+    let byte_offset = parse_byte_len(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    if byte_offset > buf_len {
+        return Err(JsError::range_error(
+            "Start offset is outside the bounds of the buffer",
+        ));
+    }
+    let byte_length = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => {
+            let l = parse_byte_len(heap, invoker, v)?;
+            if byte_offset + l > buf_len {
+                return Err(JsError::range_error("Invalid DataView length"));
+            }
+            Some(l)
+        }
+        _ => None,
+    };
+    let proto = heap.protos.data_view_proto;
+    let oid = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::DataView(Box::new(DataViewState {
+            buffer: buf_oid,
+            byte_offset,
+            byte_length,
+        })),
+    );
+    Ok(JsValue::from_obj_id(oid))
+}
+
+fn dv_read_bytes<const N: usize>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<([u8; N], bool)> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "DataView method called on non-DataView",
+        ));
+    };
+    let off = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let le = heap.to_boolean(args.get(1).copied().unwrap_or(JsValue::FALSE));
+    let Some(dv_len) = heap.data_view_byte_len(oid) else {
+        return Err(JsError::type_error(
+            "DataView buffer is detached or out of bounds",
+        ));
+    };
+    if off + N > dv_len {
+        return Err(JsError::range_error(
+            "Offset is outside the bounds of the DataView",
+        ));
+    }
+    let (buf_oid, base_off) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::DataView(dv)) => (dv.buffer, dv.byte_offset),
+        _ => unreachable!(),
+    };
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object(buf_oid).exotic() else {
+        return Err(JsError::type_error("Invalid DataView buffer"));
+    };
+    let mut out = [0u8; N];
+    out.copy_from_slice(&ab.data[base_off + off..base_off + off + N]);
+    Ok((out, le))
+}
+
+fn dv_write_bytes<const N: usize>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    off_arg: JsValue,
+    bytes: [u8; N],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "DataView method called on non-DataView",
+        ));
+    };
+    let off = parse_byte_len(heap, invoker, off_arg)?;
+    let Some(dv_len) = heap.data_view_byte_len(oid) else {
+        return Err(JsError::type_error(
+            "DataView buffer is detached or out of bounds",
+        ));
+    };
+    if off + N > dv_len {
+        return Err(JsError::range_error(
+            "Offset is outside the bounds of the DataView",
+        ));
+    }
+    let (buf_oid, base_off) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::DataView(dv)) => (dv.buffer, dv.byte_offset),
+        _ => unreachable!(),
+    };
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf_oid).exotic_mut() {
+        ab.data[base_off + off..base_off + off + N].copy_from_slice(&bytes);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn dv_get_i8(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, _) = dv_read_bytes::<1>(h, inv, t, a)?;
+    Ok(JsValue::from_i32(b[0] as i8 as i32))
+}
+fn dv_set_i8(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        [f64_to_i32_wrap(n) as u8],
+    )
+}
+fn dv_get_u8(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, _) = dv_read_bytes::<1>(h, inv, t, a)?;
+    Ok(JsValue::from_i32(b[0] as i32))
+}
+fn dv_set_u8(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        [f64_to_u32_wrap(n) as u8],
+    )
+}
+fn dv_get_i16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<2>(h, inv, t, a)?;
+    let v = if le {
+        i16::from_le_bytes(b)
+    } else {
+        i16::from_be_bytes(b)
+    };
+    Ok(JsValue::from_i32(v as i32))
+}
+fn dv_set_i16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n =
+        f64_to_i32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?)
+            as i16;
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_u16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<2>(h, inv, t, a)?;
+    let v = if le {
+        u16::from_le_bytes(b)
+    } else {
+        u16::from_be_bytes(b)
+    };
+    Ok(JsValue::from_i32(v as i32))
+}
+fn dv_set_u16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n =
+        f64_to_u32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?)
+            as u16;
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_i32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<4>(h, inv, t, a)?;
+    let v = if le {
+        i32::from_le_bytes(b)
+    } else {
+        i32::from_be_bytes(b)
+    };
+    Ok(JsValue::from_i32(v))
+}
+fn dv_set_i32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n =
+        f64_to_i32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?);
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_u32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<4>(h, inv, t, a)?;
+    let v = if le {
+        u32::from_le_bytes(b)
+    } else {
+        u32::from_be_bytes(b)
+    };
+    Ok(JsValue::from_number(v as f64))
+}
+fn dv_set_u32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n =
+        f64_to_u32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?);
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_f16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<2>(h, inv, t, a)?;
+    let bits = if le {
+        u16::from_le_bytes(b)
+    } else {
+        u16::from_be_bytes(b)
+    };
+    Ok(JsValue::from_number(f16_bits_to_f64(bits)))
+}
+fn dv_set_f16(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let bits = f64_to_f16_bits(n);
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le {
+        bits.to_le_bytes()
+    } else {
+        bits.to_be_bytes()
+    };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_f32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<4>(h, inv, t, a)?;
+    let v = if le {
+        f32::from_le_bytes(b)
+    } else {
+        f32::from_be_bytes(b)
+    };
+    Ok(JsValue::from_number(v as f64))
+}
+fn dv_set_f32(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))? as f32;
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_f64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<8>(h, inv, t, a)?;
+    let v = if le {
+        f64::from_le_bytes(b)
+    } else {
+        f64::from_be_bytes(b)
+    };
+    Ok(JsValue::from_number(v))
+}
+fn dv_set_f64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_bi64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<8>(h, inv, t, a)?;
+    let v = if le {
+        i64::from_le_bytes(b)
+    } else {
+        i64::from_be_bytes(b)
+    };
+    Ok(JsValue::from_bigint_id(h.alloc_bigint(BigInt::from(v))))
+}
+fn dv_set_bi64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let bi = h.to_bigint_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let n = bigint_to_i64_wrap(&bi);
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+fn dv_get_bu64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (b, le) = dv_read_bytes::<8>(h, inv, t, a)?;
+    let v = if le {
+        u64::from_le_bytes(b)
+    } else {
+        u64::from_be_bytes(b)
+    };
+    Ok(JsValue::from_bigint_id(h.alloc_bigint(BigInt::from(v))))
+}
+fn dv_set_bu64(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let bi = h.to_bigint_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let n = bigint_to_u64_wrap(&bi);
+    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
+    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
+    dv_write_bytes(
+        h,
+        inv,
+        t,
+        a.first().copied().unwrap_or(JsValue::UNDEFINED),
+        b,
+    )
+}
+
+// ============================================================================
+// TypedArray Constructors & Prototype Methods
+// ============================================================================
+
+fn ta_ctor_dispatch(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(soid) = state_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid TypedArray constructor"));
+    };
+    let k_kind = heap.intern("__ta_kind__");
+    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
+    let elem_sz = kind.elem_size();
+
+    let Some(&first) = args.first() else {
+        let buf = heap.alloc_array_buffer(0, None, false)?;
+        return Ok(JsValue::from_obj_id(heap.alloc_typed_array(
+            kind,
+            buf,
+            0,
+            Some(0),
+        )));
+    };
+
+    // Overload 1: new TypedArray(buffer, byteOffset?, length?)
+    if let Some(buf_oid) = first.as_obj_id()
+        && matches!(
+            heap.get_object(buf_oid).exotic(),
+            Some(ExoticObject::ArrayBuffer(_))
+        )
+    {
+        let (buf_len, detached, resizable) = match heap.get_object(buf_oid).exotic() {
+            Some(ExoticObject::ArrayBuffer(ab)) => {
+                (ab.data.len(), ab.detached, ab.max_byte_length.is_some())
+            }
+            _ => unreachable!(),
+        };
+        if detached {
+            return Err(JsError::type_error(
+                "Cannot create TypedArray on detached ArrayBuffer",
+            ));
+        }
+        let byte_offset = parse_byte_len(
+            heap,
+            invoker,
+            args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+        )?;
+        if byte_offset % elem_sz != 0 {
+            return Err(JsError::range_error(
+                "start offset must be a multiple of BYTES_PER_ELEMENT",
+            ));
+        }
+        if byte_offset > buf_len {
+            return Err(JsError::range_error(
+                "start offset is outside buffer bounds",
+            ));
+        }
+        let len_opt = match args.get(2).copied() {
+            Some(v) if !v.is_undefined() => {
+                let l = parse_byte_len(heap, invoker, v)?;
+                if byte_offset + l * elem_sz > buf_len {
+                    return Err(JsError::range_error("Invalid typed array length"));
+                }
+                Some(l)
+            }
+            _ => {
+                if resizable {
+                    None
+                } else {
+                    let rem = buf_len - byte_offset;
+                    if rem % elem_sz != 0 {
+                        return Err(JsError::range_error(
+                            "byte length must be a multiple of BYTES_PER_ELEMENT",
+                        ));
+                    }
+                    Some(rem / elem_sz)
+                }
+            }
+        };
+        return Ok(JsValue::from_obj_id(heap.alloc_typed_array(
+            kind,
+            buf_oid,
+            byte_offset,
+            len_opt,
+        )));
+    }
+
+    // Overload 2: new TypedArray(typedArray)
+    if let Some(src_oid) = first.as_obj_id()
+        && matches!(
+            heap.get_object(src_oid).exotic(),
+            Some(ExoticObject::TypedArray(_))
+        )
+    {
+        let len = heap.typed_array_len(src_oid);
+        let buf = heap.alloc_array_buffer(len * elem_sz, None, false)?;
+        let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
+        for i in 0..len {
+            let v = heap.typed_array_get_elem(src_oid, i);
+            heap.typed_array_set_elem(invoker, dst, i, v)?;
+        }
+        return Ok(JsValue::from_obj_id(dst));
+    }
+
+    // Overload 3: new TypedArray(iterable or array-like)
+    if first.is_object_like() {
+        let items = if let Ok(v) = heap.collect_iterable(invoker, first) {
+            v
+        } else {
+            let k_len = heap.well_known.length;
+            let len_v = heap.get_property_invoker(invoker, first, k_len)?;
+            let len = heap.to_uint32_val(len_v) as usize;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(heap.get_element_invoker(invoker, first, JsValue::from_i32(i as i32))?);
+            }
+            out
+        };
+        let buf = heap.alloc_array_buffer(items.len() * elem_sz, None, false)?;
+        let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+        for (i, v) in items.into_iter().enumerate() {
+            heap.typed_array_set_elem(invoker, dst, i, v)?;
+        }
+        return Ok(JsValue::from_obj_id(dst));
+    }
+
+    // Overload 4: new TypedArray(length)
+    let len = parse_byte_len(heap, invoker, first)?;
+    let buf = heap.alloc_array_buffer(len * elem_sz, None, false)?;
+    Ok(JsValue::from_obj_id(heap.alloc_typed_array(
+        kind,
+        buf,
+        0,
+        Some(len),
+    )))
+}
+
+fn ta_static_from(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(soid) = state_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid TypedArray.from"));
+    };
+    let k_kind = heap.intern("__ta_kind__");
+    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
+    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let mut items = heap.collect_iterable(invoker, src)?;
+    if let Some(cb) = map_fn {
+        for (i, item) in items.iter_mut().enumerate() {
+            *item = invoker.invoke(heap, cb, this_arg, &[*item, JsValue::from_i32(i as i32)])?;
+        }
+    }
+    let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
+    let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+    for (i, v) in items.into_iter().enumerate() {
+        heap.typed_array_set_elem(invoker, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_static_of(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(soid) = state_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid TypedArray.of"));
+    };
+    let k_kind = heap.intern("__ta_kind__");
+    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
+    let buf = heap.alloc_array_buffer(args.len() * kind.elem_size(), None, false)?;
+    let dst = heap.alloc_typed_array(kind, buf, 0, Some(args.len()));
+    for (i, &v) in args.iter().enumerate() {
+        heap.typed_array_set_elem(invoker, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn require_ta(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "TypedArray method requires a TypedArray receiver",
+        ));
+    };
+    let Some(ExoticObject::TypedArray(ta)) = heap.get_object(oid).exotic() else {
+        return Err(JsError::type_error(
+            "TypedArray method requires a TypedArray receiver",
+        ));
+    };
+    let kind = ta.kind;
+    let len = heap.typed_array_len(oid);
+    Ok((oid, kind, len))
+}
+
+fn ta_at(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let idx = h
+        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
+        .trunc() as isize;
+    let k = if idx < 0 { len as isize + idx } else { idx };
+    if k < 0 || (k as usize) >= len {
+        Ok(JsValue::UNDEFINED)
+    } else {
+        Ok(h.typed_array_get_elem(oid, k as usize))
+    }
+}
+
+fn ta_set(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let src = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let offset = parse_byte_len(h, inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?;
+    let items: Vec<JsValue> = if let Some(soid) = src.as_obj_id()
+        && matches!(
+            h.get_object(soid).exotic(),
+            Some(ExoticObject::TypedArray(_))
+        ) {
+        let slen = h.typed_array_len(soid);
+        (0..slen).map(|i| h.typed_array_get_elem(soid, i)).collect()
+    } else {
+        let k_len = h.well_known.length;
+        let len_v = h.get_property_invoker(inv, src, k_len)?;
+        let slen = h.to_uint32_val(len_v) as usize;
+        let mut v = Vec::with_capacity(slen);
+        for i in 0..slen {
+            v.push(h.get_element_invoker(inv, src, JsValue::from_i32(i as i32))?);
+        }
+        v
+    };
+    if offset + items.len() > len {
+        return Err(JsError::range_error("offset is out of bounds"));
+    }
+    for (i, v) in items.into_iter().enumerate() {
+        h.typed_array_set_elem(inv, oid, offset + i, v)?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_subarray(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let (buf, base_off) = match h.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let start = a
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    let end = a
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(len);
+    let new_len = end.saturating_sub(start);
+    let sub = h.alloc_typed_array(
+        kind,
+        buf,
+        base_off + start * kind.elem_size(),
+        Some(new_len),
+    );
+    Ok(JsValue::from_obj_id(sub))
+}
+
+fn ta_slice(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let start = a
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    let end = a
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(len);
+    let new_len = end.saturating_sub(start);
+    let buf = h.alloc_array_buffer(new_len * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(new_len));
+    for i in 0..new_len {
+        let v = h.typed_array_get_elem(oid, start + i);
+        h.typed_array_set_elem(inv, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_fill(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start = a
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    let end = a
+        .get(2)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(len);
+    for i in start..end {
+        h.typed_array_set_elem(inv, oid, i, val)?;
+    }
+    Ok(t)
+}
+
+fn ta_copy_within(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let to = clamp_slice_index(
+        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let from = clamp_slice_index(
+        h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let fin = a
+        .get(2)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(len);
+    let count = fin.saturating_sub(from).min(len.saturating_sub(to));
+    let snapshot: Vec<JsValue> = (from..from + count)
+        .map(|i| h.typed_array_get_elem(oid, i))
+        .collect();
+    for (i, v) in snapshot.into_iter().enumerate() {
+        h.typed_array_set_elem(inv, oid, to + i, v)?;
+    }
+    Ok(t)
+}
+
+fn ta_reverse(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    for i in 0..len / 2 {
+        let j = len - 1 - i;
+        let a = h.typed_array_get_elem(oid, i);
+        let b = h.typed_array_get_elem(oid, j);
+        h.typed_array_set_elem(inv, oid, i, b)?;
+        h.typed_array_set_elem(inv, oid, j, a)?;
+    }
+    Ok(t)
+}
+
+fn ta_to_reversed(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, len - 1 - i);
+        h.typed_array_set_elem(inv, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_sort_elems(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    elems: &mut [JsValue],
+    cmp: Option<JsValue>,
+) -> JsResult<()> {
+    if let Some(cb) = cmp {
+        // Insertion/merge sort propagating JS errors cleanly
+        let mut err = None;
+        for i in 1..elems.len() {
+            let mut j = i;
+            while j > 0 {
+                match inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]]) {
+                    Ok(res) => {
+                        let d = h.to_number(res);
+                        if d > 0.0 {
+                            elems.swap(j - 1, j);
+                            j -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if err.is_some() {
+                break;
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+    } else {
+        elems.sort_by(|&a, &b| {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                h.get_bigint(ba).cmp(h.get_bigint(bb))
+            } else {
+                let fa = h.to_number(a);
+                let fb = h.to_number(b);
+                fa.total_cmp(&fb)
+            }
+        });
+    }
+    Ok(())
+}
+
+fn ta_sort(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cmp = a.first().copied().filter(|v| !v.is_undefined());
+    let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
+    ta_sort_elems(h, inv, &mut elems, cmp)?;
+    for (i, v) in elems.into_iter().enumerate() {
+        h.typed_array_set_elem(inv, oid, i, v)?;
+    }
+    Ok(t)
+}
+
+fn ta_to_sorted(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let cmp = a.first().copied().filter(|v| !v.is_undefined());
+    let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
+    ta_sort_elems(h, inv, &mut elems, cmp)?;
+    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+    for (i, v) in elems.into_iter().enumerate() {
+        h.typed_array_set_elem(inv, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let idx = h
+        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
+        .trunc() as isize;
+    let actual = if idx < 0 { len as isize + idx } else { idx };
+    if actual < 0 || (actual as usize) >= len {
+        return Err(JsError::range_error(
+            "Invalid index for TypedArray.prototype.with",
+        ));
+    }
+    let val = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+    for i in 0..len {
+        let v = if i == actual as usize {
+            val
+        } else {
+            h.typed_array_get_elem(oid, i)
+        };
+        h.typed_array_set_elem(inv, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_map(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        h.typed_array_set_elem(inv, dst, i, mapped)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_filter(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let mut kept = Vec::new();
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let ok = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(ok) {
+            kept.push(v);
+        }
+    }
+    let buf = h.alloc_array_buffer(kept.len() * kind.elem_size(), None, false)?;
+    let dst = h.alloc_typed_array(kind, buf, 0, Some(kept.len()));
+    for (i, v) in kept.into_iter().enumerate() {
+        h.typed_array_set_elem(inv, dst, i, v)?;
+    }
+    Ok(JsValue::from_obj_id(dst))
+}
+
+fn ta_for_each(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_reduce(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let (mut acc, start) = if a.len() >= 2 {
+        (a[1], 0)
+    } else {
+        if len == 0 {
+            return Err(JsError::type_error(
+                "Reduce of empty typed array with no initial value",
+            ));
+        }
+        (h.typed_array_get_elem(oid, 0), 1)
+    };
+    for i in start..len {
+        let v = h.typed_array_get_elem(oid, i);
+        acc = inv.invoke(
+            h,
+            cb,
+            JsValue::UNDEFINED,
+            &[acc, v, JsValue::from_i32(i as i32), t],
+        )?;
+    }
+    Ok(acc)
+}
+
+fn ta_reduce_right(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let (mut acc, mut idx) = if a.len() >= 2 {
+        (a[1], len)
+    } else {
+        if len == 0 {
+            return Err(JsError::type_error(
+                "Reduce of empty typed array with no initial value",
+            ));
+        }
+        (h.typed_array_get_elem(oid, len - 1), len - 1)
+    };
+    while idx > 0 {
+        idx -= 1;
+        let v = h.typed_array_get_elem(oid, idx);
+        acc = inv.invoke(
+            h,
+            cb,
+            JsValue::UNDEFINED,
+            &[acc, v, JsValue::from_i32(idx as i32), t],
+        )?;
+    }
+    Ok(acc)
+}
+
+fn ta_every(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if !h.to_boolean(r) {
+            return Ok(JsValue::FALSE);
+        }
+    }
+    Ok(JsValue::TRUE)
+}
+
+fn ta_some(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(JsValue::TRUE);
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn ta_find(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(v);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_find_index(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(JsValue::from_i32(i as i32));
+        }
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+fn ta_find_last(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in (0..len).rev() {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(v);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_find_last_index(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    for i in (0..len).rev() {
+        let v = h.typed_array_get_elem(oid, i);
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(JsValue::from_i32(i as i32));
+        }
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+fn ta_includes(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let needle = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start = a
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    for i in start..len {
+        let v = h.typed_array_get_elem(oid, i);
+        if h.same_value_zero(v, needle) {
+            return Ok(JsValue::TRUE);
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn ta_index_of(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let needle = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start = a
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_slice_index(n, len))
+        .unwrap_or(0);
+    for i in start..len {
+        let v = h.typed_array_get_elem(oid, i);
+        if h.strict_eq(v, needle) {
+            return Ok(JsValue::from_i32(i as i32));
+        }
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+fn ta_last_index_of(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    if len == 0 {
+        return Ok(JsValue::from_i32(-1));
+    }
+    let needle = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let from = if a.len() >= 2 {
+        let n = h.to_number_checked(inv, a[1])?.trunc() as isize;
+        if n < 0 {
+            len as isize + n
+        } else {
+            n.min((len - 1) as isize)
+        }
+    } else {
+        (len - 1) as isize
+    };
+    if from < 0 {
+        return Ok(JsValue::from_i32(-1));
+    }
+    for i in (0..=from as usize).rev() {
+        let v = h.typed_array_get_elem(oid, i);
+        if h.strict_eq(v, needle) {
+            return Ok(JsValue::from_i32(i as i32));
+        }
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+fn ta_join(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let sep = match a.first().copied() {
+        Some(v) if !v.is_undefined() => {
+            let sid = h.to_string_checked(inv, v)?;
+            h.get_str(sid).to_owned()
+        }
+        _ => ",".to_owned(),
+    };
+    let mut parts = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        parts.push(h.value_to_string(v));
+    }
+    Ok(JsValue::from_str_id(h.alloc_string(parts.join(&sep))))
+}
+
+fn ta_to_string(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    ta_join(h, inv, t, &[])
+}
+
+fn ta_values(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let vals: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
+    let arr = h.alloc_array(vals);
+    Ok(JsValue::from_obj_id(h.alloc_array_iterator(
+        JsValue::from_arr_id(arr),
+        IterKind::Values,
+    )))
+}
+
+fn ta_keys(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (_, _, len) = require_ta(h, t)?;
+    let vals: Vec<JsValue> = (0..len).map(|i| JsValue::from_i32(i as i32)).collect();
+    let arr = h.alloc_array(vals);
+    Ok(JsValue::from_obj_id(h.alloc_array_iterator(
+        JsValue::from_arr_id(arr),
+        IterKind::Values,
+    )))
+}
+
+fn ta_entries(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (oid, _, len) = require_ta(h, t)?;
+    let mut pairs = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = h.typed_array_get_elem(oid, i);
+        let p = h.alloc_array(vec![JsValue::from_i32(i as i32), v]);
+        pairs.push(JsValue::from_arr_id(p));
+    }
+    let arr = h.alloc_array(pairs);
+    Ok(JsValue::from_obj_id(h.alloc_array_iterator(
+        JsValue::from_arr_id(arr),
+        IterKind::Values,
+    )))
+}
+
+// ============================================================================
+// ES2025 Uint8Array Base64 & Hex Encoding/Decoding
+// ============================================================================
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn encode_base64(bytes: &[u8], url_safe: bool, omit_padding: bool) -> String {
+    let table = if url_safe { B64_URL } else { B64_STD };
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(table[((n >> 18) & 63) as usize] as char);
+        out.push(table[((n >> 12) & 63) as usize] as char);
+        out.push(table[((n >> 6) & 63) as usize] as char);
+        out.push(table[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(table[((n >> 18) & 63) as usize] as char);
+        out.push(table[((n >> 12) & 63) as usize] as char);
+        if !omit_padding {
+            out.push_str("==");
+        }
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(table[((n >> 18) & 63) as usize] as char);
+        out.push(table[((n >> 12) & 63) as usize] as char);
+        out.push(table[((n >> 6) & 63) as usize] as char);
+        if !omit_padding {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_b64_char(b: u8, url_safe: bool) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' if !url_safe => Some(62),
+        b'/' if !url_safe => Some(63),
+        b'-' if url_safe => Some(62),
+        b'_' if url_safe => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(
+    input: &str,
+    url_safe: bool,
+    max_out: Option<usize>,
+) -> JsResult<(Vec<u8>, usize)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut chunk = [0u8; 4];
+    let mut clen = 0usize;
+    let mut read = 0usize;
+    let mut i = 0usize;
+    let cap = max_out.unwrap_or(usize::MAX);
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+            i += 1;
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let Some(v) = decode_b64_char(b, url_safe) else {
+            return Err(JsError::syntax_error("Invalid base64 character"));
+        };
+        chunk[clen] = v;
+        clen += 1;
+        i += 1;
+        if clen == 4 {
+            if out.len() + 3 > cap {
+                break;
+            }
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            out.push((chunk[2] << 6) | chunk[3]);
+            clen = 0;
+            read = i;
+        }
+    }
+    // Consume trailing padding
+    while i < bytes.len() && bytes[i] == b'=' {
+        i += 1;
+    }
+    if clen == 1 {
+        return Err(JsError::syntax_error("Invalid base64 chunk length"));
+    } else if clen == 2 && out.len() < cap {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        read = i;
+    } else if clen == 3 && out.len() + 2 <= cap {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        read = i;
+    }
+    Ok((out, read))
+}
+
+fn read_b64_opts(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    opts: JsValue,
+) -> JsResult<(bool, bool)> {
+    if !opts.is_object_like() {
+        return Ok((false, false));
+    }
+    let k_alpha = heap.intern("alphabet");
+    let alpha_v = heap.get_property_invoker(invoker, opts, k_alpha)?;
+    let url_safe = if alpha_v.is_undefined() {
+        false
+    } else {
+        let s = heap.value_to_string(alpha_v);
+        match s.as_str() {
+            "base64" => false,
+            "base64url" => true,
+            _ => return Err(JsError::type_error("Invalid base64 alphabet option")),
+        }
+    };
+    let k_omit = heap.intern("omitPadding");
+    let omit_v = heap.get_property_invoker(invoker, opts, k_omit)?;
+    Ok((url_safe, heap.to_boolean(omit_v)))
+}
+
+fn require_u8_array_bytes(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, Vec<u8>)> {
+    let (oid, kind, len) = require_ta(heap, this_val)?;
+    if kind != TypedArrayKind::Uint8 {
+        return Err(JsError::type_error("Method requires a Uint8Array receiver"));
+    }
+    let (buf, off) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object(buf).exotic() else {
+        return Err(JsError::type_error("Invalid buffer"));
+    };
+    Ok((oid, ab.data[off..off + len].to_vec()))
+}
+
+fn u8_from_base64(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
+        return Err(JsError::type_error(
+            "Uint8Array.fromBase64 requires a string",
+        ));
+    };
+    let input = heap.get_str(sid).to_owned();
+    let (url_safe, _) = read_b64_opts(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let (decoded, _) = decode_base64(&input, url_safe, None)?;
+    let buf = heap.alloc_array_buffer(decoded.len(), None, false)?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf).exotic_mut() {
+        ab.data.copy_from_slice(&decoded);
+    }
+    Ok(JsValue::from_obj_id(heap.alloc_typed_array(
+        TypedArrayKind::Uint8,
+        buf,
+        0,
+        Some(decoded.len()),
+    )))
+}
+
+fn u8_to_base64(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, bytes) = require_u8_array_bytes(heap, this_val)?;
+    let (url_safe, omit) = read_b64_opts(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let s = encode_base64(&bytes, url_safe, omit);
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+fn u8_set_from_base64(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, existing) = require_u8_array_bytes(heap, this_val)?;
+    let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
+        return Err(JsError::type_error("setFromBase64 requires a string"));
+    };
+    let input = heap.get_str(sid).to_owned();
+    let (url_safe, _) = read_b64_opts(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let (decoded, read) = decode_base64(&input, url_safe, Some(existing.len()))?;
+    for (i, &b) in decoded.iter().enumerate() {
+        heap.typed_array_set_elem(invoker, oid, i, JsValue::from_i32(b as i32))?;
+    }
+    let res = heap.alloc_object_with_capacity(2);
+    let k_read = heap.intern("read");
+    let k_written = heap.intern("written");
+    heap.set_object_prop(res, k_read, JsValue::from_number(read as f64));
+    heap.set_object_prop(res, k_written, JsValue::from_number(decoded.len() as f64));
+    Ok(JsValue::from_obj_id(res))
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex(input: &str, max_out: Option<usize>) -> JsResult<(Vec<u8>, usize)> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(JsError::syntax_error("Hex string must have even length"));
+    }
+    let cap = max_out.unwrap_or(usize::MAX);
+    let count = (bytes.len() / 2).min(cap);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let hi = decode_hex_nibble(bytes[i * 2])
+            .ok_or_else(|| JsError::syntax_error("Invalid hex character"))?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| JsError::syntax_error("Invalid hex character"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok((out, count * 2))
+}
+
+fn u8_from_hex(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
+        return Err(JsError::type_error("Uint8Array.fromHex requires a string"));
+    };
+    let input = heap.get_str(sid).to_owned();
+    let (decoded, _) = decode_hex(&input, None)?;
+    let buf = heap.alloc_array_buffer(decoded.len(), None, false)?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf).exotic_mut() {
+        ab.data.copy_from_slice(&decoded);
+    }
+    Ok(JsValue::from_obj_id(heap.alloc_typed_array(
+        TypedArrayKind::Uint8,
+        buf,
+        0,
+        Some(decoded.len()),
+    )))
+}
+
+fn u8_to_hex(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, bytes) = require_u8_array_bytes(heap, this_val)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+fn u8_set_from_hex(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, existing) = require_u8_array_bytes(heap, this_val)?;
+    let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
+        return Err(JsError::type_error("setFromHex requires a string"));
+    };
+    let input = heap.get_str(sid).to_owned();
+    let (decoded, read) = decode_hex(&input, Some(existing.len()))?;
+    for (i, &b) in decoded.iter().enumerate() {
+        heap.typed_array_set_elem(invoker, oid, i, JsValue::from_i32(b as i32))?;
+    }
+    let res = heap.alloc_object_with_capacity(2);
+    let k_read = heap.intern("read");
+    let k_written = heap.intern("written");
+    heap.set_object_prop(res, k_read, JsValue::from_number(read as f64));
+    heap.set_object_prop(res, k_written, JsValue::from_number(decoded.len() as f64));
+    Ok(JsValue::from_obj_id(res))
+}
+
+// ============================================================================
+// Atomics (Full ECMAScript 2025 API)
+// ============================================================================
+
+fn validate_atomic_access(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let ta_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let (oid, kind, len) = require_ta(heap, ta_val)?;
+    if !kind.is_integer_atomic() {
+        return Err(JsError::type_error(
+            "Atomics operation requires an integer TypedArray",
+        ));
+    }
+    let idx = parse_byte_len(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    if idx >= len {
+        return Err(JsError::range_error("Atomics index out of bounds"));
+    }
+    Ok((oid, kind, idx))
+}
+
+fn atomics_rmw(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    op: u8, // 0=add, 1=sub, 2=and, 3=or, 4=xor, 5=exchange
+) -> JsResult<JsValue> {
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let arg_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let old = heap.typed_array_get_elem(oid, idx);
+    let new_val = if kind.is_bigint() {
+        let a = heap.to_bigint_checked(invoker, old)?;
+        let b = heap.to_bigint_checked(invoker, arg_val)?;
+        let res = match op {
+            0 => a + b,
+            1 => a - b,
+            2 => a & b,
+            3 => a | b,
+            4 => a ^ b,
+            _ => b,
+        };
+        JsValue::from_bigint_id(heap.alloc_bigint(res))
+    } else {
+        let a = f64_to_i32_wrap(heap.to_number(old));
+        let b = f64_to_i32_wrap(heap.to_number_checked(invoker, arg_val)?);
+        let res = match op {
+            0 => a.wrapping_add(b),
+            1 => a.wrapping_sub(b),
+            2 => a & b,
+            3 => a | b,
+            4 => a ^ b,
+            _ => b,
+        };
+        JsValue::from_i32(res)
+    };
+    heap.typed_array_set_elem(invoker, oid, idx, new_val)?;
+    Ok(old)
+}
+
+fn atomics_add(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 0)
+}
+fn atomics_sub(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 1)
+}
+fn atomics_and(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 2)
+}
+fn atomics_or(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 3)
+}
+fn atomics_xor(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 4)
+}
+fn atomics_exchange(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    atomics_rmw(h, inv, a, 5)
+}
+
+fn atomics_compare_exchange(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let replacement = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
+    let old = heap.typed_array_get_elem(oid, idx);
+    let matches = if kind.is_bigint() {
+        let a = heap.to_bigint_checked(invoker, old)?;
+        let e = heap.to_bigint_checked(invoker, expected)?;
+        if kind == TypedArrayKind::BigInt64 {
+            bigint_to_i64_wrap(&a) == bigint_to_i64_wrap(&e)
+        } else {
+            bigint_to_u64_wrap(&a) == bigint_to_u64_wrap(&e)
+        }
+    } else {
+        let a = f64_to_i32_wrap(heap.to_number(old));
+        let e = f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?);
+        a == e
+    };
+    if matches {
+        heap.typed_array_set_elem(invoker, oid, idx, replacement)?;
+    }
+    Ok(old)
+}
+
+fn atomics_load(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _, idx) = validate_atomic_access(heap, invoker, args)?;
+    Ok(heap.typed_array_get_elem(oid, idx))
+}
+
+fn atomics_store(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let stored = if kind.is_bigint() {
+        let bi = heap.to_bigint_checked(invoker, val)?;
+        JsValue::from_bigint_id(heap.alloc_bigint(bi))
+    } else {
+        JsValue::from_number(heap.to_number_checked(invoker, val)?.trunc())
+    };
+    heap.typed_array_set_elem(invoker, oid, idx, stored)?;
+    Ok(stored)
+}
+
+fn atomics_is_lock_free(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = f64_to_i32_wrap(
+        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?,
+    );
+    Ok(JsValue::from_bool(matches!(n, 1 | 2 | 4 | 8)))
+}
+
+fn atomics_wait(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        return Err(JsError::type_error(
+            "Atomics.wait requires an Int32Array or BigInt64Array",
+        ));
+    }
+    let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let cur = heap.typed_array_get_elem(oid, idx);
+    let equal = if kind == TypedArrayKind::BigInt64 {
+        bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, cur)?)
+            == bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
+    } else {
+        f64_to_i32_wrap(heap.to_number(cur))
+            == f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?)
+    };
+    let status = if !equal { "not-equal" } else { "timed-out" };
+    Ok(JsValue::from_str_id(heap.intern(status)))
+}
+
+fn atomics_wait_async(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let status = atomics_wait(heap, invoker, this_val, args)?;
+    let obj = heap.alloc_object_with_capacity(2);
+    let k_async = heap.intern("async");
+    let k_value = heap.intern("value");
+    heap.set_object_prop(obj, k_async, JsValue::FALSE);
+    heap.set_object_prop(obj, k_value, status);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn atomics_notify(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, kind, _) = validate_atomic_access(heap, invoker, args)?;
+    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        return Err(JsError::type_error(
+            "Atomics.notify requires an Int32Array or BigInt64Array",
+        ));
+    }
+    Ok(JsValue::from_i32(0))
+}
+
+fn atomics_pause(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(&n) = args.first()
+        && !n.is_undefined()
+    {
+        let v = heap.to_number_checked(invoker, n)?;
+        if !v.is_finite() || v.fract() != 0.0 {
+            return Err(JsError::type_error(
+                "Atomics.pause argument must be an integral number",
+            ));
+        }
+    }
+    std::hint::spin_loop();
+    Ok(JsValue::UNDEFINED)
+}

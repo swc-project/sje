@@ -1008,6 +1008,21 @@ impl Heap {
         if self.is_proxy_obj(obj_id) {
             return self.proxy_get(invoker, obj_id, pkey, JsValue::from_obj_id(obj_id));
         }
+        if let PropKey::Str(key) = pkey
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(
+                    crate::exotic::ExoticObject::ArrayBuffer(_)
+                        | crate::exotic::ExoticObject::DataView(_)
+                        | crate::exotic::ExoticObject::TypedArray(_)
+                )
+            )
+        {
+            let ks = self.get_str(key).to_owned();
+            if let Some(val) = self.binary_get_prop(obj_id, &ks) {
+                return Ok(val);
+            }
+        }
         let mut cur = Some(obj_id);
         let mut is_own = true;
         let receiver = JsValue::from_obj_id(obj_id);
@@ -1342,6 +1357,15 @@ impl Heap {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
             return Ok(());
         }
+        if let PropKey::Str(key) = pkey
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && let Ok(idx) = self.get_str(key).parse::<usize>()
+        {
+            return self.typed_array_set_elem(invoker, obj_id, idx, value);
+        }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
@@ -1487,6 +1511,16 @@ impl Heap {
         {
             return Ok(self.string_char_at_value(sid, idx as usize));
         }
+        if let Some(oid) = target.as_obj_id()
+            && let Some(idx) = key.as_i32()
+            && idx >= 0
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+        {
+            return Ok(self.typed_array_get_elem(oid, idx as usize));
+        }
         let pkey = self.to_prop_key(key);
         self.get_prop_key_invoker(invoker, target, pkey)
     }
@@ -1520,6 +1554,16 @@ impl Heap {
                 self.sync_array_view(aid);
             }
             return Ok(());
+        }
+        if let Some(oid) = target.as_obj_id()
+            && let Some(idx) = key.as_i32()
+            && idx >= 0
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+        {
+            return self.typed_array_set_elem(invoker, oid, idx as usize, value);
         }
         let pkey = self.to_prop_key(key);
         self.set_prop_key_invoker(invoker, target, pkey, value)
@@ -1584,6 +1628,13 @@ impl Heap {
         }
         let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let Ok(idx) = self.get_str(key_id).parse::<usize>()
+            {
+                return Ok(idx < self.typed_array_len(oid));
+            }
             return Ok(self.has_object_prop(oid, key_id));
         }
         if let Some(aid) = target.as_arr_id() {
