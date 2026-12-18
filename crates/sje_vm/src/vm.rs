@@ -3225,7 +3225,12 @@ impl JsInvoker for Vm {
             }
         };
         if should_drain {
-            self.drain_async_gen_queue(heap, gen_obj)?;
+            let root_len = self.temp_roots.len();
+            self.temp_roots.push(gen_obj);
+            self.temp_roots.push(step_promise);
+            let res = self.drain_async_gen_queue(heap, gen_obj);
+            self.temp_roots.truncate(root_len);
+            res?;
         }
         Ok(JsValue::from_obj_id(step_promise))
     }

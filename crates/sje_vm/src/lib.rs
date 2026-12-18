@@ -583,6 +583,20 @@ mod tests {
             "const log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('close'); } }\nfunction* g() { for (const x of inner()) { try { continue; } finally { log.push('fin'); return 5; } } }\nconst r = g().next(); [r.value, r.done, log.join(',')].join(':');",
         );
         assert_eq!(out, "5:true:fin,close");
+
+        let (out, gcs) = run_js_gc(
+            "let it; async function* g() { it.return({ get then() { for (let j = 0; j < 500; j++) { const x = { j }; } } }); }\nit = g(); it.next().then(r => console.log(r.done));",
+            100,
+        );
+        assert_eq!(out, "true");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc(
+            "let it; async function* g() { it.return({ get then() { for (let j = 0; j < 500; j++) { const x = { j }; } } }); yield 7; }\nit = g(); it.next().then(r => console.log(r.value + ':' + r.done));",
+            100,
+        );
+        assert_eq!(out, "7:false");
+        assert!(gcs > 0);
     }
 
     #[test]

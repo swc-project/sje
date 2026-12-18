@@ -632,6 +632,8 @@ pub struct Heap {
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
+    /// Temporary runtime GC roots held across reentrant JS invocations (e.g. thenable lookups).
+    pub(crate) temp_roots: Vec<JsValue>,
 }
 
 impl Default for Heap {
@@ -853,6 +855,7 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             native_roots: core::ptr::null(),
+            temp_roots: Vec::new(),
         }
     }
 
@@ -2511,6 +2514,7 @@ impl Heap {
         let mut worklist: Vec<JsValue> =
             Vec::with_capacity(roots.len() + root_upvalues.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
+        worklist.extend_from_slice(&self.temp_roots);
         for &uid in root_upvalues {
             if marked.upvals.insert(uid.0)
                 && let Some(cell) = &self.upvalues[uid.index()]

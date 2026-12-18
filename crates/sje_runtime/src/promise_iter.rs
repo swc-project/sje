@@ -316,7 +316,12 @@ impl Heap {
         // Generic thenable check for non-Promise objects.
         if value.is_object_like() {
             let k_then = self.intern("then");
-            match self.get_property_invoker(invoker, value, k_then) {
+            let root_len = self.temp_roots.len();
+            self.temp_roots.push(JsValue::from_obj_id(promise_id));
+            self.temp_roots.push(value);
+            let then_res = self.get_property_invoker(invoker, value, k_then);
+            self.temp_roots.truncate(root_len);
+            match then_res {
                 Ok(then_fn) if self.is_callable_val(then_fn) => {
                     let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
                     self.microtasks.push_back(Microtask::Invoke {
