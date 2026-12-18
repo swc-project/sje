@@ -12,6 +12,17 @@ use crate::{
     shape::ShapeIc,
 };
 
+/// Boxes a non-negative length or index without an `f64` round-trip when it
+/// fits in an inline `i32`.
+#[inline(always)]
+pub fn from_usize_len(len: usize) -> JsValue {
+    if len <= i32::MAX as usize {
+        JsValue::from_i32(len as i32)
+    } else {
+        JsValue::from_f64(len as f64)
+    }
+}
+
 /// Hint passed to ECMAScript `ToPrimitive` (`Symbol.toPrimitive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveHint {
@@ -1278,7 +1289,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if key == self.well_known.length {
                 let len = self.get_array(aid).elements.len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.array_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1298,7 +1309,7 @@ impl Heap {
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
                 let len = self.get_string(sid).utf16_len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.string_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1391,7 +1402,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_map(mid).len as f64));
+                return Ok(from_usize_len(self.get_map(mid).len));
             }
             if let Some(&method) = self.map_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1406,7 +1417,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_set(sid).len as f64));
+                return Ok(from_usize_len(self.get_set(sid).len));
             }
             if let Some(&method) = self.set_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));

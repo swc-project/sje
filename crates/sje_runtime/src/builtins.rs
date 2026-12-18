@@ -9,7 +9,7 @@ use crate::{
     error::{JsError, JsResult},
     heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
     json::{json_parse, json_stringify},
-    ops::{PrimitiveHint, parse_js_bigint_str},
+    ops::{PrimitiveHint, from_usize_len, parse_js_bigint_str},
 };
 
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
@@ -2180,7 +2180,7 @@ fn string_replace(
                 heap,
                 repl_val,
                 JsValue::UNDEFINED,
-                &[m_val, JsValue::from_number(pos as f64), s_val],
+                &[m_val, from_usize_len(pos), s_val],
             )?;
             let rsid = heap.to_string_checked(invoker, r)?;
             heap.get_str(rsid).to_owned()
@@ -2237,7 +2237,7 @@ fn string_replace_all(
                     heap,
                     repl_val,
                     JsValue::UNDEFINED,
-                    &[empty, JsValue::from_number(i as f64), s_val],
+                    &[empty, from_usize_len(i), s_val],
                 )?;
                 let rsid = heap.to_string_checked(invoker, r)?;
                 out.push_str(heap.get_str(rsid));
@@ -2248,7 +2248,7 @@ fn string_replace_all(
                 heap,
                 repl_val,
                 JsValue::UNDEFINED,
-                &[empty, JsValue::from_number(s.len() as f64), s_val],
+                &[empty, from_usize_len(s.len()), s_val],
             )?;
             let rsid = heap.to_string_checked(invoker, r)?;
             out.push_str(heap.get_str(rsid));
@@ -2261,7 +2261,7 @@ fn string_replace_all(
                     heap,
                     repl_val,
                     JsValue::UNDEFINED,
-                    &[m_val, JsValue::from_number(pos as f64), s_val],
+                    &[m_val, from_usize_len(pos), s_val],
                 )?;
                 let rsid = heap.to_string_checked(invoker, r)?;
                 out.push_str(heap.get_str(rsid));
@@ -2551,7 +2551,7 @@ fn array_push(
     elems.extend_from_slice(args);
     let len = elems.len();
     heap.sync_array_view(aid);
-    Ok(JsValue::from_number(len as f64))
+    Ok(from_usize_len(len))
 }
 
 fn array_pop(
@@ -2598,7 +2598,7 @@ fn array_unshift(
     elems.splice(0..0, args.iter().copied());
     let len = elems.len();
     heap.sync_array_view(aid);
-    Ok(JsValue::from_number(len as f64))
+    Ok(from_usize_len(len))
 }
 
 fn array_at(
@@ -3786,12 +3786,7 @@ fn object_group_by(
         Vec::new()
     };
     for (i, item) in elems.into_iter().enumerate() {
-        let key_val = invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[item, JsValue::from_number(i as f64)],
-        )?;
+        let key_val = invoker.invoke(heap, cb, JsValue::UNDEFINED, &[item, from_usize_len(i)])?;
         let pkey = heap.to_prop_key(key_val);
         let existing = heap.get_own_raw_value(result, pkey);
         if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {

@@ -28,7 +28,7 @@ pub use heap::{
     NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
     UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
-pub use ops::PrimitiveHint;
+pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::ProxyState;
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
