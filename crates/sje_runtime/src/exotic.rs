@@ -178,6 +178,12 @@ pub enum ExoticObject {
     WeakRef(Box<crate::weak::WeakRefState>),
     /// ECMAScript `FinalizationRegistry` cleanup registry.
     FinalizationRegistry(Box<crate::weak::FinalizationRegistryState>),
+    /// ECMAScript `ArrayBuffer` or `SharedArrayBuffer`.
+    ArrayBuffer(Box<crate::binary::ArrayBufferState>),
+    /// ECMAScript `DataView`.
+    DataView(Box<crate::binary::DataViewState>),
+    /// ECMAScript `TypedArray` (all 12 element types).
+    TypedArray(Box<crate::binary::TypedArrayState>),
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

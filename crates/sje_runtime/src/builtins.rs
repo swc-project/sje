@@ -47,6 +47,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::regexp::install_regexp_builtins(heap);
     crate::proxy_reflect::install_proxy_and_reflect(heap);
     crate::weak::install_weak_builtins(heap);
+    crate::binary::install_binary_builtins(heap);
 }
 
 fn register_global_fn(heap: &mut Heap, name: &str, arity: u16, func: NativeFn) {

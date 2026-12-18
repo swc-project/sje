@@ -1,5 +1,6 @@
 //! Heap, hidden-class shapes, garbage collector, and ECMAScript built-ins for SJE.
 
+pub mod binary;
 pub mod builtins;
 pub mod error;
 pub mod exotic;
@@ -11,6 +12,8 @@ pub mod proxy_reflect;
 pub mod regexp;
 pub mod shape;
 pub mod weak;
+
+pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayState};
 
 pub use error::{JsError, JsResult};
 pub use exotic::{

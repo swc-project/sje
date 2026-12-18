@@ -403,4 +403,37 @@ mod tests {
         );
         assert_eq!(out, "true,false");
     }
+
+    #[test]
+    fn binary_data_typed_arrays_and_atomics() {
+        let out = run_js(
+            "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",
+        );
+        assert_eq!(out, "true,0,8,60,true");
+
+        let out = run_js(
+            "const sab = new SharedArrayBuffer(4, { maxByteLength: 16 }); sab.grow(8); [sab.growable, sab.byteLength, sab.maxByteLength].join(',');",
+        );
+        assert_eq!(out, "true,8,16");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(16)); dv.setInt16(0, 0x1234, false); dv.setFloat16(2, 1.5, true); dv.setFloat32(4, 2.25, true); dv.setBigInt64(8, -1234567890123n, true); [dv.getUint8(0), dv.getUint8(1), dv.getFloat16(2, true), dv.getFloat32(4, true), dv.getBigInt64(8, true)].join(',');",
+        );
+        assert_eq!(out, "18,52,1.5,2.25,-1234567890123");
+
+        let out = run_js(
+            "const c = new Uint8ClampedArray([-5, 100.6, 300]); const f16 = Float16Array.of(0.5, 1.5, 2.5); const b64 = BigInt64Array.from([1n, -2n, 3n]); [c.join(','), f16.reduce((a, b) => a + b, 0), b64.toReversed().join(','), f16.with(1, 4).join(',')].join('|');",
+        );
+        assert_eq!(out, "0,101,255|4.5|3,-2,1|0.5,4,2.5");
+
+        let out = run_js(
+            "const raw = Uint8Array.fromBase64('SGVsbG8='); const hex = raw.toHex(); const back = Uint8Array.fromHex(hex); const target = new Uint8Array(3); const r = target.setFromHex('deadbeef'); [raw.toBase64(), hex, back.toBase64({ omitPadding: true }), r.read, r.written, target[0]].join(',');",
+        );
+        assert_eq!(out, "SGVsbG8=,48656c6c6f,SGVsbG8,6,3,222");
+
+        let out = run_js(
+            "const ia = new Int32Array(new SharedArrayBuffer(16)); Atomics.store(ia, 0, 10); const prev = Atomics.add(ia, 0, 5); const cas = Atomics.compareExchange(ia, 0, 15, 99); const w = Atomics.wait(ia, 0, 1); const wa = Atomics.waitAsync(ia, 0, 1); Atomics.pause(); [prev, cas, Atomics.load(ia, 0), Atomics.isLockFree(4), w, wa.value].join(',');",
+        );
+        assert_eq!(out, "10,15,99,true,not-equal,not-equal");
+    }
 }

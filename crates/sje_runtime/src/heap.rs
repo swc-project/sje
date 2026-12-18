@@ -461,6 +461,11 @@ pub struct BuiltinPrototypes {
     pub weak_set_proto: ObjId,
     pub weak_ref_proto: ObjId,
     pub finalization_registry_proto: ObjId,
+    pub array_buffer_proto: ObjId,
+    pub shared_array_buffer_proto: ObjId,
+    pub data_view_proto: ObjId,
+    pub typed_array_base_proto: ObjId,
+    pub typed_array_protos: [ObjId; 12],
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -673,6 +678,24 @@ impl Heap {
         let weak_set_proto = alloc_proto(Some(object_proto));
         let weak_ref_proto = alloc_proto(Some(object_proto));
         let finalization_registry_proto = alloc_proto(Some(object_proto));
+        let array_buffer_proto = alloc_proto(Some(object_proto));
+        let shared_array_buffer_proto = alloc_proto(Some(object_proto));
+        let data_view_proto = alloc_proto(Some(object_proto));
+        let typed_array_base_proto = alloc_proto(Some(object_proto));
+        let typed_array_protos = [
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+            alloc_proto(Some(typed_array_base_proto)),
+        ];
         let global_obj = alloc_proto(Some(object_proto));
 
         let mut symbols = Vec::with_capacity(32);
@@ -753,6 +776,11 @@ impl Heap {
                 weak_set_proto,
                 weak_ref_proto,
                 finalization_registry_proto,
+                array_buffer_proto,
+                shared_array_buffer_proto,
+                data_view_proto,
+                typed_array_base_proto,
+                typed_array_protos,
             },
             global_obj,
             globals: FxHashMap::default(),
@@ -2279,6 +2307,13 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(
             self.protos.finalization_registry_proto,
         ));
+        worklist.push(JsValue::from_obj_id(self.protos.array_buffer_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.shared_array_buffer_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.data_view_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.typed_array_base_proto));
+        for p in self.protos.typed_array_protos {
+            worklist.push(JsValue::from_obj_id(p));
+        }
 
         let mut live_weak_maps: Vec<ObjId> = Vec::new();
         let mut live_weak_sets: Vec<ObjId> = Vec::new();
@@ -2505,6 +2540,13 @@ impl Heap {
                                     for c in &fr.cells {
                                         worklist.push(c.held_value);
                                     }
+                                }
+                                ExoticObject::ArrayBuffer(_) => {}
+                                ExoticObject::DataView(dv) => {
+                                    worklist.push(JsValue::from_obj_id(dv.buffer));
+                                }
+                                ExoticObject::TypedArray(ta) => {
+                                    worklist.push(JsValue::from_obj_id(ta.buffer));
                                 }
                             }
                         }
