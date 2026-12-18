@@ -2577,6 +2577,12 @@ fn require_mutable_array(heap: &Heap, this_val: JsValue) -> JsResult<sje_value::
     Ok(aid)
 }
 
+#[inline]
+fn array_uses_property_ops(heap: &Heap, aid: sje_value::ArrId) -> bool {
+    let arr = heap.get_array(aid);
+    arr.extra_props.is_some() || !arr.length_writable
+}
+
 fn array_push(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2584,7 +2590,7 @@ fn array_push(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_mutable_array(heap, this_val)?;
-    if heap.get_array(aid).extra_props.is_some() {
+    if array_uses_property_ops(heap, aid) {
         let mut len = heap.get_array(aid).elements.len();
         for &arg in args {
             heap.array_set_index_strict(invoker, aid, len, arg)?;
@@ -2592,11 +2598,6 @@ fn array_push(
         }
         heap.array_set_length_strict(aid, len)?;
         return Ok(JsValue::from_number(len as f64));
-    }
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
     }
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
@@ -2612,7 +2613,7 @@ fn array_pop(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_mutable_array(heap, this_val)?;
-    if heap.get_array(aid).extra_props.is_some() {
+    if array_uses_property_ops(heap, aid) {
         let len = heap.get_array(aid).elements.len();
         if len == 0 {
             heap.array_set_length_strict(aid, 0)?;
@@ -2623,11 +2624,6 @@ fn array_pop(
         heap.array_delete_index_strict(invoker, aid, new_len)?;
         heap.array_set_length_strict(aid, new_len)?;
         return Ok(popped);
-    }
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
     }
     let popped = heap
         .get_array_mut(aid)
@@ -2645,7 +2641,7 @@ fn array_shift(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_mutable_array(heap, this_val)?;
-    if heap.get_array(aid).extra_props.is_some() {
+    if array_uses_property_ops(heap, aid) {
         let len = heap.get_array(aid).elements.len();
         if len == 0 {
             heap.array_set_length_strict(aid, 0)?;
@@ -2667,11 +2663,6 @@ fn array_shift(
         res?;
         return Ok(first);
     }
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
-    }
     let elems = &mut heap.get_array_mut(aid).elements;
     let res = if elems.is_empty() {
         JsValue::UNDEFINED
@@ -2689,7 +2680,7 @@ fn array_unshift(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_mutable_array(heap, this_val)?;
-    if heap.get_array(aid).extra_props.is_some() {
+    if array_uses_property_ops(heap, aid) {
         let len = heap.get_array(aid).elements.len();
         let arg_count = args.len();
         if arg_count > 0 {
@@ -2703,11 +2694,6 @@ fn array_unshift(
         }
         heap.array_set_length_strict(aid, len + arg_count)?;
         return Ok(JsValue::from_number((len + arg_count) as f64));
-    }
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
     }
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
@@ -2791,7 +2777,7 @@ fn array_splice(
     if heap.array_is_frozen(aid) {
         return Err(JsError::type_error("Cannot modify frozen array"));
     }
-    if heap.get_array(aid).extra_props.is_some() {
+    if array_uses_property_ops(heap, aid) {
         let len = len as usize;
         let item_count = insert.len();
         let root_len = heap.temp_roots.len();
@@ -2825,11 +2811,6 @@ fn array_splice(
         heap.temp_roots.truncate(root_len);
         let removed = res?;
         return Ok(JsValue::from_arr_id(heap.alloc_array(removed)));
-    }
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
     }
     let removed: Vec<JsValue> = heap
         .get_array_mut(aid)

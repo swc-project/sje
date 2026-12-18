@@ -2599,6 +2599,31 @@ mod tests {
             "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-reverse-error' }; wr = new WeakRef(o); return o; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.reverse(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
         );
         assert_eq!(out, "boom,true");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.splice(0, 1, 2); } catch (e) { err = e.name; }\n[err, a[0], a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.pop(); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,1,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.shift(); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.splice(0, 1); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let e1 = '', e2 = ''; try { a.push(3); } catch (e) { e1 = e.name; } try { a.unshift(0); } catch (e) { e2 = e.name; }\n[e1, e2, a[0], a[1], a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,1,2,2");
     }
 
     fn run_js_with_gc(src: &str) -> String {
