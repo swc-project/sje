@@ -3,7 +3,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
-use num_traits::FromPrimitive;
+use num_traits::{FromPrimitive, Signed};
 use sje_value::{JsValue, simd_str};
 
 use crate::{
@@ -1101,18 +1101,39 @@ fn to_bigint_arg(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> 
     Err(JsError::type_error("Cannot convert value to a BigInt"))
 }
 
+const MAX_SAFE_INTEGER_U64: u64 = (1u64 << 53) - 1;
+const MAX_BIGINT_BITS: u64 = 1 << 24;
+
+/// Evaluates ECMAScript `ToIndex(value)`.
+fn to_index(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<u64> {
+    if val.is_undefined() {
+        return Ok(0);
+    }
+    let num = heap.to_number_checked(invoker, val)?;
+    if num.is_nan() {
+        return Ok(0);
+    }
+    if !num.is_finite() {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    let int = num.trunc();
+    if int < 0.0 || int > MAX_SAFE_INTEGER_U64 as f64 {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    Ok(int as u64)
+}
+
 fn bigint_as_int_n(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bits_num =
-        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
-        return Err(JsError::range_error("Invalid index"));
-    }
-    let bits = bits_num.trunc() as usize;
+    let bits = to_index(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
     let bi = to_bigint_arg(
         heap,
         invoker,
@@ -1121,9 +1142,13 @@ fn bigint_as_int_n(
     if bits == 0 {
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
     }
+    if bits > bi.bits() {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    let bits = bits as usize;
     let modulus = BigInt::from(1u8) << bits;
     let mut r = &bi % &modulus;
-    if r < BigInt::from(0) {
+    if r.is_negative() {
         r += &modulus;
     }
     let half = BigInt::from(1u8) << (bits - 1);
@@ -1139,12 +1164,11 @@ fn bigint_as_uint_n(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bits_num =
-        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
-        return Err(JsError::range_error("Invalid index"));
-    }
-    let bits = bits_num.trunc() as usize;
+    let bits = to_index(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
     let bi = to_bigint_arg(
         heap,
         invoker,
@@ -1153,9 +1177,16 @@ fn bigint_as_uint_n(
     if bits == 0 {
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
     }
+    if bits >= bi.bits() && !bi.is_negative() {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    if bits > MAX_BIGINT_BITS && bits > bi.bits() {
+        return Err(JsError::range_error("Maximum BigInt size exceeded"));
+    }
+    let bits = bits as usize;
     let modulus = BigInt::from(1u8) << bits;
     let mut r = &bi % &modulus;
-    if r < BigInt::from(0) {
+    if r.is_negative() {
         r += &modulus;
     }
     Ok(JsValue::from_bigint_id(heap.alloc_bigint(r)))

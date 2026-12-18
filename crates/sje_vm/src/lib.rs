@@ -136,6 +136,27 @@ mod tests {
         );
 
         assert_eq!(
+            run_js(
+                "[BigInt.asUintN(NaN, 1n), BigInt.asIntN(-0.5, 1n), BigInt.asIntN(undefined, 1n), BigInt.asIntN(2 ** 53 - 1, -1n), BigInt.asUintN(2 ** 53 - 1, 1n)].join(',');"
+            ),
+            "0,0,0,-1,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "let errs = []; for (const w of [-1, 2 ** 53, Infinity]) { try { BigInt.asIntN(w, 1n); } catch (e) { errs.push(e.name); } }\nerrs.join(',');"
+            ),
+            "RangeError,RangeError,RangeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "let err = ''; try { BigInt.asUintN(2 ** 53, 1n); } catch (e) { err = e.name; }\nerr;"
+            ),
+            "RangeError"
+        );
+
+        assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
             "TypeError"
         );
