@@ -668,6 +668,217 @@ mod tests {
     }
 
     #[test]
+    fn regexp_matching_and_string_methods() {
+        assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
+
+        assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('AbC')"), "true");
+
+        assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('ABC')"), "false");
+
+        assert_eq!(run_js("/(?i:a(?s:b))c/.test('aBC')"), "false");
+
+        assert_eq!(
+            run_js("const re = /a/g; re[Symbol.replace] = () => 'custom'; 'a'.replaceAll(re, 'b')"),
+            "custom"
+        );
+
+        assert_eq!(
+            run_js("const re = /a/g; re[Symbol.matchAll] = () => ['ok']; 'a'.matchAll(re)[0]"),
+            "ok"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; let err = ''; try { 'a'.replaceAll(re, 'b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re[Symbol.replace] = 123; let err = ''; try { 'a'.replaceAll(re, 'b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re[Symbol.matchAll] = 123; let err = ''; try { 'a'.matchAll(re); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("const m = /\\1*?(?=(a))ab/.exec('aab'); [m[0], m[1], m.index].join(',')"),
+            "ab,a,1"
+        );
+
+        assert_eq!(
+            run_js("const m = /(a*)a/.exec('a'); [m[0], m[1]].join(',')"),
+            "a,"
+        );
+
+        assert_eq!(
+            run_js("const m = /(a*)a/.exec('aa'); [m[0], m[1]].join(',')"),
+            "aa,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(a+)a/.exec('aa'); [m[0], m[1]].join(',')"),
+            "aa,a"
+        );
+
+        assert_eq!(run_js("/(?:a*|b)a/.exec('aa')[0]"), "aa");
+
+        assert_eq!(
+            run_js("const m = /(a|ab)+c/.exec('abc'); [m[0], m[1]].join(',')"),
+            "abc,ab"
+        );
+
+        assert_eq!(
+            run_js("const m = /((a*)a)b/.exec('aab'); [m[0], m[1], m[2]].join(',')"),
+            "aab,aa,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?<=a(a+))c/.exec('aaac'); [m[0], m[1]].join(',')"),
+            "c,aa"
+        );
+
+        assert_eq!(run_js("/^..$/.test('😀')"), "true");
+
+        assert_eq!(run_js("/^.$/.test('😀')"), "false");
+
+        assert_eq!(run_js("/^.$/u.test('😀')"), "true");
+
+        assert_eq!(run_js("/^..$/u.test('😀')"), "false");
+
+        assert_eq!(run_js("/😀/.test('😀')"), "true");
+
+        assert_eq!(run_js("/^😀$/.test('😀')"), "true");
+
+        assert_eq!(
+            run_js("const m = /(..)/d.exec('a😀b'); [m.index, m.indices[1].join('-')].join(',')"),
+            "0,0-2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const m = /a(..)(b)/d.exec('a😀b'); [m[1], m[2], m.indices[1].join('-'), m.indices[2].join('-')].join(',')"
+            ),
+            "😀,b,1-3,3-4"
+        );
+
+        assert_eq!(run_js("'a😀b'.replace(/😀/, 'X')"), "aXb");
+
+        assert_eq!(
+            run_js(
+                "const re = /./g; const idx = []; let m; while ((m = re.exec('😀')) !== null) idx.push(m.index); idx.join(',')"
+            ),
+            "0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /./gu; const idx = []; let m; while ((m = re.exec('😀')) !== null) idx.push(m.index); idx.join(',')"
+            ),
+            "0"
+        );
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/(?:)/))"), r#"["a","b"]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/$/))"), r#"["ab"]"#);
+
+        assert_eq!(run_js("JSON.stringify(''.split(/(?:)/))"), "[]");
+
+        assert_eq!(run_js("JSON.stringify(''.split(/a/))"), r#"[""]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/b/))"), r#"["a",""]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/b?/))"), r#"["a",""]"#);
+
+        assert_eq!(
+            run_js("JSON.stringify('aba'.split(/a*/))"),
+            r#"["","b",""]"#
+        );
+
+        assert_eq!(run_js("JSON.stringify('😀'.split(/(?:)/u))"), r#"["😀"]"#);
+
+        assert_eq!(run_js("/^(?:a|b)+$/.test('a'.repeat(50000))"), "true");
+
+        assert_eq!(
+            run_js("/^(?:a|b)+c$/.test('ab'.repeat(25000) + 'c')"),
+            "true"
+        );
+
+        assert_eq!(run_js("/^(?:a|b)+c$/.test('a'.repeat(50000))"), "false");
+
+        assert_eq!(run_js("/^(?:a+|b)+$/.test('a'.repeat(50000))"), "true");
+
+        assert_eq!(
+            run_js("const m = /(a|)*b/.exec('ab'); [m[0], m[1]].join(',')"),
+            "ab,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?:a|b)+?c/.exec('ababc'); m[0]"),
+            "ababc"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?<=(?:a|b)+)c/.exec('aaabac'); [m[0], m.index].join(',')"),
+            "c,5"
+        );
+
+        assert_eq!(run_js("'😀'.replace(/./g, '$&')"), "😀");
+
+        assert_eq!(run_js("'a😀b'.replace(/./g, '$&')"), "a😀b");
+
+        assert_eq!(run_js("'😀'.replace(/./, '$&')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(.)(.)/, '$1$2')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(?<a>.)(?<b>.)/, '$<a>$<b>')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(?=.)/g, '')"), "😀");
+
+        assert_eq!(
+            run_js(
+                "const re = /$/g; re.lastIndex = 1.5; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            ",1,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/y; re.lastIndex = 0.9; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re.lastIndex = -3.7; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re.lastIndex = NaN; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /$/g; re.lastIndex = Infinity; const m = re.exec('a'); [m === null, re.lastIndex].join(',')"
+            ),
+            "true,0"
+        );
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",

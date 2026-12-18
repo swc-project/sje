@@ -2217,18 +2217,22 @@ fn string_replace_all(
 ) -> JsResult<JsValue> {
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(re) = heap.as_regexp(search_val) {
-        if !re.flags.global {
-            return Err(JsError::type_error(
-                "String.prototype.replaceAll called with a non-global RegExp argument",
-            ));
-        }
-        return crate::regexp::regexp_sym_replace(heap, invoker, search_val, &[this_val, repl_val]);
+    if let Some(re) = heap.as_regexp(search_val)
+        && !re.flags.global
+    {
+        return Err(JsError::type_error(
+            "String.prototype.replaceAll called with a non-global RegExp argument",
+        ));
     }
     if !search_val.is_undefined() && !search_val.is_null() {
         let sym_repl = heap.well_known_symbols.replace;
         let replacer = heap.get_prop_key_invoker(invoker, search_val, PropKey::Sym(sym_repl))?;
-        if heap.is_callable_val(replacer) {
+        if !replacer.is_undefined() && !replacer.is_null() {
+            if !heap.is_callable_val(replacer) {
+                return Err(JsError::type_error(
+                    "Symbol.replace property is not a function",
+                ));
+            }
             return invoker.invoke(heap, replacer, search_val, &[this_val, repl_val]);
         }
     }
@@ -2315,18 +2319,22 @@ fn string_match_all(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(re) = heap.as_regexp(re_arg) {
-        if !re.flags.global {
-            return Err(JsError::type_error(
-                "String.prototype.matchAll called with a non-global RegExp argument",
-            ));
-        }
-        return crate::regexp::regexp_sym_match_all(heap, invoker, re_arg, &[this_val]);
+    if let Some(re) = heap.as_regexp(re_arg)
+        && !re.flags.global
+    {
+        return Err(JsError::type_error(
+            "String.prototype.matchAll called with a non-global RegExp argument",
+        ));
     }
     if !re_arg.is_undefined() && !re_arg.is_null() {
         let sym_ma = heap.well_known_symbols.match_all;
         let matcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_ma))?;
-        if heap.is_callable_val(matcher) {
+        if !matcher.is_undefined() && !matcher.is_null() {
+            if !heap.is_callable_val(matcher) {
+                return Err(JsError::type_error(
+                    "Symbol.matchAll property is not a function",
+                ));
+            }
             return invoker.invoke(heap, matcher, re_arg, &[this_val]);
         }
     }
