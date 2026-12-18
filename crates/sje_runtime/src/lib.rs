@@ -349,4 +349,23 @@ mod tests {
         }
         assert!(weak_map_get(&heap, wm, dead_key).is_none());
     }
+
+    #[test]
+    fn array_hole_inherited_property() {
+        let mut heap = Heap::new();
+        let arr = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::EMPTY]));
+        assert!(!heap.has_property(arr, JsValue::from_i32(0)).unwrap());
+        assert_eq!(
+            heap.get_element(arr, JsValue::from_i32(0)).unwrap(),
+            JsValue::UNDEFINED
+        );
+
+        let k0 = heap.intern("0");
+        heap.set_object_prop(heap.protos.array_proto, k0, JsValue::from_i32(42));
+        assert!(heap.has_property(arr, JsValue::from_i32(0)).unwrap());
+        assert_eq!(
+            heap.get_element(arr, JsValue::from_i32(0)).unwrap(),
+            JsValue::from_i32(42)
+        );
+    }
 }

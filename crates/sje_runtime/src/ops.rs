@@ -1340,7 +1340,11 @@ impl Heap {
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let elems = &self.get_array(aid).elements;
-                return Ok(elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED));
+                if let Some(&v) = elems.get(idx)
+                    && !v.is_empty()
+                {
+                    return Ok(v);
+                }
             }
             return self.get_object_prop_invoker(invoker, self.protos.array_proto, pkey, None);
         }
@@ -1731,10 +1735,19 @@ impl Heap {
             && idx >= 0
         {
             let elems = &self.get_array(aid).elements;
-            return Ok(elems
-                .get(idx as usize)
-                .copied()
-                .unwrap_or(JsValue::UNDEFINED));
+            if let Some(&v) = elems.get(idx as usize)
+                && !v.is_empty()
+            {
+                return Ok(v);
+            }
+            let pkey = self.to_prop_key(key);
+            if let PropKey::Str(k) = pkey
+                && let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, k)
+            {
+                return self.get_object_prop_invoker(invoker, extra, pkey, None);
+            }
+            return self.get_object_prop_invoker(invoker, self.protos.array_proto, pkey, None);
         }
         if let Some(sid) = target.as_str_id()
             && let Some(idx) = key.as_i32()
@@ -1890,7 +1903,17 @@ impl Heap {
             && let Some(idx) = key.as_i32()
             && idx >= 0
         {
-            return Ok((idx as usize) < self.get_array(aid).elements.len());
+            let elems = &self.get_array(aid).elements;
+            if (idx as usize) < elems.len() && !elems[idx as usize].is_empty() {
+                return Ok(true);
+            }
+            let key_id = self.to_property_key(key);
+            if let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, key_id)
+            {
+                return Ok(true);
+            }
+            return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
         let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
@@ -1917,7 +1940,10 @@ impl Heap {
                 return Ok(true);
             }
             if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
-                return Ok(idx < self.get_array(aid).elements.len());
+                let elems = &self.get_array(aid).elements;
+                if idx < elems.len() && !elems[idx].is_empty() {
+                    return Ok(true);
+                }
             }
             return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }

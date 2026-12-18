@@ -1577,6 +1577,11 @@ mod tests {
         assert_eq!(out, "1");
 
         let out = run_js(
+            "Array.prototype[1] = 99; [1, 2].flatMap((v, i, a) => { if (i === 0) a.pop(); return [v]; }).join(',');",
+        );
+        assert_eq!(out, "1,99");
+
+        let out = run_js(
             "[{toString(){return 'b'}},{toString(){return 'a'}}].toSorted().map(x => x.toString()).join(',');",
         );
         assert_eq!(out, "a,b");

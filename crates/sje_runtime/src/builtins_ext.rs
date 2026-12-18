@@ -1048,15 +1048,12 @@ fn array_flat_map(
     let len = h.get_array(aid).elements.len();
     let mut out = Vec::new();
     for i in 0..len {
-        let present = {
-            let elems = &h.get_array(aid).elements;
-            i < elems.len() && !elems[i].is_empty()
-        };
-        if !present {
+        let key = JsValue::from_number(i as f64);
+        if !h.has_property_invoker(inv, t, key)? {
             continue;
         }
-        let v = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
-        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
+        let v = h.get_element_invoker(inv, t, key)?;
+        let mapped = inv.invoke(h, cb, this_arg, &[v, key, t])?;
         if let Some(sub_aid) = mapped.as_arr_id() {
             for &el in &h.get_array(sub_aid).elements {
                 if !el.is_empty() {
