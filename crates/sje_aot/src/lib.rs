@@ -142,6 +142,17 @@ mod tests {
         (out_vm, out_aot)
     }
 
+    fn run_aot_native_err(src: &str) -> (bool, Vec<String>) {
+        let m = compile_source(src, "parity.js").unwrap();
+        let engine = AotEngine::compile(&m).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut h = Heap::new();
+        h.enable_output_capture();
+        let mut vm = Vm::new(m, &mut h);
+        let is_err = engine.execute(&mut vm, &mut h).is_err();
+        (is_err, h.captured_output().to_vec())
+    }
+
     #[test]
     fn vm_and_aot_parity() {
         let (vm, aot) = run_both(
@@ -225,6 +236,13 @@ mod tests {
         );
         assert_eq!(vm, "2026|1|1,2,3|{\"n\":99}");
         assert_eq!(vm, aot);
+
+        // Object spread getter exception aborts AOT execution without running later side effects
+        let (is_err, output) = run_aot_native_err(
+            "const o = { get x() { throw new Error('boom'); } }; const copy = { ...o }; console.log('after'); copy;",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
     }
 
     #[test]

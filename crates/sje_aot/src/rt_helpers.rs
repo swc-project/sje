@@ -536,23 +536,25 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
     }
 }
 
-unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) {
+unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
+        let mut res = Ok(JsValue::UNDEFINED);
         if let (Some(dst_oid), Some(src_oid)) = (v(obj).as_obj_id(), v(src).as_obj_id()) {
             let keys = heap.object_own_keys_mut(src_oid);
             for k in keys {
                 match heap.get_property_invoker(vm, v(src), k) {
                     Ok(val) => heap.set_object_prop(dst_oid, k, val),
                     Err(e) => {
-                        (*ctx).last_error = Some(e);
+                        res = Err(e);
                         break;
                     }
                 }
             }
         }
         (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
