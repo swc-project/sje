@@ -90,6 +90,27 @@ mod tests {
         assert_eq!(simd_str::find_bytes(ascii_long, b"missing"), None);
         assert_eq!(simd_str::count_byte(ascii_long, b' '), 9);
 
+        let mut space_positions = Vec::new();
+        simd_str::for_each_byte(ascii_long, b' ', |pos| {
+            space_positions.push(pos);
+            true
+        });
+        assert_eq!(space_positions, vec![3, 9, 15, 19, 25, 30, 34, 39, 43]);
+
+        let mut first_three = Vec::new();
+        simd_str::for_each_byte(ascii_long, b' ', |pos| {
+            first_three.push(pos);
+            first_three.len() < 3
+        });
+        assert_eq!(first_three, vec![3, 9, 15]);
+
+        let mut short_positions = Vec::new();
+        simd_str::for_each_byte(b"a,b,c", b',', |pos| {
+            short_positions.push(pos);
+            true
+        });
+        assert_eq!(short_positions, vec![1, 3]);
+
         let lowered = simd_str::to_ascii_lowercase(b"Hello, World! ABCDEFGHIJKLMNOPQRSTUVWXYZ 123");
         assert_eq!(lowered, b"hello, world! abcdefghijklmnopqrstuvwxyz 123");
 
