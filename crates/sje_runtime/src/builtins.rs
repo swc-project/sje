@@ -1686,14 +1686,18 @@ fn format_i64_radix(mut n: i64, radix: u32) -> String {
 
 fn builtin_string_call(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if args.is_empty() {
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
-    let id = heap.to_js_string(args[0]);
+    if args[0].is_symbol() {
+        let id = heap.to_js_string(args[0]);
+        return Ok(JsValue::from_str_id(id));
+    }
+    let id = heap.to_string_checked(invoker, args[0])?;
     Ok(JsValue::from_str_id(id))
 }
 
@@ -2742,26 +2746,55 @@ fn array_concat(
 
 fn array_join(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(this_val);
+    let len = heap.get_array(aid).elements.len();
     let sep = match args.first().copied() {
-        Some(v) if !v.is_undefined() => heap.value_to_string(v),
+        Some(v) if !v.is_undefined() => {
+            let sid_res = heap.to_string_checked(invoker, v);
+            let sid = match sid_res {
+                Ok(sid) => sid,
+                Err(err) => {
+                    heap.truncate_temp_roots(root_mark);
+                    return Err(err);
+                }
+            };
+            heap.get_str(sid).to_owned()
+        }
         _ => ",".to_owned(),
     };
-    let elems = heap.get_array(aid).elements.clone();
-    let mut out = String::new();
-    for (idx, el) in elems.into_iter().enumerate() {
-        if idx > 0 {
-            out.push_str(&sep);
-        }
-        if !el.is_nullish() && !el.is_empty() {
-            out.push_str(&heap.value_to_string(el));
-        }
+    if heap.active_array_joins.contains(&aid) {
+        heap.truncate_temp_roots(root_mark);
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    heap.active_array_joins.push(aid);
+    let res = (|| -> JsResult<String> {
+        let mut out = String::new();
+        for idx in 0..len {
+            if idx > 0 {
+                out.push_str(&sep);
+            }
+            let el =
+                heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
+            if !el.is_nullish() && !el.is_empty() {
+                let el_mark = heap.temp_roots_mark();
+                heap.push_temp_root(el);
+                let sid_res = heap.to_string_checked(invoker, el);
+                heap.truncate_temp_roots(el_mark);
+                let sid = sid_res?;
+                out.push_str(heap.get_str(sid));
+            }
+        }
+        Ok(out)
+    })();
+    heap.active_array_joins.pop();
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_str_id(heap.alloc_string(res?)))
 }
 
 fn array_reverse(
@@ -4151,7 +4184,11 @@ fn object_proto_to_string(
         "[object Map]"
     } else if this_val.is_set() {
         "[object Set]"
-    } else if this_val.is_error() {
+    } else if this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid))
+    {
         "[object Error]"
     } else {
         "[object Object]"

@@ -25,6 +25,7 @@ pub struct PreparedModule {
     pub ics: Vec<Vec<ShapeIc>>,
     pub template_cache: Vec<JsValue>,
     pub call_key: StrId,
+    pub construct_key: StrId,
 }
 
 impl PreparedModule {
@@ -55,6 +56,7 @@ impl PreparedModule {
             .collect();
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         let call_key = heap.intern("__call__");
+        let construct_key = heap.intern("__construct__");
         Self {
             module,
             str_ids,
@@ -62,6 +64,7 @@ impl PreparedModule {
             ics,
             template_cache,
             call_key,
+            construct_key,
         }
     }
 }
@@ -2585,12 +2588,43 @@ impl Vm {
                             None
                         })
                     } else if let Some(oid) = callee_val.as_obj_id()
+                        && matches!(
+                            heap.get_object(oid).exotic(),
+                            Some(ExoticObject::BoundFunction(_))
+                        )
+                    {
+                        let call_args: SmallVec<[JsValue; 8]> =
+                            self.regs[base + args_start as usize
+                                ..base + args_start as usize + argc as usize]
+                                .iter()
+                                .copied()
+                                .collect();
+                        self.construct_value(heap, callee_val, &call_args).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    } else if let Some(oid) = callee_val.as_obj_id()
                         && {
                             let no_ctor = heap.intern("__no_construct__");
                             heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
                         }
                     {
                         Err(JsError::type_error("Target is not a constructor"))
+                    } else if let Some(oid) = callee_val.as_obj_id()
+                        && let Some(nid) = heap
+                            .get_object_prop(oid, self.prepared.construct_key)
+                            .as_native_fn_id()
+                    {
+                        self.dispatch_call_from_regs(
+                            heap,
+                            JsValue::from_native_fn_id(nid),
+                            JsValue::UNDEFINED,
+                            base + args_start as usize,
+                            argc as usize,
+                            base + dst as usize,
+                            None,
+                        )
+                        .map(|()| None)
                     } else {
                         // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
                         self.dispatch_call_from_regs(
@@ -2925,7 +2959,20 @@ impl Vm {
                         .iter()
                         .copied()
                         .collect();
-                    let res = func(heap, self, JsValue::from_obj_id(state), &args)?;
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), &args);
+                    heap.truncate_gc_roots(root_mark);
+                    self.regs[dst_idx] = res?;
+                    return Ok(());
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + argc);
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(&self.regs[args_start..args_start + argc]);
+                    let res = self.invoke(heap, target, bound_this, &final_args)?;
                     self.regs[dst_idx] = res;
                     return Ok(());
                 }
@@ -3089,7 +3136,7 @@ impl Vm {
             }
             self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
         } else {
-            self.invoke(heap, sc, cur_this, &args)?
+            self.construct_value(heap, sc, &args)?
         };
         let effective_this = if res_val.is_object_like() {
             self.frames[frame_idx].this_val = res_val;
@@ -3445,7 +3492,19 @@ impl JsInvoker for Vm {
                 }
                 Some(ExoticObject::BoundNative { func, state }) => {
                     let (func, state) = (*func, *state);
-                    return func(heap, self, JsValue::from_obj_id(state), args);
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), args);
+                    heap.truncate_gc_roots(root_mark);
+                    return res;
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(args);
+                    return self.invoke(heap, target, bound_this, &final_args);
                 }
                 Some(ExoticObject::Proxy(_)) => {
                     return heap.proxy_apply(self, oid, this_val, args);
@@ -3488,10 +3547,29 @@ impl JsInvoker for Vm {
                 Some(inst),
             );
         }
-        if let Some(oid) = target.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            return heap.proxy_construct(self, oid, args, target);
+        if let Some(oid) = target.as_obj_id() {
+            if let Some(ExoticObject::BoundFunction(bf)) = heap.get_object(oid).exotic() {
+                let inner_target = bf.target;
+                let mut final_args: SmallVec<[JsValue; 8]> =
+                    SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                final_args.extend_from_slice(&bf.bound_args);
+                final_args.extend_from_slice(args);
+                return self.construct_value(heap, inner_target, &final_args);
+            }
+            if heap.is_proxy_obj(oid) {
+                return heap.proxy_construct(self, oid, args, target);
+            }
+            let no_ctor = heap.intern("__no_construct__");
+            if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
+            if let Some(nid) = heap
+                .get_object_prop(oid, self.prepared.construct_key)
+                .as_native_fn_id()
+            {
+                let func = heap.native_fn(nid).func;
+                return func(heap, self, JsValue::UNDEFINED, args);
+            }
         }
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }
