@@ -660,5 +660,33 @@ mod tests {
         let out =
             run_js("const arr = [1, 2]; const p = new Proxy(arr, {}); p[1] = 9;\narr.join(',');");
         assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "let err = ''; try { new Proxy(Object.freeze({ x: 1 }), { get() { return 2; } }).x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "new Proxy(Object.freeze({ x: 1 }), { get() { return 1; } }).x + ':' + Number.isNaN(new Proxy(Object.freeze({ n: NaN }), { get() { return NaN; } }).n);",
+        );
+        assert_eq!(out, "1:true");
+
+        let out = run_js(
+            "let err = ''; try { new Proxy(Object.freeze({ z: -0 }), { get() { return 0; } }).z; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("new Proxy(Object.seal({ x: 1 }), { get() { return 2; } }).x;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "const target = Object.defineProperty({}, 'a', { set() {}, configurable: false }); let err = ''; try { new Proxy(target, { get() { return 1; } }).a; } catch (e) { err = e.name; }\n[err, new Proxy(target, { get() { return undefined; } }).a === undefined].join(',');",
+        );
+        assert_eq!(out, "TypeError,true");
+
+        let out = run_js(
+            "const inner = new Proxy(Object.freeze({ x: 1 }), {}); let err = ''; try { new Proxy(inner, { get() { return 2; } }).x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
     }
 }
