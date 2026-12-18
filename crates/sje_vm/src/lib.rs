@@ -2110,8 +2110,11 @@ mod tests {
         );
         assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");
 
-        let out = run_js("[decodeURI('%C3%A9%2F'), decodeURIComponent('%C3%A9%2F')].join('|');");
-        assert_eq!(out, "é%2F|é/");
+        let out = run_js("decodeURI('%C3%A9%2F');");
+        assert_eq!(out, "é%2F");
+
+        let out = run_js("decodeURIComponent('%C3%A9%2F');");
+        assert_eq!(out, "é/");
 
         let out =
             run_js("let err = ''; try { decodeURI('%C0%AF'); } catch (e) { err = e.name; } err;");
@@ -2122,15 +2125,41 @@ mod tests {
         );
         assert_eq!(out, "125");
 
-        let out = run_js(
-            "function Pair(a, b) { this.a = a; this.b = b; }\nconst B = Pair.bind({ a: 99 }, 7); const inst = new B(3); [inst.a, inst.b, inst instanceof Pair, inst instanceof B, B.name, B.length].join('|');",
-        );
-        assert_eq!(out, "7|3|true|true|bound Pair|1");
+        let run_pair_bound = |expr: &str| {
+            run_js(&format!(
+                "function Pair(a, b) {{ this.a = a; this.b = b; }}\nconst B = Pair.bind({{ a: 99 }}, 7); {expr}"
+            ))
+        };
 
-        let out = run_js(
-            "function Triple(a, b, c) { this.sum = a + b + c; }\nconst B1 = Triple.bind(null, 1); const B2 = B1.bind(null, 20); const inst = new B2(300); [inst.sum, inst instanceof Triple, new (Function.prototype.bind.call(Date, null, 0))().getTime()].join('|');",
-        );
-        assert_eq!(out, "321|true|0");
+        let out = run_pair_bound("const inst = new B(3); [inst.a, inst.b].join('|');");
+        assert_eq!(out, "7|3");
+
+        let out = run_pair_bound("new B(3) instanceof Pair;");
+        assert_eq!(out, "true");
+
+        let out = run_pair_bound("new B(3) instanceof B;");
+        assert_eq!(out, "true");
+
+        let out = run_pair_bound("B.name;");
+        assert_eq!(out, "bound Pair");
+
+        let out = run_pair_bound("B.length;");
+        assert_eq!(out, "1");
+
+        let run_triple_bound = |expr: &str| {
+            run_js(&format!(
+                "function Triple(a, b, c) {{ this.sum = a + b + c; }}\nconst B = Triple.bind(null, 1).bind(null, 20); {expr}"
+            ))
+        };
+
+        let out = run_triple_bound("new B(300).sum;");
+        assert_eq!(out, "321");
+
+        let out = run_triple_bound("new B(300) instanceof Triple;");
+        assert_eq!(out, "true");
+
+        let out = run_js("new (Function.prototype.bind.call(Date, null, 0))().getTime();");
+        assert_eq!(out, "0");
 
         let out = run_js(
             "function F() {}\nF[Symbol.hasInstance] = () => false; const B = F.bind(null); new F() instanceof B;",
