@@ -1245,12 +1245,20 @@ impl<'a> Matcher<'a> {
         // Zero-allocation fast path when the quantified body contains no capturing groups.
         if capture_range.0 > capture_range.1 {
             if !greedy {
+                let saved_caps = if caps.len() > 1 && !rest.is_empty() {
+                    Some(caps.clone())
+                } else {
+                    None
+                };
                 let mut cur_pos = pos;
                 for count in 0..=limit {
-                    if count >= min
-                        && let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, caps, reverse)
-                    {
-                        return Some(end);
+                    if count >= min {
+                        if let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, caps, reverse) {
+                            return Some(end);
+                        }
+                        if let Some(ref sc) = saved_caps {
+                            caps.clone_from(sc);
+                        }
                     }
                     if count == limit {
                         break;

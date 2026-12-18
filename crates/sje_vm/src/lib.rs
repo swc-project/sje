@@ -444,6 +444,11 @@ mod tests {
             ),
             "TypeError"
         );
+
+        assert_eq!(
+            run_js("const m = /\\1*?(?=(a))ab/.exec('aab'); [m[0], m[1], m.index].join(',')"),
+            "ab,a,1"
+        );
     }
 
     #[test]
