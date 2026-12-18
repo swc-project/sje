@@ -428,6 +428,21 @@ mod tests {
         );
         assert_eq!(out, "7,9,true");
         assert!(gcs > 0);
+
+        let out = run_js(
+            "async function* g() { await 0; yield 1; yield 2; }\nconst i = g(); Promise.all([i.next(), i.next()]).then(r => console.log(r[0].value + ',' + r[1].value));",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "async function* g() { await 0; yield 1; await 0; yield 2; }\nconst i = g(); Promise.all([i.next(), i.next(), i.next()]).then(r => console.log(r.map(x => String(x.value) + ':' + x.done).join(',')));",
+        );
+        assert_eq!(out, "1:false,2:false,undefined:true");
+
+        let out = run_js(
+            "async function* g() { await 0; yield 1; yield 2; }\nconst i = g(); Promise.all([i.next(), i.return(99)]).then(r => console.log(r.map(x => x.value + ':' + x.done).join(',')));",
+        );
+        assert_eq!(out, "1:false,99:true");
     }
 
     #[test]

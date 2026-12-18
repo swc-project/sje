@@ -1,11 +1,16 @@
 //! Register-based bytecode VM with flat register stack and monomorphic inline caches.
 
-use std::{collections::HashMap, hint::cold_path, path::Path};
+use std::{
+    collections::{HashMap, VecDeque},
+    hint::cold_path,
+    path::Path,
+};
 
 use sje_compiler::{CompiledModule, ConstValue, Instr, compile_module_source, compile_source};
 use sje_runtime::{
-    ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap, JsClosure, JsError,
-    JsInvoker, JsResult, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId,
+    AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap,
+    JsClosure, JsError, JsInvoker, JsResult, PrivateSlot, PromiseReaction, PromiseStatus, PropKey,
+    ShapeIc, UpvalueId,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
@@ -464,6 +469,7 @@ impl Vm {
             is_generator,
             yield_dst: 0,
             pending_promise: None,
+            async_queue: VecDeque::new(),
         };
         let obj_proto = if is_generator {
             if is_async {
@@ -513,7 +519,10 @@ impl Vm {
             let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() else {
                 return Err(JsError::type_error("Incompatible generator receiver"));
             };
-            let was_yield = g.status == GeneratorStatus::SuspendedYield;
+            let was_yield = matches!(
+                g.status,
+                GeneratorStatus::SuspendedYield | GeneratorStatus::SuspendedAwait
+            );
             g.status = GeneratorStatus::Executing;
             (
                 g.proto_id,
@@ -645,6 +654,31 @@ impl Vm {
         Ok(())
     }
 
+    fn pop_async_gen_request(heap: &mut Heap, gen_obj: ObjId) -> Option<AsyncGenRequest> {
+        if let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() {
+            g.async_queue.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn step_async_gen(
+        &mut self,
+        heap: &mut Heap,
+        gen_obj: ObjId,
+        promise_id: ObjId,
+        val: JsValue,
+        is_throw: bool,
+    ) -> JsResult<()> {
+        Self::set_gen_pending_promise(heap, gen_obj, Some(promise_id));
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(gen_obj);
+        self.temp_roots.push(promise_id);
+        let res = self.resume_async_gen_inner(heap, gen_obj, promise_id, val, is_throw);
+        self.temp_roots.truncate(root_len);
+        res
+    }
+
     fn resume_async_gen_inner(
         &mut self,
         heap: &mut Heap,
@@ -670,11 +704,13 @@ impl Vm {
         };
         match outcome {
             Ok(FrameOutcome::Yielded(v)) => {
+                Self::pop_async_gen_request(heap, gen_obj);
                 Self::set_gen_pending_promise(heap, gen_obj, None);
                 let iter_res = make_iter_result(heap, v, false);
                 heap.resolve_promise(self, promise_id, iter_res)?;
             }
             Ok(FrameOutcome::Returned(v)) => {
+                Self::pop_async_gen_request(heap, gen_obj);
                 Self::mark_gen_completed(heap, gen_obj);
                 let iter_res = make_iter_result(heap, v, true);
                 heap.resolve_promise(self, promise_id, iter_res)?;
@@ -694,9 +730,71 @@ impl Vm {
                     let frame = self.frames.pop().unwrap();
                     self.regs.truncate(frame.base);
                 }
+                Self::pop_async_gen_request(heap, gen_obj);
                 Self::mark_gen_completed(heap, gen_obj);
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(promise_id, ev);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_async_gen_queue(&mut self, heap: &mut Heap, gen_obj: ObjId) -> JsResult<()> {
+        loop {
+            let (status, req) = match heap.get_object(gen_obj).exotic() {
+                Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => {
+                    (g.status, g.async_queue.front().copied())
+                }
+                _ => break,
+            };
+            let Some(req) = req else {
+                break;
+            };
+            match status {
+                GeneratorStatus::Executing | GeneratorStatus::SuspendedAwait => break,
+                GeneratorStatus::Completed => {
+                    Self::pop_async_gen_request(heap, gen_obj);
+                    match req.kind {
+                        GeneratorResumeKind::Next => {
+                            let r = make_iter_result(heap, JsValue::UNDEFINED, true);
+                            heap.fulfill_promise_direct(req.promise_id, r);
+                        }
+                        GeneratorResumeKind::Return => {
+                            let r = make_iter_result(heap, req.val, true);
+                            heap.fulfill_promise_direct(req.promise_id, r);
+                        }
+                        GeneratorResumeKind::Throw => {
+                            heap.reject_promise(req.promise_id, req.val);
+                        }
+                    }
+                }
+                GeneratorStatus::SuspendedStart => match req.kind {
+                    GeneratorResumeKind::Return => {
+                        Self::pop_async_gen_request(heap, gen_obj);
+                        Self::mark_gen_completed(heap, gen_obj);
+                        let r = make_iter_result(heap, req.val, true);
+                        heap.fulfill_promise_direct(req.promise_id, r);
+                    }
+                    GeneratorResumeKind::Throw => {
+                        Self::pop_async_gen_request(heap, gen_obj);
+                        Self::mark_gen_completed(heap, gen_obj);
+                        heap.reject_promise(req.promise_id, req.val);
+                    }
+                    GeneratorResumeKind::Next => {
+                        self.step_async_gen(heap, gen_obj, req.promise_id, req.val, false)?;
+                    }
+                },
+                GeneratorStatus::SuspendedYield => {
+                    if req.kind == GeneratorResumeKind::Return {
+                        Self::pop_async_gen_request(heap, gen_obj);
+                        Self::mark_gen_completed(heap, gen_obj);
+                        let r = make_iter_result(heap, req.val, true);
+                        heap.fulfill_promise_direct(req.promise_id, r);
+                    } else {
+                        let is_throw = req.kind == GeneratorResumeKind::Throw;
+                        self.step_async_gen(heap, gen_obj, req.promise_id, req.val, is_throw)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -2121,7 +2219,7 @@ impl Vm {
                             g.local_cells = rare.local_cells;
                             g.arguments_obj = rare.arguments_obj;
                             g.yield_dst = dst;
-                            g.status = GeneratorStatus::SuspendedYield;
+                            g.status = GeneratorStatus::SuspendedAwait;
                         }
                         Ok(Some(FrameOutcome::Awaited(awaited)))
                     } else {
@@ -2655,7 +2753,7 @@ impl JsInvoker for Vm {
             _ => return Err(JsError::type_error("Incompatible generator receiver")),
         };
         match status {
-            GeneratorStatus::Executing => {
+            GeneratorStatus::Executing | GeneratorStatus::SuspendedAwait => {
                 return Err(JsError::type_error("Generator is already running"));
             }
             GeneratorStatus::Completed => {
@@ -2732,18 +2830,16 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_throw: bool,
     ) -> JsResult<()> {
-        let is_gen = match heap.get_object(gen_obj).exotic() {
-            Some(ExoticObject::Generator(g)) => g.is_generator,
+        let (is_gen, status) = match heap.get_object(gen_obj).exotic() {
+            Some(ExoticObject::Generator(g)) => (g.is_generator, g.status),
             _ => return Ok(()),
         };
         if is_gen {
-            Self::set_gen_pending_promise(heap, gen_obj, Some(promise_id));
-            let root_len = self.temp_roots.len();
-            self.temp_roots.push(gen_obj);
-            self.temp_roots.push(promise_id);
-            let res = self.resume_async_gen_inner(heap, gen_obj, promise_id, val, is_throw);
-            self.temp_roots.truncate(root_len);
-            res
+            if status != GeneratorStatus::SuspendedAwait {
+                return Ok(());
+            }
+            self.step_async_gen(heap, gen_obj, promise_id, val, is_throw)?;
+            self.drain_async_gen_queue(heap, gen_obj)
         } else {
             self.drive_async_frame(heap, gen_obj, promise_id, Some((val, is_throw)))
         }
@@ -2757,8 +2853,19 @@ impl JsInvoker for Vm {
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
         let step_promise = heap.alloc_promise();
-        let status = match heap.get_object(gen_obj).exotic() {
-            Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => g.status,
+        let should_drain = match heap.get_object_mut(gen_obj).exotic_mut() {
+            Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => {
+                g.async_queue.push_back(AsyncGenRequest {
+                    kind,
+                    val,
+                    promise_id: step_promise,
+                });
+                g.async_queue.len() == 1
+                    && !matches!(
+                        g.status,
+                        GeneratorStatus::Executing | GeneratorStatus::SuspendedAwait
+                    )
+            }
             _ => {
                 let ev = error_to_js_value(
                     heap,
@@ -2768,50 +2875,9 @@ impl JsInvoker for Vm {
                 return Ok(JsValue::from_obj_id(step_promise));
             }
         };
-        match status {
-            GeneratorStatus::Completed => {
-                match kind {
-                    GeneratorResumeKind::Next => {
-                        let r = make_iter_result(heap, JsValue::UNDEFINED, true);
-                        heap.fulfill_promise_direct(step_promise, r);
-                    }
-                    GeneratorResumeKind::Return => {
-                        let r = make_iter_result(heap, val, true);
-                        heap.fulfill_promise_direct(step_promise, r);
-                    }
-                    GeneratorResumeKind::Throw => {
-                        heap.reject_promise(step_promise, val);
-                    }
-                }
-                return Ok(JsValue::from_obj_id(step_promise));
-            }
-            GeneratorStatus::SuspendedStart => match kind {
-                GeneratorResumeKind::Return => {
-                    Self::mark_gen_completed(heap, gen_obj);
-                    let r = make_iter_result(heap, val, true);
-                    heap.fulfill_promise_direct(step_promise, r);
-                    return Ok(JsValue::from_obj_id(step_promise));
-                }
-                GeneratorResumeKind::Throw => {
-                    Self::mark_gen_completed(heap, gen_obj);
-                    heap.reject_promise(step_promise, val);
-                    return Ok(JsValue::from_obj_id(step_promise));
-                }
-                GeneratorResumeKind::Next => {}
-            },
-            GeneratorStatus::SuspendedYield => {
-                if kind == GeneratorResumeKind::Return {
-                    Self::mark_gen_completed(heap, gen_obj);
-                    let r = make_iter_result(heap, val, true);
-                    heap.fulfill_promise_direct(step_promise, r);
-                    return Ok(JsValue::from_obj_id(step_promise));
-                }
-            }
-            GeneratorStatus::Executing => {}
+        if should_drain {
+            self.drain_async_gen_queue(heap, gen_obj)?;
         }
-
-        let is_throw = kind == GeneratorResumeKind::Throw;
-        self.resume_async(heap, gen_obj, step_promise, val, is_throw)?;
         Ok(JsValue::from_obj_id(step_promise))
     }
 

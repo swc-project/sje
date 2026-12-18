@@ -2515,6 +2515,10 @@ impl Heap {
                                     if let Some(pp) = g.pending_promise {
                                         worklist.push(JsValue::from_obj_id(pp));
                                     }
+                                    for req in &g.async_queue {
+                                        worklist.push(req.val);
+                                        worklist.push(JsValue::from_obj_id(req.promise_id));
+                                    }
                                 }
                                 ExoticObject::Promise(p) => {
                                     match p.status {

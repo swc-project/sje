@@ -1,6 +1,8 @@
 //! Exotic object payloads (Generators, Promises, Iterators, and future built-ins)
 //! stored inside [`crate::heap::ObjectRareData`] so plain JS objects pay zero overhead.
 
+use std::collections::VecDeque;
+
 use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
 use smallvec::SmallVec;
 
@@ -19,8 +21,17 @@ pub enum GeneratorResumeKind {
 pub enum GeneratorStatus {
     SuspendedStart,
     SuspendedYield,
+    SuspendedAwait,
     Executing,
     Completed,
+}
+
+/// Queued `.next()` / `.return()` / `.throw()` request for an `async function*`.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncGenRequest {
+    pub kind: GeneratorResumeKind,
+    pub val: JsValue,
+    pub promise_id: ObjId,
 }
 
 /// Suspended VM frame owned by a `Generator`, `AsyncFunction`, or `AsyncGenerator`.
@@ -37,9 +48,11 @@ pub struct GeneratorState {
     pub is_async: bool,
     pub is_generator: bool,
     pub yield_dst: u16,
-    /// When an `async function*` suspends on an internal `await` while servicing
-    /// a `.next()`/`.return()`/`.throw()` call, stores the pending result Promise.
+    /// When an `async` function or `async function*` executes or suspends on an
+    /// internal `await`, stores the active result Promise so GC keeps it alive.
     pub pending_promise: Option<ObjId>,
+    /// FIFO request queue for `async function*` `.next()`/`.return()`/`.throw()` calls.
+    pub async_queue: VecDeque<AsyncGenRequest>,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
