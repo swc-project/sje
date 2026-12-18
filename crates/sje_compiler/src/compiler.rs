@@ -1762,6 +1762,18 @@ impl<'a, 's, B> ModuleCompiler<'a, 's, B> {
                 }
                 Ok(())
             }
+            ExprData::BigIntLiteral(bi) => {
+                let val = bi
+                    .value(self.ast)
+                    .ok_or_else(|| CompileError {
+                        message: "SyntaxError: Invalid BigInt literal".to_owned(),
+                    })?
+                    .to_string();
+                let str_id = self.intern_str(&val);
+                let idx = self.add_const(ConstValue::BigInt(str_id));
+                self.cur_mut().emit(Instr::LoadConst { dst, idx });
+                Ok(())
+            }
             ExprData::StringLiteral(s) => {
                 let text = self.ast.get_wtf8(s.value(self.ast)).to_string_lossy();
                 let str_id = self.intern_str(&text);
@@ -1822,6 +1834,7 @@ impl<'a, 's, B> ModuleCompiler<'a, 's, B> {
                 let tmp = self.cur_mut().alloc_reg();
                 for (i, &e) in exprs.iter().enumerate() {
                     self.compile_expr_into(e, tmp)?;
+                    self.cur_mut().emit(Instr::ToString { dst: tmp, src: tmp });
                     self.cur_mut().emit(Instr::Add {
                         dst,
                         lhs: dst,
@@ -2776,7 +2789,29 @@ impl<'a, 's, B> ModuleCompiler<'a, 's, B> {
                 }
                 ObjectPropertyKindData::ObjectProperty(p) => {
                     self.compile_expr_into(p.value(self.ast), val_reg)?;
-                    if p.computed(self.ast) {
+                    let kind = p.kind(self.ast);
+                    if kind == PropertyKind::Get || kind == PropertyKind::Set {
+                        let key_reg = self.cur_mut().alloc_reg();
+                        if p.computed(self.ast) {
+                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                        } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
+                            let sid = self.intern_str(&kname);
+                            let cid = self.add_const(ConstValue::Str(sid));
+                            self.cur_mut().emit(Instr::LoadConst {
+                                dst: key_reg,
+                                idx: cid,
+                            });
+                        } else {
+                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                        }
+                        self.cur_mut().emit(Instr::DefineAccessor {
+                            obj: dst,
+                            key: key_reg,
+                            func: val_reg,
+                            is_setter: kind == PropertyKind::Set,
+                        });
+                        self.cur_mut().next_reg = val_reg + 1;
+                    } else if p.computed(self.ast) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(p.key(self.ast), key_reg)?;
                         self.cur_mut().emit(Instr::SetElem {

@@ -104,4 +104,68 @@ mod tests {
             "45"
         );
     }
+
+    #[test]
+    fn bigint_symbols_and_property_descriptors() {
+        assert_eq!(
+            run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),
+            "246913578024691357802469135790"
+        );
+
+        assert_eq!(
+            run_js(
+                "[typeof 1n, Boolean(0n), Boolean(1n), 1n === 1, 1n == 1, 2n ** 10n, BigInt.asIntN(8, 255n), BigInt.asUintN(8, -1n)].join(',');"
+            ),
+            "bigint,false,true,false,true,1024,-1,255"
+        );
+
+        assert_eq!(run_js("let x = 10n; x++; x += 5n; (x << 2n) | 1n;"), "65");
+
+        assert_eq!(
+            run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const s1 = Symbol.for('k'); const s2 = Symbol.for('k'); const o = { [s1]: 99, [Symbol.toStringTag]: 'Custom' }; [s1 === s2, Symbol.keyFor(s1), s1.description, o[s2], Object.prototype.toString.call(o), Object.getOwnPropertySymbols(o).length].join(',');"
+            ),
+            "true,k,k,99,[object Custom],2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const obj = { _v: 1, get v() { return this._v * 2; }, set v(x) { this._v = x + 1; } }; obj.v = 10; obj.v;"
+            ),
+            "22"
+        );
+
+        assert_eq!(
+            run_js(
+                "const o = {}; Object.defineProperty(o, 'a', { value: 7, writable: false, enumerable: false, configurable: false }); o.a = 99; [o.a, Object.keys(o).length, Object.getOwnPropertyNames(o).join(','), Object.getOwnPropertyDescriptor(o, 'a').writable].join(',');"
+            ),
+            "7,0,a,false"
+        );
+
+        assert_eq!(
+            run_js(
+                "const o = { a: 1 }; Object.seal(o); o.b = 2; o.a = 3; [o.a, o.b, Object.isSealed(o), Object.isFrozen(o), Object.isExtensible(o)].join(',');"
+            ),
+            "3,,true,false,false"
+        );
+
+        assert_eq!(
+            run_js(
+                "const box = { [Symbol.toPrimitive](hint) { return hint === 'string' ? 'hi' : 40; } }; [box + 2, `${box}`].join(',');"
+            ),
+            "42,hi"
+        );
+
+        assert_eq!(
+            run_js(
+                "const g = Object.groupBy([1, 2, 3, 4], x => x % 2 === 0 ? 'even' : 'odd'); [g.odd.join('-'), g.even.join('-')].join('|');"
+            ),
+            "1-3|2-4"
+        );
+    }
 }

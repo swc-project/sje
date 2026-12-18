@@ -42,6 +42,16 @@ mod tests {
 
         let fn_val = JsValue::from_func_id(FuncId(3));
         assert!(fn_val.is_callable() && fn_val.typeof_str() == "function");
+
+        let bi_val = JsValue::from_bigint_id(BigIntId(5));
+        assert!(bi_val.is_bigint() && bi_val.is_heap_ref() && !bi_val.is_object_like());
+        assert_eq!(bi_val.as_bigint_id(), Some(BigIntId(5)));
+        assert_eq!(bi_val.typeof_str(), "bigint");
+        assert_eq!(bi_val.to_boolean_fast(), None);
+        assert_eq!(
+            bi_val.strict_eq_fast(JsValue::from_bigint_id(BigIntId(6))),
+            None
+        );
     }
 
     #[test]

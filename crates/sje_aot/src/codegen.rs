@@ -146,7 +146,10 @@ struct HelperIds {
     shl: ClFuncId,
     shr: ClFuncId,
     ushr: ClFuncId,
+    inc: ClFuncId,
+    dec: ClFuncId,
     to_number: ClFuncId,
+    to_string: ClFuncId,
     to_boolean: ClFuncId,
     r#typeof: ClFuncId,
     strict_eq: ClFuncId,
@@ -169,6 +172,7 @@ struct HelperIds {
     delete_elem: ClFuncId,
     object_keys: ClFuncId,
     set_proto: ClFuncId,
+    define_accessor: ClFuncId,
     make_closure: ClFuncId,
     call: ClFuncId,
     call_method: ClFuncId,
@@ -213,7 +217,10 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
         shl: decl(module, "sje_rt_shl", &[ptr_ty, i64t, i64t], Some(i64t))?,
         shr: decl(module, "sje_rt_shr", &[ptr_ty, i64t, i64t], Some(i64t))?,
         ushr: decl(module, "sje_rt_ushr", &[ptr_ty, i64t, i64t], Some(i64t))?,
+        inc: decl(module, "sje_rt_inc", &[ptr_ty, i64t], Some(i64t))?,
+        dec: decl(module, "sje_rt_dec", &[ptr_ty, i64t], Some(i64t))?,
         to_number: decl(module, "sje_rt_to_number", &[ptr_ty, i64t], Some(i64t))?,
+        to_string: decl(module, "sje_rt_to_string", &[ptr_ty, i64t], Some(i64t))?,
         to_boolean: decl(module, "sje_rt_to_boolean", &[ptr_ty, i64t], Some(i64t))?,
         r#typeof: decl(module, "sje_rt_typeof", &[ptr_ty, i64t], Some(i64t))?,
         strict_eq: decl(
@@ -271,6 +278,12 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
         )?,
         object_keys: decl(module, "sje_rt_object_keys", &[ptr_ty, i64t], Some(i64t))?,
         set_proto: decl(module, "sje_rt_set_proto", &[ptr_ty, i64t, i64t], None)?,
+        define_accessor: decl(
+            module,
+            "sje_rt_define_accessor",
+            &[ptr_ty, i64t, i64t, i64t, i32t],
+            None,
+        )?,
         make_closure: decl(
             module,
             "sje_rt_make_closure",
@@ -742,7 +755,10 @@ fn lower_function<M: Module>(
     let h_shl = cl_module.declare_func_in_func(helpers.shl, b.func);
     let h_shr = cl_module.declare_func_in_func(helpers.shr, b.func);
     let h_ushr = cl_module.declare_func_in_func(helpers.ushr, b.func);
+    let h_inc = cl_module.declare_func_in_func(helpers.inc, b.func);
+    let h_dec = cl_module.declare_func_in_func(helpers.dec, b.func);
     let h_to_number = cl_module.declare_func_in_func(helpers.to_number, b.func);
+    let h_to_string = cl_module.declare_func_in_func(helpers.to_string, b.func);
     let h_to_boolean = cl_module.declare_func_in_func(helpers.to_boolean, b.func);
     let h_typeof = cl_module.declare_func_in_func(helpers.r#typeof, b.func);
     let h_strict_eq = cl_module.declare_func_in_func(helpers.strict_eq, b.func);
@@ -765,6 +781,7 @@ fn lower_function<M: Module>(
     let h_delete_elem = cl_module.declare_func_in_func(helpers.delete_elem, b.func);
     let h_object_keys = cl_module.declare_func_in_func(helpers.object_keys, b.func);
     let h_set_proto = cl_module.declare_func_in_func(helpers.set_proto, b.func);
+    let h_define_accessor = cl_module.declare_func_in_func(helpers.define_accessor, b.func);
     let h_make_closure = cl_module.declare_func_in_func(helpers.make_closure, b.func);
     let h_call = cl_module.declare_func_in_func(helpers.call, b.func);
     let h_call_method = cl_module.declare_func_in_func(helpers.call_method, b.func);
@@ -923,7 +940,7 @@ fn lower_function<M: Module>(
                     ConstValue::Undefined => b
                         .ins()
                         .iconst(types::I64, JsValue::UNDEFINED.raw_bits() as i64),
-                    ConstValue::Str(_) => {
+                    ConstValue::Str(_) | ConstValue::BigInt(_) => {
                         let base_ptr = b.ins().load(
                             ptr_ty,
                             MachMemFlags::trusted(),
@@ -986,109 +1003,133 @@ fn lower_function<M: Module>(
             Instr::Add { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Add, h_add);
+                let res =
+                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Add, h_add, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::AddIntImm { dst, lhs, imm } => {
                 let a = b.use_var(vars[lhs as usize]);
-                let res = emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, true, h_add);
+                let res =
+                    emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, true, h_add, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Sub { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Sub, h_sub);
+                let res =
+                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Sub, h_sub, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::SubIntImm { dst, lhs, imm } => {
                 let a = b.use_var(vars[lhs as usize]);
-                let res = emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, false, h_sub);
+                let res =
+                    emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, false, h_sub, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Mul { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Mul, h_mul);
+                let res =
+                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Mul, h_mul, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Div { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let call = b.ins().call(h_div, &[ctx_val, a, c]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Rem { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let call = b.ins().call(h_rem, &[ctx_val, a, c]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Pow { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let call = b.ins().call(h_pow, &[ctx_val, a, c]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Neg { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
                 let call = b.ins().call(h_neg, &[ctx_val, a]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::BitNot { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
-                let res = emit_bitnot_fast(&mut b, ctx_val, a, h_bit_not);
+                let res = emit_bitnot_fast(&mut b, ctx_val, a, h_bit_not, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitAnd { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::And, h_bit_and);
+                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::And, h_bit_and, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitOr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Or, h_bit_or);
+                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Or, h_bit_or, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitXor { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Xor, h_bit_xor);
+                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Xor, h_bit_xor, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Shl { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shl, h_shl);
+                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shl, h_shl, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Shr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shr, h_shr);
+                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shr, h_shr, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Ushr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let call = b.ins().call(h_ushr, &[ctx_val, a, c]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Inc { reg } => {
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_arith_imm(&mut b, ctx_val, a, 1, true, h_add);
+                let res = emit_int_inc_dec(&mut b, ctx_val, a, true, h_inc, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::Dec { reg } => {
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_arith_imm(&mut b, ctx_val, a, 1, false, h_sub);
+                let res = emit_int_inc_dec(&mut b, ctx_val, a, false, h_dec, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::ToNumber { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
                 let call = b.ins().call(h_to_number, &[ctx_val, a]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::ToString { dst, src } => {
+                let a = b.use_var(vars[src as usize]);
+                let call = b.ins().call(h_to_string, &[ctx_val, a]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Not { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
@@ -1357,6 +1398,18 @@ fn lower_function<M: Module>(
                 let o = b.use_var(vars[obj as usize]);
                 let p = b.use_var(vars[p_reg as usize]);
                 b.ins().call(h_set_proto, &[ctx_val, o, p]);
+            }
+            Instr::DefineAccessor {
+                obj,
+                key,
+                func,
+                is_setter,
+            } => {
+                let o = b.use_var(vars[obj as usize]);
+                let k = b.use_var(vars[key as usize]);
+                let f = b.use_var(vars[func as usize]);
+                let s = b.ins().iconst(types::I32, i64::from(is_setter));
+                b.ins().call(h_define_accessor, &[ctx_val, o, k, f, s]);
             }
             Instr::MakeClosure {
                 dst,
@@ -1860,6 +1913,7 @@ fn emit_int_arith_binop(
     c: Value,
     op: IntArithOp,
     slow_fn: FuncRef,
+    exc_block: Block,
 ) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -1895,6 +1949,7 @@ fn emit_int_arith_binop(
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
+    emit_exc_check(b, slow_res, exc_block);
     b.ins().jump(merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
@@ -1908,6 +1963,7 @@ fn emit_int_arith_imm(
     imm: i32,
     is_add: bool,
     slow_fn: FuncRef,
+    exc_block: Block,
 ) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -1938,6 +1994,48 @@ fn emit_int_arith_imm(
         .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
+    emit_exc_check(b, slow_res, exc_block);
+    b.ins().jump(merge_blk, &[slow_res.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.block_params(merge_blk)[0]
+}
+
+fn emit_int_inc_dec(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    a: Value,
+    is_inc: bool,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
+    let fast_blk = b.create_block();
+    let slow_blk = b.create_block();
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+
+    let is_int = emit_is_i32(b, a);
+    b.ins().brif(is_int, fast_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(fast_blk);
+    let ai = b.ins().ireduce(types::I32, a);
+    let one = b.ins().iconst(types::I32, 1);
+    let (res_i32, ovf) = if is_inc {
+        b.ins().sadd_overflow(ai, one)
+    } else {
+        b.ins().ssub_overflow(ai, one)
+    };
+    let ok_blk = b.create_block();
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
+
+    b.switch_to_block(ok_blk);
+    let boxed = emit_box_i32(b, res_i32);
+    b.ins().jump(merge_blk, &[boxed.into()]);
+
+    b.switch_to_block(slow_blk);
+    let call = b.ins().call(slow_fn, &[ctx, a]);
+    let slow_res = b.inst_results(call)[0];
+    emit_exc_check(b, slow_res, exc_block);
     b.ins().jump(merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
@@ -1960,6 +2058,7 @@ fn emit_bit_binop(
     c: Value,
     op: BitOp,
     slow_fn: FuncRef,
+    exc_block: Block,
 ) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -1991,13 +2090,20 @@ fn emit_bit_binop(
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
+    emit_exc_check(b, slow_res, exc_block);
     b.ins().jump(merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
 }
 
-fn emit_bitnot_fast(b: &mut FunctionBuilder<'_>, ctx: Value, a: Value, slow_fn: FuncRef) -> Value {
+fn emit_bitnot_fast(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    a: Value,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();
     let merge_blk = b.create_block();
@@ -2015,6 +2121,7 @@ fn emit_bitnot_fast(b: &mut FunctionBuilder<'_>, ctx: Value, a: Value, slow_fn: 
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
+    emit_exc_check(b, slow_res, exc_block);
     b.ins().jump(merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);

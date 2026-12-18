@@ -31,6 +31,11 @@ impl PreparedModule {
                 ConstValue::Bool(b) => JsValue::from_bool(b),
                 ConstValue::Null => JsValue::NULL,
                 ConstValue::Undefined => JsValue::UNDEFINED,
+                ConstValue::BigInt(idx) => {
+                    let bi = sje_runtime::ops::parse_js_bigint_str(&module.strings[idx as usize])
+                        .expect("valid compiled BigInt literal");
+                    JsValue::from_bigint_id(heap.alloc_bigint(bi))
+                }
             })
             .collect();
         let ics: Vec<Vec<ShapeIc>> = module
@@ -331,179 +336,279 @@ impl Vm {
                 Instr::Add { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    let res = if a.is_i32() && b.is_i32() {
-                        match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
-                            Some(s) => JsValue::from_i32(s),
-                            None => JsValue::from_f64(
-                                (a.as_i32_unchecked() as f64) + (b.as_i32_unchecked() as f64),
-                            ),
-                        }
+                    if a.is_i32() && b.is_i32() {
+                        self.regs[base + dst as usize] =
+                            match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
+                                Some(s) => JsValue::from_i32(s),
+                                None => JsValue::from_f64(
+                                    (a.as_i32_unchecked() as f64) + (b.as_i32_unchecked() as f64),
+                                ),
+                            };
+                        Ok(None)
                     } else if a.is_number() && b.is_number() {
-                        a.add_numbers(b)
+                        self.regs[base + dst as usize] = a.add_numbers(b);
+                        Ok(None)
                     } else {
-                        heap.add(a, b)
-                    };
-                    self.regs[base + dst as usize] = res;
-                    Ok(None)
+                        heap.add_checked(self, a, b).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::AddIntImm { dst, lhs, imm } => {
                     let a = self.regs[base + lhs as usize];
-                    let res = if a.is_i32() {
-                        match a.as_i32_unchecked().checked_add(imm as i32) {
+                    if a.is_i32() {
+                        self.regs[base + dst as usize] = match a
+                            .as_i32_unchecked()
+                            .checked_add(imm as i32)
+                        {
                             Some(s) => JsValue::from_i32(s),
                             None => JsValue::from_f64((a.as_i32_unchecked() as f64) + (imm as f64)),
-                        }
+                        };
+                        Ok(None)
                     } else {
-                        heap.add(a, JsValue::from_i32(imm as i32))
-                    };
-                    self.regs[base + dst as usize] = res;
-                    Ok(None)
+                        heap.add_checked(self, a, JsValue::from_i32(imm as i32))
+                            .map(|v| {
+                                self.regs[base + dst as usize] = v;
+                                None
+                            })
+                    }
                 }
                 Instr::Sub { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    let res = if a.is_i32() && b.is_i32() {
-                        match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                            Some(d) => JsValue::from_i32(d),
-                            None => JsValue::from_f64(
-                                (a.as_i32_unchecked() as f64) - (b.as_i32_unchecked() as f64),
-                            ),
-                        }
+                    if a.is_i32() && b.is_i32() {
+                        self.regs[base + dst as usize] =
+                            match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
+                                Some(d) => JsValue::from_i32(d),
+                                None => JsValue::from_f64(
+                                    (a.as_i32_unchecked() as f64) - (b.as_i32_unchecked() as f64),
+                                ),
+                            };
+                        Ok(None)
+                    } else if a.is_number() && b.is_number() {
+                        self.regs[base + dst as usize] = a.sub_numbers(b);
+                        Ok(None)
                     } else {
-                        heap.sub(a, b)
-                    };
-                    self.regs[base + dst as usize] = res;
-                    Ok(None)
+                        heap.sub_checked(self, a, b).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::SubIntImm { dst, lhs, imm } => {
                     let a = self.regs[base + lhs as usize];
-                    let res = if a.is_i32() {
-                        match a.as_i32_unchecked().checked_sub(imm as i32) {
+                    if a.is_i32() {
+                        self.regs[base + dst as usize] = match a
+                            .as_i32_unchecked()
+                            .checked_sub(imm as i32)
+                        {
                             Some(d) => JsValue::from_i32(d),
                             None => JsValue::from_f64((a.as_i32_unchecked() as f64) - (imm as f64)),
-                        }
+                        };
+                        Ok(None)
                     } else {
-                        heap.sub(a, JsValue::from_i32(imm as i32))
-                    };
-                    self.regs[base + dst as usize] = res;
-                    Ok(None)
+                        heap.sub_checked(self, a, JsValue::from_i32(imm as i32))
+                            .map(|v| {
+                                self.regs[base + dst as usize] = v;
+                                None
+                            })
+                    }
                 }
                 Instr::Mul { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    self.regs[base + dst as usize] = heap.mul(a, b);
-                    Ok(None)
+                    if a.is_number() && b.is_number() {
+                        self.regs[base + dst as usize] = a.mul_numbers(b);
+                        Ok(None)
+                    } else {
+                        heap.mul_checked(self, a, b).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::Div { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    self.regs[base + dst as usize] = heap.div(a, b);
-                    Ok(None)
+                    if a.is_number() && b.is_number() {
+                        self.regs[base + dst as usize] = a.div_numbers(b);
+                        Ok(None)
+                    } else {
+                        heap.div_checked(self, a, b).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::Rem { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    self.regs[base + dst as usize] = heap.rem(a, b);
-                    Ok(None)
+                    if a.is_number() && b.is_number() {
+                        self.regs[base + dst as usize] = a.rem_numbers(b);
+                        Ok(None)
+                    } else {
+                        heap.rem_checked(self, a, b).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::Pow { dst, lhs, rhs } => {
                     let a = self.regs[base + lhs as usize];
                     let b = self.regs[base + rhs as usize];
-                    self.regs[base + dst as usize] = heap.pow(a, b);
-                    Ok(None)
+                    heap.pow_checked(self, a, b).map(|v| {
+                        self.regs[base + dst as usize] = v;
+                        None
+                    })
                 }
                 Instr::Neg { dst, src } => {
                     let v = self.regs[base + src as usize];
-                    let res = if let Some(i) = v.as_i32() {
-                        if i == 0 {
-                            JsValue::from_f64(-0.0)
-                        } else if let Some(n) = i.checked_neg() {
-                            JsValue::from_i32(n)
-                        } else {
-                            JsValue::from_f64(-(i as f64))
-                        }
-                    } else {
-                        JsValue::from_f64(-heap.to_number(v))
-                    };
-                    self.regs[base + dst as usize] = res;
-                    Ok(None)
+                    heap.neg_checked(self, v).map(|res| {
+                        self.regs[base + dst as usize] = res;
+                        None
+                    })
                 }
                 Instr::BitNot { dst, src } => {
-                    let i = heap.to_int32_val(self.regs[base + src as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_i32(!i);
-                    Ok(None)
+                    let v = self.regs[base + src as usize];
+                    if let Some(i) = v.as_i32() {
+                        self.regs[base + dst as usize] = JsValue::from_i32(!i);
+                        Ok(None)
+                    } else {
+                        heap.bit_not_checked(self, v).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::BitAnd { dst, lhs, rhs } => {
-                    let a = heap.to_int32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_int32_val(self.regs[base + rhs as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_i32(a & b);
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                        self.regs[base + dst as usize] = JsValue::from_i32(ia & ib);
+                        Ok(None)
+                    } else {
+                        heap.bit_op_checked(self, 0, a, b).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::BitOr { dst, lhs, rhs } => {
-                    let a = heap.to_int32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_int32_val(self.regs[base + rhs as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_i32(a | b);
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                        self.regs[base + dst as usize] = JsValue::from_i32(ia | ib);
+                        Ok(None)
+                    } else {
+                        heap.bit_op_checked(self, 1, a, b).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::BitXor { dst, lhs, rhs } => {
-                    let a = heap.to_int32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_int32_val(self.regs[base + rhs as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_i32(a ^ b);
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                        self.regs[base + dst as usize] = JsValue::from_i32(ia ^ ib);
+                        Ok(None)
+                    } else {
+                        heap.bit_op_checked(self, 2, a, b).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::Shl { dst, lhs, rhs } => {
-                    let a = heap.to_int32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_uint32_val(self.regs[base + rhs as usize]) & 0x1f;
-                    self.regs[base + dst as usize] = JsValue::from_i32(a.wrapping_shl(b));
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                        self.regs[base + dst as usize] =
+                            JsValue::from_i32(ia.wrapping_shl((ib as u32) & 0x1f));
+                        Ok(None)
+                    } else {
+                        heap.bit_op_checked(self, 3, a, b).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::Shr { dst, lhs, rhs } => {
-                    let a = heap.to_int32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_uint32_val(self.regs[base + rhs as usize]) & 0x1f;
-                    self.regs[base + dst as usize] = JsValue::from_i32(a.wrapping_shr(b));
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                        self.regs[base + dst as usize] =
+                            JsValue::from_i32(ia.wrapping_shr((ib as u32) & 0x1f));
+                        Ok(None)
+                    } else {
+                        heap.bit_op_checked(self, 4, a, b).map(|res| {
+                            self.regs[base + dst as usize] = res;
+                            None
+                        })
+                    }
                 }
                 Instr::Ushr { dst, lhs, rhs } => {
-                    let a = heap.to_uint32_val(self.regs[base + lhs as usize]);
-                    let b = heap.to_uint32_val(self.regs[base + rhs as usize]) & 0x1f;
-                    let r = a.wrapping_shr(b);
-                    self.regs[base + dst as usize] = if r <= i32::MAX as u32 {
-                        JsValue::from_i32(r as i32)
-                    } else {
-                        JsValue::from_f64(r as f64)
-                    };
-                    Ok(None)
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    heap.bit_op_checked(self, 5, a, b).map(|res| {
+                        self.regs[base + dst as usize] = res;
+                        None
+                    })
                 }
                 Instr::Inc { reg } => {
                     let v = self.regs[base + reg as usize];
-                    let res = if v.is_i32() {
-                        match v.as_i32_unchecked().checked_add(1) {
+                    if v.is_i32() {
+                        self.regs[base + reg as usize] = match v.as_i32_unchecked().checked_add(1) {
                             Some(n) => JsValue::from_i32(n),
                             None => JsValue::from_f64((v.as_i32_unchecked() as f64) + 1.0),
-                        }
+                        };
+                        Ok(None)
+                    } else if let Some(bid) = v.as_bigint_id() {
+                        let next = heap.get_bigint(bid) + 1;
+                        self.regs[base + reg as usize] =
+                            JsValue::from_bigint_id(heap.alloc_bigint(next));
+                        Ok(None)
                     } else {
-                        JsValue::from_f64(heap.to_number(v) + 1.0)
-                    };
-                    self.regs[base + reg as usize] = res;
-                    Ok(None)
+                        heap.to_number_checked(self, v).map(|n| {
+                            self.regs[base + reg as usize] = JsValue::from_f64(n + 1.0);
+                            None
+                        })
+                    }
                 }
                 Instr::Dec { reg } => {
                     let v = self.regs[base + reg as usize];
-                    let res = if v.is_i32() {
-                        match v.as_i32_unchecked().checked_sub(1) {
+                    if v.is_i32() {
+                        self.regs[base + reg as usize] = match v.as_i32_unchecked().checked_sub(1) {
                             Some(n) => JsValue::from_i32(n),
                             None => JsValue::from_f64((v.as_i32_unchecked() as f64) - 1.0),
-                        }
+                        };
+                        Ok(None)
+                    } else if let Some(bid) = v.as_bigint_id() {
+                        let next = heap.get_bigint(bid) - 1;
+                        self.regs[base + reg as usize] =
+                            JsValue::from_bigint_id(heap.alloc_bigint(next));
+                        Ok(None)
                     } else {
-                        JsValue::from_f64(heap.to_number(v) - 1.0)
-                    };
-                    self.regs[base + reg as usize] = res;
-                    Ok(None)
+                        heap.to_number_checked(self, v).map(|n| {
+                            self.regs[base + reg as usize] = JsValue::from_f64(n - 1.0);
+                            None
+                        })
+                    }
                 }
                 Instr::ToNumber { dst, src } => {
-                    let n = heap.to_number(self.regs[base + src as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_number(n);
-                    Ok(None)
+                    let v = self.regs[base + src as usize];
+                    heap.to_number_checked(self, v).map(|n| {
+                        self.regs[base + dst as usize] = JsValue::from_number(n);
+                        None
+                    })
+                }
+                Instr::ToString { dst, src } => {
+                    let v = self.regs[base + src as usize];
+                    heap.to_string_checked(self, v).map(|sid| {
+                        self.regs[base + dst as usize] = JsValue::from_str_id(sid);
+                        None
+                    })
                 }
                 Instr::Not { dst, src } => {
                     let b = !heap.to_boolean(self.regs[base + src as usize]);
@@ -736,25 +841,42 @@ impl Vm {
                 }
                 Instr::GetProp { dst, obj, key, ic } => {
                     let target = self.regs[base + obj as usize];
-                    let key_id = self.prepared.str_ids[key as usize];
-                    let cache = &mut self.prepared.ics[proto_id][ic as usize];
-                    heap.get_property_ic(target, key_id, cache).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
+                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
+                    if let Some(oid) = target.as_obj_id()
+                        && let Some(val) = heap.get_object_prop_ic_fast(oid, &ic_val)
+                    {
+                        self.regs[base + dst as usize] = val;
+                        Ok(None)
+                    } else {
+                        let key_id = self.prepared.str_ids[key as usize];
+                        let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
+                        self.prepared.ics[proto_id][ic as usize] = ic_val;
+                        res.map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    }
                 }
                 Instr::SetProp { obj, key, val, ic } => {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
-                    let key_id = self.prepared.str_ids[key as usize];
-                    let cache = &mut self.prepared.ics[proto_id][ic as usize];
-                    heap.set_property_ic(target, key_id, v, cache)
-                        .map(|()| None)
+                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
+                    if let Some(oid) = target.as_obj_id()
+                        && heap.set_object_prop_ic_fast(oid, v, &ic_val)
+                    {
+                        Ok(None)
+                    } else {
+                        let key_id = self.prepared.str_ids[key as usize];
+                        let res =
+                            heap.set_property_ic_invoker(self, target, key_id, v, &mut ic_val);
+                        self.prepared.ics[proto_id][ic as usize] = ic_val;
+                        res.map(|()| None)
+                    }
                 }
                 Instr::GetElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
-                    heap.get_element(target, k).map(|v| {
+                    heap.get_element_invoker(self, target, k).map(|v| {
                         self.regs[base + dst as usize] = v;
                         None
                     })
@@ -763,7 +885,7 @@ impl Vm {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
                     let v = self.regs[base + val as usize];
-                    heap.set_element(target, k, v).map(|()| None)
+                    heap.set_element_invoker(self, target, k, v).map(|()| None)
                 }
                 Instr::DeleteElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
@@ -797,6 +919,20 @@ impl Vm {
                         self.regs[base + proto as usize].as_obj_id(),
                     ) {
                         heap.get_object_mut(oid).prototype = Some(pid);
+                    }
+                    Ok(None)
+                }
+                Instr::DefineAccessor {
+                    obj,
+                    key,
+                    func,
+                    is_setter,
+                } => {
+                    if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
+                        let k_val = self.regs[base + key as usize];
+                        let fn_val = self.regs[base + func as usize];
+                        let pkey = heap.to_prop_key(k_val);
+                        heap.object_define_accessor(oid, pkey, fn_val, is_setter);
                     }
                     Ok(None)
                 }
@@ -879,9 +1015,18 @@ impl Vm {
                     ic,
                 } => {
                     let recv = self.regs[base + obj as usize];
-                    let key_id = self.prepared.str_ids[key as usize];
-                    let cache = &mut self.prepared.ics[proto_id][ic as usize];
-                    match heap.get_property_ic(recv, key_id, cache) {
+                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
+                    let method_res = if let Some(oid) = recv.as_obj_id()
+                        && let Some(val) = heap.get_object_prop_ic_fast(oid, &ic_val)
+                    {
+                        Ok(val)
+                    } else {
+                        let key_id = self.prepared.str_ids[key as usize];
+                        let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
+                        self.prepared.ics[proto_id][ic as usize] = ic_val;
+                        r
+                    };
+                    match method_res {
                         Ok(method_val) => self
                             .dispatch_call_from_regs(
                                 heap,
@@ -933,6 +1078,13 @@ impl Vm {
                             Some(inst),
                         )
                         .map(|()| None)
+                    } else if let Some(oid) = callee_val.as_obj_id()
+                        && {
+                            let no_ctor = heap.intern("__no_construct__");
+                            heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+                        }
+                    {
+                        Err(JsError::type_error("Target is not a constructor"))
                     } else {
                         // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
                         self.dispatch_call_from_regs(

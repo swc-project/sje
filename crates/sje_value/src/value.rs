@@ -48,6 +48,8 @@ pub const SET_TAG: u64 = QNAN_NEG | (9 << TAG_SHIFT);
 pub const ERROR_TAG: u64 = QNAN_NEG | (10 << TAG_SHIFT);
 /// Tag prefix for `Symbol` values (`SymId`).
 pub const SYMBOL_TAG: u64 = QNAN_NEG | (11 << TAG_SHIFT);
+/// Tag prefix for `BigInt` values (`BigIntId`).
+pub const BIGINT_TAG: u64 = QNAN_NEG | (12 << TAG_SHIFT);
 
 const UNDEFINED_PAYLOAD: u64 = 0;
 const NULL_PAYLOAD: u64 = 1;
@@ -106,6 +108,10 @@ define_handle!(
 define_handle!(
     /// Handle to a JavaScript `Symbol`.
     SymId
+);
+define_handle!(
+    /// Handle to a heap-allocated JavaScript `BigInt`.
+    BigIntId
 );
 
 /// NaN-boxed 64-bit JavaScript runtime value.
@@ -241,6 +247,12 @@ impl JsValue {
         Self(SYMBOL_TAG | (id.0 as u64))
     }
 
+    /// Boxes a `BigInt` handle.
+    #[inline(always)]
+    pub const fn from_bigint_id(id: BigIntId) -> Self {
+        Self(BIGINT_TAG | (id.0 as u64))
+    }
+
     /// Returns `true` if this value is stored as an unboxed `f64`.
     #[inline(always)]
     pub const fn is_f64(self) -> bool {
@@ -348,6 +360,12 @@ impl JsValue {
     #[inline(always)]
     pub const fn is_symbol(self) -> bool {
         (self.0 & TAG_MASK) == SYMBOL_TAG
+    }
+
+    /// Returns `true` if this value is a `BigInt` handle.
+    #[inline(always)]
+    pub const fn is_bigint(self) -> bool {
+        (self.0 & TAG_MASK) == BIGINT_TAG
     }
 
     /// Returns `true` if this value holds any heap-managed reference.
@@ -501,6 +519,16 @@ impl JsValue {
         }
     }
 
+    /// Extracts the `BigInt` handle if this value is a `BigInt`.
+    #[inline(always)]
+    pub const fn as_bigint_id(self) -> Option<BigIntId> {
+        if self.is_bigint() {
+            Some(BigIntId(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
     /// Returns the ECMAScript `typeof` tag string for this value.
     #[inline(always)]
     pub const fn typeof_str(self) -> &'static str {
@@ -516,6 +544,8 @@ impl JsValue {
             "function"
         } else if self.is_symbol() {
             "symbol"
+        } else if self.is_bigint() {
+            "bigint"
         } else {
             // `null`, objects, arrays, maps, sets, errors all report "object".
             "object"
@@ -523,7 +553,7 @@ impl JsValue {
     }
 
     /// Evaluates `ToBoolean` without heap access. Returns `None` only for
-    /// strings, whose truthiness depends on `len > 0`.
+    /// strings and `BigInt` values, whose truthiness depends on heap content.
     #[inline(always)]
     pub fn to_boolean_fast(self) -> Option<bool> {
         if self.is_bool() {
@@ -535,7 +565,7 @@ impl JsValue {
             Some(n != 0.0 && !n.is_nan())
         } else if self.is_nullish() || self.is_empty() {
             Some(false)
-        } else if self.is_string() {
+        } else if self.is_string() || self.is_bigint() {
             None
         } else {
             // Objects, arrays, functions, maps, sets, errors, symbols are truthy.
@@ -578,14 +608,15 @@ impl JsValue {
             let b = rhs.as_number().unwrap();
             return Some(a == b);
         }
-        if self.is_string() && rhs.is_string() {
+        if (self.is_string() && rhs.is_string()) || (self.is_bigint() && rhs.is_bigint()) {
             return None;
         }
         Some(false)
     }
 
     /// Evaluates `SameValueZero` (used by `Map`, `Set`, `Array.prototype.includes`)
-    /// without heap access when possible. Returns `None` only for distinct string IDs.
+    /// without heap access when possible. Returns `None` only for distinct string
+    /// or `BigInt` IDs.
     #[inline(always)]
     pub fn same_value_zero_fast(self, rhs: Self) -> Option<bool> {
         if self.0 == rhs.0 {
@@ -596,14 +627,14 @@ impl JsValue {
             let b = rhs.as_number().unwrap();
             return Some(a == b || (a.is_nan() && b.is_nan()));
         }
-        if self.is_string() && rhs.is_string() {
+        if (self.is_string() && rhs.is_string()) || (self.is_bigint() && rhs.is_bigint()) {
             return None;
         }
         Some(false)
     }
 
     /// Evaluates `SameValue` (`Object.is`) without heap access when possible.
-    /// Returns `None` only for distinct string IDs.
+    /// Returns `None` only for distinct string or `BigInt` IDs.
     #[inline(always)]
     pub fn same_value_fast(self, rhs: Self) -> Option<bool> {
         if self.0 == rhs.0 {
@@ -620,7 +651,7 @@ impl JsValue {
             }
             return Some(a == b);
         }
-        if self.is_string() && rhs.is_string() {
+        if (self.is_string() && rhs.is_string()) || (self.is_bigint() && rhs.is_bigint()) {
             return None;
         }
         Some(false)
@@ -799,6 +830,8 @@ impl fmt::Debug for JsValue {
             write!(f, "JsValue::Error({id:?})")
         } else if let Some(id) = self.as_sym_id() {
             write!(f, "JsValue::Symbol({id:?})")
+        } else if let Some(id) = self.as_bigint_id() {
+            write!(f, "JsValue::BigInt({id:?})")
         } else {
             write!(f, "JsValue::Raw(0x{:016x})", self.0)
         }

@@ -2,12 +2,14 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use num_bigint::BigInt;
 use sje_value::{JsValue, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
-    heap::{Heap, JsInvoker, NativeFn},
+    heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
     json::{json_parse, json_stringify},
+    ops::{PrimitiveHint, parse_js_bigint_str},
 };
 
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
@@ -24,8 +26,9 @@ pub fn install_builtins(heap: &mut Heap) {
     register_global_fn(heap, "parseInt", 2, global_parse_int);
     register_global_fn(heap, "parseFloat", 1, global_parse_float);
     register_global_fn(heap, "Boolean", 1, builtin_boolean);
-    register_global_fn(heap, "Symbol", 1, builtin_symbol);
 
+    install_symbol(heap);
+    install_bigint(heap);
     install_console(heap);
     install_math(heap);
     install_number(heap);
@@ -268,13 +271,64 @@ fn install_object(heap: &mut Heap) {
     install_method_on_obj(heap, obj, "create", 1, object_create);
     install_method_on_obj(heap, obj, "fromEntries", 1, object_from_entries);
     install_method_on_obj(heap, obj, "hasOwn", 2, object_has_own);
+    install_method_on_obj(heap, obj, "defineProperty", 3, object_define_property);
+    install_method_on_obj(heap, obj, "defineProperties", 2, object_define_properties);
+    install_method_on_obj(
+        heap,
+        obj,
+        "getOwnPropertyDescriptor",
+        2,
+        object_get_own_property_descriptor,
+    );
+    install_method_on_obj(
+        heap,
+        obj,
+        "getOwnPropertyDescriptors",
+        1,
+        object_get_own_property_descriptors,
+    );
+    install_method_on_obj(
+        heap,
+        obj,
+        "getOwnPropertyNames",
+        1,
+        object_get_own_property_names,
+    );
+    install_method_on_obj(
+        heap,
+        obj,
+        "getOwnPropertySymbols",
+        1,
+        object_get_own_property_symbols,
+    );
     install_method_on_obj(heap, obj, "freeze", 1, object_freeze);
+    install_method_on_obj(heap, obj, "isFrozen", 1, object_is_frozen);
+    install_method_on_obj(heap, obj, "seal", 1, object_seal);
+    install_method_on_obj(heap, obj, "isSealed", 1, object_is_sealed);
+    install_method_on_obj(heap, obj, "preventExtensions", 1, object_prevent_extensions);
+    install_method_on_obj(heap, obj, "isExtensible", 1, object_is_extensible);
+    install_method_on_obj(heap, obj, "groupBy", 2, object_group_by);
     install_method_on_obj(heap, obj, "is", 2, object_is);
     install_method_on_obj(heap, obj, "getPrototypeOf", 1, object_get_prototype_of);
     install_method_on_obj(heap, obj, "setPrototypeOf", 2, object_set_prototype_of);
 
     let proto = heap.protos.object_proto;
     install_method_on_obj(heap, proto, "hasOwnProperty", 1, object_proto_has_own);
+    install_method_on_obj(
+        heap,
+        proto,
+        "isPrototypeOf",
+        1,
+        object_proto_is_prototype_of,
+    );
+    install_method_on_obj(
+        heap,
+        proto,
+        "propertyIsEnumerable",
+        1,
+        object_proto_property_is_enumerable,
+    );
+    install_method_on_obj(heap, proto, "valueOf", 0, object_proto_value_of);
     install_method_on_obj(heap, proto, "toString", 0, object_proto_to_string);
 
     let proto_key = heap.well_known.prototype;
@@ -515,6 +569,310 @@ fn builtin_boolean(
 ) -> JsResult<JsValue> {
     let b = heap.to_boolean(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     Ok(JsValue::from_bool(b))
+}
+
+fn install_symbol(heap: &mut Heap) {
+    let obj = heap.alloc_object();
+    let wks = heap.well_known_symbols;
+    let well_known_entries = [
+        ("iterator", wks.iterator),
+        ("asyncIterator", wks.async_iterator),
+        ("toStringTag", wks.to_string_tag),
+        ("toPrimitive", wks.to_primitive),
+        ("hasInstance", wks.has_instance),
+        ("isConcatSpreadable", wks.is_concat_spreadable),
+        ("species", wks.species),
+        ("match", wks.match_sym),
+        ("matchAll", wks.match_all),
+        ("replace", wks.replace),
+        ("search", wks.search),
+        ("split", wks.split),
+        ("unscopables", wks.unscopables),
+        ("dispose", wks.dispose),
+        ("asyncDispose", wks.async_dispose),
+    ];
+    for (name, sym) in well_known_entries {
+        let key = heap.intern(name);
+        heap.set_object_prop(obj, key, JsValue::from_sym_id(sym));
+    }
+    install_method_on_obj(heap, obj, "for", 1, symbol_for);
+    install_method_on_obj(heap, obj, "keyFor", 1, symbol_key_for);
+
+    let proto = heap.protos.symbol_proto;
+    let to_str = install_method_on_obj(heap, proto, "toString", 0, symbol_to_string);
+    let val_of = install_method_on_obj(heap, proto, "valueOf", 0, symbol_value_of);
+    let k_to_str = heap.intern("toString");
+    let k_val_of = heap.intern("valueOf");
+    heap.symbol_methods.insert(k_to_str, to_str);
+    heap.symbol_methods.insert(k_val_of, val_of);
+    let tag_val = JsValue::from_str_id(heap.intern("Symbol"));
+    heap.set_object_symbol_prop(proto, wks.to_string_tag, tag_val);
+    heap.set_object_symbol_prop(proto, wks.to_primitive, JsValue::from_native_fn_id(val_of));
+
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
+    let call_fn = heap.register_native_fn("Symbol", 0, builtin_symbol);
+    let call_key = heap.intern("__call__");
+    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    let no_ctor_key = heap.intern("__no_construct__");
+    heap.set_object_prop(obj, no_ctor_key, JsValue::TRUE);
+    heap.set_global("Symbol", JsValue::from_obj_id(obj));
+}
+
+fn install_bigint(heap: &mut Heap) {
+    let obj = heap.alloc_object();
+    install_method_on_obj(heap, obj, "asIntN", 2, bigint_as_int_n);
+    install_method_on_obj(heap, obj, "asUintN", 2, bigint_as_uint_n);
+
+    let proto = heap.protos.bigint_proto;
+    let to_str = install_method_on_obj(heap, proto, "toString", 0, bigint_to_string);
+    let val_of = install_method_on_obj(heap, proto, "valueOf", 0, bigint_value_of);
+    let k_to_str = heap.intern("toString");
+    let k_val_of = heap.intern("valueOf");
+    heap.bigint_methods.insert(k_to_str, to_str);
+    heap.bigint_methods.insert(k_val_of, val_of);
+    let tag_val = JsValue::from_str_id(heap.intern("BigInt"));
+    let to_string_tag = heap.well_known_symbols.to_string_tag;
+    heap.set_object_symbol_prop(proto, to_string_tag, tag_val);
+
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
+    let call_fn = heap.register_native_fn("BigInt", 1, builtin_bigint_call);
+    let call_key = heap.intern("__call__");
+    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    let no_ctor_key = heap.intern("__no_construct__");
+    heap.set_object_prop(obj, no_ctor_key, JsValue::TRUE);
+    heap.set_global("BigInt", JsValue::from_obj_id(obj));
+}
+
+fn symbol_for(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let key = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let sym = heap.symbol_for(&key);
+    Ok(JsValue::from_sym_id(sym))
+}
+
+fn symbol_key_for(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(sym) = arg.as_sym_id() else {
+        return Err(JsError::type_error("Symbol.keyFor requires a Symbol"));
+    };
+    match heap.symbol_key_for(sym) {
+        Some(k) => {
+            let owned = k.to_owned();
+            Ok(JsValue::from_str_id(heap.alloc_string(owned)))
+        }
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn symbol_to_string(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sym) = this_val.as_sym_id() else {
+        return Err(JsError::type_error(
+            "Symbol.prototype.toString requires a Symbol",
+        ));
+    };
+    let desc = heap
+        .get_symbol(sym)
+        .description
+        .map(|id| heap.get_str(id))
+        .unwrap_or("");
+    let s = format!("Symbol({desc})");
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+fn symbol_value_of(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_symbol() {
+        return Err(JsError::type_error(
+            "Symbol.prototype.valueOf requires a Symbol",
+        ));
+    }
+    Ok(this_val)
+}
+
+fn builtin_bigint_call(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let raw = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let val = if raw.is_object_like() {
+        heap.to_primitive(invoker, raw, PrimitiveHint::Number)?
+    } else {
+        raw
+    };
+    if val.is_bigint() {
+        return Ok(val);
+    }
+    if let Some(i) = val.as_i32() {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(i))));
+    }
+    if let Some(n) = val.as_number() {
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(JsError::range_error(
+                "The number cannot be converted to a BigInt because it is not an integer",
+            ));
+        }
+        let bi = BigInt::from(n as i128);
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(JsValue::from_bigint_id(
+            heap.alloc_bigint(BigInt::from(i32::from(b))),
+        ));
+    }
+    if let Some(sid) = val.as_str_id() {
+        let s = heap.get_str(sid);
+        let Some(bi) = parse_js_bigint_str(s) else {
+            return Err(JsError::syntax_error(format!(
+                "Cannot convert {s} to a BigInt"
+            )));
+        };
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    Err(JsError::type_error("Cannot convert value to a BigInt"))
+}
+
+fn to_bigint_arg(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<BigInt> {
+    let prim = if val.is_object_like() {
+        heap.to_primitive(invoker, val, PrimitiveHint::Number)?
+    } else {
+        val
+    };
+    if let Some(bid) = prim.as_bigint_id() {
+        return Ok(heap.get_bigint(bid).clone());
+    }
+    if let Some(b) = prim.as_bool() {
+        return Ok(BigInt::from(i32::from(b)));
+    }
+    if let Some(sid) = prim.as_str_id() {
+        let s = heap.get_str(sid);
+        return parse_js_bigint_str(s)
+            .ok_or_else(|| JsError::syntax_error(format!("Cannot convert {s} to a BigInt")));
+    }
+    Err(JsError::type_error("Cannot convert value to a BigInt"))
+}
+
+fn bigint_as_int_n(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let bits_num =
+        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    let bits = bits_num.trunc() as usize;
+    let bi = to_bigint_arg(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    if bits == 0 {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
+    }
+    let modulus = BigInt::from(1u8) << bits;
+    let mut r = &bi % &modulus;
+    if r < BigInt::from(0) {
+        r += &modulus;
+    }
+    let half = BigInt::from(1u8) << (bits - 1);
+    if r >= half {
+        r -= &modulus;
+    }
+    Ok(JsValue::from_bigint_id(heap.alloc_bigint(r)))
+}
+
+fn bigint_as_uint_n(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let bits_num =
+        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    let bits = bits_num.trunc() as usize;
+    let bi = to_bigint_arg(
+        heap,
+        invoker,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    if bits == 0 {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
+    }
+    let modulus = BigInt::from(1u8) << bits;
+    let mut r = &bi % &modulus;
+    if r < BigInt::from(0) {
+        r += &modulus;
+    }
+    Ok(JsValue::from_bigint_id(heap.alloc_bigint(r)))
+}
+
+fn bigint_to_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(bid) = this_val.as_bigint_id() else {
+        return Err(JsError::type_error(
+            "BigInt.prototype.toString requires a BigInt",
+        ));
+    };
+    let radix = match args.first().copied() {
+        None => 10u32,
+        Some(v) if v.is_undefined() => 10u32,
+        Some(v) => {
+            let n = heap.to_number_checked(invoker, v)?.trunc();
+            if !(2.0..=36.0).contains(&n) {
+                return Err(JsError::range_error(
+                    "toString() radix must be between 2 and 36",
+                ));
+            }
+            n as u32
+        }
+    };
+    let s = heap.get_bigint(bid).to_str_radix(radix);
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+fn bigint_value_of(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_bigint() {
+        return Err(JsError::type_error(
+            "BigInt.prototype.valueOf requires a BigInt",
+        ));
+    }
+    Ok(this_val)
 }
 
 fn builtin_symbol(
@@ -2356,73 +2714,77 @@ fn object_keys(
 
 fn object_values(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let vals: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+    let mut vals = Vec::new();
+    if let Some(oid) = target.as_obj_id() {
         let keys = heap.object_own_keys(oid);
-        keys.into_iter()
-            .map(|k| heap.get_object_prop(oid, k))
-            .collect()
+        for k in keys {
+            let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
+            vals.push(v);
+        }
     } else if let Some(aid) = target.as_arr_id() {
-        heap.get_array(aid).elements.clone()
-    } else {
-        Vec::new()
-    };
+        vals = heap.get_array(aid).elements.clone();
+    }
     Ok(JsValue::from_arr_id(heap.alloc_array(vals)))
 }
 
 fn object_entries(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let pairs: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+    let mut pairs = Vec::new();
+    if let Some(oid) = target.as_obj_id() {
         let keys = heap.object_own_keys(oid);
-        keys.into_iter()
-            .map(|k| {
-                let v = heap.get_object_prop(oid, k);
-                JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]))
-            })
-            .collect()
+        for k in keys {
+            let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
+            let pair = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
+            pairs.push(pair);
+        }
     } else if let Some(aid) = target.as_arr_id() {
         let elems = heap.get_array(aid).elements.clone();
-        elems
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
-                JsValue::from_arr_id(heap.alloc_array(vec![k, v]))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+        for (i, v) in elems.into_iter().enumerate() {
+            let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
+            pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
+        }
+    }
     Ok(JsValue::from_arr_id(heap.alloc_array(pairs)))
 }
 
 fn object_assign(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(target_oid) = target.as_obj_id() else {
+    if target.is_nullish() {
         return Err(JsError::type_error(
-            "Object.assign target must be an object",
+            "Cannot convert undefined or null to object",
         ));
-    };
+    }
     for &src in args.iter().skip(1) {
         if let Some(src_oid) = src.as_obj_id() {
             let keys = heap.object_own_keys(src_oid);
             for k in keys {
-                let v = heap.get_object_prop(src_oid, k);
-                heap.set_object_prop(target_oid, k, v);
+                let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
+                heap.set_prop_key_invoker(invoker, target, PropKey::Str(k), v)?;
+            }
+            let syms = heap.object_own_symbols(src_oid);
+            for s in syms {
+                let is_enum = heap
+                    .get_own_prop_attrs(src_oid, PropKey::Sym(s))
+                    .is_some_and(|a| a.enumerable);
+                if is_enum {
+                    let v = heap.get_prop_key_invoker(invoker, src, PropKey::Sym(s))?;
+                    heap.set_prop_key_invoker(invoker, target, PropKey::Sym(s), v)?;
+                }
             }
         }
     }
@@ -2431,7 +2793,7 @@ fn object_assign(
 
 fn object_create(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -2445,7 +2807,14 @@ fn object_create(
             "Object prototype may only be an Object or null",
         ));
     };
-    Ok(JsValue::from_obj_id(heap.alloc_object_with_proto(proto)))
+    let obj_id = heap.alloc_object_with_proto(proto);
+    let obj_val = JsValue::from_obj_id(obj_id);
+    if let Some(&props) = args.get(1)
+        && !props.is_undefined()
+    {
+        object_define_properties(heap, invoker, JsValue::UNDEFINED, &[obj_val, props])?;
+    }
+    Ok(obj_val)
 }
 
 fn object_from_entries(
@@ -2462,8 +2831,8 @@ fn object_from_entries(
                 let elems = heap.get_array(pid).elements.clone();
                 let k = elems.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let v = elems.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                let key = heap.to_property_key(k);
-                heap.set_object_prop(obj_id, key, v);
+                let pkey = heap.to_prop_key(k);
+                heap.force_set_own_raw_value(obj_id, pkey, v);
             }
         }
     }
@@ -2477,13 +2846,260 @@ fn object_has_own(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let key = heap.to_property_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let has = if let Some(oid) = target.as_obj_id() {
-        heap.has_own_object_prop(oid, key)
+        match pkey {
+            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
+            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
+        }
+    } else if let Some(aid) = target.as_arr_id() {
+        match pkey {
+            PropKey::Str(s) => {
+                s == heap.well_known.length
+                    || heap
+                        .get_str(s)
+                        .parse::<usize>()
+                        .is_ok_and(|i| i < heap.get_array(aid).elements.len())
+            }
+            PropKey::Sym(sym) => heap
+                .get_array(aid)
+                .extra_props
+                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
+        }
     } else {
         false
     };
     Ok(JsValue::from_bool(has))
+}
+
+fn apply_property_descriptor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    oid: sje_value::ObjId,
+    pkey: PropKey,
+    desc: JsValue,
+) -> JsResult<()> {
+    if !desc.is_object_like() {
+        return Err(JsError::type_error(
+            "Property description must be an object",
+        ));
+    }
+    let k_value = heap.intern("value");
+    let k_writable = heap.intern("writable");
+    let k_get = heap.intern("get");
+    let k_set = heap.intern("set");
+    let k_enumerable = heap.intern("enumerable");
+    let k_configurable = heap.intern("configurable");
+
+    let value = if heap.has_property(desc, JsValue::from_str_id(k_value))? {
+        Some(heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_value))?)
+    } else {
+        None
+    };
+    let writable = if heap.has_property(desc, JsValue::from_str_id(k_writable))? {
+        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_writable))?;
+        Some(heap.to_boolean(v))
+    } else {
+        None
+    };
+    let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
+        let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
+        if !g.is_undefined() && !g.is_callable() {
+            return Err(JsError::type_error("Getter must be a function"));
+        }
+        Some(g)
+    } else {
+        None
+    };
+    let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
+        let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
+        if !s.is_undefined() && !s.is_callable() {
+            return Err(JsError::type_error("Setter must be a function"));
+        }
+        Some(s)
+    } else {
+        None
+    };
+    let enumerable = if heap.has_property(desc, JsValue::from_str_id(k_enumerable))? {
+        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_enumerable))?;
+        Some(heap.to_boolean(v))
+    } else {
+        None
+    };
+    let configurable = if heap.has_property(desc, JsValue::from_str_id(k_configurable))? {
+        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_configurable))?;
+        Some(heap.to_boolean(v))
+    } else {
+        None
+    };
+    heap.object_define_own_property(
+        oid,
+        pkey,
+        value,
+        writable,
+        get,
+        set,
+        enumerable,
+        configurable,
+    )
+}
+
+fn object_define_property(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(oid) = target.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Object.defineProperty called on non-object",
+        ));
+    };
+    let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    apply_property_descriptor(heap, invoker, oid, pkey, desc)?;
+    Ok(target)
+}
+
+fn object_define_properties(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(oid) = target.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Object.defineProperties called on non-object",
+        ));
+    };
+    let props = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(props_oid) = props.as_obj_id() {
+        let keys = heap.object_own_keys(props_oid);
+        for k in keys {
+            let desc = heap.get_prop_key_invoker(invoker, props, PropKey::Str(k))?;
+            apply_property_descriptor(heap, invoker, oid, PropKey::Str(k), desc)?;
+        }
+        let syms = heap.object_own_symbols(props_oid);
+        for s in syms {
+            let is_enum = heap
+                .get_own_prop_attrs(props_oid, PropKey::Sym(s))
+                .is_some_and(|a| a.enumerable);
+            if is_enum {
+                let desc = heap.get_prop_key_invoker(invoker, props, PropKey::Sym(s))?;
+                apply_property_descriptor(heap, invoker, oid, PropKey::Sym(s), desc)?;
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn build_descriptor_obj(heap: &mut Heap, oid: sje_value::ObjId, pkey: PropKey) -> Option<JsValue> {
+    let attrs = heap.get_own_prop_attrs(oid, pkey)?;
+    let desc_obj = heap.alloc_object();
+    match attrs.kind {
+        PropKind::Data { writable } => {
+            let val = heap
+                .get_own_raw_value(oid, pkey)
+                .unwrap_or(JsValue::UNDEFINED);
+            let k_value = heap.intern("value");
+            let k_writable = heap.intern("writable");
+            heap.set_object_prop(desc_obj, k_value, val);
+            heap.set_object_prop(desc_obj, k_writable, JsValue::from_bool(writable));
+        }
+        PropKind::Accessor { get, set } => {
+            let k_get = heap.intern("get");
+            let k_set = heap.intern("set");
+            heap.set_object_prop(desc_obj, k_get, get);
+            heap.set_object_prop(desc_obj, k_set, set);
+        }
+    }
+    let k_enum = heap.intern("enumerable");
+    let k_conf = heap.intern("configurable");
+    heap.set_object_prop(desc_obj, k_enum, JsValue::from_bool(attrs.enumerable));
+    heap.set_object_prop(desc_obj, k_conf, JsValue::from_bool(attrs.configurable));
+    Some(JsValue::from_obj_id(desc_obj))
+}
+
+fn object_get_own_property_descriptor(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    if let Some(oid) = target.as_obj_id() {
+        return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn object_get_own_property_descriptors(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let result = heap.alloc_object();
+    if let Some(oid) = target.as_obj_id() {
+        for k in heap.object_own_all_keys(oid) {
+            if let Some(desc) = build_descriptor_obj(heap, oid, PropKey::Str(k)) {
+                heap.set_object_prop(result, k, desc);
+            }
+        }
+        for s in heap.object_own_symbols(oid) {
+            if let Some(desc) = build_descriptor_obj(heap, oid, PropKey::Sym(s)) {
+                heap.set_object_symbol_prop(result, s, desc);
+            }
+        }
+    }
+    Ok(JsValue::from_obj_id(result))
+}
+
+fn object_get_own_property_names(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+        heap.object_own_all_keys(oid)
+            .into_iter()
+            .map(JsValue::from_str_id)
+            .collect()
+    } else if let Some(aid) = target.as_arr_id() {
+        let len = heap.get_array(aid).elements.len();
+        let mut out: Vec<JsValue> = (0..len)
+            .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
+            .collect();
+        out.push(JsValue::from_str_id(heap.well_known.length));
+        out
+    } else {
+        Vec::new()
+    };
+    Ok(JsValue::from_arr_id(heap.alloc_array(keys)))
+}
+
+fn object_get_own_property_symbols(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let syms: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+        heap.object_own_symbols(oid)
+            .into_iter()
+            .map(JsValue::from_sym_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(JsValue::from_arr_id(heap.alloc_array(syms)))
 }
 
 fn object_freeze(
@@ -2494,10 +3110,122 @@ fn object_freeze(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(oid) = target.as_obj_id() {
-        heap.get_object_mut(oid).frozen = true;
-        heap.sync_object_view(oid);
+        heap.object_freeze(oid);
     }
     Ok(target)
+}
+
+fn object_is_frozen(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let frozen = target
+        .as_obj_id()
+        .is_none_or(|oid| heap.object_is_frozen(oid));
+    Ok(JsValue::from_bool(frozen))
+}
+
+fn object_seal(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(oid) = target.as_obj_id() {
+        heap.object_seal(oid);
+    }
+    Ok(target)
+}
+
+fn object_is_sealed(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let sealed = target
+        .as_obj_id()
+        .is_none_or(|oid| heap.object_is_sealed(oid));
+    Ok(JsValue::from_bool(sealed))
+}
+
+fn object_prevent_extensions(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(oid) = target.as_obj_id() {
+        heap.object_prevent_extensions(oid);
+    }
+    Ok(target)
+}
+
+fn object_is_extensible(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ext = target
+        .as_obj_id()
+        .is_some_and(|oid| heap.get_object(oid).extensible);
+    Ok(JsValue::from_bool(ext))
+}
+
+fn object_group_by(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let items = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error(
+            "Object.groupBy callback must be a function",
+        ));
+    }
+    let result = heap.alloc_object_with_proto(None);
+    let elems: Vec<JsValue> = if let Some(aid) = items.as_arr_id() {
+        heap.get_array(aid).elements.clone()
+    } else if let Some(sid) = items.as_str_id() {
+        let chars: Vec<char> = heap.get_str(sid).chars().collect();
+        chars
+            .into_iter()
+            .map(|c| {
+                let mut buf = [0u8; 4];
+                JsValue::from_str_id(heap.intern(c.encode_utf8(&mut buf)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (i, item) in elems.into_iter().enumerate() {
+        let key_val = invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[item, JsValue::from_number(i as f64)],
+        )?;
+        let pkey = heap.to_prop_key(key_val);
+        let existing = heap.get_own_raw_value(result, pkey);
+        if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
+            heap.get_array_mut(arr_id).elements.push(item);
+            heap.sync_array_view(arr_id);
+        } else {
+            let arr_id = heap.alloc_array(vec![item]);
+            heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
+        }
+    }
+    Ok(JsValue::from_obj_id(result))
 }
 
 fn object_is(
@@ -2508,11 +3236,7 @@ fn object_is(
 ) -> JsResult<JsValue> {
     let a = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let b = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let eq = match a.same_value_fast(b) {
-        Some(res) => res,
-        None => heap.strings_eq(a.as_str_id().unwrap(), b.as_str_id().unwrap()),
-    };
-    Ok(JsValue::from_bool(eq))
+    Ok(JsValue::from_bool(heap.same_value(a, b)))
 }
 
 fn object_get_prototype_of(
@@ -2529,6 +3253,36 @@ fn object_get_prototype_of(
             .map(JsValue::from_obj_id)
             .unwrap_or(JsValue::NULL));
     }
+    if target.is_array() {
+        return Ok(JsValue::from_obj_id(heap.protos.array_proto));
+    }
+    if target.is_callable() {
+        return Ok(JsValue::from_obj_id(heap.protos.function_proto));
+    }
+    if target.is_map() {
+        return Ok(JsValue::from_obj_id(heap.protos.map_proto));
+    }
+    if target.is_set() {
+        return Ok(JsValue::from_obj_id(heap.protos.set_proto));
+    }
+    if target.is_error() {
+        return Ok(JsValue::from_obj_id(heap.protos.error_proto));
+    }
+    if target.is_string() {
+        return Ok(JsValue::from_obj_id(heap.protos.string_proto));
+    }
+    if target.is_number() {
+        return Ok(JsValue::from_obj_id(heap.protos.number_proto));
+    }
+    if target.is_bool() {
+        return Ok(JsValue::from_obj_id(heap.protos.boolean_proto));
+    }
+    if target.is_bigint() {
+        return Ok(JsValue::from_obj_id(heap.protos.bigint_proto));
+    }
+    if target.is_symbol() {
+        return Ok(JsValue::from_obj_id(heap.protos.symbol_proto));
+    }
     Ok(JsValue::NULL)
 }
 
@@ -2541,6 +3295,11 @@ fn object_set_prototype_of(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
     if let Some(oid) = target.as_obj_id() {
+        if !heap.get_object(oid).extensible {
+            return Err(JsError::type_error(
+                "Cannot set prototype of non-extensible object",
+            ));
+        }
         heap.get_object_mut(oid).prototype = proto.as_obj_id();
     }
     Ok(target)
@@ -2552,24 +3311,80 @@ fn object_proto_has_own(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let key = heap.to_property_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = this_val
-        .as_obj_id()
-        .is_some_and(|oid| heap.has_own_object_prop(oid, key));
+    let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let has = this_val.as_obj_id().is_some_and(|oid| match pkey {
+        PropKey::Str(s) => heap.has_own_object_prop(oid, s),
+        PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
+    });
     Ok(JsValue::from_bool(has))
 }
 
-fn object_proto_to_string(
+fn object_proto_is_prototype_of(
     heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(target_proto) = this_val.as_obj_id() else {
+        return Ok(JsValue::FALSE);
+    };
+    let mut cur = args
+        .first()
+        .copied()
+        .and_then(JsValue::as_obj_id)
+        .and_then(|o| heap.get_object(o).prototype);
+    while let Some(p) = cur {
+        if p == target_proto {
+            return Ok(JsValue::TRUE);
+        }
+        cur = heap.get_object(p).prototype;
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn object_proto_property_is_enumerable(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let res = this_val
+        .as_obj_id()
+        .and_then(|oid| heap.get_own_prop_attrs(oid, pkey))
+        .is_some_and(|a| a.enumerable);
+    Ok(JsValue::from_bool(res))
+}
+
+fn object_proto_value_of(
+    _: &mut Heap,
     _: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let tag = if this_val.is_undefined() {
-        "[object Undefined]"
-    } else if this_val.is_null() {
-        "[object Null]"
-    } else if this_val.is_array() {
+    Ok(this_val)
+}
+
+fn object_proto_to_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if this_val.is_undefined() {
+        return Ok(JsValue::from_str_id(heap.intern("[object Undefined]")));
+    }
+    if this_val.is_null() {
+        return Ok(JsValue::from_str_id(heap.intern("[object Null]")));
+    }
+    let tag_sym = heap.well_known_symbols.to_string_tag;
+    if let Ok(tag_val) = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))
+        && let Some(sid) = tag_val.as_str_id()
+    {
+        let s = format!("[object {}]", heap.get_str(sid));
+        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
+    }
+    let tag = if this_val.is_array() {
         "[object Array]"
     } else if this_val.is_string() {
         "[object String]"
@@ -2577,6 +3392,10 @@ fn object_proto_to_string(
         "[object Number]"
     } else if this_val.is_bool() {
         "[object Boolean]"
+    } else if this_val.is_bigint() {
+        "[object BigInt]"
+    } else if this_val.is_symbol() {
+        "[object Symbol]"
     } else if this_val.is_callable() {
         "[object Function]"
     } else if this_val.is_map() {
