@@ -421,19 +421,101 @@ mod tests {
         );
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both(
-            "function mixed(a, b) { return [a + b, a - b, a * b, a / b, a + 1, a - 1, -a, -0.0 + -0.0, a < b, a <= b, a > b, a >= b].join(','); }\nmixed(3, 1.5);",
-        );
-        assert_eq!(vm, "4.5,1.5,4.5,2,4,2,-3,0,false,false,true,true");
+        let (vm, aot) = run_both("function f(a) { return a + 1.5; }\nf(3);");
+        assert_eq!(vm, "4.5");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both(
-            "function specials(x) { const inf = 1 / 0; const ninf = -1 / 0; const nan = 0 / 0; const nz = -x; return [inf, ninf, nan, Object.is(nz, -0), Object.is(0 * -5 + 0.0 - 0.0, -0), nan < 1, nan <= 1, nan > 1, nan >= 1, nan < nan, -0.0 < 0, -0.0 <= 0].join(','); }\nspecials(0);",
-        );
-        assert_eq!(
-            vm,
-            "Infinity,-Infinity,NaN,true,false,false,false,false,false,false,false,true"
-        );
+        let (vm, aot) = run_both("function f(a) { return a - 1.5; }\nf(3);");
+        assert_eq!(vm, "1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a * 1.5; }\nf(3);");
+        assert_eq!(vm, "4.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a / b; }\nf(3, 1.5);");
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return (a / 1) + 1; }\nf(3);");
+        assert_eq!(vm, "4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return (a / 1) - 1; }\nf(3);");
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return -(a / 1); }\nf(3);");
+        assert_eq!(vm, "-3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a + -0.0; }\nObject.is(f(-0.0), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a < 1.5; }\nf(3);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a <= 1.5; }\nf(3);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a > 1.5; }\nf(3);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a) { return a >= 1.5; }\nf(3);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a / b; }\nf(1, 0);");
+        assert_eq!(vm, "Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a / b; }\nf(-1, 0);");
+        assert_eq!(vm, "-Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a / b; }\nf(0, 0);");
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return Object.is(-x, -0.0); }\nf(0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both("function f(x) { return Object.is(x * -5 + 0.0 - 0.0, -0.0); }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return (x / 0) < 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return (x / 0) <= 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return (x / 0) > 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return (x / 0) >= 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { const n = x / 0; return n < n; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return -0.0 < x; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(x) { return -0.0 <= x; }\nf(0);");
+        assert_eq!(vm, "true");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
@@ -442,10 +524,33 @@ mod tests {
         assert_eq!(vm, "12.5");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both(
-            "function remCases(min, n1, a, b, c) { return [Object.is(min % n1, -0), Object.is(a % b, -0), Object.is(4 % -2, 0), -5 % 2, 5 % -2, 5 % 0, c % 2].join(','); }\nremCases(-2147483648, -1, -4, 2, 5.5);",
-        );
-        assert_eq!(vm, "true,true,true,-1,1,NaN,1.5");
+        let (vm, aot) =
+            run_both("function f(a, b) { return a % b; }\nObject.is(f(-2147483648, -1), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nObject.is(f(-4, 2), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nObject.is(f(4, -2), 0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nf(-5, 2);");
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nf(5, -2);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nf(5, 0);");
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("function f(a, b) { return a % b; }\nf(5.5, 2);");
+        assert_eq!(vm, "1.5");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
@@ -454,10 +559,14 @@ mod tests {
         assert_eq!(vm, "30");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both("function f(x) { return 'v:' + (x / 2); }\nf(5);");
+        assert_eq!(vm, "v:2.5");
+        assert_eq!(vm, aot);
+
         let (vm, aot) = run_both(
-            "function fallback(x, o) { const half = x / 2; return ['v:' + half, half + o].join('|'); }\nfallback(5, { valueOf() { return 1.5; } });",
+            "function f(x, o) { return (x / 2) + o; }\nf(5, { valueOf() { return 1.5; } });",
         );
-        assert_eq!(vm, "v:2.5|4");
+        assert_eq!(vm, "4");
         assert_eq!(vm, aot);
     }
 }
