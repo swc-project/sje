@@ -272,6 +272,21 @@ mod tests {
         assert_eq!(out, "0,10,20");
 
         let out = run_js(
+            "let caught = ''; try { class C { [{ toString() { throw 'method-key'; } }]() {} } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "method-key");
+
+        let out = run_js(
+            "let caught = ''; try { class C { [{ toString() { throw 'field-key'; } }] = 1; } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "field-key");
+
+        let out = run_js(
+            "let caught = ''; try { const o = { [{ toString() { throw 'obj-key'; } }]: 1 }; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "obj-key");
+
+        let out = run_js(
             "function make() { return class { #x = 1; static has(o) { return #x in o; } static read(o) { return o.#x; } }; }\nconst A = make(); const B = make(); const a = new A(); let err = ''; try { B.read(a); } catch (e) { err = e.name; }\n[A.has(a), B.has(a), A.read(a), err].join(',');",
         );
         assert_eq!(out, "true,false,1,TypeError");

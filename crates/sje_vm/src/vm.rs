@@ -1509,18 +1509,20 @@ impl Vm {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
                     let v = self.regs[base + val as usize];
-                    let pkey = heap.to_prop_key_invoker(self, k)?;
-                    heap.create_data_property(target, pkey, v).map(|()| None)
+                    heap.to_prop_key_invoker(self, k)
+                        .and_then(|pkey| heap.create_data_property(target, pkey, v))
+                        .map(|()| None)
                 }
                 Instr::ToPropKey { dst, src } => {
                     let v = self.regs[base + src as usize];
-                    let pkey = heap.to_prop_key_invoker(self, v)?;
-                    let out = match pkey {
-                        sje_runtime::PropKey::Str(s) => JsValue::from_str_id(s),
-                        sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
-                    };
-                    self.regs[base + dst as usize] = out;
-                    Ok(None)
+                    heap.to_prop_key_invoker(self, v).map(|pkey| {
+                        let out = match pkey {
+                            sje_runtime::PropKey::Str(s) => JsValue::from_str_id(s),
+                            sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
+                        };
+                        self.regs[base + dst as usize] = out;
+                        None
+                    })
                 }
                 Instr::DeleteElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
