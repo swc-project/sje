@@ -1294,9 +1294,21 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function ltLe(a, b) { const z = a / 1; let r = 0; if (z < b) r += 1; if (z <= b) r += 2; if (z < 5) r += 4; return r; }\n[ltLe(3, 5), ltLe(5, 5), ltLe(0 / 0, 5), ltLe(-0.0, 0), ltLe(1 / 0, 5), ltLe(-1 / 0, 5)].join(',');",
+            "function ltF(a, b) { const z = a / 1; if (z < b) return 1; return 0; }\n[ltF(3, 5), ltF(5, 5), ltF(0 / 0, 5), ltF(-0.0, 0), ltF(1 / 0, 5), ltF(-1 / 0, 5)].join(',');",
         );
-        assert_eq!(vm, "7,2,0,6,0,7");
+        assert_eq!(vm, "1,0,0,0,0,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function leF(a, b) { const z = a / 1; if (z <= b) return 1; return 0; }\n[leF(3, 5), leF(5, 5), leF(0 / 0, 5), leF(-0.0, 0), leF(1 / 0, 5), leF(-1 / 0, 5)].join(',');",
+        );
+        assert_eq!(vm, "1,1,0,1,0,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ltImmF(a) { const z = a / 1; if (z < 5) return 1; return 0; }\n[ltImmF(3), ltImmF(5), ltImmF(0 / 0), ltImmF(-0.0), ltImmF(1 / 0), ltImmF(-1 / 0)].join(',');",
+        );
+        assert_eq!(vm, "1,0,0,1,0,1");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
@@ -1396,9 +1408,15 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function liveNotAndEq(x, y) { let n = !x; if (n) y += 1; let eq = x === y; if (eq) y += 2; return [n, eq, y].join(':'); }\n[liveNotAndEq(false, 0), liveNotAndEq(1, 1)].join(',');",
+            "function liveNot(x, y) { let n = !x; if (n) y += 1; return n + ':' + y; }\n[liveNot(false, 0), liveNot(1, 1)].join(',');",
         );
-        assert_eq!(vm, "true:false:1,false:true:3");
+        assert_eq!(vm, "true:1,false:1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function liveEq(x, y) { let eq = x === y; if (eq) y += 2; return eq + ':' + y; }\n[liveEq(0, 1), liveEq(1, 1)].join(',');",
+        );
+        assert_eq!(vm, "false:1,true:3");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
