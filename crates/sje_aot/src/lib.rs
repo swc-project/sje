@@ -336,4 +336,35 @@ mod tests {
             &loop_mod.functions[1]
         ));
     }
+
+    fn run_native_aot(src: &str) -> JsResult<JsValue> {
+        let module = compile_source(src, "spread.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        engine.execute(&mut vm, &mut heap)
+    }
+
+    #[test]
+    fn array_spread_propagates_iterable_errors() {
+        let err = run_native_aot("const x = { [Symbol.iterator]() { throw 42; } }; [...x].length;")
+            .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+
+        let err = run_native_aot(
+            "const x = { [Symbol.iterator]() { return { next() { throw 'boom'; } }; } }; [...x];",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(_)));
+
+        let err = run_native_aot("const x = 123; [...x];").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+    }
 }
