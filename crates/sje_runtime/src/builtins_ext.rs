@@ -2095,39 +2095,49 @@ fn set_intersection(
             "Set-like object must have a has() method",
         ));
     }
-    let k_keys = h.intern("keys");
-    let keys_fn = h.get_property_invoker(inv, other_val, k_keys)?;
-    if !h.is_callable_val(keys_fn) {
-        return Err(JsError::type_error(
-            "Set-like object must have a keys() method",
-        ));
-    }
+    let root_mark = h.push_gc_root(has_fn);
+    let result = (|| -> JsResult<JsValue> {
+        let k_keys = h.intern("keys");
+        let keys_fn = h.get_property_invoker(inv, other_val, k_keys)?;
+        if !h.is_callable_val(keys_fn) {
+            return Err(JsError::type_error(
+                "Set-like object must have a keys() method",
+            ));
+        }
 
-    let out = h.alloc_set();
-    if (h.get_set(sid).len as f64) <= other_size {
-        let mut idx = 0;
-        while idx < h.get_set(sid).entries.len() {
-            if let Some(v) = h.get_set(sid).entries[idx] {
-                let in_other = inv.invoke(h, has_fn, other_val, &[v])?;
-                if h.to_boolean(in_other) {
+        let out = h.alloc_set();
+        let out_val = JsValue::from_set_id(out);
+        h.push_gc_root(out_val);
+        if (h.get_set(sid).len as f64) <= other_size {
+            let mut idx = 0;
+            while idx < h.get_set(sid).entries.len() {
+                if let Some(v) = h.get_set(sid).entries[idx] {
+                    let elem_mark = h.push_gc_root(v);
+                    let in_other = inv.invoke(h, has_fn, other_val, &[v])?;
+                    if h.to_boolean(in_other) {
+                        set_insert_elem(h, out, v);
+                    }
+                    h.truncate_gc_roots(elem_mark);
+                }
+                idx += 1;
+            }
+        } else {
+            let iter = inv.invoke(h, keys_fn, other_val, &[])?;
+            h.push_gc_root(iter);
+            loop {
+                let (v, done) = h.iterator_step(inv, iter)?;
+                if done {
+                    break;
+                }
+                if set_has_elem(h, sid, v) {
                     set_insert_elem(h, out, v);
                 }
             }
-            idx += 1;
         }
-    } else {
-        let iter = inv.invoke(h, keys_fn, other_val, &[])?;
-        loop {
-            let (v, done) = h.iterator_step(inv, iter)?;
-            if done {
-                break;
-            }
-            if set_has_elem(h, sid, v) {
-                set_insert_elem(h, out, v);
-            }
-        }
-    }
-    Ok(JsValue::from_set_id(out))
+        Ok(out_val)
+    })();
+    h.truncate_gc_roots(root_mark);
+    result
 }
 
 fn set_difference(

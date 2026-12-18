@@ -578,6 +578,21 @@ mod tests {
         );
         assert_eq!(out, "1");
 
+        let out = run_js_with_gc(
+            "[...new Set([1, 2]).intersection({ size: 2, has(v) { for (let i = 0; i < 64; i++) { const junk = { i }; } return v === 1; }, keys() { return [1][Symbol.iterator](); } })].join(',');",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_with_gc(
+            "[...new Set([1, 2, 3]).intersection({ size: 2, has() { return true; }, keys() { let i = 0; const items = [3, 1]; return { next() { for (let j = 0; j < 64; j++) { const junk = { j }; } return i < items.length ? { value: items[i++], done: false } : { value: undefined, done: true }; } }; } })].join(',');",
+        );
+        assert_eq!(out, "3,1");
+
+        let out = run_js_with_gc(
+            "let caught = ''; try { new Set([1]).intersection({ size: 1, has() { for (let i = 0; i < 64; i++) { const junk = { i }; } throw new Error('stop'); }, keys() { return [1][Symbol.iterator](); } }); } catch (e) { caught = e.name; } caught;",
+        );
+        assert_eq!(out, "Error");
+
         let out = run_js(
             "const e = new URIError('bad', { cause: 'root' }); [e.name, e.message, e.cause, Error.isError(e), Error.isError({})].join(',');",
         );
