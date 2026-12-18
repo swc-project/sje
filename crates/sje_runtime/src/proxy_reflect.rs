@@ -1,7 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
-use sje_value::{JsValue, ObjId};
+use sje_value::{JsValue, ObjId, format_js_number};
 
 use crate::{
     error::{JsError, JsResult},
@@ -26,6 +26,35 @@ fn parse_canonical_array_index(s: &str) -> Option<usize> {
     }
     let idx = s.parse::<u32>().ok()?;
     (idx < u32::MAX).then_some(idx as usize)
+}
+
+/// Classifies an ECMA-262 `CanonicalNumericIndexString`.
+///
+/// Returns `None` if `s` is not a canonical numeric index string,
+/// `Some(Some(idx))` if `s` is a canonical non-negative integer index, and
+/// `Some(None)` for any other canonical numeric index string (such as `"-0"`,
+/// `"-1"`, `"1.5"`, `"NaN"`, `"Infinity"`, or `"-Infinity"`).
+fn canonical_numeric_index(s: &str) -> Option<Option<usize>> {
+    if s == "-0" || s == "NaN" || s == "Infinity" || s == "-Infinity" {
+        return Some(None);
+    }
+    if s.is_empty()
+        || s.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+        || s.bytes().last().is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0')) {
+        if let Ok(idx) = s.parse::<usize>()
+            && (idx as u64) <= 9_007_199_254_740_991
+        {
+            return Some(Some(idx));
+        }
+        let n = s.parse::<f64>().ok()?;
+        return (format_js_number(n) == s).then_some(None);
+    }
+    let n = s.parse::<f64>().ok()?;
+    (n.is_finite() && format_js_number(n) == s).then_some(None)
 }
 
 impl Heap {
@@ -247,16 +276,25 @@ impl Heap {
             if self.is_proxy_obj(oid) {
                 return self.proxy_set(invoker, oid, key, val, receiver);
             }
-            if receiver == target
-                && let PropKey::Str(s) = key
+            if let PropKey::Str(s) = key
                 && matches!(
                     self.get_object(oid).exotic(),
                     Some(ExoticObject::TypedArray(_))
                 )
-                && let Ok(idx) = self.get_str(s).parse::<usize>()
+                && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
-                self.typed_array_set_elem(invoker, oid, idx, val)?;
-                return Ok(true);
+                if receiver == target {
+                    self.typed_array_set_elem(
+                        invoker,
+                        oid,
+                        numeric_idx.unwrap_or(usize::MAX),
+                        val,
+                    )?;
+                    return Ok(true);
+                }
+                if numeric_idx.is_none_or(|idx| idx >= self.typed_array_len(oid)) {
+                    return Ok(true);
+                }
             }
         }
 
@@ -292,6 +330,17 @@ impl Heap {
 
     fn get_own_prop_attrs_val(&self, target: JsValue, key: PropKey) -> Option<PropAttrs> {
         if let Some(oid) = target.as_obj_id() {
+            if let PropKey::Str(s) = key
+                && matches!(
+                    self.get_object(oid).exotic(),
+                    Some(ExoticObject::TypedArray(_))
+                )
+                && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
+            {
+                return numeric_idx
+                    .filter(|&idx| idx < self.typed_array_len(oid))
+                    .map(|_| PropAttrs::default());
+            }
             return self.get_own_prop_attrs(oid, key);
         }
         if let Some(aid) = target.as_arr_id() {
@@ -399,10 +448,15 @@ impl Heap {
                     self.get_object(recv_oid).exotic(),
                     Some(ExoticObject::TypedArray(_))
                 )
-                && let Ok(idx) = self.get_str(s).parse::<usize>()
+                && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
-                self.typed_array_set_elem(invoker, recv_oid, idx, val)?;
-                return Ok(true);
+                if let Some(idx) = numeric_idx
+                    && idx < self.typed_array_len(recv_oid)
+                {
+                    self.typed_array_set_elem(invoker, recv_oid, idx, val)?;
+                    return Ok(true);
+                }
+                return Ok(false);
             }
             if let Some(existing) = self.get_own_prop_attrs(recv_oid, key) {
                 return match existing.kind {
@@ -864,6 +918,23 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
+        if let PropKey::Str(s) = key
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(ExoticObject::TypedArray(_))
+            )
+            && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
+        {
+            return Ok(
+                match numeric_idx.filter(|&idx| idx < self.typed_array_len(oid)) {
+                    Some(idx) => {
+                        let val = self.typed_array_get_elem(oid, idx);
+                        JsValue::from_obj_id(self.alloc_data_descriptor_obj(val, true, true, true))
+                    }
+                    None => JsValue::UNDEFINED,
+                },
+            );
+        }
         let Some(attrs) = self.get_own_prop_attrs(oid, key) else {
             return Ok(JsValue::UNDEFINED);
         };
@@ -947,7 +1018,37 @@ impl Heap {
         let set = read_opt(self, invoker, "set")?;
         let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
         let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
+        let is_accessor = get.is_some() || set.is_some();
+        let is_data = value.is_some() || writable.is_some();
+        if is_accessor && is_data {
+            return Err(JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
         if let Some(oid) = target.as_obj_id() {
+            if let PropKey::Str(s) = key
+                && matches!(
+                    self.get_object(oid).exotic(),
+                    Some(ExoticObject::TypedArray(_))
+                )
+                && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
+            {
+                let Some(idx) = numeric_idx else {
+                    return Ok(false);
+                };
+                if idx >= self.typed_array_len(oid)
+                    || is_accessor
+                    || configurable == Some(false)
+                    || enumerable == Some(false)
+                    || writable == Some(false)
+                {
+                    return Ok(false);
+                }
+                if let Some(v) = value {
+                    self.typed_array_set_elem(invoker, oid, idx, v)?;
+                }
+                return Ok(true);
+            }
             return Ok(self
                 .object_define_own_property(
                     oid,
@@ -960,13 +1061,6 @@ impl Heap {
                     configurable,
                 )
                 .is_ok());
-        }
-        let is_accessor = get.is_some() || set.is_some();
-        let is_data = value.is_some() || writable.is_some();
-        if is_accessor && is_data {
-            return Err(JsError::type_error(
-                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
-            ));
         }
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(s) = key {

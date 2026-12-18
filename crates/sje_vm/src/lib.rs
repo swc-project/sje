@@ -757,6 +757,26 @@ mod tests {
             "function N() {} const e = Reflect.construct(Error, ['boom'], N); const ta = Reflect.construct(Uint8Array, [2], N);\n[Object.getPrototypeOf(e) === N.prototype, e.message, Object.getPrototypeOf(ta) === N.prototype, ta.length].join(',');",
         );
         assert_eq!(out, "true,boom,true,2");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const p = new Proxy(a, {}); p[0] = 7;\n[a[0], p[0], Reflect.getOwnPropertyDescriptor(p, '0').value].join(',');",
+        );
+        assert_eq!(out, "7,7,7");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const p = new Proxy(a, {}); p[5] = 7;\n[a[0], a[5] === undefined, Reflect.getOwnPropertyDescriptor(a, '5') === undefined].join(',');",
+        );
+        assert_eq!(out, "0,true,true");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const r = {};\n[Reflect.set(a, '0', 7, r), a[0], r[0]].join(',');",
+        );
+        assert_eq!(out, "true,0,7");
+
+        let out = run_js(
+            "const a = new Uint8Array(1);\n[Reflect.defineProperty(a, '0', { value: 9, writable: false }), a[0], Reflect.defineProperty(a, '0', { value: 9 }), a[0]].join(',');",
+        );
+        assert_eq!(out, "false,0,true,9");
     }
 
     fn run_js_with_gc(src: &str) -> String {
