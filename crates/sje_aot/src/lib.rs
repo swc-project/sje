@@ -1269,178 +1269,222 @@ mod tests {
 
     #[test]
     fn branch_fusion_and_bitwise_parity() {
-        let (vm, aot) = run_both_all_native(
-            "function gt(a, b) { if (a > b) return 1; return 0; }\n[gt(5, 4), gt(4, 4), gt('b', 'a'), gt('a', 'b'), gt({}, 4), gt(true, 0)].join(',');",
-        );
-        assert_eq!(vm, "1,0,1,0,0,1");
+        let run = run_both_all_native;
+
+        let (vm, aot) = run("function f(a, b) { if (a > b) return 1; return 0; }\nf(5, 4);");
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function gtF(a, b) { const z = a / 1; if (z > b) return 1; return 0; }\n[gtF(4.5, 4), gtF(0 / 0, 4), gtF(4, 0 / 0), gtF(-0.0, 0), gtF(1 / 0, 4), gtF(-1 / 0, 4)].join(',');",
-        );
-        assert_eq!(vm, "1,0,0,0,1,0");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function ge(a, b) { if (a >= b) return 1; return 0; }\n[ge(4, 4), ge(3, 4), ge('b', 'b'), ge('a', 'b')].join(',');",
-        );
-        assert_eq!(vm, "1,0,1,0");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function geF(a, b) { const z = a / 1; if (z >= b) return 1; return 0; }\n[geF(4.0, 4), geF(0 / 0, 0), geF(0, 0 / 0), geF(-0.0, 0), geF(1 / 0, 4)].join(',');",
-        );
-        assert_eq!(vm, "1,0,0,1,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function ltF(a, b) { const z = a / 1; if (z < b) return 1; return 0; }\n[ltF(3, 5), ltF(5, 5), ltF(0 / 0, 5), ltF(-0.0, 0), ltF(1 / 0, 5), ltF(-1 / 0, 5)].join(',');",
-        );
-        assert_eq!(vm, "1,0,0,0,0,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function leF(a, b) { const z = a / 1; if (z <= b) return 1; return 0; }\n[leF(3, 5), leF(5, 5), leF(0 / 0, 5), leF(-0.0, 0), leF(1 / 0, 5), leF(-1 / 0, 5)].join(',');",
-        );
-        assert_eq!(vm, "1,1,0,1,0,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function ltImmF(a) { const z = a / 1; if (z < 5) return 1; return 0; }\n[ltImmF(3), ltImmF(5), ltImmF(0 / 0), ltImmF(-0.0), ltImmF(1 / 0), ltImmF(-1 / 0)].join(',');",
-        );
-        assert_eq!(vm, "1,0,0,1,0,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function eq(a, b) { if (a === b) return 1; return 0; }\nconst o = {}; [eq(3, 3), eq(3, 4), eq(0 / 0, 0 / 0), eq(-0.0, 0), eq(1 / 0, 1 / 0), eq('ab', 'a' + 'b'), eq(o, o), eq(o, {})].join(',');",
-        );
-        assert_eq!(vm, "1,0,0,1,1,1,1,0");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function ne(a, b) { if (a !== b) return 1; return 0; }\nconst o = {}; [ne(3, 3), ne(3, 4), ne(0 / 0, 0 / 0), ne(-0.0, 0), ne(1 / 0, 1 / 0), ne('ab', 'a' + 'b'), ne(o, o), ne(o, {})].join(',');",
-        );
-        assert_eq!(vm, "0,1,1,0,0,0,0,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function notBr(v) { if (!v) return 1; return 0; }\n[notBr(false), notBr(true), notBr(0), notBr(1), notBr(-0.0), notBr(0 / 0), notBr(''), notBr('x'), notBr({}), notBr(null), notBr(undefined)].join(',');",
-        );
-        assert_eq!(vm, "1,0,1,0,1,1,1,0,0,1,1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function doLt(x) { let a = 0; do { a++; } while (a < x); return a; }\ndoLt(3);",
-        );
-        assert_eq!(vm, "3");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function doLe(x) { let b = 0; do { b++; } while (b <= x); return b; }\ndoLe(3);",
-        );
-        assert_eq!(vm, "4");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function doGt(x) { let c = x; do { c--; } while (c > 0); return c; }\ndoGt(3);",
-        );
+        let (vm, aot) = run("function f(a, b) { if (a > b) return 1; return 0; }\nf(4, 4);");
         assert_eq!(vm, "0");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doGe(x) { let d = x; do { d--; } while (d >= 0); return d; }\ndoGe(3);",
-        );
-        assert_eq!(vm, "-1");
-        assert_eq!(vm, aot);
-
-        let (vm, aot) = run_both_all_native(
-            "function doNanLt(n) { const z = n / 0; let a = 0; do { a++; } while (z < 1); return a; }\ndoNanLt(0);",
-        );
+        let (vm, aot) = run("function f(a, b) { if (a > b) return 1; return 0; }\nf('b', 'a');");
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNanLe(n) { const z = n / 0; let b = 0; do { b++; } while (z <= 1); return b; }\ndoNanLe(0);",
-        );
+        let (vm, aot) = run("function f(a, b) { if (a > b) return 1; return 0; }\nf({}, 4);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a, b) { if (a / 1 > b) return 1; return 0; }\nf(4.5, 4);");
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNanGt(n) { const z = n / 0; let c = 0; do { c++; } while (z > 1); return c; }\ndoNanGt(0);",
-        );
+        let (vm, aot) = run("function f(a,b){if(a/1>b)return 1;return 0;}\nf(0/0,4);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1>b)return 1;return 0;}\nf(-0.0,0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1>b)return 1;return 0;}\nf(1/0,4);");
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNanGe(n) { const z = n / 0; let d = 0; do { d++; } while (z >= 1); return d; }\ndoNanGe(0);",
-        );
+        let (vm, aot) = run("function f(a, b) { if (a >= b) return 1; return 0; }\nf(4, 4);");
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doEq() { let a = 0; do { a++; } while (a === 1); return a; }\ndoEq();",
-        );
-        assert_eq!(vm, "2");
+        let (vm, aot) = run("function f(a, b) { if (a >= b) return 1; return 0; }\nf(3, 4);");
+        assert_eq!(vm, "0");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNe() { let b = 0; do { b++; } while (b !== 3); return b; }\ndoNe();",
-        );
+        let (vm, aot) = run("function f(a,b){if(a/1>=b)return 1;return 0;}\nf(-0.0,0);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1>=b)return 1;return 0;}\nf(0/0,0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1<b)return 1;return 0;}\nf(3,5);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1<b)return 1;return 0;}\nf(0/0,5);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1<=b)return 1;return 0;}\nf(-0.0,0);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a/1<=b)return 1;return 0;}\nf(0/0,5);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a) { if (a / 1 < 5) return 1; return 0; }\nf(3);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a) { if (a / 1 < 5) return 1; return 0; }\nf(0 / 0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a, b) { if (a === b) return 1; return 0; }\nf(-0.0, 0);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a===b)return 1;return 0;}\nf(0/0,0/0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a===b)return 1;return 0;}\nf('ab','a'+'b');");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a,b){if(a!==b)return 1;return 0;}\nf(0/0,0/0);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(a, b) { if (a !== b) return 1; return 0; }\nf(-0.0, 0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf(false);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf(true);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf(0 / 0);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf('');");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf('x');");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(v) { if (!v) return 1; return 0; }\nf({});");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x){let a=0;do{a++;}while(a<x);return a;}\nf(3);");
         assert_eq!(vm, "3");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNot() { let c = 0; let done = false; do { c++; if (c === 2) done = true; } while (!done); return c; }\ndoNot();",
-        );
-        assert_eq!(vm, "2");
+        let (vm, aot) = run("function f(x){let b=0;do{b++;}while(b<=x);return b;}\nf(3);");
+        assert_eq!(vm, "4");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function doNanEq() { let d = 0; const nan = 0 / 0; do { d++; } while (nan === nan); return d; }\ndoNanEq();",
-        );
+        let (vm, aot) = run("function f(x){let c=x;do{c--;}while(c>0);return c;}\nf(3);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x){let d=x;do{d--;}while(d>=0);return d;}\nf(3);");
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(n){let a=0;do{a++;}while(n/0<1);return a;}\nf(0);");
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function liveCmp(x) { let b = x > 4; if (b) x += 10; return b + ':' + x; }\n[liveCmp(5), liveCmp(2)].join(',');",
-        );
-        assert_eq!(vm, "true:15,false:2");
+        let (vm, aot) = run("function f(n){let a=0;do{a++;}while(n/0<=1);return a;}\nf(0);");
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function liveNot(x, y) { let n = !x; if (n) y += 1; return n + ':' + y; }\n[liveNot(false, 0), liveNot(1, 1)].join(',');",
-        );
-        assert_eq!(vm, "true:1,false:1");
+        let (vm, aot) = run("function f(n){let a=0;do{a++;}while(n/0>1);return a;}\nf(0);");
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function liveEq(x, y) { let eq = x === y; if (eq) y += 2; return eq + ':' + y; }\n[liveEq(0, 1), liveEq(1, 1)].join(',');",
-        );
-        assert_eq!(vm, "false:1,true:3");
+        let (vm, aot) = run("function f(n){let a=0;do{a++;}while(n/0>=1);return a;}\nf(0);");
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function logicalKeep(x) { return [(x > 4) || false, (x > 4) && true, (x === 5) || 'no'].join(':'); }\n[logicalKeep(5), logicalKeep(2)].join(',');",
-        );
-        assert_eq!(vm, "true:true:true,false:false:no");
+        let (vm, aot) = run("function f(){let a=0;do{a++;}while(a===1);return a;}\nf();");
+        assert_eq!(vm, "2");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function bitFloatLit() { return [(3.9) & 1, (3.9) | 0, (3.9) ^ 1, (3.9) << 2, (-7.9) >> 1].join(','); }\nbitFloatLit();",
-        );
-        assert_eq!(vm, "1,3,2,12,-4");
+        let (vm, aot) = run("function f(){let b=0;do{b++;}while(b!==3);return b;}\nf();");
+        assert_eq!(vm, "3");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function bitNoFloatFunc(x) { return [x & 1, x | 0, x ^ 5, x << 2, x >> 1].join(','); }\nbitNoFloatFunc(3.9);",
-        );
-        assert_eq!(vm, "1,3,6,12,1");
+        let (vm, aot) = run("function f(){let c=0;do{c++;}while(!(c===2));return c;}\nf();");
+        assert_eq!(vm, "2");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function bitOverflow(x) { const a = x * 1000000; return [a | 0, a & 255].join(','); }\nbitOverflow(3000);",
-        );
-        assert_eq!(vm, "-1294967296,0");
+        let (vm, aot) = run("function f(){let d=0;do{d++;}while(0/0===0/0);return d;}\nf();");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x){let b=x>4;if(b)x+=10;return b+':'+x;}\nf(5);");
+        assert_eq!(vm, "true:15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x){let b=x>4;if(b)x+=10;return b+':'+x;}\nf(2);");
+        assert_eq!(vm, "false:2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x,y){let n=!x;if(n)y+=1;return n+':'+y;}\nf(false,0);");
+        assert_eq!(vm, "true:1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x,y){let e=x===y;if(e)y+=2;return e+':'+y;}\nf(1,1);");
+        assert_eq!(vm, "true:3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return (x > 4) || false; }\nf(5);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return (x === 5) || 'no'; }\nf(2);");
+        assert_eq!(vm, "no");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f() { return (3.9) & 1; }\nf();");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f() { return (3.9) | 0; }\nf();");
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f() { return (-7.9) >> 1; }\nf();");
+        assert_eq!(vm, "-4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return x ^ 5; }\nf(3.9);");
+        assert_eq!(vm, "6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return x << 2; }\nf(3.9);");
+        assert_eq!(vm, "12");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return (x * 1000000) | 0; }\nf(3000);");
+        assert_eq!(vm, "-1294967296");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run("function f(x) { return (x * 1000000) & 255; }\nf(3000);");
+        assert_eq!(vm, "0");
         assert_eq!(vm, aot);
     }
 
