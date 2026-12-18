@@ -142,140 +142,220 @@ unsafe fn args_slice<'a>(args_ptr: *const u64, argc: u32) -> &'a [JsValue] {
 }
 
 unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if va.is_number() && vb.is_number() {
+        return va.add_numbers(vb).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.add_checked(vm, v(a), v(b));
+        let res = heap.add_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_sub(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if va.is_number() && vb.is_number() {
+        return va.sub_numbers(vb).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.sub_checked(vm, v(a), v(b));
+        let res = heap.sub_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_mul(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if va.is_number() && vb.is_number() {
+        return va.mul_numbers(vb).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.mul_checked(vm, v(a), v(b));
+        let res = heap.mul_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_div(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.as_number(), vb.as_number()) {
+        return JsValue::from_number(na / nb).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.div_checked(vm, v(a), v(b));
+        let res = heap.div_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_rem(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.as_number(), vb.as_number()) {
+        return JsValue::from_number(na % nb).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.rem_checked(vm, v(a), v(b));
+        let res = heap.rem_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_pow(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.as_number(), vb.as_number()) {
+        let r = if nb.is_nan() || (na.abs() == 1.0 && nb.is_infinite()) {
+            f64::NAN
+        } else {
+            na.powf(nb)
+        };
+        return JsValue::from_number(r).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.pow_checked(vm, v(a), v(b));
+        let res = heap.pow_checked(vm, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_neg(ctx: *mut AotContext, a: u64) -> u64 {
+    let va = v(a);
+    if let Some(n) = va.as_number() {
+        return JsValue::from_number(-n).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.neg_checked(vm, v(a));
+        let res = heap.neg_checked(vm, va);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_not(ctx: *mut AotContext, a: u64) -> u64 {
+    let va = v(a);
+    if let Some(n) = va.to_number_fast() {
+        return JsValue::from_i32(!sje_value::to_int32(n)).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_not_checked(vm, v(a));
+        let res = heap.bit_not_checked(vm, va);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_and(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        return JsValue::from_i32(sje_value::to_int32(na) & sje_value::to_int32(nb)).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 0, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 0, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_or(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        return JsValue::from_i32(sje_value::to_int32(na) | sje_value::to_int32(nb)).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 1, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 1, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_xor(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        return JsValue::from_i32(sje_value::to_int32(na) ^ sje_value::to_int32(nb)).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 2, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 2, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_shl(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        return JsValue::from_i32(
+            sje_value::to_int32(na).wrapping_shl(sje_value::to_uint32(nb) & 0x1f),
+        )
+        .raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 3, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 3, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_shr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        return JsValue::from_i32(
+            sje_value::to_int32(na).wrapping_shr(sje_value::to_uint32(nb) & 0x1f),
+        )
+        .raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 4, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 4, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_ushr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    if let (Some(na), Some(nb)) = (va.to_number_fast(), vb.to_number_fast()) {
+        let r = sje_value::to_uint32(na).wrapping_shr(sje_value::to_uint32(nb) & 0x1f);
+        return JsValue::from_number(r as f64).raw_bits();
+    }
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.bit_op_checked(vm, 5, v(a), v(b));
+        let res = heap.bit_op_checked(vm, 5, va, vb);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -617,6 +697,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             home_object: None,
             super_ctor: None,
             field_init: None,
+            module_exports: None,
         });
         JsValue::from_func_id(fid).raw_bits()
     }

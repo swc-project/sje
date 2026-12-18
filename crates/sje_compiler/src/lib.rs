@@ -5,7 +5,7 @@ pub mod ir;
 pub mod optimizer;
 pub mod serialize;
 
-pub use compiler::{CompileError, compile_source};
+pub use compiler::{CompileError, compile_module_source, compile_source};
 pub use ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
 pub use serialize::{decode_module, encode_module};
 

@@ -202,14 +202,19 @@ impl CompiledRegExp {
 
     /// Executes the compiled RegExp on `input` starting at UTF-8 byte offset `start_byte`.
     pub fn exec_at(&self, input: &str, start_byte: usize) -> Option<RegExpMatch> {
-        let chars: Vec<(usize, char)> = input.char_indices().collect();
+        let is_ascii = simd_str::is_ascii(input.as_bytes());
+        let unicode_buf;
+        let chars = if is_ascii {
+            InputChars::Ascii(input.as_bytes())
+        } else {
+            unicode_buf = input.char_indices().collect::<Vec<(usize, char)>>();
+            InputChars::Unicode(&unicode_buf)
+        };
         let char_len = chars.len();
         let start_char = if start_byte >= input.len() {
             char_len
         } else {
-            chars
-                .binary_search_by_key(&start_byte, |&(b, _)| b)
-                .unwrap_or_else(|i| i)
+            chars.byte_to_char(start_byte)
         };
 
         let mods = ModFlags {
@@ -218,21 +223,23 @@ impl CompiledRegExp {
             dot_all: self.flags.dot_all,
         };
 
+        let mut caps = vec![None; self.num_captures + 1];
+
         if self.flags.sticky {
-            return self.match_from(&chars, input.len(), start_char, mods);
+            return self.match_from(chars, input.len(), start_char, mods, &mut caps);
         }
 
         // SIMD ASCII prefix fast-forward when applicable.
         if let Some(ref prefix) = self.ascii_prefix
             && !prefix.is_empty()
-            && input.is_ascii()
+            && is_ascii
         {
             let bytes = input.as_bytes();
             let mut bpos = start_byte;
             while bpos <= bytes.len() {
                 let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
                 let cand = bpos + rel;
-                if let Some(m) = self.match_from(&chars, input.len(), cand, mods) {
+                if let Some(m) = self.match_from(chars, input.len(), cand, mods, &mut caps) {
                     return Some(m);
                 }
                 bpos = cand + 1;
@@ -241,7 +248,7 @@ impl CompiledRegExp {
         }
 
         for pos in start_char..=char_len {
-            if let Some(m) = self.match_from(&chars, input.len(), pos, mods) {
+            if let Some(m) = self.match_from(chars, input.len(), pos, mods, &mut caps) {
                 return Some(m);
             }
         }
@@ -250,23 +257,26 @@ impl CompiledRegExp {
 
     fn match_from(
         &self,
-        chars: &[(usize, char)],
+        chars: InputChars<'_>,
         byte_len: usize,
         start_char: usize,
         mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
     ) -> Option<RegExpMatch> {
-        let mut caps = vec![None; self.num_captures + 1];
+        caps.fill(None);
         let mut matcher = Matcher {
             chars,
             byte_len,
             named_groups: &self.named_groups,
             steps: 0,
         };
-        let end_char = matcher.eval(&self.root, start_char, mods, &mut caps, false)?;
+        let end_char = matcher.eval(&self.root, start_char, mods, caps, false)?;
         let start_b = matcher.char_to_byte(start_char);
         let end_b = matcher.char_to_byte(end_char);
         caps[0] = Some((start_b, end_b));
-        Some(RegExpMatch { captures: caps })
+        Some(RegExpMatch {
+            captures: std::mem::take(caps),
+        })
     }
 }
 
@@ -876,8 +886,50 @@ impl Parser {
 // Backtracking Matcher
 // ============================================================================
 
+#[derive(Clone, Copy)]
+enum InputChars<'a> {
+    Ascii(&'a [u8]),
+    Unicode(&'a [(usize, char)]),
+}
+
+impl<'a> InputChars<'a> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::Ascii(b) => b.len(),
+            Self::Unicode(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn char_at(self, idx: usize) -> char {
+        match self {
+            Self::Ascii(b) => b[idx] as char,
+            Self::Unicode(v) => v[idx].1,
+        }
+    }
+
+    #[inline(always)]
+    fn byte_at(self, idx: usize) -> usize {
+        match self {
+            Self::Ascii(_) => idx,
+            Self::Unicode(v) => v[idx].0,
+        }
+    }
+
+    #[inline]
+    fn byte_to_char(self, byte_off: usize) -> usize {
+        match self {
+            Self::Ascii(b) => byte_off.min(b.len()),
+            Self::Unicode(v) => v
+                .binary_search_by_key(&byte_off, |&(b, _)| b)
+                .unwrap_or_else(|i| i),
+        }
+    }
+}
+
 struct Matcher<'a> {
-    chars: &'a [(usize, char)],
+    chars: InputChars<'a>,
     byte_len: usize,
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
@@ -886,12 +938,12 @@ struct Matcher<'a> {
 impl<'a> Matcher<'a> {
     const MAX_STEPS: usize = 2_000_000;
 
-    #[inline]
+    #[inline(always)]
     fn char_to_byte(&self, ci: usize) -> usize {
         if ci >= self.chars.len() {
             self.byte_len
         } else {
-            self.chars[ci].0
+            self.chars.byte_at(ci)
         }
     }
 
@@ -952,17 +1004,18 @@ impl<'a> Matcher<'a> {
                 }
             }
             Node::AnchorStart => {
-                let ok = pos == 0 || (mods.multiline && is_line_terminator(self.chars[pos - 1].1));
+                let ok =
+                    pos == 0 || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
                 ok.then_some(pos)
             }
             Node::AnchorEnd => {
                 let ok = pos == self.chars.len()
-                    || (mods.multiline && is_line_terminator(self.chars[pos].1));
+                    || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
                 ok.then_some(pos)
             }
             Node::WordBoundary(positive) => {
-                let left_word = pos > 0 && is_word_char(self.chars[pos - 1].1);
-                let right_word = pos < self.chars.len() && is_word_char(self.chars[pos].1);
+                let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
+                let right_word = pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
                 let is_boundary = left_word != right_word;
                 if is_boundary == *positive {
                     Some(pos)
@@ -1174,10 +1227,71 @@ impl<'a> Matcher<'a> {
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
     ) -> Option<usize> {
+        let limit = max.unwrap_or(usize::MAX);
+
+        // Zero-allocation fast path when the quantified body contains no capturing groups.
+        if capture_range.0 > capture_range.1 {
+            if !greedy {
+                let mut cur_pos = pos;
+                for count in 0..=limit {
+                    if count >= min
+                        && let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, caps, reverse)
+                    {
+                        return Some(end);
+                    }
+                    if count == limit {
+                        break;
+                    }
+                    let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                        break;
+                    };
+                    if next_pos == cur_pos && count + 1 > min {
+                        break;
+                    }
+                    cur_pos = next_pos;
+                }
+                return None;
+            }
+            let mut positions: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+            positions.push(pos);
+            let mut cur_pos = pos;
+            let mut count = 0usize;
+            while count < limit {
+                let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                    break;
+                };
+                count += 1;
+                if next_pos == cur_pos && count > min {
+                    break;
+                }
+                cur_pos = next_pos;
+                positions.push(cur_pos);
+            }
+            if positions.len() - 1 < min {
+                return None;
+            }
+            if rest.is_empty() {
+                return Some(*positions.last().unwrap());
+            }
+            let saved_caps = if caps.len() > 1 {
+                Some(caps.clone())
+            } else {
+                None
+            };
+            for &st_pos in positions[min..].iter().rev() {
+                if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, caps, reverse) {
+                    return Some(end);
+                }
+                if let Some(ref sc) = saved_caps {
+                    caps.clone_from(sc);
+                }
+            }
+            return None;
+        }
+
         let mut states = vec![(pos, caps.clone())];
         let mut cur_pos = pos;
         let mut cur_caps = caps.clone();
-        let limit = max.unwrap_or(usize::MAX);
 
         if !greedy {
             // Lazy quantifier: try matching `rest` as soon as `count >= min`.
@@ -1244,16 +1358,16 @@ impl<'a> Matcher<'a> {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, char)> {
         if reverse {
             if pos == 0 {
                 None
             } else {
-                Some((pos - 1, self.chars[pos - 1].1))
+                Some((pos - 1, self.chars.char_at(pos - 1)))
             }
         } else if pos < self.chars.len() {
-            Some((pos + 1, self.chars[pos].1))
+            Some((pos + 1, self.chars.char_at(pos)))
         } else {
             None
         }
@@ -1267,16 +1381,11 @@ impl<'a> Matcher<'a> {
         ignore_case: bool,
         reverse: bool,
     ) -> Option<usize> {
-        let start_ci = self
-            .chars
-            .binary_search_by_key(&sb, |&(b, _)| b)
-            .unwrap_or(self.chars.len());
+        let start_ci = self.chars.byte_to_char(sb);
         let end_ci = if eb >= self.byte_len {
             self.chars.len()
         } else {
-            self.chars
-                .binary_search_by_key(&eb, |&(b, _)| b)
-                .unwrap_or(self.chars.len())
+            self.chars.byte_to_char(eb)
         };
         let len = end_ci.saturating_sub(start_ci);
         if reverse {
@@ -1285,8 +1394,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars[pos - len + i].1,
-                    self.chars[start_ci + i].1,
+                    self.chars.char_at(pos - len + i),
+                    self.chars.char_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;
@@ -1299,8 +1408,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars[pos + i].1,
-                    self.chars[start_ci + i].1,
+                    self.chars.char_at(pos + i),
+                    self.chars.char_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;

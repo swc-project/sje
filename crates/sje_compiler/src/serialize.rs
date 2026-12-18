@@ -615,6 +615,26 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             write_u32(out, pattern);
             write_u32(out, flags);
         }
+        Instr::ImportModule { dst, spec, is_json } => {
+            out.push(104);
+            write_u16(out, dst);
+            write_u32(out, spec);
+            out.push(is_json as u8);
+        }
+        Instr::DynamicImport { dst, spec, opts } => write_rrr(out, 105, dst, spec, opts),
+        Instr::LoadImportMeta { dst } => {
+            out.push(106);
+            write_u16(out, dst);
+        }
+        Instr::ExportBinding { name, val } => {
+            out.push(107);
+            write_u32(out, name);
+            write_u16(out, val);
+        }
+        Instr::ExportStar { ns } => {
+            out.push(108);
+            write_u16(out, ns);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1077,6 +1097,26 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
             dst: cur.read_u16()?,
             pattern: cur.read_u32()?,
             flags: cur.read_u32()?,
+        },
+        104 => Instr::ImportModule {
+            dst: cur.read_u16()?,
+            spec: cur.read_u32()?,
+            is_json: cur.read_u8()? != 0,
+        },
+        105 => Instr::DynamicImport {
+            dst: cur.read_u16()?,
+            spec: cur.read_u16()?,
+            opts: cur.read_u16()?,
+        },
+        106 => Instr::LoadImportMeta {
+            dst: cur.read_u16()?,
+        },
+        107 => Instr::ExportBinding {
+            name: cur.read_u32()?,
+            val: cur.read_u16()?,
+        },
+        108 => Instr::ExportStar {
+            ns: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

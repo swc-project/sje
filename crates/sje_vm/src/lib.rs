@@ -497,4 +497,88 @@ mod tests {
         );
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");
     }
+
+    fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
+        let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(compiled, &mut heap);
+        for &(spec, src) in modules {
+            vm.register_virtual_module(spec, src);
+        }
+        let ns = vm.run_module(&mut heap, "entry.mjs").unwrap();
+        if !heap.captured_output().is_empty() {
+            heap.captured_output().join("\n")
+        } else {
+            let def_key = heap.intern("default");
+            let val = heap.get_object_prop(ns, def_key);
+            heap.value_to_string(val)
+        }
+    }
+
+    #[test]
+    fn es_modules() {
+        let out = run_esm(
+            "import def, { a, b as renamed } from './math.mjs'; import * as ns from './math.mjs'; export default [def, a, renamed, ns.a, Object.prototype.toString.call(ns)].join(',');",
+            &[(
+                "math.mjs",
+                "export const a = 10; export const b = 20; export default 42;",
+            )],
+        );
+        assert_eq!(out, "42,10,20,10,[object Module]");
+
+        let out = run_esm(
+            "import { count, inc } from './counter.mjs'; const before = count; inc(); inc(); export default before + '->' + count;",
+            &[(
+                "counter.mjs",
+                "export let count = 1; export function inc() { count += 1; }",
+            )],
+        );
+        assert_eq!(out, "1->3");
+
+        let out = run_esm(
+            "import { x, y, renamed } from './barrel.mjs'; export default [x, y, renamed].join(',');",
+            &[
+                (
+                    "leaf.mjs",
+                    "export const x = 7; export const y = 8; export default 99;",
+                ),
+                (
+                    "barrel.mjs",
+                    "export * from './leaf.mjs'; export { x as renamed } from './leaf.mjs';",
+                ),
+            ],
+        );
+        assert_eq!(out, "7,8,7");
+
+        let out = run_esm(
+            "import { aVal } from './a.mjs'; export default aVal();",
+            &[
+                (
+                    "a.mjs",
+                    "import { bVal } from './b.mjs'; export const a = 1; export function aVal() { return a + bVal(); }",
+                ),
+                (
+                    "b.mjs",
+                    "import { a } from './a.mjs'; export function bVal() { return a + 10; }",
+                ),
+            ],
+        );
+        assert_eq!(out, "12");
+
+        let out = run_esm(
+            "import data from './cfg.json' with { type: 'json' }; const same = import.meta === import.meta; export default [data.name, data.ver, same, import.meta.url].join('|');",
+            &[("cfg.json", "{\"name\":\"sje\",\"ver\":2}")],
+        );
+        assert_eq!(out, "sje|2|true|entry.mjs");
+
+        let out = run_esm(
+            "const m = await import('./dyn.mjs'); const j = await import('./cfg.json', { with: { type: 'json' } }); export default m.val + ':' + j.default.ok;",
+            &[
+                ("dyn.mjs", "export const val = await Promise.resolve(77);"),
+                ("cfg.json", "{\"ok\":true}"),
+            ],
+        );
+        assert_eq!(out, "77:true");
+    }
 }

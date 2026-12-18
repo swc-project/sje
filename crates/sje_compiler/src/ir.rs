@@ -507,6 +507,27 @@ pub enum Instr {
         pattern: u32,
         flags: u32,
     },
+    // ES Modules
+    ImportModule {
+        dst: u16,
+        spec: u32,
+        is_json: bool,
+    },
+    DynamicImport {
+        dst: u16,
+        spec: u16,
+        opts: u16,
+    },
+    LoadImportMeta {
+        dst: u16,
+    },
+    ExportBinding {
+        name: u32,
+        val: u16,
+    },
+    ExportStar {
+        ns: u16,
+    },
     Nop,
 }
 

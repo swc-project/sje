@@ -8,7 +8,9 @@ use cranelift_codegen::{
     Context,
     ir::{
         AbiParam, Block, FuncRef, InstBuilder, MachMemFlags, StackSlot, StackSlotData,
-        StackSlotKind, Value, condcodes::IntCC, types,
+        StackSlotKind, Value,
+        condcodes::{FloatCC, IntCC},
+        types,
     },
     settings::{self, Configurable},
 };
@@ -94,7 +96,12 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::IterClose { .. }
             | Instr::Yield { .. }
             | Instr::Await { .. }
-            | Instr::NewRegExp { .. } => return false,
+            | Instr::NewRegExp { .. }
+            | Instr::ImportModule { .. }
+            | Instr::DynamicImport { .. }
+            | Instr::LoadImportMeta { .. }
+            | Instr::ExportBinding { .. }
+            | Instr::ExportStar { .. } => return false,
             _ => {}
         }
     }
@@ -1600,7 +1607,12 @@ fn lower_function<M: Module>(
             | Instr::IterClose { .. }
             | Instr::Yield { .. }
             | Instr::Await { .. }
-            | Instr::NewRegExp { .. } => {
+            | Instr::NewRegExp { .. }
+            | Instr::ImportModule { .. }
+            | Instr::DynamicImport { .. }
+            | Instr::LoadImportMeta { .. }
+            | Instr::ExportBinding { .. }
+            | Instr::ExportStar { .. } => {
                 unreachable!("VM-only instructions excluded by is_native_eligible")
             }
             Instr::Nop => {}
@@ -1658,21 +1670,31 @@ fn emit_get_prop_ic_inline(
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
     let view_ptr = b.ins().iadd(objs_base, obj_off);
 
-    let obj_shape = b
-        .ins()
-        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-    let obj_flags = b
-        .ins()
-        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
     let ic_shape = b.ins().load(
         types::I32,
         MachMemFlags::trusted(),
         fn_ics_ptr,
         (ic as i32) * 8,
     );
-    let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
-    let not_dict = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-    let hit = b.ins().band(shape_eq, not_dict);
+    let hit = if cfg!(target_endian = "little") {
+        // `FastObjectView` lays out `shape_id: u32` then `flags: u32` at `ptr_bytes`.
+        // One 64-bit load + compare verifies `shape_id == ic_shape && flags == 0` in 1 op.
+        let shape_and_flags =
+            b.ins()
+                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+        let expected = b.ins().uextend(types::I64, ic_shape);
+        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
+    } else {
+        let obj_shape = b
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+        let obj_flags = b
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
+        let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
+        let not_dict = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
+        b.ins().band(shape_eq, not_dict)
+    };
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
@@ -1740,21 +1762,29 @@ fn emit_set_prop_ic_inline(
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
     let view_ptr = b.ins().iadd(objs_base, obj_off);
 
-    let obj_shape = b
-        .ins()
-        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-    let obj_flags = b
-        .ins()
-        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
     let ic_shape = b.ins().load(
         types::I32,
         MachMemFlags::trusted(),
         fn_ics_ptr,
         (ic as i32) * 8,
     );
-    let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
-    let mutable_shape = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-    let hit = b.ins().band(shape_eq, mutable_shape);
+    let hit = if cfg!(target_endian = "little") {
+        let shape_and_flags =
+            b.ins()
+                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+        let expected = b.ins().uextend(types::I64, ic_shape);
+        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
+    } else {
+        let obj_shape = b
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+        let obj_flags = b
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
+        let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
+        let mutable_shape = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
+        b.ins().band(shape_eq, mutable_shape)
+    };
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
@@ -2002,11 +2032,24 @@ fn emit_int_arith_binop(
         }
     };
     let ok_blk = b.create_block();
-    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
+    let ovf_blk = b.create_block();
+    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
+
+    // Inline f64 promotion on i32 overflow (or `-0.0` in Mul) without a C call.
+    b.switch_to_block(ovf_blk);
+    let af = b.ins().fcvt_from_sint(types::F64, ai);
+    let cf = b.ins().fcvt_from_sint(types::F64, ci);
+    let rf = match op {
+        IntArithOp::Add => b.ins().fadd(af, cf),
+        IntArithOp::Sub => b.ins().fsub(af, cf),
+        IntArithOp::Mul => b.ins().fmul(af, cf),
+    };
+    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
+    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
@@ -2044,11 +2087,24 @@ fn emit_int_arith_imm(
         b.ins().ssub_overflow(ai, imm_v)
     };
     let ok_blk = b.create_block();
-    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
+    let ovf_blk = b.create_block();
+    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
+
+    // Inline f64 promotion on i32 overflow without a C call.
+    b.switch_to_block(ovf_blk);
+    let af = b.ins().fcvt_from_sint(types::F64, ai);
+    let cf = b.ins().fcvt_from_sint(types::F64, imm_v);
+    let rf = if is_add {
+        b.ins().fadd(af, cf)
+    } else {
+        b.ins().fsub(af, cf)
+    };
+    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
+    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     let boxed_imm = b
@@ -2088,11 +2144,24 @@ fn emit_int_inc_dec(
         b.ins().ssub_overflow(ai, one)
     };
     let ok_blk = b.create_block();
-    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
+    let ovf_blk = b.create_block();
+    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
+
+    // Inline f64 promotion on i32 overflow without a C call.
+    b.switch_to_block(ovf_blk);
+    let af = b.ins().fcvt_from_sint(types::F64, ai);
+    let cf = b.ins().fcvt_from_sint(types::F64, one);
+    let rf = if is_inc {
+        b.ins().fadd(af, cf)
+    } else {
+        b.ins().fsub(af, cf)
+    };
+    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
+    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a]);
@@ -2123,12 +2192,14 @@ fn emit_bit_binop(
     exc_block: Block,
 ) -> Value {
     let fast_blk = b.create_block();
+    let f64_check_blk = b.create_block();
+    let f64_fast_blk = b.create_block();
     let slow_blk = b.create_block();
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
     let both = emit_both_i32(b, a, c);
-    b.ins().brif(both, fast_blk, &[], slow_blk, &[]);
+    b.ins().brif(both, fast_blk, &[], f64_check_blk, &[]);
 
     b.switch_to_block(fast_blk);
     let ai = b.ins().ireduce(types::I32, a);
@@ -2148,6 +2219,47 @@ fn emit_bit_binop(
     };
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
+
+    // Fast path for `(f64_expr) | 0` (common after i32 overflow in integer-masked loops):
+    // when `a` is a finite f64 within `[-2^62, 2^62]` and `c` is `i32`, `trunc(a) as i64 as i32`
+    // matches ECMA-262 `ToInt32` exactly with zero C calls.
+    b.switch_to_block(f64_check_blk);
+    let a_is_f64 = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, a, INT_TAG as i64);
+    let c_is_i32 = emit_is_i32(b, c);
+    let f64_i32 = b.ins().band(a_is_f64, c_is_i32);
+    let range_blk = b.create_block();
+    b.ins().brif(f64_i32, range_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(range_blk);
+    let fa = b.ins().bitcast(types::F64, MachMemFlags::new(), a);
+    let lo = b.ins().f64const(-4_611_686_018_427_387_904.0_f64);
+    let hi = b.ins().f64const(4_611_686_018_427_387_904.0_f64);
+    let ge_lo = b.ins().fcmp(FloatCC::GreaterThanOrEqual, fa, lo);
+    let le_hi = b.ins().fcmp(FloatCC::LessThanOrEqual, fa, hi);
+    let in_range = b.ins().band(ge_lo, le_hi);
+    b.ins().brif(in_range, f64_fast_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(f64_fast_blk);
+    let ai64 = b.ins().fcvt_to_sint(types::I64, fa);
+    let ai_f = b.ins().ireduce(types::I32, ai64);
+    let ci_f = b.ins().ireduce(types::I32, c);
+    let res_f_i32 = match op {
+        BitOp::And => b.ins().band(ai_f, ci_f),
+        BitOp::Or => b.ins().bor(ai_f, ci_f),
+        BitOp::Xor => b.ins().bxor(ai_f, ci_f),
+        BitOp::Shl => {
+            let amt = b.ins().band_imm_s(ci_f, 0x1f);
+            b.ins().ishl(ai_f, amt)
+        }
+        BitOp::Shr => {
+            let amt = b.ins().band_imm_s(ci_f, 0x1f);
+            b.ins().sshr(ai_f, amt)
+        }
+    };
+    let boxed_f = emit_box_i32(b, res_f_i32);
+    b.ins().jump(merge_blk, &[boxed_f.into()]);
 
     b.switch_to_block(slow_blk);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
