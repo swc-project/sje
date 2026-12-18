@@ -2735,6 +2735,51 @@ mod tests {
             "let wr; (function () { wr = new WeakRef(Symbol('a' + 'b')); })(); for (let i = 0; i < 64; i++) String(i); wr.deref().description;",
         );
         assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "Array.from([0, 1], v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "[0, 1].map(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "[0, 1].flatMap(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return ['x'.repeat(2)]; }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "const a = ['x'.repeat(2), 'y'.repeat(2)]; a.filter((v, i) => { a[i] = null; for (let j = 0; j < 64; j++) String(j); return true; }).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
+
+        let out = run_js_with_gc(
+            "const a = ['b'.repeat(2), 'a'.repeat(2)]; a.sort((x, y) => { a.length = 0; for (let j = 0; j < 64; j++) String(j); return x < y ? -1 : 1; }).join(',');",
+        );
+        assert_eq!(out, "aa,bb");
+
+        let out = run_js_with_gc(
+            "function* gen() { yield 'x'.repeat(2); for (let j = 0; j < 64; j++) String(j); yield 'y'.repeat(2); }\nArray.from(gen()).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
+
+        let out = run_js_with_gc(
+            "[0, 1].values().map(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).toArray().join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "JSON.stringify({ toJSON() { return { a: 'x'.repeat(2), get b() { for (let j = 0; j < 64; j++) String(j); return 'y'.repeat(2); } }; } });",
+        );
+        assert_eq!(out, "{\"a\":\"xx\",\"b\":\"yy\"}");
+
+        let out = run_js_with_gc(
+            "function* gen() { yield 'x'.repeat(2); for (let j = 0; j < 64; j++) String(j); yield 'y'.repeat(2); }\nArray.from(new Set(gen())).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
     }
 
     #[test]

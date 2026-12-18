@@ -1046,25 +1046,34 @@ fn array_flat_map(
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = h.get_array(aid).elements.len();
-    let mut out = Vec::new();
-    for i in 0..len {
-        let key = JsValue::from_number(i as f64);
-        if !h.has_property_invoker(inv, t, key)? {
-            continue;
-        }
-        let v = h.get_element_invoker(inv, t, key)?;
-        let mapped = inv.invoke(h, cb, this_arg, &[v, key, t])?;
-        if let Some(sub_aid) = mapped.as_arr_id() {
-            for &el in &h.get_array(sub_aid).elements {
-                if !el.is_empty() {
-                    out.push(el);
-                }
+    let out_id = h.alloc_array(Vec::new());
+    let root_mark = h.push_gc_root(JsValue::from_arr_id(out_id));
+    let res = (|| -> JsResult<()> {
+        for i in 0..len {
+            let key = JsValue::from_number(i as f64);
+            if !h.has_property_invoker(inv, t, key)? {
+                continue;
             }
-        } else {
-            out.push(mapped);
+            let v = h.get_element_invoker(inv, t, key)?;
+            let mapped = inv.invoke(h, cb, this_arg, &[v, key, t])?;
+            if let Some(sub_aid) = mapped.as_arr_id() {
+                let sub_elems = h.get_array(sub_aid).elements.clone();
+                let out_elems = &mut h.get_array_mut(out_id).elements;
+                for el in sub_elems {
+                    if !el.is_empty() {
+                        out_elems.push(el);
+                    }
+                }
+            } else {
+                h.get_array_mut(out_id).elements.push(mapped);
+            }
         }
-    }
-    Ok(JsValue::from_arr_id(h.alloc_array(out)))
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
+    h.sync_array_view(out_id);
+    Ok(JsValue::from_arr_id(out_id))
 }
 
 fn array_copy_within(
@@ -1110,19 +1119,25 @@ fn array_find_last(
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = h.get_array(aid).elements.len();
-    for i in (0..len).rev() {
-        let raw = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
-        let v = if raw.is_empty() {
-            JsValue::UNDEFINED
-        } else {
-            raw
-        };
-        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
-        if h.to_boolean(r) {
-            return Ok(v);
+    let val_slot = h.push_gc_root(JsValue::UNDEFINED);
+    let found = (|| -> JsResult<JsValue> {
+        for i in (0..len).rev() {
+            let raw = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
+            let v = if raw.is_empty() {
+                JsValue::UNDEFINED
+            } else {
+                raw
+            };
+            h.temp_roots[val_slot] = v;
+            let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
+            if h.to_boolean(r) {
+                return Ok(v);
+            }
         }
-    }
-    Ok(JsValue::UNDEFINED)
+        Ok(JsValue::UNDEFINED)
+    })();
+    h.truncate_gc_roots(val_slot);
+    found
 }
 
 fn array_find_last_index(
@@ -1252,17 +1267,23 @@ fn array_to_spliced(
     let aid = require_arr(t)?;
     let mut elems = h.get_array(aid).elements.clone();
     let len = elems.len();
-    let start = clamp_idx(
-        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
-        len,
-    );
-    let del_count = if a.len() >= 2 {
-        (h.to_number_checked(inv, a[1])?.max(0.0).trunc() as usize).min(len - start)
-    } else if a.len() == 1 {
-        len - start
-    } else {
-        0
-    };
+    let root_mark = h.push_gc_roots(&elems);
+    let bounds = (|| -> JsResult<(usize, usize)> {
+        let start = clamp_idx(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+            len,
+        );
+        let del_count = if a.len() >= 2 {
+            (h.to_number_checked(inv, a[1])?.max(0.0).trunc() as usize).min(len - start)
+        } else if a.len() == 1 {
+            len - start
+        } else {
+            0
+        };
+        Ok((start, del_count))
+    })();
+    h.truncate_gc_roots(root_mark);
+    let (start, del_count) = bounds?;
     let inserted = if a.len() > 2 { &a[2..] } else { &[] };
     elems.splice(start..start + del_count, inserted.iter().copied());
     Ok(JsValue::from_arr_id(h.alloc_array(elems)))
@@ -1277,9 +1298,10 @@ fn array_with(
     let aid = require_arr(t)?;
     let mut elems = h.get_array(aid).elements.clone();
     let len = elems.len();
-    let idx = h
-        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
-        .trunc() as isize;
+    let root_mark = h.push_gc_roots(&elems);
+    let idx_res = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)));
+    h.truncate_gc_roots(root_mark);
+    let idx = idx_res?.trunc() as isize;
     let actual = if idx < 0 { len as isize + idx } else { idx };
     if actual < 0 || (actual as usize) >= len {
         return Err(JsError::range_error(
@@ -2011,7 +2033,10 @@ fn map_get_or_insert_computed(
     {
         return Ok(val);
     }
-    let computed = inv.invoke(h, cb, JsValue::UNDEFINED, &[key])?;
+    let root_mark = h.push_gc_root(key);
+    let computed_res = inv.invoke(h, cb, JsValue::UNDEFINED, &[key]);
+    h.truncate_gc_roots(root_mark);
+    let computed = computed_res?;
     let map = h.get_map_mut(mid);
     if let Some(&slot) = map.index.get(&ck) {
         map.entries[slot] = Some((key, computed));
@@ -2041,15 +2066,21 @@ fn extract_set_like(h: &mut Heap, inv: &mut dyn JsInvoker, val: JsValue) -> JsRe
         ));
     }
     let iter = inv.invoke(h, keys_fn, val, &[])?;
-    let mut out = Vec::new();
-    loop {
-        let (v, done) = h.iterator_step(inv, iter)?;
-        if done {
-            break;
+    let root_mark = h.push_gc_root(iter);
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut out = Vec::new();
+        loop {
+            let (v, done) = h.iterator_step(inv, iter)?;
+            if done {
+                break;
+            }
+            h.push_gc_root(v);
+            out.push(v);
         }
-        out.push(v);
-    }
-    Ok(out)
+        Ok(out)
+    })();
+    h.truncate_gc_roots(root_mark);
+    res
 }
 
 fn set_has_elem(h: &Heap, sid: sje_value::SetId, v: JsValue) -> bool {
@@ -3048,18 +3079,22 @@ fn json_stringify_full(
     let wrapper = heap.alloc_object();
     let empty_key = heap.well_known.empty;
     heap.set_object_prop(wrapper, empty_key, value);
+    let wrapper_val = JsValue::from_obj_id(wrapper);
+    let root_mark = heap.push_gc_root(wrapper_val);
     let mut stack = Vec::new();
-    match serialize_json_prop(
+    let ser_res = serialize_json_prop(
         heap,
         invoker,
-        JsValue::from_obj_id(wrapper),
+        wrapper_val,
         "",
         value,
         &replacer,
         &gap,
         0,
         &mut stack,
-    )? {
+    );
+    heap.truncate_gc_roots(root_mark);
+    match ser_res? {
         Some(s) => Ok(JsValue::from_str_id(heap.alloc_string(s))),
         None => Ok(JsValue::UNDEFINED),
     }
@@ -3077,157 +3112,164 @@ fn serialize_json_prop(
     depth: usize,
     stack: &mut Vec<u64>,
 ) -> JsResult<Option<String>> {
-    // Check `toJSON` on objects/BigInts
-    if val.is_object_like() || val.is_bigint() {
-        let k_to_json = heap.intern("toJSON");
-        let to_json_fn = heap.get_property_invoker(invoker, val, k_to_json)?;
-        if heap.is_callable_val(to_json_fn) {
-            let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
-            val = invoker.invoke(heap, to_json_fn, val, &[k_val])?;
-        }
-    }
-    if let JsonReplacer::Func(rf) = replacer {
-        let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
-        val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
-    }
-
-    if val.is_null() {
-        return Ok(Some("null".to_owned()));
-    }
-    if let Some(b) = val.as_bool() {
-        return Ok(Some(if b { "true" } else { "false" }.to_owned()));
-    }
-    if val.is_number() {
-        let n = heap.to_number(val);
-        if !n.is_finite() {
-            return Ok(Some("null".to_owned()));
-        }
-        return Ok(Some(heap.value_to_string(val)));
-    }
-    if let Some(sid) = val.as_str_id() {
-        return Ok(Some(quote_json_string(heap.get_str(sid))));
-    }
-    if val.is_bigint() {
-        return Err(JsError::type_error("Do not know how to serialize a BigInt"));
-    }
-    if val.is_undefined() || val.is_symbol() || heap.is_callable_val(val) {
-        return Ok(None);
-    }
-
-    // Check JSON.rawJSON
-    if let Some(oid) = val.as_obj_id() {
-        let k_marker = heap.intern("__is_raw_json__");
-        if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
-            let k_raw = heap.intern("rawJSON");
-            if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
-                return Ok(Some(heap.get_str(rsid).to_owned()));
+    let val_slot = heap.push_gc_root(val);
+    let res = (|| -> JsResult<Option<String>> {
+        // Check `toJSON` on objects/BigInts
+        if val.is_object_like() || val.is_bigint() {
+            let k_to_json = heap.intern("toJSON");
+            let to_json_fn = heap.get_property_invoker(invoker, val, k_to_json)?;
+            if heap.is_callable_val(to_json_fn) {
+                let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+                val = invoker.invoke(heap, to_json_fn, val, &[k_val])?;
+                heap.temp_roots[val_slot] = val;
             }
         }
-    }
+        if let JsonReplacer::Func(rf) = replacer {
+            let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+            val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
+            heap.temp_roots[val_slot] = val;
+        }
 
-    let raw_id = val.raw_bits();
-    if stack.contains(&raw_id) {
-        return Err(JsError::type_error("Converting circular structure to JSON"));
-    }
-    stack.push(raw_id);
+        if val.is_null() {
+            return Ok(Some("null".to_owned()));
+        }
+        if let Some(b) = val.as_bool() {
+            return Ok(Some(if b { "true" } else { "false" }.to_owned()));
+        }
+        if val.is_number() {
+            let n = heap.to_number(val);
+            if !n.is_finite() {
+                return Ok(Some("null".to_owned()));
+            }
+            return Ok(Some(heap.value_to_string(val)));
+        }
+        if let Some(sid) = val.as_str_id() {
+            return Ok(Some(quote_json_string(heap.get_str(sid))));
+        }
+        if val.is_bigint() {
+            return Err(JsError::type_error("Do not know how to serialize a BigInt"));
+        }
+        if val.is_undefined() || val.is_symbol() || heap.is_callable_val(val) {
+            return Ok(None);
+        }
 
-    let result = if let Some(aid) = val.as_arr_id() {
-        let len = heap.get_array(aid).elements.len();
-        if len == 0 {
-            Ok(Some("[]".to_owned()))
-        } else {
-            let mut items = Vec::with_capacity(len);
-            for i in 0..len {
-                let raw_elem =
-                    heap.get_element_invoker(invoker, val, JsValue::from_number(i as f64))?;
-                let elem = if raw_elem.is_empty() {
-                    JsValue::UNDEFINED
+        // Check JSON.rawJSON
+        if let Some(oid) = val.as_obj_id() {
+            let k_marker = heap.intern("__is_raw_json__");
+            if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
+                let k_raw = heap.intern("rawJSON");
+                if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
+                    return Ok(Some(heap.get_str(rsid).to_owned()));
+                }
+            }
+        }
+
+        let raw_id = val.raw_bits();
+        if stack.contains(&raw_id) {
+            return Err(JsError::type_error("Converting circular structure to JSON"));
+        }
+        stack.push(raw_id);
+
+        let result = if let Some(aid) = val.as_arr_id() {
+            let len = heap.get_array(aid).elements.len();
+            if len == 0 {
+                Ok(Some("[]".to_owned()))
+            } else {
+                let mut items = Vec::with_capacity(len);
+                for i in 0..len {
+                    let raw_elem =
+                        heap.get_element_invoker(invoker, val, JsValue::from_number(i as f64))?;
+                    let elem = if raw_elem.is_empty() {
+                        JsValue::UNDEFINED
+                    } else {
+                        raw_elem
+                    };
+                    let ik = i.to_string();
+                    let ser = serialize_json_prop(
+                        heap,
+                        invoker,
+                        val,
+                        &ik,
+                        elem,
+                        replacer,
+                        gap,
+                        depth + 1,
+                        stack,
+                    )?
+                    .unwrap_or_else(|| "null".to_owned());
+                    items.push(ser);
+                }
+                if gap.is_empty() {
+                    Ok(Some(format!("[{}]", items.join(","))))
                 } else {
-                    raw_elem
-                };
-                let ik = i.to_string();
-                let ser = serialize_json_prop(
+                    let indent = gap.repeat(depth + 1);
+                    let close_indent = gap.repeat(depth);
+                    let sep = format!(",\n{indent}");
+                    Ok(Some(format!(
+                        "[\n{indent}{}\n{close_indent}]",
+                        items.join(&sep)
+                    )))
+                }
+            }
+        } else if let Some(oid) = val.as_obj_id() {
+            let keys: Vec<String> = match replacer {
+                JsonReplacer::AllowList(list) => list.clone(),
+                _ => {
+                    let ks = if heap.is_proxy_obj(oid) {
+                        heap.proxy_own_keys(invoker, oid)?
+                            .into_iter()
+                            .filter_map(|k| match k {
+                                crate::heap::PropKey::Str(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        heap.object_own_keys_mut(oid)
+                    };
+                    ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
+                }
+            };
+            let mut pairs = Vec::new();
+            for k in keys {
+                let k_id = heap.intern(&k);
+                let prop_v = heap.get_property_invoker(invoker, val, k_id)?;
+                if let Some(ser) = serialize_json_prop(
                     heap,
                     invoker,
                     val,
-                    &ik,
-                    elem,
+                    &k,
+                    prop_v,
                     replacer,
                     gap,
                     depth + 1,
                     stack,
-                )?
-                .unwrap_or_else(|| "null".to_owned());
-                items.push(ser);
+                )? {
+                    let colon = if gap.is_empty() { ":" } else { ": " };
+                    pairs.push(format!("{}{colon}{ser}", quote_json_string(&k)));
+                }
             }
-            if gap.is_empty() {
-                Ok(Some(format!("[{}]", items.join(","))))
+            if pairs.is_empty() {
+                Ok(Some("{}".to_owned()))
+            } else if gap.is_empty() {
+                Ok(Some(format!("{{{}}}", pairs.join(","))))
             } else {
                 let indent = gap.repeat(depth + 1);
                 let close_indent = gap.repeat(depth);
                 let sep = format!(",\n{indent}");
                 Ok(Some(format!(
-                    "[\n{indent}{}\n{close_indent}]",
-                    items.join(&sep)
+                    "{{\n{indent}{}\n{close_indent}}}",
+                    pairs.join(&sep)
                 )))
             }
-        }
-    } else if let Some(oid) = val.as_obj_id() {
-        let keys: Vec<String> = match replacer {
-            JsonReplacer::AllowList(list) => list.clone(),
-            _ => {
-                let ks = if heap.is_proxy_obj(oid) {
-                    heap.proxy_own_keys(invoker, oid)?
-                        .into_iter()
-                        .filter_map(|k| match k {
-                            crate::heap::PropKey::Str(s) => Some(s),
-                            _ => None,
-                        })
-                        .collect()
-                } else {
-                    heap.object_own_keys_mut(oid)
-                };
-                ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
-            }
-        };
-        let mut pairs = Vec::new();
-        for k in keys {
-            let k_id = heap.intern(&k);
-            let prop_v = heap.get_property_invoker(invoker, val, k_id)?;
-            if let Some(ser) = serialize_json_prop(
-                heap,
-                invoker,
-                val,
-                &k,
-                prop_v,
-                replacer,
-                gap,
-                depth + 1,
-                stack,
-            )? {
-                let colon = if gap.is_empty() { ":" } else { ": " };
-                pairs.push(format!("{}{colon}{ser}", quote_json_string(&k)));
-            }
-        }
-        if pairs.is_empty() {
-            Ok(Some("{}".to_owned()))
-        } else if gap.is_empty() {
-            Ok(Some(format!("{{{}}}", pairs.join(","))))
         } else {
-            let indent = gap.repeat(depth + 1);
-            let close_indent = gap.repeat(depth);
-            let sep = format!(",\n{indent}");
-            Ok(Some(format!(
-                "{{\n{indent}{}\n{close_indent}}}",
-                pairs.join(&sep)
-            )))
-        }
-    } else {
-        Ok(Some("{}".to_owned()))
-    };
+            Ok(Some("{}".to_owned()))
+        };
 
-    stack.pop();
-    result
+        stack.pop();
+        result
+    })();
+    heap.truncate_gc_roots(val_slot);
+    res
 }
 
 fn quote_json_string(s: &str) -> String {

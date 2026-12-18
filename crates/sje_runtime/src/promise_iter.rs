@@ -1060,15 +1060,21 @@ impl Heap {
             }
         }
         let iter = self.get_iterator(invoker, iterable, false)?;
-        let mut out = Vec::new();
-        loop {
-            let (val, done) = self.iterator_step(invoker, iter)?;
-            if done {
-                break;
+        let root_mark = self.push_gc_root(iter);
+        let res = (|| -> JsResult<Vec<JsValue>> {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iterator_step(invoker, iter)?;
+                if done {
+                    break;
+                }
+                self.push_gc_root(val);
+                out.push(val);
             }
-            out.push(val);
-        }
-        Ok(out)
+            Ok(out)
+        })();
+        self.truncate_gc_roots(root_mark);
+        res
     }
 
     fn step_array_iterator(&mut self, oid: ObjId) -> JsResult<(JsValue, bool)> {
@@ -1354,12 +1360,15 @@ impl Heap {
                     {
                         *c = counter;
                     }
-                    let keep = invoker.invoke(
+                    let v_mark = self.push_gc_root(v);
+                    let keep_res = invoker.invoke(
                         self,
                         callback,
                         JsValue::UNDEFINED,
                         &[v, JsValue::from_number(idx as f64)],
-                    )?;
+                    );
+                    self.truncate_gc_roots(v_mark);
+                    let keep = keep_res?;
                     if self.to_boolean(keep) {
                         return Ok((v, false));
                     }
@@ -1489,7 +1498,19 @@ impl Heap {
                         JsValue::UNDEFINED,
                         &[outer_v, JsValue::from_number(idx as f64)],
                     )?;
-                    current_inner = Some(self.get_iterator(invoker, mapped, false)?);
+                    let next_inner = self.get_iterator(invoker, mapped, false)?;
+                    if let Some(ExoticObject::IteratorHelper(h)) =
+                        self.get_object_mut(oid).exotic_mut()
+                        && let IteratorHelperState::FlatMap {
+                            counter: c,
+                            current_inner: slot,
+                            ..
+                        } = h.as_mut()
+                    {
+                        *c = counter;
+                        *slot = Some(next_inner);
+                    }
+                    current_inner = Some(next_inner);
                 }
             }
         }
@@ -1856,15 +1877,22 @@ fn iter_helper_to_array(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut out = Vec::new();
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            break;
+    let out_id = heap.alloc_array(Vec::new());
+    let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
+    let res = (|| -> JsResult<()> {
+        loop {
+            let (v, done) = heap.iterator_step(invoker, this_val)?;
+            if done {
+                break;
+            }
+            heap.get_array_mut(out_id).elements.push(v);
         }
-        out.push(v);
-    }
-    Ok(JsValue::from_arr_id(heap.alloc_array(out)))
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
+    heap.sync_array_view(out_id);
+    Ok(JsValue::from_arr_id(out_id))
 }
 
 fn iter_helper_for_each(
@@ -1920,26 +1948,34 @@ fn iter_helper_reduce(
         idx = 1;
         first
     };
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            break;
-        }
-        match invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[acc, v, JsValue::from_number(idx as f64)],
-        ) {
-            Ok(next) => acc = next,
-            Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
-                return Err(e);
+    let acc_slot = heap.push_gc_root(acc);
+    let res = (|| -> JsResult<JsValue> {
+        loop {
+            let (v, done) = heap.iterator_step(invoker, this_val)?;
+            if done {
+                break;
             }
+            match invoker.invoke(
+                heap,
+                cb,
+                JsValue::UNDEFINED,
+                &[acc, v, JsValue::from_number(idx as f64)],
+            ) {
+                Ok(next) => {
+                    acc = next;
+                    heap.temp_roots[acc_slot] = acc;
+                }
+                Err(e) => {
+                    let _ = heap.iterator_close(invoker, this_val);
+                    return Err(e);
+                }
+            }
+            idx += 1;
         }
-        idx += 1;
-    }
-    Ok(acc)
+        Ok(acc)
+    })();
+    heap.truncate_gc_roots(acc_slot);
+    res
 }
 
 fn iter_helper_some(
@@ -2025,29 +2061,35 @@ fn iter_helper_find(
         return Err(JsError::type_error("find predicate is not a function"));
     }
     let mut idx = 0usize;
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            return Ok(JsValue::UNDEFINED);
-        }
-        match invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[v, JsValue::from_number(idx as f64)],
-        ) {
-            Ok(res) if heap.to_boolean(res) => {
-                heap.iterator_close(invoker, this_val)?;
-                return Ok(v);
+    let val_slot = heap.push_gc_root(JsValue::UNDEFINED);
+    let found = (|| -> JsResult<JsValue> {
+        loop {
+            let (v, done) = heap.iterator_step(invoker, this_val)?;
+            if done {
+                return Ok(JsValue::UNDEFINED);
             }
-            Ok(_) => {}
-            Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
-                return Err(e);
+            heap.temp_roots[val_slot] = v;
+            match invoker.invoke(
+                heap,
+                cb,
+                JsValue::UNDEFINED,
+                &[v, JsValue::from_number(idx as f64)],
+            ) {
+                Ok(res) if heap.to_boolean(res) => {
+                    heap.iterator_close(invoker, this_val)?;
+                    return Ok(v);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = heap.iterator_close(invoker, this_val);
+                    return Err(e);
+                }
             }
+            idx += 1;
         }
-        idx += 1;
-    }
+    })();
+    heap.truncate_gc_roots(val_slot);
+    found
 }
 
 fn generator_next(
@@ -2311,8 +2353,13 @@ fn promise_finally_wrapper(
     let cb = heap.get_object_prop(oid, k_cb);
     let is_rej = heap.get_object_prop(oid, k_rej).as_bool() == Some(true);
     let orig = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let res = invoker.invoke(heap, cb, JsValue::UNDEFINED, &[])?;
-    let p = heap.promise_resolve_value(invoker, res)?;
+    let root_mark = heap.push_gc_root(orig);
+    let p_res = (|| -> JsResult<ObjId> {
+        let res = invoker.invoke(heap, cb, JsValue::UNDEFINED, &[])?;
+        heap.promise_resolve_value(invoker, res)
+    })();
+    heap.truncate_gc_roots(root_mark);
+    let p = p_res?;
     let out = heap.alloc_promise();
     // After `p` settles, pass through `orig` (or re-reject with `orig`).
     let pass_state = heap.alloc_object();
@@ -2407,13 +2454,17 @@ fn promise_static_try(
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let call_args = if args.len() > 1 { &args[1..] } else { &[] };
     let pid = heap.alloc_promise();
-    match invoker.invoke(heap, func, JsValue::UNDEFINED, call_args) {
-        Ok(v) => heap.resolve_promise(invoker, pid, v)?,
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(pid));
+    let res = match invoker.invoke(heap, func, JsValue::UNDEFINED, call_args) {
+        Ok(v) => heap.resolve_promise(invoker, pid, v),
         Err(e) => {
             let ev = error_to_js_value(heap, e);
             heap.reject_promise(pid, ev);
+            Ok(())
         }
-    }
+    };
+    heap.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(pid))
 }
 
@@ -2424,55 +2475,65 @@ fn promise_static_all(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let result_pid = heap.alloc_promise();
-    let items =
-        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(result_pid));
+    let res = (|| -> JsResult<()> {
+        let items = match heap
+            .collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))
+        {
             Ok(v) => v,
             Err(e) => {
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_pid, ev);
-                return Ok(JsValue::from_obj_id(result_pid));
+                return Ok(());
             }
         };
-    if items.is_empty() {
-        let arr = heap.alloc_array(Vec::new());
-        heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
-        return Ok(JsValue::from_obj_id(result_pid));
-    }
+        if items.is_empty() {
+            let arr = heap.alloc_array(Vec::new());
+            heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
+            return Ok(());
+        }
 
-    let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let state = heap.alloc_object();
-    let k_rem = heap.intern("__rem__");
-    let k_arr = heap.intern("__arr__");
-    let k_pid = heap.intern("__pid__");
-    let k_idx = heap.intern("__idx__");
-    let k_state = heap.intern("__state__");
-    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
-    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
-    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+        let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let state = heap.alloc_object();
+        let k_rem = heap.intern("__rem__");
+        let k_arr = heap.intern("__arr__");
+        let k_pid = heap.intern("__pid__");
+        let k_idx = heap.intern("__idx__");
+        let k_state = heap.intern("__state__");
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+        heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
+        heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
 
-    let (_res, rej_fn) = heap.create_promise_resolvers(result_pid);
-    for (i, item) in items.into_iter().enumerate() {
-        let p = heap.promise_resolve_value(invoker, item)?;
-        let h_state = heap.alloc_object();
-        heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
-        heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
-        let handler = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
-            ExoticObject::BoundNative {
-                func: promise_all_step,
-                state: h_state,
-            },
-        );
-        let dummy = heap.alloc_promise();
-        heap.attach_promise_reaction(
-            p,
-            PromiseReaction::Then {
-                on_fulfilled: Some(JsValue::from_obj_id(handler)),
-                on_rejected: Some(rej_fn),
-                target_promise: dummy,
-            },
-        );
-    }
+        let (_res, rej_fn) = heap.create_promise_resolvers(result_pid);
+        heap.push_gc_root(JsValue::from_obj_id(state));
+        heap.push_gc_root(rej_fn);
+        heap.push_gc_roots(&items);
+        for (i, item) in items.into_iter().enumerate() {
+            let p = heap.promise_resolve_value(invoker, item)?;
+            let h_state = heap.alloc_object();
+            heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+            heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+            let handler = heap.alloc_exotic_object(
+                Some(heap.protos.function_proto),
+                ExoticObject::BoundNative {
+                    func: promise_all_step,
+                    state: h_state,
+                },
+            );
+            let dummy = heap.alloc_promise();
+            heap.attach_promise_reaction(
+                p,
+                PromiseReaction::Then {
+                    on_fulfilled: Some(JsValue::from_obj_id(handler)),
+                    on_rejected: Some(rej_fn),
+                    target_promise: dummy,
+                },
+            );
+        }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(result_pid))
 }
 
@@ -2517,61 +2578,70 @@ fn promise_static_all_settled(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let result_pid = heap.alloc_promise();
-    let items =
-        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(result_pid));
+    let res = (|| -> JsResult<()> {
+        let items = match heap
+            .collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))
+        {
             Ok(v) => v,
             Err(e) => {
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_pid, ev);
-                return Ok(JsValue::from_obj_id(result_pid));
+                return Ok(());
             }
         };
-    if items.is_empty() {
-        let arr = heap.alloc_array(Vec::new());
-        heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
-        return Ok(JsValue::from_obj_id(result_pid));
-    }
+        if items.is_empty() {
+            let arr = heap.alloc_array(Vec::new());
+            heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
+            return Ok(());
+        }
 
-    let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let state = heap.alloc_object();
-    let k_rem = heap.intern("__rem__");
-    let k_arr = heap.intern("__arr__");
-    let k_pid = heap.intern("__pid__");
-    let k_idx = heap.intern("__idx__");
-    let k_state = heap.intern("__state__");
-    let k_rej = heap.intern("__is_rej__");
-    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
-    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
-    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+        let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let state = heap.alloc_object();
+        let k_rem = heap.intern("__rem__");
+        let k_arr = heap.intern("__arr__");
+        let k_pid = heap.intern("__pid__");
+        let k_idx = heap.intern("__idx__");
+        let k_state = heap.intern("__state__");
+        let k_rej = heap.intern("__is_rej__");
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+        heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
+        heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
 
-    for (i, item) in items.into_iter().enumerate() {
-        let p = heap.promise_resolve_value(invoker, item)?;
-        let make_h = |heap: &mut Heap, is_rej: bool| -> JsValue {
-            let h_state = heap.alloc_object();
-            heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
-            heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
-            heap.set_object_prop(h_state, k_rej, JsValue::from_bool(is_rej));
-            let bound = heap.alloc_exotic_object(
-                Some(heap.protos.function_proto),
-                ExoticObject::BoundNative {
-                    func: promise_all_settled_step,
-                    state: h_state,
+        heap.push_gc_root(JsValue::from_obj_id(state));
+        heap.push_gc_roots(&items);
+        for (i, item) in items.into_iter().enumerate() {
+            let p = heap.promise_resolve_value(invoker, item)?;
+            let make_h = |heap: &mut Heap, is_rej: bool| -> JsValue {
+                let h_state = heap.alloc_object();
+                heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+                heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+                heap.set_object_prop(h_state, k_rej, JsValue::from_bool(is_rej));
+                let bound = heap.alloc_exotic_object(
+                    Some(heap.protos.function_proto),
+                    ExoticObject::BoundNative {
+                        func: promise_all_settled_step,
+                        state: h_state,
+                    },
+                );
+                JsValue::from_obj_id(bound)
+            };
+            let on_f = make_h(heap, false);
+            let on_r = make_h(heap, true);
+            let dummy = heap.alloc_promise();
+            heap.attach_promise_reaction(
+                p,
+                PromiseReaction::Then {
+                    on_fulfilled: Some(on_f),
+                    on_rejected: Some(on_r),
+                    target_promise: dummy,
                 },
             );
-            JsValue::from_obj_id(bound)
-        };
-        let on_f = make_h(heap, false);
-        let on_r = make_h(heap, true);
-        let dummy = heap.alloc_promise();
-        heap.attach_promise_reaction(
-            p,
-            PromiseReaction::Then {
-                on_fulfilled: Some(on_f),
-                on_rejected: Some(on_r),
-                target_promise: dummy,
-            },
-        );
-    }
+        }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(result_pid))
 }
 
@@ -2633,28 +2703,38 @@ fn promise_static_race(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let result_pid = heap.alloc_promise();
-    let items =
-        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(result_pid));
+    let res = (|| -> JsResult<()> {
+        let items = match heap
+            .collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))
+        {
             Ok(v) => v,
             Err(e) => {
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_pid, ev);
-                return Ok(JsValue::from_obj_id(result_pid));
+                return Ok(());
             }
         };
-    let (res_fn, rej_fn) = heap.create_promise_resolvers(result_pid);
-    for item in items {
-        let p = heap.promise_resolve_value(invoker, item)?;
-        let dummy = heap.alloc_promise();
-        heap.attach_promise_reaction(
-            p,
-            PromiseReaction::Then {
-                on_fulfilled: Some(res_fn),
-                on_rejected: Some(rej_fn),
-                target_promise: dummy,
-            },
-        );
-    }
+        let (res_fn, rej_fn) = heap.create_promise_resolvers(result_pid);
+        heap.push_gc_root(res_fn);
+        heap.push_gc_root(rej_fn);
+        heap.push_gc_roots(&items);
+        for item in items {
+            let p = heap.promise_resolve_value(invoker, item)?;
+            let dummy = heap.alloc_promise();
+            heap.attach_promise_reaction(
+                p,
+                PromiseReaction::Then {
+                    on_fulfilled: Some(res_fn),
+                    on_rejected: Some(rej_fn),
+                    target_promise: dummy,
+                },
+            );
+        }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(result_pid))
 }
 
@@ -2665,60 +2745,70 @@ fn promise_static_any(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let result_pid = heap.alloc_promise();
-    let items =
-        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(result_pid));
+    let res = (|| -> JsResult<()> {
+        let items = match heap
+            .collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))
+        {
             Ok(v) => v,
             Err(e) => {
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_pid, ev);
-                return Ok(JsValue::from_obj_id(result_pid));
+                return Ok(());
             }
         };
-    if items.is_empty() {
-        let empty = heap.alloc_array(Vec::new());
-        let agg = make_aggregate_error(
-            heap,
-            JsValue::from_arr_id(empty),
-            "All promises were rejected",
-        );
-        heap.reject_promise(result_pid, agg);
-        return Ok(JsValue::from_obj_id(result_pid));
-    }
+        if items.is_empty() {
+            let empty = heap.alloc_array(Vec::new());
+            let agg = make_aggregate_error(
+                heap,
+                JsValue::from_arr_id(empty),
+                "All promises were rejected",
+            );
+            heap.reject_promise(result_pid, agg);
+            return Ok(());
+        }
 
-    let errors_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let state = heap.alloc_object();
-    let k_rem = heap.intern("__rem__");
-    let k_arr = heap.intern("__arr__");
-    let k_pid = heap.intern("__pid__");
-    let k_idx = heap.intern("__idx__");
-    let k_state = heap.intern("__state__");
-    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
-    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(errors_arr));
-    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+        let errors_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let state = heap.alloc_object();
+        let k_rem = heap.intern("__rem__");
+        let k_arr = heap.intern("__arr__");
+        let k_pid = heap.intern("__pid__");
+        let k_idx = heap.intern("__idx__");
+        let k_state = heap.intern("__state__");
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+        heap.set_object_prop(state, k_arr, JsValue::from_arr_id(errors_arr));
+        heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
 
-    let (res_fn, _rej) = heap.create_promise_resolvers(result_pid);
-    for (i, item) in items.into_iter().enumerate() {
-        let p = heap.promise_resolve_value(invoker, item)?;
-        let h_state = heap.alloc_object();
-        heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
-        heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
-        let handler = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
-            ExoticObject::BoundNative {
-                func: promise_any_reject_step,
-                state: h_state,
-            },
-        );
-        let dummy = heap.alloc_promise();
-        heap.attach_promise_reaction(
-            p,
-            PromiseReaction::Then {
-                on_fulfilled: Some(res_fn),
-                on_rejected: Some(JsValue::from_obj_id(handler)),
-                target_promise: dummy,
-            },
-        );
-    }
+        let (res_fn, _rej) = heap.create_promise_resolvers(result_pid);
+        heap.push_gc_root(JsValue::from_obj_id(state));
+        heap.push_gc_root(res_fn);
+        heap.push_gc_roots(&items);
+        for (i, item) in items.into_iter().enumerate() {
+            let p = heap.promise_resolve_value(invoker, item)?;
+            let h_state = heap.alloc_object();
+            heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+            heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+            let handler = heap.alloc_exotic_object(
+                Some(heap.protos.function_proto),
+                ExoticObject::BoundNative {
+                    func: promise_any_reject_step,
+                    state: h_state,
+                },
+            );
+            let dummy = heap.alloc_promise();
+            heap.attach_promise_reaction(
+                p,
+                PromiseReaction::Then {
+                    on_fulfilled: Some(res_fn),
+                    on_rejected: Some(JsValue::from_obj_id(handler)),
+                    target_promise: dummy,
+                },
+            );
+        }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(result_pid))
 }
 

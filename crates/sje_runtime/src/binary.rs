@@ -2299,14 +2299,20 @@ fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
     let val = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
     let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
-    for i in 0..len {
-        let v = if i == actual as usize {
-            val
-        } else {
-            h.typed_array_get_elem(oid, i)
-        };
-        h.typed_array_set_elem(inv, dst, i, v)?;
-    }
+    let root_mark = h.push_gc_root(JsValue::from_obj_id(dst));
+    let res = (|| -> JsResult<()> {
+        for i in 0..len {
+            let v = if i == actual as usize {
+                val
+            } else {
+                h.typed_array_get_elem(oid, i)
+            };
+            h.typed_array_set_elem(inv, dst, i, v)?;
+        }
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(dst))
 }
 
@@ -2316,11 +2322,17 @@ fn ta_map(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> J
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
     let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
-    for i in 0..len {
-        let v = h.typed_array_get_elem(oid, i);
-        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
-        h.typed_array_set_elem(inv, dst, i, mapped)?;
-    }
+    let root_mark = h.push_gc_root(JsValue::from_obj_id(dst));
+    let res = (|| -> JsResult<()> {
+        for i in 0..len {
+            let v = h.typed_array_get_elem(oid, i);
+            let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+            h.typed_array_set_elem(inv, dst, i, mapped)?;
+        }
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
     Ok(JsValue::from_obj_id(dst))
 }
 
@@ -2333,20 +2345,33 @@ fn ta_filter(
     let (oid, kind, len) = require_ta(h, t)?;
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let mut kept = Vec::new();
-    for i in 0..len {
-        let v = h.typed_array_get_elem(oid, i);
-        let ok = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
-        if h.to_boolean(ok) {
-            kept.push(v);
+    let root_mark = h.temp_roots_mark();
+    let kept_res = (|| -> JsResult<Vec<JsValue>> {
+        let mut kept = Vec::new();
+        for i in 0..len {
+            let v = h.typed_array_get_elem(oid, i);
+            let elem_mark = h.push_gc_root(v);
+            let ok = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+            if h.to_boolean(ok) {
+                kept.push(v);
+            } else {
+                h.truncate_gc_roots(elem_mark);
+            }
         }
-    }
-    let buf = h.alloc_array_buffer(kept.len() * kind.elem_size(), None, false)?;
-    let dst = h.alloc_typed_array(kind, buf, 0, Some(kept.len()));
-    for (i, v) in kept.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, dst, i, v)?;
-    }
-    Ok(JsValue::from_obj_id(dst))
+        Ok(kept)
+    })();
+    let res = (|| -> JsResult<JsValue> {
+        let kept = kept_res?;
+        let buf = h.alloc_array_buffer(kept.len() * kind.elem_size(), None, false)?;
+        let dst = h.alloc_typed_array(kind, buf, 0, Some(kept.len()));
+        h.push_gc_root(JsValue::from_obj_id(dst));
+        for (i, v) in kept.into_iter().enumerate() {
+            h.typed_array_set_elem(inv, dst, i, v)?;
+        }
+        Ok(JsValue::from_obj_id(dst))
+    })();
+    h.truncate_gc_roots(root_mark);
+    res
 }
 
 fn ta_for_each(
