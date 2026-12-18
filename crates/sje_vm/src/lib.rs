@@ -496,6 +496,14 @@ mod tests {
             "const a = new Uint8Array(2); a.set({ length: 2, 0: 7, get 1() { return a[0]; } }); let rangeErr = '', read0 = false; try { a.set({ length: 3, get 0() { read0 = true; return 1; } }); } catch (e) { rangeErr = e.name; } const ov = new Uint8Array([1, 2, 3, 4]); ov.set(ov.subarray(0, 3), 1); [a.join(','), rangeErr, read0, ov.join(',')].join('|');",
         );
         assert_eq!(out, "7,7|RangeError|false|1,1,2,3");
+
+        let out = run_js(
+            "const bad = ['AA==junk', 'AA=', 'AA===', 'AAA==', '=', 'A=']; const res = bad.map(s => { try { Uint8Array.fromBase64(s); return 'ok'; } catch (e) { return e.name; } }); const ok1 = Uint8Array.fromBase64('AA= =  ').join(','); const dst = new Uint8Array(3); const r = dst.setFromBase64('SGVsbG8='); [res.join(':'), ok1, r.read, r.written, dst.join(',')].join('|');",
+        );
+        assert_eq!(
+            out,
+            "SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError|0|4|3|72,101,108"
+        );
     }
 
     #[test]

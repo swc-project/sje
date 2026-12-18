@@ -2548,6 +2548,11 @@ fn decode_b64_char(b: u8, url_safe: bool) -> Option<u8> {
     }
 }
 
+#[inline]
+fn is_b64_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
 fn decode_base64(
     input: &str,
     url_safe: bool,
@@ -2563,12 +2568,42 @@ fn decode_base64(
 
     while i < bytes.len() {
         let b = bytes[i];
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+        if is_b64_whitespace(b) {
             i += 1;
             continue;
         }
+        if clen == 0 && out.len() >= cap {
+            return Ok((out, read));
+        }
         if b == b'=' {
-            break;
+            if clen < 2 {
+                return Err(JsError::syntax_error("Invalid base64 padding"));
+            }
+            i += 1;
+            if clen == 2 {
+                while i < bytes.len() && is_b64_whitespace(bytes[i]) {
+                    i += 1;
+                }
+                if i >= bytes.len() || bytes[i] != b'=' {
+                    return Err(JsError::syntax_error("Invalid base64 padding"));
+                }
+                i += 1;
+            }
+            while i < bytes.len() && is_b64_whitespace(bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                return Err(JsError::syntax_error("Invalid trailing base64 input"));
+            }
+            if clen == 2 && out.len() < cap {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                read = i;
+            } else if clen == 3 && out.len() + 2 <= cap {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                out.push((chunk[1] << 4) | (chunk[2] >> 2));
+                read = i;
+            }
+            return Ok((out, read));
         }
         let Some(v) = decode_b64_char(b, url_safe) else {
             return Err(JsError::syntax_error("Invalid base64 character"));
@@ -2578,7 +2613,7 @@ fn decode_base64(
         i += 1;
         if clen == 4 {
             if out.len() + 3 > cap {
-                break;
+                return Ok((out, read));
             }
             out.push((chunk[0] << 2) | (chunk[1] >> 4));
             out.push((chunk[1] << 4) | (chunk[2] >> 2));
@@ -2587,11 +2622,9 @@ fn decode_base64(
             read = i;
         }
     }
-    // Consume trailing padding
-    while i < bytes.len() && bytes[i] == b'=' {
-        i += 1;
-    }
-    if clen == 1 {
+    if clen == 0 {
+        read = i;
+    } else if clen == 1 {
         return Err(JsError::syntax_error("Invalid base64 chunk length"));
     } else if clen == 2 && out.len() < cap {
         out.push((chunk[0] << 2) | (chunk[1] >> 4));
