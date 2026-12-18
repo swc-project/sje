@@ -498,6 +498,11 @@ mod tests {
         assert_eq!(out, "1,2,3,4|2,3|1|1,4|true|true|true");
 
         let out = run_js(
+            "[[...new Set([1, 2]).intersection(new Set([2, 1, 3]))].join(','), [...new Set([1, 2, 3]).intersection(new Set([3, 1]))].join(','), [...new Set([1, 2]).intersection({ size: 3, has(v) { return v === 1 || v === 2; }, keys() { return [2, 1, 3][Symbol.iterator](); } })].join(',')].join('|');",
+        );
+        assert_eq!(out, "1,2|3,1|1,2");
+
+        let out = run_js(
             "const e = new URIError('bad', { cause: 'root' }); [e.name, e.message, e.cause, Error.isError(e), Error.isError({})].join(',');",
         );
         assert_eq!(out, "URIError,bad,root,true,false");

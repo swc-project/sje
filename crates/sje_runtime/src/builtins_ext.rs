@@ -1793,11 +1793,89 @@ fn set_intersection(
             "Set.prototype.intersection requires a Set",
         ));
     };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let other_val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(other_sid) = other_val.as_set_id() {
+        let out = h.alloc_set();
+        if h.get_set(sid).len <= h.get_set(other_sid).len {
+            let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
+            for v in mine {
+                if set_has_elem(h, other_sid, v) {
+                    set_insert_elem(h, out, v);
+                }
+            }
+        } else {
+            let theirs: Vec<JsValue> = h
+                .get_set(other_sid)
+                .entries
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            for v in theirs {
+                if set_has_elem(h, sid, v) {
+                    set_insert_elem(h, out, v);
+                }
+            }
+        }
+        return Ok(JsValue::from_set_id(out));
+    }
+
+    if !other_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Set method argument must be a Set-like object",
+        ));
+    }
+    let k_size = h.intern("size");
+    let raw_size = h.get_property_invoker(inv, other_val, k_size)?;
+    let num_size = h.to_number_checked(inv, raw_size)?;
+    if num_size.is_nan() {
+        return Err(JsError::type_error("Set-like size must not be NaN"));
+    }
+    let other_size = if num_size.is_infinite() {
+        num_size
+    } else {
+        num_size.trunc()
+    };
+    if other_size < 0.0 {
+        return Err(JsError::range_error("Set-like size must be non-negative"));
+    }
+    let k_has = h.intern("has");
+    let has_fn = h.get_property_invoker(inv, other_val, k_has)?;
+    if !h.is_callable_val(has_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a has() method",
+        ));
+    }
+    let k_keys = h.intern("keys");
+    let keys_fn = h.get_property_invoker(inv, other_val, k_keys)?;
+    if !h.is_callable_val(keys_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a keys() method",
+        ));
+    }
+
     let out = h.alloc_set();
-    for v in other {
-        if set_has_elem(h, sid, v) {
-            set_insert_elem(h, out, v);
+    if (h.get_set(sid).len as f64) <= other_size {
+        let mut idx = 0;
+        while idx < h.get_set(sid).entries.len() {
+            if let Some(v) = h.get_set(sid).entries[idx] {
+                let in_other = inv.invoke(h, has_fn, other_val, &[v])?;
+                if h.to_boolean(in_other) && set_has_elem(h, sid, v) {
+                    set_insert_elem(h, out, v);
+                }
+            }
+            idx += 1;
+        }
+    } else {
+        let iter = inv.invoke(h, keys_fn, other_val, &[])?;
+        loop {
+            let (v, done) = h.iterator_step(inv, iter)?;
+            if done {
+                break;
+            }
+            if set_has_elem(h, sid, v) {
+                set_insert_elem(h, out, v);
+            }
         }
     }
     Ok(JsValue::from_set_id(out))
