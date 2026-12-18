@@ -686,6 +686,7 @@ impl Vm {
                     if let Some(aid) = self.regs[base + arr as usize].as_arr_id() {
                         let v = self.regs[base + val as usize];
                         heap.get_array_mut(aid).elements.push(v);
+                        heap.sync_array_view(aid);
                     }
                     Ok(None)
                 }
@@ -716,6 +717,7 @@ impl Vm {
                                 .elements
                                 .extend_from_slice(&items);
                         }
+                        heap.sync_array_view(dst_aid);
                     }
                     Ok(None)
                 }

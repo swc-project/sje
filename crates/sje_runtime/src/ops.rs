@@ -565,14 +565,19 @@ impl Heap {
                 self.get_array_mut(aid)
                     .elements
                     .resize(new_len, JsValue::UNDEFINED);
+                self.sync_array_view(aid);
                 return Ok(());
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let arr = self.get_array_mut(aid);
-                if idx >= arr.elements.len() {
+                let grew = idx >= arr.elements.len();
+                if grew {
                     arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                 }
                 arr.elements[idx] = value;
+                if grew {
+                    self.sync_array_view(aid);
+                }
                 return Ok(());
             }
             let extra = match self.get_array(aid).extra_props {
@@ -646,6 +651,7 @@ impl Heap {
             } else {
                 arr.elements.resize(i + 1, JsValue::UNDEFINED);
                 arr.elements[i] = value;
+                self.sync_array_view(aid);
             }
             return Ok(());
         }

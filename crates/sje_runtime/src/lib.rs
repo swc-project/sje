@@ -9,9 +9,9 @@ pub mod shape;
 
 pub use error::{JsError, JsResult};
 pub use heap::{
-    BuiltinPrototypes, Heap, JsArray, JsClosure, JsErrorObj, JsInvoker, JsMap, JsObject, JsSet,
-    JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker, UpvalueCell, UpvalueId,
-    WellKnownStrings,
+    BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
+    JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker,
+    UpvalueCell, UpvalueId, WellKnownStrings,
 };
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
 

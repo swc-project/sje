@@ -1211,14 +1211,42 @@ fn string_index_of(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let needle = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
     let from = args
         .get(1)
         .copied()
         .filter(|v| !v.is_undefined())
         .map(|v| heap.to_int32_val(v).max(0) as usize)
         .unwrap_or(0);
+    let needle_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Zero-allocation fast path when both receiver and needle are already heap strings.
+    if let (Some(hay_id), Some(needle_id)) = (this_val.as_str_id(), needle_arg.as_str_id()) {
+        let hay = heap.get_string(hay_id);
+        let needle = heap.get_string(needle_id);
+        if hay.is_ascii && needle.is_ascii {
+            let s = hay.data.as_bytes();
+            let n = needle.data.as_bytes();
+            if from > s.len() {
+                return Ok(JsValue::from_i32(if n.is_empty() {
+                    s.len() as i32
+                } else {
+                    -1
+                }));
+            }
+            let pos = simd_str::find_bytes(&s[from..], n)
+                .map(|p| (from + p) as i32)
+                .unwrap_or(-1);
+            return Ok(JsValue::from_i32(pos));
+        }
+    }
+
+    let s = heap.value_to_string(this_val);
+    let needle = heap.value_to_string(needle_arg);
     if simd_str::is_ascii(s.as_bytes()) && simd_str::is_ascii(needle.as_bytes()) {
         if from > s.len() {
             return Ok(JsValue::from_i32(if needle.is_empty() {
@@ -1311,9 +1339,22 @@ fn string_to_lower_case(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if let Some(sid) = this_val.as_str_id() {
+        let js_str = heap.get_string(sid);
+        if js_str.is_ascii {
+            let lowered = simd_str::to_ascii_lowercase(js_str.data.as_bytes());
+            let out = unsafe { String::from_utf8_unchecked(lowered) };
+            return Ok(JsValue::from_str_id(
+                heap.alloc_string_with_ascii(out, true),
+            ));
+        }
+        let out = js_str.data.to_lowercase();
+        return Ok(JsValue::from_str_id(heap.alloc_string(out)));
+    }
     let s = require_string(heap, this_val)?;
     let out = if simd_str::is_ascii(s.as_bytes()) {
-        String::from_utf8(simd_str::to_ascii_lowercase(s.as_bytes())).unwrap()
+        let lowered = simd_str::to_ascii_lowercase(s.as_bytes());
+        unsafe { String::from_utf8_unchecked(lowered) }
     } else {
         s.to_lowercase()
     };
@@ -1326,9 +1367,22 @@ fn string_to_upper_case(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if let Some(sid) = this_val.as_str_id() {
+        let js_str = heap.get_string(sid);
+        if js_str.is_ascii {
+            let uppered = simd_str::to_ascii_uppercase(js_str.data.as_bytes());
+            let out = unsafe { String::from_utf8_unchecked(uppered) };
+            return Ok(JsValue::from_str_id(
+                heap.alloc_string_with_ascii(out, true),
+            ));
+        }
+        let out = js_str.data.to_uppercase();
+        return Ok(JsValue::from_str_id(heap.alloc_string(out)));
+    }
     let s = require_string(heap, this_val)?;
     let out = if simd_str::is_ascii(s.as_bytes()) {
-        String::from_utf8(simd_str::to_ascii_uppercase(s.as_bytes())).unwrap()
+        let uppered = simd_str::to_ascii_uppercase(s.as_bytes());
+        unsafe { String::from_utf8_unchecked(uppered) }
     } else {
         s.to_uppercase()
     };
@@ -1638,7 +1692,9 @@ fn array_push(
     let aid = require_array(this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
-    Ok(JsValue::from_number(elems.len() as f64))
+    let len = elems.len();
+    heap.sync_array_view(aid);
+    Ok(JsValue::from_number(len as f64))
 }
 
 fn array_pop(
@@ -1648,11 +1704,13 @@ fn array_pop(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
-    Ok(heap
+    let popped = heap
         .get_array_mut(aid)
         .elements
         .pop()
-        .unwrap_or(JsValue::UNDEFINED))
+        .unwrap_or(JsValue::UNDEFINED);
+    heap.sync_array_view(aid);
+    Ok(popped)
 }
 
 fn array_shift(
@@ -1663,11 +1721,13 @@ fn array_shift(
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
-    if elems.is_empty() {
-        Ok(JsValue::UNDEFINED)
+    let res = if elems.is_empty() {
+        JsValue::UNDEFINED
     } else {
-        Ok(elems.remove(0))
-    }
+        elems.remove(0)
+    };
+    heap.sync_array_view(aid);
+    Ok(res)
 }
 
 fn array_unshift(
@@ -1679,7 +1739,9 @@ fn array_unshift(
     let aid = require_array(this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
-    Ok(JsValue::from_number(elems.len() as f64))
+    let len = elems.len();
+    heap.sync_array_view(aid);
+    Ok(JsValue::from_number(len as f64))
 }
 
 fn array_at(
@@ -1760,6 +1822,7 @@ fn array_splice(
         .elements
         .splice(start..start + delete_count, insert.iter().copied())
         .collect();
+    heap.sync_array_view(aid);
     Ok(JsValue::from_arr_id(heap.alloc_array(removed)))
 }
 
@@ -2208,6 +2271,7 @@ fn array_sort(
         elems = keyed.into_iter().map(|(_, v)| v).collect();
     }
     heap.get_array_mut(aid).elements = elems;
+    heap.sync_array_view(aid);
     Ok(this_val)
 }
 
@@ -2431,6 +2495,7 @@ fn object_freeze(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(oid) = target.as_obj_id() {
         heap.get_object_mut(oid).frozen = true;
+        heap.sync_object_view(oid);
     }
     Ok(target)
 }

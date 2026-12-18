@@ -277,6 +277,48 @@ pub struct BuiltinPrototypes {
     pub error_proto: ObjId,
 }
 
+/// Flat C-compatible descriptor for an array's element buffer, used by
+/// Cranelift-generated inline `GetElem`/`SetElem` fast paths.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastArrayView {
+    pub data: *mut u64,
+    pub len: usize,
+}
+
+impl Default for FastArrayView {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            data: core::ptr::null_mut(),
+            len: 0,
+        }
+    }
+}
+
+/// Flat C-compatible descriptor for an object's shape and property slots,
+/// used by Cranelift-generated inline `GetProp`/`SetProp` IC fast paths.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastObjectView {
+    pub slots: *mut u64,
+    pub shape_id: u32,
+    /// `0` when the object uses shape-mode slots and is mutable; non-zero for
+    /// dictionary mode, frozen objects, or freed slots.
+    pub flags: u32,
+}
+
+impl Default for FastObjectView {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            slots: core::ptr::null_mut(),
+            shape_id: u32::MAX,
+            flags: 1,
+        }
+    }
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -285,9 +327,11 @@ pub struct Heap {
     free_strings: Vec<u32>,
 
     pub objects: Vec<Option<JsObject>>,
+    pub fast_objects: Vec<FastObjectView>,
     free_objects: Vec<u32>,
 
     pub arrays: Vec<Option<JsArray>>,
+    pub fast_arrays: Vec<FastArrayView>,
     free_arrays: Vec<u32>,
 
     pub closures: Vec<Option<JsClosure>>,
@@ -395,9 +439,16 @@ impl Heap {
         };
 
         let mut objects = Vec::with_capacity(256);
+        let mut fast_objects = Vec::with_capacity(256);
         let mut alloc_proto = |proto: Option<ObjId>| -> ObjId {
             let id = ObjId(objects.len() as u32);
-            objects.push(Some(JsObject::new(proto)));
+            let obj = JsObject::new(proto);
+            fast_objects.push(FastObjectView {
+                slots: core::ptr::null_mut(),
+                shape_id: obj.shape_id,
+                flags: 0,
+            });
+            objects.push(Some(obj));
             id
         };
 
@@ -417,8 +468,10 @@ impl Heap {
             intern_map,
             free_strings: Vec::new(),
             objects,
+            fast_objects,
             free_objects: Vec::new(),
             arrays: Vec::with_capacity(128),
+            fast_arrays: Vec::with_capacity(128),
             free_arrays: Vec::new(),
             closures: Vec::with_capacity(128),
             free_closures: Vec::new(),
@@ -482,14 +535,14 @@ impl Heap {
         id
     }
 
-    /// Allocates a runtime string. Short strings (`<= 32` bytes) are interned to
+    /// Allocates a runtime string. Short strings (`<= 16` bytes) are interned to
     /// maximize pointer equality and reduce heap churn.
     #[inline]
     pub fn alloc_string(&mut self, s: String) -> StrId {
         if s.is_empty() {
             return self.well_known.empty;
         }
-        if s.len() <= 32 {
+        if s.len() <= 16 {
             if let Some(&id) = self.intern_map.get(s.as_str()) {
                 return id;
             }
@@ -498,6 +551,35 @@ impl Heap {
             return id;
         }
         self.alloc_string_raw(JsString::new(s, false))
+    }
+
+    /// Allocates a runtime string when ASCII status is already known.
+    #[inline]
+    pub fn alloc_string_with_ascii(&mut self, s: String, is_ascii: bool) -> StrId {
+        if s.is_empty() {
+            return self.well_known.empty;
+        }
+        if s.len() <= 16 {
+            if let Some(&id) = self.intern_map.get(s.as_str()) {
+                return id;
+            }
+            let hash = hash_bytes(s.as_bytes());
+            let id = self.alloc_string_raw(JsString {
+                data: s.clone(),
+                is_ascii,
+                hash,
+                interned: true,
+            });
+            self.intern_map.insert(s, id);
+            return id;
+        }
+        let hash = hash_bytes(s.as_bytes());
+        self.alloc_string_raw(JsString {
+            data: s,
+            is_ascii,
+            hash,
+            interned: false,
+        })
     }
 
     #[inline]
@@ -545,12 +627,19 @@ impl Heap {
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
         self.alloc_since_gc += 1;
         let obj = JsObject::new(prototype);
+        let view = FastObjectView {
+            slots: obj.slots.as_ptr() as *mut u64,
+            shape_id: obj.shape_id,
+            flags: 0,
+        };
         if let Some(slot) = self.free_objects.pop() {
             self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
             ObjId(slot)
         } else {
             let id = ObjId(self.objects.len() as u32);
             self.objects.push(Some(obj));
+            self.fast_objects.push(view);
             id
         }
     }
@@ -560,14 +649,35 @@ impl Heap {
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
         self.alloc_since_gc += 1;
         let obj = JsObject::with_capacity(Some(self.protos.object_proto), cap);
+        let view = FastObjectView {
+            slots: obj.slots.as_ptr() as *mut u64,
+            shape_id: obj.shape_id,
+            flags: 0,
+        };
         if let Some(slot) = self.free_objects.pop() {
             self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
             ObjId(slot)
         } else {
             let id = ObjId(self.objects.len() as u32);
             self.objects.push(Some(obj));
+            self.fast_objects.push(view);
             id
         }
+    }
+
+    /// Refreshes `fast_objects[id]` after any layout, shape, or freeze change.
+    #[inline(always)]
+    pub fn sync_object_view(&mut self, id: ObjId) {
+        let idx = id.index();
+        self.fast_objects[idx] = match &mut self.objects[idx] {
+            Some(obj) => FastObjectView {
+                slots: obj.slots.as_mut_ptr() as *mut u64,
+                shape_id: obj.shape_id,
+                flags: u32::from(obj.dict.is_some() || obj.frozen),
+            },
+            None => FastObjectView::default(),
+        };
     }
 
     #[inline(always)]
@@ -584,15 +694,35 @@ impl Heap {
     #[inline]
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrId {
         self.alloc_since_gc += 1;
-        let arr = JsArray::new(elements);
+        let mut arr = JsArray::new(elements);
+        let view = FastArrayView {
+            data: arr.elements.as_mut_ptr() as *mut u64,
+            len: arr.elements.len(),
+        };
         if let Some(slot) = self.free_arrays.pop() {
             self.arrays[slot as usize] = Some(arr);
+            self.fast_arrays[slot as usize] = view;
             ArrId(slot)
         } else {
             let id = ArrId(self.arrays.len() as u32);
             self.arrays.push(Some(arr));
+            self.fast_arrays.push(view);
             id
         }
+    }
+
+    /// Refreshes `fast_arrays[id]` after any operation that may reallocate or
+    /// change the length of the array's backing `Vec`.
+    #[inline(always)]
+    pub fn sync_array_view(&mut self, id: ArrId) {
+        let idx = id.index();
+        self.fast_arrays[idx] = match &mut self.arrays[idx] {
+            Some(arr) => FastArrayView {
+                data: arr.elements.as_mut_ptr() as *mut u64,
+                len: arr.elements.len(),
+            },
+            None => FastArrayView::default(),
+        };
     }
 
     #[inline(always)]
@@ -914,6 +1044,7 @@ impl Heap {
             let obj = self.get_object_mut(obj_id);
             obj.shape_id = new_shape;
             obj.slots.push(value);
+            self.sync_object_view(obj_id);
             if let Some(cache) = ic {
                 cache.shape_id = new_shape;
                 cache.slot = slot;
@@ -963,6 +1094,7 @@ impl Heap {
         obj.slots.clear();
         obj.dict = Some(dict);
         obj.dict_order = Some(keys);
+        self.sync_object_view(obj_id);
     }
 
     /// Returns own enumerable keys of `obj_id` in insertion order.
@@ -1119,6 +1251,7 @@ impl Heap {
         for (i, slot) in self.objects.iter_mut().enumerate() {
             if slot.is_some() && !marked_objs.contains(&(i as u32)) {
                 *slot = None;
+                self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
                 freed += 1;
             }
@@ -1126,6 +1259,7 @@ impl Heap {
         for (i, slot) in self.arrays.iter_mut().enumerate() {
             if slot.is_some() && !marked_arrs.contains(&(i as u32)) {
                 *slot = None;
+                self.fast_arrays[i] = FastArrayView::default();
                 self.free_arrays.push(i as u32);
                 freed += 1;
             }
@@ -1184,10 +1318,15 @@ impl Heap {
 
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash: u64 = bytes.len() as u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for &b in remainder {
+        hash = (hash.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
     }
     hash
 }

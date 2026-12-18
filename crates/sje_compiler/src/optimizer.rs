@@ -132,6 +132,24 @@ fn optimize_function(func: &mut FunctionProto) {
         i += 1;
     }
 
+    // Pass 1b: Eliminate unreachable dead instructions immediately following an
+    // unconditional terminator (`Return`, `Jump`, `Throw`) until the next jump
+    // or exception-handler target.
+    let mut dead = false;
+    for pc in 0..func.code.len() {
+        if is_target[pc] {
+            dead = false;
+        }
+        if dead {
+            func.code[pc] = Instr::Nop;
+        } else if matches!(
+            func.code[pc],
+            Instr::Return { .. } | Instr::Jump { .. } | Instr::Throw { .. }
+        ) {
+            dead = true;
+        }
+    }
+
     // Pass 2: Compact out all Nop instructions and remap branch/handler targets.
     let mut pc_map = vec![0u32; func.code.len() + 1];
     let mut compacted = Vec::with_capacity(func.code.len());

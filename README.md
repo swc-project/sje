@@ -5,17 +5,42 @@
 
 # SJE
 
-SJE is a JavaScript runtime built on [SWC Next](https://github.com/swc-project/swc-next). It is part of the [SWC](https://swc.rs/) project.
+SJE is a JavaScript runtime with ahead-of-time compilation built on [SWC Next](https://github.com/swc-project/swc-next). It is part of the [SWC](https://swc.rs/) project.
 
-- **JavaScript runtime:** Runs JavaScript programs.
-- **AOT compilation:** Compiles JavaScript ahead of time.
+- **JavaScript runtime:** Executes JavaScript with a 64-bit NaN-boxed value representation, hidden-class shapes with inline caches, mark-and-sweep GC, `fearless_simd`-accelerated string kernels, and mimalloc v3 as the global allocator.
+- **Ahead-of-time compilation:** Compiles SWC Next ASTs into optimized register bytecode (`.sjec`) and Cranelift native machine code (in-memory execution and native `.o` object files).
 
-## Status
+## Usage
 
-SJE is in early development. It is not ready for use yet.
+```bash
+# Run a JavaScript file (Cranelift AOT with automatic VM fallback)
+cargo run --release -p sje -- run script.js
+
+# Evaluate inline JavaScript
+cargo run --release -p sje -- -e "1 + 2 * 3"
+
+# Compile ahead of time to .sjec bytecode and execute it
+cargo run --release -p sje -- compile script.js -o script.sjec
+cargo run --release -p sje -- run script.sjec
+
+# Emit a native object file with Cranelift
+cargo run --release -p sje -- build script.js -o script.o
+```
+
+Pass `--engine=vm` or `--engine=aot` to select the execution backend, and `--profile` to print compilation and execution timings.
+
+## Limitations
+
+SJE v1 targets core synchronous ECMAScript execution. `async`/`await`, generators, `RegExp`, ES modules (`import`/`export`), `Proxy`, and host Web/Node APIs are not implemented yet.
+
+## Testing
+
+```bash
+cargo test --workspace --locked
+```
 
 ## License
 
-SJE is licensed under the Apache License, Version 2.0, as are [SWC](https://github.com/swc-project/swc) and [SWC Next](https://github.com/swc-project/swc-next).
+SJE is licensed under the Apache License, Version 2.0, as are [SWC](https://swc.rs/) and [SWC Next](https://github.com/swc-project/swc-next).
 
 See the [LICENSE](LICENSE) file for more details.

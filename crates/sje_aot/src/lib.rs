@@ -56,6 +56,10 @@ impl AotEngine {
 
         let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
         let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
+        let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
+            vm.prepared.ics.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let fast_arrays_ptr = heap.fast_arrays.as_ptr();
+        let fast_objects_ptr = heap.fast_objects.as_ptr();
         let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
 
         let mut ctx = AotContext {
@@ -63,6 +67,9 @@ impl AotEngine {
             vm: vm as *mut Vm,
             consts_ptr,
             str_ids_ptr,
+            fast_arrays_ptr,
+            fast_objects_ptr,
+            ics_ptrs: ics_ptrs_vec.as_ptr(),
             last_error: None,
         };
 
@@ -154,6 +161,25 @@ mod tests {
         let (vm, aot) = run_both("let x = 2147483647; x + 1;");
         assert_eq!(vm, "2147483648");
         assert_eq!(vm, aot);
+
+        // Pure i32 twin deoptimization on overflow, float arg, and -0.0 multiplication
+        let (vm, aot) = run_both(
+            "function add(a, b) { return a + b; }\n[add(1, 2), add(2147483647, 5), add(1.5, 2.5)].join(',');",
+        );
+        assert_eq!(vm, "3,2147483652,4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both("function mul(a, b) { return a * b; }\nObject.is(mul(0, -5), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        // Inline array bounds & shape IC update/transition parity
+        let (vm, aot) = run_both(
+            "const a = [1, 2, 3]; a[1] = 20; a[5] = 50; const o = { x: 1, y: 2 }; o.x = 10; const f = Object.freeze({ x: 7 }); f.x = 99; [a[0], a[1], a[4], a[5], a[-1], o.x, f.x].join(',');",
+        );
+        assert_eq!(vm, "1,20,,50,,10,7");
+        assert_eq!(vm, aot);
     }
 
     #[test]
@@ -163,7 +189,23 @@ mod tests {
             "fib.js",
         )
         .unwrap();
+        assert!(codegen::is_pure_int_eligible(
+            &module,
+            1,
+            &module.functions[1]
+        ));
         let obj = emit_object_bytes(&module, "fib").unwrap();
         assert!(!obj.is_empty());
+
+        let loop_mod = compile_source(
+            "function sumLoop(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nsumLoop(10);",
+            "loop.js",
+        )
+        .unwrap();
+        assert!(codegen::is_pure_int_eligible(
+            &loop_mod,
+            1,
+            &loop_mod.functions[1]
+        ));
     }
 }

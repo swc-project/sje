@@ -2,7 +2,9 @@
 
 use std::slice;
 
-use sje_runtime::{Heap, JsClosure, JsError, JsInvoker, JsResult};
+use sje_runtime::{
+    FastArrayView, FastObjectView, Heap, JsClosure, JsError, JsInvoker, JsResult, ShapeIc,
+};
 use sje_value::{JsValue, StrId};
 use sje_vm::Vm;
 
@@ -11,12 +13,26 @@ use sje_vm::Vm;
 pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 
 /// Execution context passed as the first argument to every Cranelift-compiled function.
+///
+/// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
+/// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, and `ics_ptrs` directly
+/// at constant byte offsets from `ctx`.
 #[repr(C)]
 pub struct AotContext {
+    /// Offset 0 * ptr_bytes
     pub heap: *mut Heap,
+    /// Offset 1 * ptr_bytes
     pub vm: *mut Vm,
+    /// Offset 2 * ptr_bytes
     pub consts_ptr: *const u64,
+    /// Offset 3 * ptr_bytes
     pub str_ids_ptr: *const u32,
+    /// Offset 4 * ptr_bytes
+    pub fast_arrays_ptr: *const FastArrayView,
+    /// Offset 5 * ptr_bytes
+    pub fast_objects_ptr: *const FastObjectView,
+    /// Offset 6 * ptr_bytes
+    pub ics_ptrs: *const *mut ShapeIc,
     pub last_error: Option<JsError>,
 }
 
@@ -29,6 +45,15 @@ impl AotContext {
     #[inline(always)]
     unsafe fn vm(&mut self) -> &mut Vm {
         unsafe { &mut *self.vm }
+    }
+
+    /// Synchronizes cached slab base pointers after any operation that may grow
+    /// `Heap::fast_arrays` or `Heap::fast_objects`.
+    #[inline(always)]
+    pub(crate) unsafe fn refresh_views(&mut self) {
+        let heap = unsafe { &*self.heap };
+        self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
+        self.fast_objects_ptr = heap.fast_objects.as_ptr();
     }
 
     #[inline(always)]
@@ -96,6 +121,17 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
 #[inline(always)]
 fn v(bits: u64) -> JsValue {
     JsValue::from_raw_bits(bits)
+}
+
+/// Zero-copy slice view over stack-passed `u64` argument slots.
+/// Safety: `JsValue` is `#[repr(transparent)]` over `u64`.
+#[inline(always)]
+unsafe fn args_slice<'a>(args_ptr: *const u64, argc: u32) -> &'a [JsValue] {
+    if argc == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(args_ptr as *const JsValue, argc as usize) }
+    }
 }
 
 unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
@@ -269,28 +305,27 @@ unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val:
 
 unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     unsafe {
-        JsValue::from_obj_id((*ctx).heap().alloc_object_with_capacity(cap as usize)).raw_bits()
+        let id = (*ctx).heap().alloc_object_with_capacity(cap as usize);
+        (*ctx).refresh_views();
+        JsValue::from_obj_id(id).raw_bits()
     }
 }
 
 unsafe extern "C" fn sje_rt_new_array(ctx: *mut AotContext, ptr: *const u64, count: u32) -> u64 {
     unsafe {
-        let elems: Vec<JsValue> = if count == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(ptr, count as usize)
-                .iter()
-                .map(|&b| v(b))
-                .collect()
-        };
-        JsValue::from_arr_id((*ctx).heap().alloc_array(elems)).raw_bits()
+        let elems = args_slice(ptr, count).to_vec();
+        let id = (*ctx).heap().alloc_array(elems);
+        (*ctx).refresh_views();
+        JsValue::from_arr_id(id).raw_bits()
     }
 }
 
 unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64) {
     unsafe {
         if let Some(aid) = v(arr).as_arr_id() {
-            (*ctx).heap().get_array_mut(aid).elements.push(v(val));
+            let heap = (*ctx).heap();
+            heap.get_array_mut(aid).elements.push(v(val));
+            heap.sync_array_view(aid);
         }
     }
 }
@@ -323,6 +358,7 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
                     .elements
                     .extend_from_slice(&items);
             }
+            heap.sync_array_view(dst_aid);
         }
     }
 }
@@ -337,6 +373,7 @@ unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u
                 heap.set_object_prop(dst_oid, k, val);
             }
         }
+        (*ctx).refresh_views();
     }
 }
 
@@ -351,6 +388,7 @@ unsafe extern "C" fn sje_rt_get_prop(
         let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
         let ic = &mut (*ctx).vm().prepared.ics[proto_id as usize][ic_idx as usize];
         let res = (*ctx).heap().get_property_ic(v(obj), key, ic);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -370,6 +408,7 @@ unsafe extern "C" fn sje_rt_set_prop(
             .heap()
             .set_property_ic(v(obj), key, v(val), ic)
             .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -387,12 +426,17 @@ unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, v
             .heap()
             .set_element(v(obj), v(key), v(val))
             .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
-    unsafe { JsValue::from_bool((*ctx).heap().delete_element(v(obj), v(key))).raw_bits() }
+    unsafe {
+        let ok = (*ctx).heap().delete_element(v(obj), v(key));
+        (*ctx).refresh_views();
+        JsValue::from_bool(ok).raw_bits()
+    }
 }
 
 unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
@@ -412,7 +456,9 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
         } else {
             Vec::new()
         };
-        JsValue::from_arr_id(heap.alloc_array(keys)).raw_bits()
+        let id = heap.alloc_array(keys);
+        (*ctx).refresh_views();
+        JsValue::from_arr_id(id).raw_bits()
     }
 }
 
@@ -457,17 +503,11 @@ unsafe extern "C" fn sje_rt_call(
     argc: u32,
 ) -> u64 {
     unsafe {
-        let args: Vec<JsValue> = if argc == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(args_ptr, argc as usize)
-                .iter()
-                .map(|&b| v(b))
-                .collect()
-        };
+        let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.invoke(heap, v(callee), JsValue::UNDEFINED, &args);
+        let res = vm.invoke(heap, v(callee), JsValue::UNDEFINED, args);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -494,15 +534,9 @@ unsafe extern "C" fn sje_rt_call_method(
                 return EXCEPTION_SENTINEL;
             }
         };
-        let args: Vec<JsValue> = if argc == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(args_ptr, argc as usize)
-                .iter()
-                .map(|&b| v(b))
-                .collect()
-        };
-        let res = vm.invoke(heap, method, recv, &args);
+        let args = args_slice(args_ptr, argc);
+        let res = vm.invoke(heap, method, recv, args);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -514,17 +548,11 @@ unsafe extern "C" fn sje_rt_call_known(
     argc: u32,
 ) -> u64 {
     unsafe {
-        let args: Vec<JsValue> = if argc == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(args_ptr, argc as usize)
-                .iter()
-                .map(|&b| v(b))
-                .collect()
-        };
+        let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_proto(heap, proto_id, None, JsValue::UNDEFINED, &args, None);
+        let res = vm.call_proto(heap, proto_id, None, JsValue::UNDEFINED, args, None);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -543,6 +571,7 @@ unsafe extern "C" fn sje_rt_call_spread(
             None => Vec::new(),
         };
         let res = vm.invoke(heap, v(callee), v(this_val), &args);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -556,14 +585,7 @@ unsafe extern "C" fn sje_rt_construct(
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let args: Vec<JsValue> = if argc == 0 {
-            Vec::new()
-        } else {
-            slice::from_raw_parts(args_ptr, argc as usize)
-                .iter()
-                .map(|&b| v(b))
-                .collect()
-        };
+        let args = args_slice(args_ptr, argc);
         let callee_val = v(callee);
         let res = if let Some(fid) = callee_val.as_func_id() {
             let proto_obj = heap.closure_prototype(fid);
@@ -574,12 +596,13 @@ unsafe extern "C" fn sje_rt_construct(
                 cl_proto,
                 Some(fid),
                 JsValue::from_obj_id(inst),
-                &args,
+                args,
                 Some(inst),
             )
         } else {
-            vm.invoke(heap, callee_val, JsValue::UNDEFINED, &args)
+            vm.invoke(heap, callee_val, JsValue::UNDEFINED, args)
         };
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
