@@ -1121,7 +1121,7 @@ impl Heap {
                                         .map(|i| (i, k))
                                 })
                                 .collect();
-                            indices.sort_by(|a, b| b.0.cmp(&a.0));
+                            indices.sort_by_key(|a| std::cmp::Reverse(a.0));
                             for (i, k) in indices {
                                 if !self.delete_object_prop(extra, k) {
                                     final_len = i + 1;
