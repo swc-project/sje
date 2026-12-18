@@ -1584,6 +1584,31 @@ mod tests {
         assert_eq!(out, "true");
 
         let out = run_js(
+            "const B = (function(a, b) {}).bind(null); delete B.length; Object.setPrototypeOf(B, { get length() { throw 42; } }); Function.prototype.bind.call(B, null).length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const p = new Proxy(function() {}, { getOwnPropertyDescriptor() { return undefined; }, get(t, k) { if (k === 'length') throw 42; return Reflect.get(t, k); } }); Function.prototype.bind.call(p, null).length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const p = new Proxy(function(a, b) {}, {}); Function.prototype.bind.call(p, null, 1).length;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const p = new Proxy(function() {}, { getOwnPropertyDescriptor() { return { value: 5, configurable: true }; }, get(t, k) { if (k === 'length') return 5; return Reflect.get(t, k); } }); Function.prototype.bind.call(p, null, 1).length;",
+        );
+        assert_eq!(out, "4");
+
+        let err = run_js_err(
+            "const p = new Proxy(function() {}, { getOwnPropertyDescriptor() { return 123; } }); Function.prototype.bind.call(p, null);",
+        );
+        assert_eq!(err, "TypeError");
+
+        let out = run_js(
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");

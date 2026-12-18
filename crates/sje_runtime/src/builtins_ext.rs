@@ -2649,17 +2649,21 @@ fn function_bind(
     };
 
     let len_key = heap.well_known.length;
-    let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
-    let bound_len = if target_len_val.is_number() {
-        let n = heap.to_number(target_len_val);
-        let l = if n.is_nan() {
-            0.0
-        } else if n.is_infinite() {
-            n.max(0.0)
+    let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
+        let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
+        if target_len_val.is_number() {
+            let n = heap.to_number(target_len_val);
+            let l = if n.is_nan() {
+                0.0
+            } else if n.is_infinite() {
+                n.max(0.0)
+            } else {
+                n.trunc().max(0.0)
+            };
+            (l - bound_args.len() as f64).max(0.0)
         } else {
-            n.trunc().max(0.0)
-        };
-        (l - bound_args.len() as f64).max(0.0)
+            0.0
+        }
     } else {
         0.0
     };
