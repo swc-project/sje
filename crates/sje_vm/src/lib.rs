@@ -521,6 +521,25 @@ mod tests {
             ),
             "0"
         );
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/(?:)/))"), r#"["a","b"]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/$/))"), r#"["ab"]"#);
+
+        assert_eq!(run_js("JSON.stringify(''.split(/(?:)/))"), "[]");
+
+        assert_eq!(run_js("JSON.stringify(''.split(/a/))"), r#"[""]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/b/))"), r#"["a",""]"#);
+
+        assert_eq!(run_js("JSON.stringify('ab'.split(/b?/))"), r#"["a",""]"#);
+
+        assert_eq!(
+            run_js("JSON.stringify('aba'.split(/a*/))"),
+            r#"["","b",""]"#
+        );
+
+        assert_eq!(run_js("JSON.stringify('😀'.split(/(?:)/u))"), r#"["😀"]"#);
     }
 
     #[test]

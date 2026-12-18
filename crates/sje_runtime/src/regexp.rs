@@ -2660,25 +2660,34 @@ pub fn regexp_sym_split(
     }
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     let input_len = u16_input.len();
-    let mut parts = Vec::new();
-    let mut last_end = 0usize;
-    let mut search_from = 0usize;
     let mut non_sticky = (*compiled).clone();
     non_sticky.flags.sticky = false;
 
-    while search_from <= input_len {
+    if input_len == 0 {
+        let parts = if non_sticky.exec_at_input(&u16_input, 0).is_some() {
+            Vec::new()
+        } else {
+            vec![JsValue::from_str_id(heap.well_known.empty)]
+        };
+        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+    }
+
+    let mut parts = Vec::new();
+    let mut last_end = 0usize;
+    let mut search_from = 0usize;
+
+    while search_from < input_len {
         let Some(m) = non_sticky.exec_at_input(&u16_input, search_from) else {
             break;
         };
         let (su, eu) = m.captures[0].unwrap_or((search_from, search_from));
+        if su == input_len && eu == input_len {
+            break;
+        }
         if su == eu && eu == last_end {
-            // Advance by one code unit / code point to avoid empty split at start.
-            if search_from < input_len {
-                search_from = advance_string_index(&u16_input, search_from, full_unicode);
-                continue;
-            } else {
-                break;
-            }
+            // Advance by one code unit / code point to avoid empty split at `last_end`.
+            search_from = advance_string_index(&u16_input, search_from, full_unicode);
+            continue;
         }
         let seg = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, su)));
         parts.push(seg);
@@ -2698,11 +2707,7 @@ pub fn regexp_sym_split(
         last_end = eu;
         search_from = eu;
         if su == eu {
-            if search_from < input_len {
-                search_from = advance_string_index(&u16_input, search_from, full_unicode);
-            } else {
-                break;
-            }
+            search_from = advance_string_index(&u16_input, search_from, full_unicode);
         }
     }
     let tail = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, input_len)));
