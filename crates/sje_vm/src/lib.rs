@@ -631,9 +631,16 @@ mod tests {
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");
     }
 
-    fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
+    fn run_esm_with_gc(
+        entry_src: &str,
+        modules: &[(&str, &str)],
+        gc_threshold: Option<usize>,
+    ) -> String {
         let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
         let mut heap = Heap::new();
+        if let Some(threshold) = gc_threshold {
+            heap.gc_threshold = threshold;
+        }
         heap.enable_output_capture();
         let mut vm = Vm::new(compiled, &mut heap);
         for &(spec, src) in modules {
@@ -647,6 +654,26 @@ mod tests {
             let val = heap.get_object_prop(ns, def_key);
             heap.value_to_string(val)
         }
+    }
+
+    fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
+        run_esm_with_gc(entry_src, modules, None)
+    }
+
+    fn run_esm_star_barrel(count: usize, entry_src: &str) -> String {
+        let mut owned: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("m{i}.mjs"), format!("export const v{i} = {i};")))
+            .collect();
+        let barrel: String = (0..count)
+            .map(|i| format!("export * from './m{i}.mjs';"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        owned.push(("barrel.mjs".to_string(), barrel));
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        run_esm(entry_src, &refs)
     }
 
     #[test]
@@ -713,5 +740,277 @@ mod tests {
             ],
         );
         assert_eq!(out, "77:true");
+
+        let out = run_esm_with_gc(
+            "const m = await import('./dep.mjs'); export default m.x;",
+            &[("dep.mjs", "export const x = 1;")],
+            Some(1),
+        );
+        assert_eq!(out, "1");
+
+        let out = run_esm(
+            "import { load, loadEval, metaUrl } from './lib/helper.mjs'; const a = await load(); const b = await loadEval(); export default [a.from, b.from, metaUrl()].join('|');",
+            &[
+                ("dep.mjs", "export const from = 'root';"),
+                ("lib/dep.mjs", "export const from = 'lib';"),
+                (
+                    "lib/helper.mjs",
+                    "export function load() { return import('./dep.mjs'); } export function loadEval() { return eval(\"import('./dep.mjs')\"); } export function metaUrl() { return import.meta.url; }",
+                ),
+            ],
+        );
+        assert_eq!(out, "lib|lib|lib/helper.mjs");
+
+        let out = run_esm(
+            "import { later } from './lib/helper.mjs'; Promise.resolve().then(() => later().then(v => console.log(v)));",
+            &[
+                ("dep.mjs", "export const from = 'root';"),
+                ("lib/dep.mjs", "export const from = 'lib';"),
+                (
+                    "lib/helper.mjs",
+                    "export async function later() { const m = await import('./dep.mjs'); return m.from + ':' + import.meta.url; }",
+                ),
+            ],
+        );
+        assert_eq!(out, "lib:lib/helper.mjs");
+
+        let out = run_esm(
+            "import { n, renamed, viaImport, inc } from './barrel.mjs'; import * as ns from './barrel.mjs'; const before = [n, renamed, viaImport, ns.n, Object.hasOwn(ns, 'n'), Object.hasOwn(ns, 'default')].join(','); inc(); const after = [n, renamed, viaImport, ns.n, Object.keys(ns).sort().join('+')].join(','); export default before + '|' + after;",
+            &[
+                (
+                    "leaf.mjs",
+                    "export let n = 0; export function inc() { n += 1; } export default 99;",
+                ),
+                (
+                    "barrel.mjs",
+                    "import { n as impN } from './leaf.mjs'; export * from './leaf.mjs'; export { n as renamed } from './leaf.mjs'; export { impN as viaImport };",
+                ),
+            ],
+        );
+        assert_eq!(out, "0,0,0,0,true,false|1,1,1,1,inc+n+renamed+viaImport");
+
+        let out = run_esm(
+            "import { x, a, b, C, v, w, u, leaf } from './decl_after.mjs'; export default [x, a, b, C.id, v, w, String(u), leaf.val].join(',');",
+            &[
+                ("leaf.mjs", "export const val = 8;"),
+                (
+                    "decl_after.mjs",
+                    "export { x, a, b, C, v, w, u, leaf }; import * as leaf from './leaf.mjs'; const x = 1; const { a, b } = { a: 2, b: 3 }; class C { static id = 4; } { var v = 5; } var w = 7; var w; var u;",
+                ),
+            ],
+        );
+        assert_eq!(out, "1,2,3,4,5,7,undefined,8");
+
+        let out = run_esm(
+            "import { x, C } from './shadow.mjs'; export default x + ':' + C.id;",
+            &[(
+                "shadow.mjs",
+                "export { x, C }; let x = 1; class C { static id = 10; } { let x = 2; x = 3; (() => { x = 4; })(); class C { static id = 99; } }",
+            )],
+        );
+        assert_eq!(out, "1:10");
+
+        let out = run_esm(
+            "import { y } from './a.mjs'; export default y;",
+            &[
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs'; export function f() { return 1; } export const y = x + 10;",
+                ),
+                (
+                    "b.mjs",
+                    "import { f } from './a.mjs'; export const x = f();",
+                ),
+            ],
+        );
+        assert_eq!(out, "11");
+
+        let out = run_esm_with_gc(
+            "import { aVal } from './a.mjs'; export default aVal;",
+            &[
+                (
+                    "a.mjs",
+                    "import { cVal } from './b.mjs'; export function fnA() { return 7; } export const aVal = cVal + 1;",
+                ),
+                (
+                    "b.mjs",
+                    "export { cVal } from './c.mjs'; export function fnB() { return 20; }",
+                ),
+                (
+                    "c.mjs",
+                    "import { fnA } from './a.mjs'; import { fnB } from './b.mjs'; export const cVal = fnA() + fnB();",
+                ),
+            ],
+            Some(1),
+        );
+        assert_eq!(out, "28");
+
+        let out = run_esm(
+            "import * as ns from './barrel.mjs'; const before = [Object.getOwnPropertyDescriptor(ns, 'x').value, Reflect.getOwnPropertyDescriptor(ns, 'starVal').value, Object.getOwnPropertyDescriptors(ns).x.value].join(','); ns.inc(); const after = [Object.getOwnPropertyDescriptor(ns, 'x').value, Object.getOwnPropertyDescriptors(ns).starVal.value].join(','); export default before + '|' + after;",
+            &[
+                (
+                    "leaf.mjs",
+                    "export let x = 1; export let starVal = 10; export function inc() { x += 1; starVal += 10; }",
+                ),
+                (
+                    "barrel.mjs",
+                    "export { x } from './leaf.mjs'; export * from './leaf.mjs';",
+                ),
+            ],
+        );
+        assert_eq!(out, "1,10,1|2,20");
+
+        let out = run_esm_star_barrel(
+            70,
+            "import * as ns from './barrel.mjs'; export default [ns.v0, ns.v63, ns.v69, Object.keys(ns).length].join(',');",
+        );
+        assert_eq!(out, "0,63,69,70");
+
+        let out = run_esm(
+            "import * as ns from './a.mjs'; export default [ns.a, ns.b, String(ns.missing), Object.keys(ns).sort().join(',')].join('|');",
+            &[
+                ("a.mjs", "export * from './b.mjs'; export const a = 1;"),
+                ("b.mjs", "export * from './a.mjs'; export const b = 2;"),
+            ],
+        );
+        assert_eq!(out, "1|2|undefined|a,b");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                ("a.mjs", "import './c.mjs'; console.log('a');"),
+                ("b.mjs", "import './c.mjs'; console.log('b');"),
+                ("c.mjs", "console.log('c');"),
+            ],
+        );
+        assert_eq!(out, "c\na\nb\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const b = await import('./b.mjs'); console.log('a:' + b.x);",
+                ),
+                ("b.mjs", "console.log('b'); export const x = 1;"),
+            ],
+        );
+        assert_eq!(out, "b\na:1\nentry");
+
+        let out = run_esm_with_gc(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const b = await import('./b.mjs'); console.log('a:' + b.x);",
+                ),
+                (
+                    "b.mjs",
+                    "import { c } from './c.mjs'; console.log('b'); export const x = c + 1;",
+                ),
+                ("c.mjs", "console.log('c'); export const c = 10;"),
+            ],
+            Some(1),
+        );
+        assert_eq!(out, "c\nb\na:11\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const x = await import('./x.mjs'); console.log('a:' + x.val);",
+                ),
+                (
+                    "x.mjs",
+                    "import { b } from './b.mjs'; export const val = b + 1;",
+                ),
+                ("b.mjs", "console.log('b'); export const b = 41;"),
+            ],
+        );
+        assert_eq!(out, "b\na:42\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; console.log('entry');",
+            &[(
+                "a.mjs",
+                "export const first = 1; const selfNs = await import('./a.mjs'); const entryNs = await import('./entry.mjs'); console.log(selfNs.first + ':' + typeof entryNs);",
+            )],
+        );
+        assert_eq!(out, "1:object\nentry");
+    }
+
+    fn run_js_with_gc(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.alloc_since_gc = 0;
+        heap.gc_threshold = 24;
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections >= 2);
+        if !heap.captured_output().is_empty() {
+            heap.captured_output().join("\n")
+        } else {
+            heap.value_to_string(val)
+        }
+    }
+
+    #[test]
+    fn weak_map_ephemeron_gc() {
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 'non-interned-prefix-' + 'weakmap-value'); })(); for (let i = 0; i < 64; i++) { const junk = 'reused-string-slot-padding-' + i; }\nwm.get(k);",
+        );
+        assert_eq!(out, "non-interned-prefix-weakmap-value");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 9007199254740993n + 100n); })(); for (let i = 0; i < 64; i++) { const junk = 10000000000000000n + BigInt(i); }\nwm.get(k).toString();",
+        );
+        assert_eq!(out, "9007199254741093");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { let x = 10; wm.set(k, { get v() { return x; }, set v(n) { x = n; } }); })(); for (let i = 0; i < 64; i++) { const junk = { a: i }; }\nwm.get(k).v = 42; wm.get(k).v;",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_with_gc(
+            "class Box { #secret; constructor(v) { this.#secret = v; } read() { return this.#secret; } }\nconst wm = new WeakMap(); const k = {}; (function () { wm.set(k, new Box('ephemeron-private-field-payload')); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\nwm.get(k).read();",
+        );
+        assert_eq!(out, "ephemeron-private-field-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; const sym = Symbol('s'); (function () { const o = {}; o[sym] = 'ephemeron-symbol-prop-payload'; wm.set(k, o); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\nwm.get(k)[sym];",
+        );
+        assert_eq!(out, "ephemeron-symbol-prop-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { let n = 5; const tag = { label: 'ephemeron-upvalue-object' }; wm.set(k, () => tag.label + ':' + (++n)); })(); for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; }\nwm.get(k)();",
+        );
+        assert_eq!(out, "ephemeron-upvalue-object:6");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { const m = new Map(); m.set('a', { v: 'ephemeron-map-entry-payload' }); wm.set(k, m); })(); for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; }\nwm.get(k).get('a').v;",
+        );
+        assert_eq!(out, "ephemeron-map-entry-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { const s = new Set(); s.add('ephemeron-set-entry-payload'); wm.set(k, s); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\n[...wm.get(k)][0];",
+        );
+        assert_eq!(out, "ephemeron-set-entry-payload");
+
+        let out = run_js_with_gc(
+            "const wm1 = new WeakMap(); const wm2 = new WeakMap(); const k1 = {}; (function () { const k2 = {}; wm1.set(k1, k2); wm2.set(k2, { msg: 'ephemeron-chain-payload-ok' }); })(); for (let i = 0; i < 64; i++) { const junk = { msg: 'overwritten-' + i }; }\nwm2.get(wm1.get(k1)).msg;",
+        );
+        assert_eq!(out, "ephemeron-chain-payload-ok");
+
+        let out = run_js_with_gc(
+            "const wm1 = new WeakMap(); const k1 = {}; (function () { const inner = new WeakMap(); inner.set(k1, { msg: 'ephemeron-nested-wm-payload' }); wm1.set(k1, inner); })(); for (let i = 0; i < 64; i++) { const junk = { msg: 'overwritten-' + i }; }\nwm1.get(k1).get(k1).msg;",
+        );
+        assert_eq!(out, "ephemeron-nested-wm-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); let wr; (function () { const deadKey = {}; const deadVal = { tag: 'should-collect' }; wm.set(deadKey, deadVal); wr = new WeakRef(deadVal); })(); for (let i = 0; i < 64; i++) { const junk = { tag: 'fill-' + i }; }\nwr.deref() === undefined;",
+        );
+        assert_eq!(out, "true");
     }
 }

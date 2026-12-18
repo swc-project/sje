@@ -2,7 +2,7 @@
 //! including inline array/shape-IC fast paths and unboxed `i32` specialization
 //! for pure numeric functions.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use cranelift_codegen::{
     Context,
@@ -17,10 +17,16 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId as ClFuncId, Linkage, Module};
 use sje_compiler::{CompiledModule, ConstValue, FunctionProto, Instr};
-use sje_runtime::{FastArrayView, FastObjectView, ShapeIc};
-use sje_value::{ARRAY_TAG, INT_TAG, JsValue, OBJECT_TAG, TAG_MASK};
+use sje_runtime::{FastArrayView, FastObjectView, NativeRootFrame, ShapeIc};
+use sje_value::{
+    ARRAY_TAG, BIGINT_TAG, ERROR_TAG, FUNCTION_TAG, INT_TAG, JsValue, MAP_TAG, NATIVE_FN_TAG,
+    OBJECT_TAG, SET_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
+};
 
-use crate::rt_helpers::{AotContext, EXCEPTION_SENTINEL};
+use crate::{
+    liveness::{self, RegSet},
+    rt_helpers::{AotContext, EXCEPTION_SENTINEL},
+};
 
 /// Maximum fixed parameter count for direct-register native ABI.
 pub const MAX_DIRECT_ARITY: u16 = 4;
@@ -47,6 +53,218 @@ const _: () = {
         core::mem::offset_of!(AotContext, fast_objects_ptr) == 5 * core::mem::size_of::<usize>()
     );
     assert!(core::mem::offset_of!(AotContext, ics_ptrs) == 6 * core::mem::size_of::<usize>());
+    assert!(
+        core::mem::offset_of!(AotContext, native_roots_head) == 7 * core::mem::size_of::<usize>()
+    );
+    assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
+    assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>());
+};
+
+/// Returns `true` if native code for `instr` can call into the runtime in a way
+/// that runs JavaScript, and so can collect garbage.
+fn may_run_js(instr: Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Add { .. }
+            | Instr::AddIntImm { .. }
+            | Instr::Sub { .. }
+            | Instr::SubIntImm { .. }
+            | Instr::Mul { .. }
+            | Instr::Div { .. }
+            | Instr::Rem { .. }
+            | Instr::Pow { .. }
+            | Instr::Neg { .. }
+            | Instr::BitNot { .. }
+            | Instr::BitAnd { .. }
+            | Instr::BitOr { .. }
+            | Instr::BitXor { .. }
+            | Instr::Shl { .. }
+            | Instr::Shr { .. }
+            | Instr::Ushr { .. }
+            | Instr::Inc { .. }
+            | Instr::Dec { .. }
+            | Instr::ToNumber { .. }
+            | Instr::ToString { .. }
+            | Instr::In { .. }
+            | Instr::InstanceOf { .. }
+            | Instr::ArraySpread { .. }
+            | Instr::GetProp { .. }
+            | Instr::SetProp { .. }
+            | Instr::GetElem { .. }
+            | Instr::SetElem { .. }
+            | Instr::DeleteElem { .. }
+            | Instr::CallKnown { .. }
+            | Instr::Call { .. }
+            | Instr::CallMethod { .. }
+            | Instr::CallSpread { .. }
+            | Instr::Construct { .. }
+    )
+}
+
+/// GC root frame of one activation of a NaN-boxed native function.
+///
+/// The garbage collector cannot see values in Cranelift variables. Before each
+/// runtime call that can run JavaScript, and so collect garbage, the function
+/// stores `this` and the registers that the call reads or that are live after
+/// it into this [`NativeRootFrame`]. Value slot `0` holds `this`, and the
+/// registers fill the next slots in ascending order. Calls that cannot run
+/// JavaScript do not store the registers.
+struct RootFrame {
+    slot: StackSlot,
+    vars: Vec<Variable>,
+    ptr_ty: types::Type,
+    head_offset: i32,
+    /// `false` when no instruction can run JavaScript, so the frame is not linked.
+    enabled: bool,
+    /// Registers to root for a runtime call made by each instruction.
+    call_roots: Vec<RegSet>,
+    /// Values of the registers to root for the instruction being lowered.
+    ///
+    /// [`RootFrame::begin`] reads them in the block where the instruction
+    /// starts. Reading them again in each slow-path block would add a block
+    /// parameter per register to that block.
+    values: RefCell<Vec<Value>>,
+}
+
+impl RootFrame {
+    const HEADER: i32 = core::mem::size_of::<NativeRootFrame>() as i32;
+    const PREV: i32 = core::mem::offset_of!(NativeRootFrame, prev) as i32;
+    const LEN: i32 = core::mem::offset_of!(NativeRootFrame, len) as i32;
+
+    fn new(
+        b: &mut FunctionBuilder<'_>,
+        proto: &FunctionProto,
+        vars: &[Variable],
+        ptr_ty: types::Type,
+    ) -> Self {
+        let enabled = proto.code.iter().any(|&instr| may_run_js(instr));
+        let size = Self::HEADER as u32 + (1 + vars.len() as u32) * 8;
+        let slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+        Self {
+            slot,
+            vars: vars.to_vec(),
+            ptr_ty,
+            head_offset: 7 * ptr_ty.bytes() as i32,
+            enabled,
+            call_roots: if enabled {
+                liveness::call_roots(proto)
+            } else {
+                Vec::new()
+            },
+            values: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Pushes the frame onto the heap's root frame list, with only `this` rooted.
+    fn link(&self, b: &mut FunctionBuilder<'_>, ctx: Value, this_val: Value) {
+        if !self.enabled {
+            return;
+        }
+        let ptr_ty = self.ptr_ty;
+        let head = b
+            .ins()
+            .load(ptr_ty, MachMemFlags::trusted(), ctx, self.head_offset);
+        let prev = b.ins().load(ptr_ty, MachMemFlags::trusted(), head, 0);
+        b.ins().stack_store(ptr_ty, prev, self.slot, Self::PREV);
+        b.ins()
+            .stack_store(ptr_ty, this_val, self.slot, Self::HEADER);
+        let len = b.ins().iconst(ptr_ty, 1);
+        b.ins().stack_store(ptr_ty, len, self.slot, Self::LEN);
+        let addr = b.ins().stack_addr(ptr_ty, self.slot, 0);
+        b.ins().store(MachMemFlags::trusted(), addr, head, 0);
+    }
+
+    /// Pops the frame from the heap's root frame list. Emit before every return.
+    fn unlink(&self, b: &mut FunctionBuilder<'_>, ctx: Value) {
+        if !self.enabled {
+            return;
+        }
+        let ptr_ty = self.ptr_ty;
+        let head = b
+            .ins()
+            .load(ptr_ty, MachMemFlags::trusted(), ctx, self.head_offset);
+        let prev = b.ins().stack_load(ptr_ty, ptr_ty, self.slot, Self::PREV);
+        b.ins().store(MachMemFlags::trusted(), prev, head, 0);
+    }
+
+    /// Reads the registers that runtime calls of the instruction at `pc` root.
+    /// Call at the start of each instruction.
+    fn begin(&self, b: &mut FunctionBuilder<'_>, pc: usize, instr: Instr) {
+        let mut values = self.values.borrow_mut();
+        values.clear();
+        if self.enabled && may_run_js(instr) {
+            for r in self.call_roots[pc].iter(self.vars.len()) {
+                values.push(b.use_var(self.vars[r]));
+            }
+        }
+    }
+
+    /// Stores the registers to root for the current instruction into the
+    /// frame. Emit before each runtime call that can run JavaScript.
+    fn spill(&self, b: &mut FunctionBuilder<'_>) {
+        debug_assert!(self.enabled, "spill in a function without a root frame");
+        if self.values.borrow().is_empty() {
+            // The frame holds only `this` and values of earlier spills, which
+            // stay valid because every collection marks them.
+            return;
+        }
+        let ptr_ty = self.ptr_ty;
+        let frame = b.ins().stack_addr(ptr_ty, self.slot, 0);
+        let mut count = 1;
+        for &v in self.values.borrow().iter() {
+            b.ins()
+                .store(MachMemFlags::trusted(), v, frame, Self::HEADER + count * 8);
+            count += 1;
+        }
+        let len = b.ins().iconst(ptr_ty, i64::from(count));
+        b.ins()
+            .store(MachMemFlags::trusted(), len, frame, Self::LEN);
+    }
+
+    /// Spills like [`RootFrame::spill`], but only when an operand is an object.
+    ///
+    /// Numeric and string conversion helpers run JavaScript only through
+    /// `ToPrimitive` on an object operand, so primitive operands, such as the
+    /// floating-point numbers of a numeric loop, skip the stores.
+    fn spill_if_object(&self, b: &mut FunctionBuilder<'_>, operands: &[Value]) {
+        if self.values.borrow().is_empty() {
+            return;
+        }
+        let mut any_object = None;
+        for &v in operands {
+            let rel = b.ins().iadd_imm_s(v, (OBJECT_TAG as i64).wrapping_neg());
+            let is_object = b.ins().icmp_imm_s(
+                IntCC::UnsignedLessThan,
+                rel,
+                (SYMBOL_TAG - OBJECT_TAG) as i64,
+            );
+            any_object = Some(match any_object {
+                Some(prev) => b.ins().bor(prev, is_object),
+                None => is_object,
+            });
+        }
+        let Some(any_object) = any_object else {
+            return;
+        };
+        let spill_blk = b.create_block();
+        let call_blk = b.create_block();
+        b.ins().brif(any_object, spill_blk, &[], call_blk, &[]);
+        b.switch_to_block(spill_blk);
+        self.spill(b);
+        b.ins().jump(call_blk, &[]);
+        b.switch_to_block(call_blk);
+    }
+}
+
+// `RootFrame::spill_if_object` treats the tags from `OBJECT_TAG` up to, but not
+// including, `SYMBOL_TAG` as objects.
+const _: () = {
+    assert!(OBJECT_TAG < ARRAY_TAG && ARRAY_TAG < FUNCTION_TAG);
+    assert!(FUNCTION_TAG < NATIVE_FN_TAG && NATIVE_FN_TAG < MAP_TAG);
+    assert!(MAP_TAG < SET_TAG && SET_TAG < ERROR_TAG && ERROR_TAG < SYMBOL_TAG);
+    assert!(STRING_TAG < OBJECT_TAG && SYMBOL_TAG < BIGINT_TAG);
 };
 
 /// Returns `true` if `proto` can be compiled directly to Cranelift native code.
@@ -104,6 +322,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::DynamicImport { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
+            | Instr::ReexportBinding { .. }
             | Instr::ExportStar { .. } => return false,
             _ => {}
         }
@@ -882,6 +1101,9 @@ fn lower_function<M: Module>(
 
     let mut pc_blocks: BTreeMap<usize, Block> = BTreeMap::new();
     let entry_block = b.create_block();
+    // `init_block` defines the registers and links the root frame once per call.
+    // `body_block` holds the first instruction, which a loop can jump back to.
+    let init_block = b.create_block();
     let body_block = b.create_block();
     pc_blocks.insert(0, body_block);
     for &instr in &proto.code {
@@ -909,7 +1131,7 @@ fn lower_function<M: Module>(
             all_int = b.ins().band(all_int, ok);
         }
         let fast_call_blk = b.create_block();
-        b.ins().brif(all_int, fast_call_blk, &[], body_block, &[]);
+        b.ins().brif(all_int, fast_call_blk, &[], init_block, &[]);
 
         b.switch_to_block(fast_call_blk);
         let mut i32_args = Vec::with_capacity(proto.arity as usize);
@@ -920,17 +1142,17 @@ fn lower_function<M: Module>(
         let raw = b.inst_results(call)[0];
         let is_deopt = b.ins().icmp_imm_s(IntCC::Equal, raw, I32_DEOPT_SENTINEL);
         let ret_fast_blk = b.create_block();
-        b.ins().brif(is_deopt, body_block, &[], ret_fast_blk, &[]);
+        b.ins().brif(is_deopt, init_block, &[], ret_fast_blk, &[]);
 
         b.switch_to_block(ret_fast_blk);
         let res_i32 = b.ins().ireduce(types::I32, raw);
         let boxed = emit_box_i32(&mut b, res_i32);
         b.ins().return_(&[boxed]);
     } else {
-        b.ins().jump(body_block, &[]);
+        b.ins().jump(init_block, &[]);
     }
 
-    b.switch_to_block(body_block);
+    b.switch_to_block(init_block);
 
     let undef_val = b
         .ins()
@@ -946,6 +1168,9 @@ fn lower_function<M: Module>(
         b.def_var(var, init);
         vars.push(var);
     }
+
+    let roots = RootFrame::new(&mut b, proto, &vars, ptr_ty);
+    roots.link(&mut b, ctx_val, this_val);
 
     let ptr_bytes = ptr_ty.bytes() as i32;
     let consts_ptr_offset = 2 * ptr_bytes;
@@ -968,6 +1193,9 @@ fn lower_function<M: Module>(
         None
     };
 
+    b.ins().jump(body_block, &[]);
+    b.switch_to_block(body_block);
+
     let mut terminated = false;
 
     for (pc, &instr) in proto.code.iter().enumerate() {
@@ -983,6 +1211,7 @@ fn lower_function<M: Module>(
         if terminated {
             continue;
         }
+        roots.begin(&mut b, pc, instr);
 
         match instr {
             Instr::LoadConst { dst, idx } => {
@@ -1063,39 +1292,66 @@ fn lower_function<M: Module>(
             Instr::Add { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res =
-                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Add, h_add, exc_block);
+                let res = emit_int_arith_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    IntArithOp::Add,
+                    h_add,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::AddIntImm { dst, lhs, imm } => {
                 let a = b.use_var(vars[lhs as usize]);
-                let res =
-                    emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, true, h_add, exc_block);
+                let res = emit_int_arith_imm(
+                    &mut b, &roots, ctx_val, a, imm as i32, true, h_add, exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Sub { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res =
-                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Sub, h_sub, exc_block);
+                let res = emit_int_arith_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    IntArithOp::Sub,
+                    h_sub,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::SubIntImm { dst, lhs, imm } => {
                 let a = b.use_var(vars[lhs as usize]);
-                let res =
-                    emit_int_arith_imm(&mut b, ctx_val, a, imm as i32, false, h_sub, exc_block);
+                let res = emit_int_arith_imm(
+                    &mut b, &roots, ctx_val, a, imm as i32, false, h_sub, exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Mul { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res =
-                    emit_int_arith_binop(&mut b, ctx_val, a, c, IntArithOp::Mul, h_mul, exc_block);
+                let res = emit_int_arith_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    IntArithOp::Mul,
+                    h_mul,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Div { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h_div, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1104,6 +1360,7 @@ fn lower_function<M: Module>(
             Instr::Rem { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h_rem, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1112,6 +1369,7 @@ fn lower_function<M: Module>(
             Instr::Pow { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h_pow, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1119,6 +1377,7 @@ fn lower_function<M: Module>(
             }
             Instr::Neg { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
+                roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h_neg, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1126,42 +1385,72 @@ fn lower_function<M: Module>(
             }
             Instr::BitNot { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
-                let res = emit_bitnot_fast(&mut b, ctx_val, a, h_bit_not, exc_block);
+                let res = emit_bitnot_fast(&mut b, &roots, ctx_val, a, h_bit_not, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitAnd { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::And, h_bit_and, exc_block);
+                let res = emit_bit_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    BitOp::And,
+                    h_bit_and,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitOr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Or, h_bit_or, exc_block);
+                let res = emit_bit_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    BitOp::Or,
+                    h_bit_or,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::BitXor { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Xor, h_bit_xor, exc_block);
+                let res = emit_bit_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    BitOp::Xor,
+                    h_bit_xor,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Shl { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shl, h_shl, exc_block);
+                let res =
+                    emit_bit_binop(&mut b, &roots, ctx_val, a, c, BitOp::Shl, h_shl, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Shr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_bit_binop(&mut b, ctx_val, a, c, BitOp::Shr, h_shr, exc_block);
+                let res =
+                    emit_bit_binop(&mut b, &roots, ctx_val, a, c, BitOp::Shr, h_shr, exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Ushr { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h_ushr, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1169,16 +1458,17 @@ fn lower_function<M: Module>(
             }
             Instr::Inc { reg } => {
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_inc_dec(&mut b, ctx_val, a, true, h_inc, exc_block);
+                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, true, h_inc, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::Dec { reg } => {
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_inc_dec(&mut b, ctx_val, a, false, h_dec, exc_block);
+                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, false, h_dec, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::ToNumber { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
+                roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h_to_number, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1186,6 +1476,7 @@ fn lower_function<M: Module>(
             }
             Instr::ToString { dst, src } => {
                 let a = b.use_var(vars[src as usize]);
+                roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h_to_string, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1269,6 +1560,7 @@ fn lower_function<M: Module>(
             Instr::In { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_in, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1277,6 +1569,7 @@ fn lower_function<M: Module>(
             Instr::InstanceOf { dst, lhs, rhs } => {
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_instanceof, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1370,6 +1663,7 @@ fn lower_function<M: Module>(
             Instr::ArraySpread { arr, src } => {
                 let a = b.use_var(vars[arr as usize]);
                 let s = b.use_var(vars[src as usize]);
+                roots.spill(&mut b);
                 b.ins().call(h_array_spread, &[ctx_val, a, s]);
             }
             Instr::ObjectSpread { obj, src } => {
@@ -1381,6 +1675,7 @@ fn lower_function<M: Module>(
                 let o = b.use_var(vars[obj as usize]);
                 let res = emit_get_prop_ic_inline(
                     &mut b,
+                    &roots,
                     ctx_val,
                     o,
                     key,
@@ -1399,6 +1694,7 @@ fn lower_function<M: Module>(
                 let v = b.use_var(vars[val as usize]);
                 emit_set_prop_ic_inline(
                     &mut b,
+                    &roots,
                     ctx_val,
                     o,
                     key,
@@ -1417,6 +1713,7 @@ fn lower_function<M: Module>(
                 let k = b.use_var(vars[key as usize]);
                 let res = emit_get_elem_inline(
                     &mut b,
+                    &roots,
                     ctx_val,
                     o,
                     k,
@@ -1433,6 +1730,7 @@ fn lower_function<M: Module>(
                 let v = b.use_var(vars[val as usize]);
                 emit_set_elem_inline(
                     &mut b,
+                    &roots,
                     ctx_val,
                     o,
                     k,
@@ -1447,6 +1745,7 @@ fn lower_function<M: Module>(
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.ins().iconst(types::I32, i64::from(key));
                 let v = b.use_var(vars[val as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_define_own_prop, &[ctx_val, o, k, v]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1455,6 +1754,7 @@ fn lower_function<M: Module>(
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
                 let v = b.use_var(vars[val as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_define_data_prop, &[ctx_val, o, k, v]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1462,6 +1762,7 @@ fn lower_function<M: Module>(
             Instr::DeleteElem { dst, obj, key } => {
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_delete_elem, &[ctx_val, o, k]);
                 b.def_var(vars[dst as usize], b.inst_results(call)[0]);
             }
@@ -1521,6 +1822,7 @@ fn lower_function<M: Module>(
                             );
                         }
                     }
+                    roots.spill(&mut b);
                     let call = b.ins().call(callee_ref, &call_args);
                     let res = b.inst_results(call)[0];
                     emit_exc_check(&mut b, res, exc_block);
@@ -1530,6 +1832,7 @@ fn lower_function<M: Module>(
                         store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
                     let pid = b.ins().iconst(types::I32, target_proto as i64);
                     let cnt = b.ins().iconst(types::I32, argc as i64);
+                    roots.spill(&mut b);
                     let call = b.ins().call(h_call_known, &[ctx_val, pid, ptr, cnt]);
                     let res = b.inst_results(call)[0];
                     emit_exc_check(&mut b, res, exc_block);
@@ -1545,6 +1848,7 @@ fn lower_function<M: Module>(
                 let c = b.use_var(vars[callee as usize]);
                 let ptr = store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, argc as i64);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_call, &[ctx_val, c, ptr, cnt]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1564,6 +1868,7 @@ fn lower_function<M: Module>(
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 let p = b.ins().iconst(types::I32, proto_id as i64);
                 let ic_v = b.ins().iconst(types::I32, ic as i64);
+                roots.spill(&mut b);
                 let call = b
                     .ins()
                     .call(h_call_method, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
@@ -1580,6 +1885,7 @@ fn lower_function<M: Module>(
                 let c = b.use_var(vars[callee as usize]);
                 let t = b.use_var(vars[this_reg as usize]);
                 let a = b.use_var(vars[args_arr as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_call_spread, &[ctx_val, c, t, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1594,6 +1900,7 @@ fn lower_function<M: Module>(
                 let c = b.use_var(vars[callee as usize]);
                 let ptr = store_args_to_slot(&mut b, args_slot, &vars, args_start, argc, ptr_ty);
                 let cnt = b.ins().iconst(types::I32, argc as i64);
+                roots.spill(&mut b);
                 let call = b.ins().call(h_construct, &[ctx_val, c, ptr, cnt]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
@@ -1601,6 +1908,7 @@ fn lower_function<M: Module>(
             }
             Instr::Return { val } => {
                 let v = b.use_var(vars[val as usize]);
+                roots.unlink(&mut b, ctx_val);
                 b.ins().return_(&[v]);
                 terminated = true;
             }
@@ -1608,6 +1916,7 @@ fn lower_function<M: Module>(
                 let v = b.use_var(vars[val as usize]);
                 let call = b.ins().call(h_throw, &[ctx_val, v]);
                 let res = b.inst_results(call)[0];
+                roots.unlink(&mut b, ctx_val);
                 b.ins().return_(&[res]);
                 terminated = true;
             }
@@ -1650,6 +1959,7 @@ fn lower_function<M: Module>(
             | Instr::DynamicImport { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
+            | Instr::ReexportBinding { .. }
             | Instr::ExportStar { .. } => {
                 unreachable!("VM-only instructions excluded by is_native_eligible")
             }
@@ -1661,10 +1971,12 @@ fn lower_function<M: Module>(
         let u = b
             .ins()
             .iconst(types::I64, JsValue::UNDEFINED.raw_bits() as i64);
+        roots.unlink(&mut b, ctx_val);
         b.ins().return_(&[u]);
     }
 
     b.switch_to_block(exc_block);
+    roots.unlink(&mut b, ctx_val);
     let exc_val = b.ins().iconst(types::I64, EXCEPTION_SENTINEL as i64);
     b.ins().return_(&[exc_val]);
 
@@ -1676,6 +1988,7 @@ fn lower_function<M: Module>(
 #[allow(clippy::too_many_arguments)]
 fn emit_get_prop_ic_inline(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     obj: Value,
     key: u32,
@@ -1755,6 +2068,7 @@ fn emit_get_prop_ic_inline(
     let k = b.ins().iconst(types::I32, key as i64);
     let p = b.ins().iconst(types::I32, proto_id as i64);
     let ic_v = b.ins().iconst(types::I32, ic as i64);
+    roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, p, ic_v]);
     let res = b.inst_results(call)[0];
     emit_exc_check(b, res, exc_block);
@@ -1768,6 +2082,7 @@ fn emit_get_prop_ic_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_set_prop_ic_inline(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     obj: Value,
     key: u32,
@@ -1843,6 +2158,7 @@ fn emit_set_prop_ic_inline(
     let k = b.ins().iconst(types::I32, key as i64);
     let p = b.ins().iconst(types::I32, proto_id as i64);
     let ic_v = b.ins().iconst(types::I32, ic as i64);
+    roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, val, p, ic_v]);
     let res = b.inst_results(call)[0];
     emit_exc_check(b, res, exc_block);
@@ -1855,6 +2171,7 @@ fn emit_set_prop_ic_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_get_elem_inline(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     obj: Value,
     key: Value,
@@ -1907,6 +2224,7 @@ fn emit_get_elem_inline(
     b.ins().jump(merge_blk, &[val.into()]);
 
     b.switch_to_block(slow_blk);
+    roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key]);
     let res = b.inst_results(call)[0];
     emit_exc_check(b, res, exc_block);
@@ -1920,6 +2238,7 @@ fn emit_get_elem_inline(
 #[allow(clippy::too_many_arguments)]
 fn emit_set_elem_inline(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     obj: Value,
     key: Value,
@@ -1968,6 +2287,7 @@ fn emit_set_elem_inline(
     b.ins().jump(merge_blk, &[]);
 
     b.switch_to_block(slow_blk);
+    roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key, val]);
     let res = b.inst_results(call)[0];
     emit_exc_check(b, res, exc_block);
@@ -2036,8 +2356,10 @@ enum IntArithOp {
     Mul,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_int_arith_binop(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     a: Value,
     c: Value,
@@ -2090,6 +2412,7 @@ fn emit_int_arith_binop(
     b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
+    roots.spill_if_object(b, &[a, c]);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
     emit_exc_check(b, slow_res, exc_block);
@@ -2099,8 +2422,10 @@ fn emit_int_arith_binop(
     b.block_params(merge_blk)[0]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_int_arith_imm(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     a: Value,
     imm: i32,
@@ -2148,6 +2473,7 @@ fn emit_int_arith_imm(
     let boxed_imm = b
         .ins()
         .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
+    roots.spill_if_object(b, &[a]);
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
     emit_exc_check(b, slow_res, exc_block);
@@ -2159,6 +2485,7 @@ fn emit_int_arith_imm(
 
 fn emit_int_inc_dec(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     a: Value,
     is_inc: bool,
@@ -2202,6 +2529,7 @@ fn emit_int_inc_dec(
     b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
+    roots.spill_if_object(b, &[a]);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
     emit_exc_check(b, slow_res, exc_block);
@@ -2220,8 +2548,10 @@ enum BitOp {
     Shr,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_bit_binop(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     a: Value,
     c: Value,
@@ -2300,6 +2630,7 @@ fn emit_bit_binop(
     b.ins().jump(merge_blk, &[boxed_f.into()]);
 
     b.switch_to_block(slow_blk);
+    roots.spill_if_object(b, &[a, c]);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
     emit_exc_check(b, slow_res, exc_block);
@@ -2311,6 +2642,7 @@ fn emit_bit_binop(
 
 fn emit_bitnot_fast(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
@@ -2331,6 +2663,7 @@ fn emit_bitnot_fast(
     b.ins().jump(merge_blk, &[boxed.into()]);
 
     b.switch_to_block(slow_blk);
+    roots.spill_if_object(b, &[a]);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
     emit_exc_check(b, slow_res, exc_block);

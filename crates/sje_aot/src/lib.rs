@@ -1,6 +1,7 @@
 //! Cranelift native AOT compiler and in-memory execution engine for SJE.
 
 pub mod codegen;
+mod liveness;
 pub mod rt_helpers;
 
 use cranelift_jit::{JITBuilder, JITModule};
@@ -61,6 +62,7 @@ impl AotEngine {
         let fast_arrays_ptr = heap.fast_arrays.as_ptr();
         let fast_objects_ptr = heap.fast_objects.as_ptr();
         let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
+        let native_roots_head = heap.native_roots_head();
 
         let mut ctx = AotContext {
             heap: heap as *mut Heap,
@@ -70,6 +72,7 @@ impl AotEngine {
             fast_arrays_ptr,
             fast_objects_ptr,
             ics_ptrs: ics_ptrs_vec.as_ptr(),
+            native_roots_head,
             last_error: None,
         };
 
@@ -234,6 +237,68 @@ mod tests {
         );
         assert_eq!(vm, "2026|1|1,2,3|{\"n\":99}");
         assert_eq!(vm, aot);
+    }
+
+    /// Runs `src` on the AOT engine with a collection on every VM step, and
+    /// returns the completion value and the heap.
+    fn run_aot_with_eager_gc(src: &str) -> (String, Heap) {
+        let module = compile_source(src, "gc.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.gc_threshold = 1;
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        (heap.value_to_string(val), heap)
+    }
+
+    fn native_roots_unlinked(heap: &mut Heap) -> bool {
+        unsafe { (*heap.native_roots_head()).is_null() }
+    }
+
+    #[test]
+    fn native_frames_are_gc_roots() {
+        // `vmOnly` uses `arguments`, so the VM runs it and collects garbage
+        // while native frames hold the only references to `keep`.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction main() { const keep = { n: 42 }; vmOnly(); return keep.n; }\nmain();",
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction mid(x) { vmOnly(); return x; }\nfunction main() { const keep = { n: 42 }; return mid(1) + keep.n; }\nmain();",
+        );
+        assert_eq!(out, "43");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function main(o) { const keep = [42]; const s = 2 * o; return keep[0] + s; }\nmain({ valueOf() { return arguments.length + 1; } });",
+        );
+        assert_eq!(out, "44");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction read(a) { vmOnly(); return a[0]; }\nfunction main() { return read([42]); }\nmain();",
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction make(n) { return [n + 1]; }\nfunction bump(a) { a = make(a[0]); vmOnly(); return a[0]; }\nfunction main() { return bump([42]); }\nmain();",
+        );
+        assert_eq!(out, "43");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmThrow() { throw new Error(String(arguments.length)); }\nfunction nativeCall() { const o = {}; vmThrow(); return o; }\nlet r; try { nativeCall(); } catch (e) { r = e.message; }\nr;",
+        );
+        assert_eq!(out, "0");
+        assert!(native_roots_unlinked(&mut heap));
     }
 
     #[test]

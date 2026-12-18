@@ -1084,6 +1084,15 @@ impl Heap {
                 }
                 return Ok(val);
             }
+            if let PropKey::Str(key) = pkey
+                && matches!(
+                    obj.exotic(),
+                    Some(crate::exotic::ExoticObject::ModuleNamespace(_))
+                )
+                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+            {
+                return Ok(val);
+            }
             cur = obj.prototype;
             is_own = false;
         }
