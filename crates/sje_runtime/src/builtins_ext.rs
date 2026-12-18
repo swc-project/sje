@@ -2648,46 +2648,53 @@ fn function_bind(
         Vec::new()
     };
 
-    let len_key = heap.well_known.length;
-    let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
-        let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
-        if target_len_val.is_number() {
-            let n = heap.to_number(target_len_val);
-            let l = if n.is_nan() {
-                0.0
-            } else if n.is_infinite() {
-                n.max(0.0)
+    let root_mark = heap.push_gc_root(this_val);
+    heap.push_gc_root(bound_this);
+    heap.push_gc_roots(&bound_args);
+    let result = (|| -> JsResult<JsValue> {
+        let len_key = heap.well_known.length;
+        let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
+            let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
+            if target_len_val.is_number() {
+                let n = heap.to_number(target_len_val);
+                let l = if n.is_nan() {
+                    0.0
+                } else if n.is_infinite() {
+                    n.max(0.0)
+                } else {
+                    n.trunc().max(0.0)
+                };
+                (l - bound_args.len() as f64).max(0.0)
             } else {
-                n.trunc().max(0.0)
-            };
-            (l - bound_args.len() as f64).max(0.0)
+                0.0
+            }
         } else {
             0.0
-        }
-    } else {
-        0.0
-    };
+        };
 
-    let name_key = heap.well_known.name;
-    let target_name_val = heap.get_property_invoker(invoker, this_val, name_key)?;
-    let target_name = target_name_val
-        .as_str_id()
-        .map(|sid| heap.get_str(sid).to_owned())
-        .unwrap_or_default();
-    let bound_name = format!("bound {target_name}");
+        let name_key = heap.well_known.name;
+        let target_name_val = heap.get_property_invoker(invoker, this_val, name_key)?;
+        let target_name = target_name_val
+            .as_str_id()
+            .map(|sid| heap.get_str(sid).to_owned())
+            .unwrap_or_default();
+        let bound_name = format!("bound {target_name}");
 
-    let bound_obj = heap.alloc_exotic_object(
-        Some(heap.protos.function_proto),
-        ExoticObject::BoundFunction(Box::new(BoundFunctionState {
-            target: this_val,
-            bound_this,
-            bound_args,
-        })),
-    );
-    heap.set_object_prop(bound_obj, len_key, JsValue::from_number(bound_len));
-    let bound_name_val = JsValue::from_str_id(heap.alloc_string(bound_name));
-    heap.set_object_prop(bound_obj, name_key, bound_name_val);
-    Ok(JsValue::from_obj_id(bound_obj))
+        let bound_obj = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundFunction(Box::new(BoundFunctionState {
+                target: this_val,
+                bound_this,
+                bound_args,
+            })),
+        );
+        heap.set_object_prop(bound_obj, len_key, JsValue::from_number(bound_len));
+        let bound_name_val = JsValue::from_str_id(heap.alloc_string(bound_name));
+        heap.set_object_prop(bound_obj, name_key, bound_name_val);
+        Ok(JsValue::from_obj_id(bound_obj))
+    })();
+    heap.truncate_gc_roots(root_mark);
+    result
 }
 
 fn function_to_string(

@@ -1830,6 +1830,16 @@ mod tests {
         );
         assert_eq!(err, "TypeError");
 
+        let out = run_js_with_gc(
+            "function makeArgs() { return [{ tag: 'this-' + 'ok' }, { tag: 'arg-' + 'ok' }]; }\nconst input = makeArgs(); const p = new Proxy(function(a) { return this.tag + '|' + a.tag; }, { get(t, k) { if (k === 'length') { input.length = 0; for (let i = 0; i < 64; i++) { const junk = { tag: 'junk-' + i }; } } return Reflect.get(t, k); } }); Reflect.apply(Function.prototype.bind, p, input)();",
+        );
+        assert_eq!(out, "this-ok|arg-ok");
+
+        let out = run_js_with_gc(
+            "function makeArgs() { return [{ tag: 'this-' + 'err' }, { tag: 'arg-' + 'err' }]; }\nconst input = makeArgs(); const p = new Proxy(function() {}, { get(t, k) { if (k === 'name') { input.length = 0; for (let i = 0; i < 64; i++) { const junk = { i }; } throw new Error('stop'); } return Reflect.get(t, k); } }); let caught = ''; try { Reflect.apply(Function.prototype.bind, p, input); } catch (e) { caught = e.name; } caught;",
+        );
+        assert_eq!(out, "Error");
+
         let out = run_js(
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
