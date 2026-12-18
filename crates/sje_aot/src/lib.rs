@@ -253,7 +253,10 @@ pub fn eval_aot_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)
 mod tests {
     use super::*;
 
-    fn run_both(src: &str) -> (String, String) {
+    fn run_both_with(
+        src: &str,
+        check_aot: impl FnOnce(&CompiledModule, &AotEngine),
+    ) -> (String, String) {
         let m1 = compile_source(src, "parity.js").unwrap();
         let mut h1 = Heap::new();
         h1.enable_output_capture();
@@ -267,6 +270,7 @@ mod tests {
 
         let m2 = compile_source(src, "parity.js").unwrap();
         let engine = AotEngine::compile(&m2).unwrap();
+        check_aot(&m2, &engine);
         let mut h2 = Heap::new();
         h2.enable_output_capture();
         let mut vm2 = Vm::new(m2, &mut h2);
@@ -278,6 +282,37 @@ mod tests {
         };
 
         (out_vm, out_aot)
+    }
+
+    fn run_both(src: &str) -> (String, String) {
+        run_both_with(src, |_, _| {})
+    }
+
+    fn assert_all_native(module: &CompiledModule, engine: &AotEngine) {
+        assert!(engine.entry_ptr.is_some());
+        assert_eq!(engine.compiled_count, engine.total_count);
+        assert!(
+            module
+                .functions
+                .iter()
+                .all(|proto| codegen::is_native_eligible(module, proto))
+        );
+    }
+
+    fn run_both_native(src: &str) -> (String, String) {
+        run_both_with(src, assert_all_native)
+    }
+
+    fn run_both_native_rem(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(module.functions[1..].iter().any(|proto| {
+                proto
+                    .code
+                    .iter()
+                    .any(|instr| matches!(instr, sje_compiler::Instr::Rem { .. }))
+            }));
+        })
     }
 
     fn run_aot_native_err(src: &str) -> (bool, Vec<String>) {
@@ -803,6 +838,166 @@ mod tests {
             "function step(o, n) { return n <= 0 ? 0 : 1 + o.m(n - 1); }\nconst o = { m(n) { return step(this, n); } }; o.m(1500);",
         );
         assert_eq!(vm, "1500");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn float_and_remainder_fast_path_parity() {
+        let (vm, aot) = run_both_native(
+            "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }\nmandelbrot(32);",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a + 1.5; }\nf(3);");
+        assert_eq!(vm, "4.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a - 1.5; }\nf(3);");
+        assert_eq!(vm, "1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a * 1.5; }\nf(3);");
+        assert_eq!(vm, "4.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a, b) { return a / b; }\nf(3, 1.5);");
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return (a / 1) + 1; }\nf(3);");
+        assert_eq!(vm, "4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return (a / 1) - 1; }\nf(3);");
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return -(a / 1); }\nf(3);");
+        assert_eq!(vm, "-3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native("function f(a) { return a + -0.0; }\nObject.is(f(-0.0), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a < 1.5; }\nf(3);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a <= 1.5; }\nf(3);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a > 1.5; }\nf(3);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a) { return a >= 1.5; }\nf(3);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a, b) { return a / b; }\nf(1, 0);");
+        assert_eq!(vm, "Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a, b) { return a / b; }\nf(-1, 0);");
+        assert_eq!(vm, "-Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(a, b) { return a / b; }\nf(0, 0);");
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return Object.is(-x, -0.0); }\nf(0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native("function f(x) { return Object.is(x * -5 + 0.0 - 0.0, -0.0); }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return (x / 0) < 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return (x / 0) <= 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return (x / 0) > 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return (x / 0) >= 1; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { const n = x / 0; return n < n; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return -0.0 < x; }\nf(0);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return -0.0 <= x; }\nf(0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function floatLoop() { let s = 0; for (let x = 0.5; x < 5; x = x + 1) s = s + x; return s; }\nfloatLoop();",
+        );
+        assert_eq!(vm, "12.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_rem(
+            "function f(a, b) { return a % b; }\nObject.is(f(-2147483648, -1), -0);",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native_rem("function f(a, b) { return a % b; }\nObject.is(f(-4, 2), -0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native_rem("function f(a, b) { return a % b; }\nObject.is(f(4, -2), 0);");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_rem("function f(a, b) { return a % b; }\nf(-5, 2);");
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_rem("function f(a, b) { return a % b; }\nf(5, -2);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_rem("function f(a, b) { return a % b; }\nf(5, 0);");
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_rem("function f(a, b) { return a % b; }\nf(5.5, 2);");
+        assert_eq!(vm, "1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "const arr = [10, 20, 30]; function f() { let k = 1.5 - 0.5; return arr[k + 1]; }\nf();",
+        );
+        assert_eq!(vm, "30");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("function f(x) { return 'v:' + (x / 2); }\nf(5);");
+        assert_eq!(vm, "v:2.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(x, o) { return (x / 2) + o; }\nf(5, { valueOf() { return 1.5; } });",
+        );
+        assert_eq!(vm, "4");
         assert_eq!(vm, aot);
     }
 }
