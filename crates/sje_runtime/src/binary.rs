@@ -1843,8 +1843,10 @@ fn ta_subarray(
             "TypedArray method requires a TypedArray receiver",
         ));
     };
-    let (kind, buf, base_off) = match h.get_object(oid).exotic() {
-        Some(ExoticObject::TypedArray(ta)) => (ta.kind, ta.buffer, ta.byte_offset),
+    let (kind, buf, base_off, is_length_tracking) = match h.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => {
+            (ta.kind, ta.buffer, ta.byte_offset, ta.length.is_none())
+        }
         _ => {
             return Err(JsError::type_error(
                 "TypedArray method requires a TypedArray receiver",
@@ -1860,21 +1862,18 @@ fn ta_subarray(
         .transpose()?
         .map(|n| clamp_slice_index(n, len))
         .unwrap_or(0);
-    let end = a
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| h.to_number_checked(inv, v))
-        .transpose()?
-        .map(|n| clamp_slice_index(n, len))
-        .unwrap_or(len);
-    let new_len = end.saturating_sub(start);
-    let sub = h.alloc_typed_array(
-        kind,
-        buf,
-        base_off + start * kind.elem_size(),
-        Some(new_len),
-    );
+    let end_arg = a.get(1).copied().filter(|v| !v.is_undefined());
+    let sub_len = if is_length_tracking && end_arg.is_none() {
+        None
+    } else {
+        let end = end_arg
+            .map(|v| h.to_number_checked(inv, v))
+            .transpose()?
+            .map(|n| clamp_slice_index(n, len))
+            .unwrap_or(len);
+        Some(end.saturating_sub(start))
+    };
+    let sub = h.alloc_typed_array(kind, buf, base_off + start * kind.elem_size(), sub_len);
     Ok(JsValue::from_obj_id(sub))
 }
 

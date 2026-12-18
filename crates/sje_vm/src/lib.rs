@@ -481,6 +481,11 @@ mod tests {
             "const ctx = { mul: 3 }; const a = Uint8Array.from({ length: 2, 0: 7, 1: 4 }, function(v, i) { return v * this.mul + i; }, ctx); let cbErr = '', nullErr = ''; try { Uint8Array.from([], 123); } catch (e) { cbErr = e.name; } try { Uint8Array.from(null); } catch (e) { nullErr = e.name; } [Uint8Array.from({ length: 1, 0: 7 }).join(','), a.join(','), cbErr, nullErr].join('|');",
         );
         assert_eq!(out, "7|21,13|TypeError|TypeError");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const u = new Uint8Array(b); const s1 = u.subarray(1); const s2 = u.subarray(1, undefined); const s3 = u.subarray(1, 3); b.resize(6); [s1.length, s2.length, s3.length].join(',');",
+        );
+        assert_eq!(out, "5,5,2");
     }
 
     #[test]
