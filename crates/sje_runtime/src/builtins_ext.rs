@@ -792,19 +792,23 @@ fn install_extended_math(heap: &mut Heap) {
     install_method(heap, math_oid, "sumPrecise", 1, math_sum_precise);
 }
 
-/// ES2026 `Math.sumPrecise(iterable)` using Shewchuk's exact adaptive floating-point expansion.
+/// ES2026 `Math.sumPrecise(iterable)` using an exact stack-allocated Kulisch superaccumulator.
 fn math_sum_precise(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    const LIMBS: usize = 36; // 2304 bits covers 2^-1074 .. 2^1023 plus >200 carry bits
+
     let items =
         heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     if items.is_empty() {
         return Ok(JsValue::from_f64(-0.0));
     }
-    let mut partials: Vec<f64> = Vec::new();
+
+    let mut pos = [0u64; LIMBS];
+    let mut neg = [0u64; LIMBS];
     let mut has_pos_inf = false;
     let mut has_neg_inf = false;
     let mut has_nan = false;
@@ -814,7 +818,7 @@ fn math_sum_precise(
         if !v.is_number() {
             return Err(JsError::type_error("Math.sumPrecise requires numbers"));
         }
-        let mut x = heap.to_number(v);
+        let x = heap.to_number(v);
         if x.is_nan() {
             has_nan = true;
             continue;
@@ -827,26 +831,28 @@ fn math_sum_precise(
             }
             continue;
         }
-        if !(x == 0.0 && x.is_sign_negative()) {
-            all_neg_zero = false;
-        }
-        // Shewchuk's Grow-Expansion
-        let mut write = 0usize;
-        for i in 0..partials.len() {
-            let mut y = partials[i];
-            if x.abs() < y.abs() {
-                std::mem::swap(&mut x, &mut y);
+        if x == 0.0 {
+            if !x.is_sign_negative() {
+                all_neg_zero = false;
             }
-            let hi = x + y;
-            let lo = y - (hi - x);
-            if lo != 0.0 {
-                partials[write] = lo;
-                write += 1;
-            }
-            x = hi;
+            continue;
         }
-        partials.truncate(write);
-        partials.push(x);
+        all_neg_zero = false;
+
+        let bits = x.to_bits();
+        let is_neg = (bits >> 63) != 0;
+        let e_biased = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mantissa, bit_pos) = if e_biased == 0 {
+            (frac, 0usize)
+        } else {
+            ((1u64 << 52) | frac, (e_biased - 1) as usize)
+        };
+        if is_neg {
+            kulisch_add_shifted(&mut neg, mantissa, bit_pos);
+        } else {
+            kulisch_add_shifted(&mut pos, mantissa, bit_pos);
+        }
     }
 
     if has_nan || (has_pos_inf && has_neg_inf) {
@@ -861,8 +867,114 @@ fn math_sum_precise(
     if all_neg_zero {
         return Ok(JsValue::from_f64(-0.0));
     }
-    let total: f64 = partials.into_iter().sum();
+
+    let total = kulisch_finalize(&pos, &neg);
     Ok(JsValue::from_number(total))
+}
+
+fn kulisch_add_shifted<const N: usize>(limbs: &mut [u64; N], mantissa: u64, bit_pos: usize) {
+    let word = bit_pos / 64;
+    let shift = bit_pos % 64;
+    let lo = mantissa << shift;
+    let hi = if shift == 0 {
+        0
+    } else {
+        mantissa >> (64 - shift)
+    };
+    let (sum0, c0) = limbs[word].overflowing_add(lo);
+    limbs[word] = sum0;
+    let (sum1, c1) = limbs[word + 1].overflowing_add(hi);
+    let (sum1, c2) = sum1.overflowing_add(c0 as u64);
+    limbs[word + 1] = sum1;
+    let mut carry = (c1 as u64) + (c2 as u64);
+    let mut idx = word + 2;
+    while carry != 0 && idx < N {
+        let (s, c) = limbs[idx].overflowing_add(carry);
+        limbs[idx] = s;
+        carry = c as u64;
+        idx += 1;
+    }
+}
+
+fn kulisch_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+    let mut out = [0u64; N];
+    let mut borrow = false;
+    for i in 0..N {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow as u64);
+        out[i] = d2;
+        borrow = b1 || b2;
+    }
+    out
+}
+
+fn kulisch_finalize<const N: usize>(pos: &[u64; N], neg: &[u64; N]) -> f64 {
+    let mut cmp = std::cmp::Ordering::Equal;
+    for i in (0..N).rev() {
+        cmp = pos[i].cmp(&neg[i]);
+        if cmp != std::cmp::Ordering::Equal {
+            break;
+        }
+    }
+    let (is_neg, mag) = match cmp {
+        std::cmp::Ordering::Equal => return 0.0,
+        std::cmp::Ordering::Greater => (false, kulisch_sub(pos, neg)),
+        std::cmp::Ordering::Less => (true, kulisch_sub(neg, pos)),
+    };
+
+    let Some(top_word) = (0..N).rev().find(|&i| mag[i] != 0) else {
+        return 0.0;
+    };
+    let msb = top_word * 64 + (63 - mag[top_word].leading_zeros() as usize);
+    let mut e_unbiased = (msb as i32) - 1074;
+    if e_unbiased > 1023 {
+        return if is_neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+
+    let sign_bit = (is_neg as u64) << 63;
+    if msb < 52 {
+        // Exact subnormal (no rounding needed since bit 0 = 2^-1074).
+        return f64::from_bits(sign_bit | mag[0]);
+    }
+
+    let shift = msb - 52;
+    let word = shift / 64;
+    let rem = shift % 64;
+    let mut sig = mag[word] >> rem;
+    if rem > 0 && word + 1 < N {
+        sig |= mag[word + 1] << (64 - rem);
+    }
+
+    if shift > 0 {
+        let rbit_idx = shift - 1;
+        let round_bit = ((mag[rbit_idx / 64] >> (rbit_idx % 64)) & 1) != 0;
+        let sticky = {
+            let sw = rbit_idx / 64;
+            let sr = rbit_idx % 64;
+            (sr > 0 && (mag[sw] & ((1u64 << sr) - 1)) != 0) || mag[..sw].iter().any(|&w| w != 0)
+        };
+        if round_bit && (sticky || (sig & 1) != 0) {
+            sig += 1;
+            if sig == (1u64 << 53) {
+                sig >>= 1;
+                e_unbiased += 1;
+                if e_unbiased > 1023 {
+                    return if is_neg {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+            }
+        }
+    }
+
+    let e_biased = (e_unbiased + 1023) as u64;
+    f64::from_bits(sign_bit | (e_biased << 52) | (sig & ((1u64 << 52) - 1)))
 }
 
 // ============================================================================

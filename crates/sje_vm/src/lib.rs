@@ -453,6 +453,16 @@ mod tests {
         assert_eq!(out, "0.1,1.3369140625,1,0,0,0");
 
         let out = run_js(
+            "Math.sumPrecise([Number.MAX_VALUE, Number.MAX_VALUE, -Number.MAX_VALUE]) === Number.MAX_VALUE;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "[Object.is(Math.sumPrecise([]), -0), Object.is(Math.sumPrecise([-0, -0]), -0), Object.is(Math.sumPrecise([-0, 0]), 0), Object.is(Math.sumPrecise([1, -1]), 0), Math.sumPrecise([Number.MAX_VALUE, Number.MAX_VALUE]), Number.isNaN(Math.sumPrecise([Infinity, -Infinity]))].join(',');",
+        );
+        assert_eq!(out, "true,true,true,true,Infinity,true");
+
+        let out = run_js(
             "const a = [1, 2, 3, 4]; [a.toReversed().join(','), a.toSpliced(1, 2, 9).join(','), a.with(-1, 99).join(','), a.findLast(x => x < 4), a.findLastIndex(x => x < 4), a.flatMap(x => [x, x * 2]).length, a.join(',')].join('|');",
         );
         assert_eq!(out, "4,3,2,1|1,9,4|1,2,3,99|3|2|8|1,2,3,4");
