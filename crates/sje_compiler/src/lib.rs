@@ -57,6 +57,13 @@ mod tests {
         assert_eq!(decoded.strings, module.strings);
         assert_eq!(decoded.functions.len(), module.functions.len());
         assert_eq!(decoded.functions[1].code, module.functions[1].code);
+
+        let mod_src = "export * from './a.mjs'; export { x as y } from './b.mjs';";
+        let esm = compile_module_source(mod_src, "barrel.mjs").unwrap();
+        let esm_bytes = encode_module(&esm);
+        let esm_decoded = decode_module(&esm_bytes).unwrap();
+        assert_eq!(esm_decoded.strings, esm.strings);
+        assert_eq!(esm_decoded.functions[0].code, esm.functions[0].code);
     }
 
     #[test]

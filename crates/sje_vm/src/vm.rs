@@ -178,11 +178,7 @@ impl Vm {
     }
 
     fn alloc_module_namespace(&self, heap: &mut Heap) -> ObjId {
-        let ns = heap.alloc_object_with_proto(None);
-        let tag_sym = heap.well_known_symbols.to_string_tag;
-        let mod_str = heap.intern("Module");
-        heap.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
-        ns
+        heap.alloc_module_namespace()
     }
 
     fn canonical_entry_key(&self, entry_path: &str) -> String {
@@ -2181,19 +2177,23 @@ impl Vm {
                     }
                     Ok(None)
                 }
+                Instr::ReexportBinding { name, ns, src_name } => {
+                    let key = self.prepared.str_ids[name as usize];
+                    let src_key = self.prepared.str_ids[src_name as usize];
+                    let src_val = self.regs[base + ns as usize];
+                    if let Some(src_oid) = src_val.as_obj_id()
+                        && let Some(dst_oid) = self.frames[frame_idx].module_exports()
+                    {
+                        heap.add_module_reexport(dst_oid, key, src_oid, src_key);
+                    }
+                    Ok(None)
+                }
                 Instr::ExportStar { ns } => {
                     let src_val = self.regs[base + ns as usize];
                     if let Some(src_oid) = src_val.as_obj_id()
                         && let Some(dst_oid) = self.frames[frame_idx].module_exports()
                     {
-                        let keys = heap.object_own_keys(src_oid);
-                        let default_key = heap.intern("default");
-                        for k in keys {
-                            if k != default_key && !heap.has_own_object_prop(dst_oid, k) {
-                                let v = heap.get_object_prop(src_oid, k);
-                                heap.set_object_prop(dst_oid, k, v);
-                            }
-                        }
+                        heap.add_module_export_star(dst_oid, src_oid);
                     }
                     Ok(None)
                 }
@@ -2537,6 +2537,10 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
         }
         Instr::ImportModule { spec, .. } => *spec += str_off,
         Instr::ExportBinding { name, .. } => *name += str_off,
+        Instr::ReexportBinding { name, src_name, .. } => {
+            *name += str_off;
+            *src_name += str_off;
+        }
         _ => {}
     }
 }

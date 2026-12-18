@@ -635,6 +635,12 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             out.push(108);
             write_u16(out, ns);
         }
+        Instr::ReexportBinding { name, ns, src_name } => {
+            out.push(109);
+            write_u32(out, name);
+            write_u16(out, ns);
+            write_u32(out, src_name);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1117,6 +1123,11 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         },
         108 => Instr::ExportStar {
             ns: cur.read_u16()?,
+        },
+        109 => Instr::ReexportBinding {
+            name: cur.read_u32()?,
+            ns: cur.read_u16()?,
+            src_name: cur.read_u32()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

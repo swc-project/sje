@@ -101,6 +101,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::DynamicImport { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
+            | Instr::ReexportBinding { .. }
             | Instr::ExportStar { .. } => return false,
             _ => {}
         }
@@ -1612,6 +1613,7 @@ fn lower_function<M: Module>(
             | Instr::DynamicImport { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
+            | Instr::ReexportBinding { .. }
             | Instr::ExportStar { .. } => {
                 unreachable!("VM-only instructions excluded by is_native_eligible")
             }

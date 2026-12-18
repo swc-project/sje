@@ -624,5 +624,20 @@ mod tests {
             ],
         );
         assert_eq!(out, "lib:lib/helper.mjs");
+
+        let out = run_esm(
+            "import { n, renamed, viaImport, inc } from './barrel.mjs'; import * as ns from './barrel.mjs'; const before = [n, renamed, viaImport, ns.n, Object.hasOwn(ns, 'n'), Object.hasOwn(ns, 'default')].join(','); inc(); const after = [n, renamed, viaImport, ns.n, Object.keys(ns).sort().join('+')].join(','); export default before + '|' + after;",
+            &[
+                (
+                    "leaf.mjs",
+                    "export let n = 0; export function inc() { n += 1; } export default 99;",
+                ),
+                (
+                    "barrel.mjs",
+                    "import { n as impN } from './leaf.mjs'; export * from './leaf.mjs'; export { n as renamed } from './leaf.mjs'; export { impN as viaImport };",
+                ),
+            ],
+        );
+        assert_eq!(out, "0,0,0,0,true,false|1,1,1,1,inc+n+renamed+viaImport");
     }
 }

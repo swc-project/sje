@@ -1033,7 +1033,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let spec_id = self.intern_str(&spec_str);
             let save = self.cur().next_reg;
             let ns_reg = self.cur_mut().alloc_reg();
-            let val_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::ImportModule {
                 dst: ns_reg,
                 spec: spec_id,
@@ -1047,25 +1046,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for sp in specs {
                 let local = self.module_export_name_str(sp.local(self.ast));
                 let exported = self.module_export_name_str(sp.exported(self.ast));
-                let key = self.intern_str(&local);
-                let ic = self.cur_mut().alloc_ic();
-                self.cur_mut().emit(Instr::GetProp {
-                    dst: val_reg,
-                    obj: ns_reg,
-                    key,
-                    ic,
-                });
+                let src_id = self.intern_str(&local);
                 let exp_id = self.intern_str(&exported);
-                self.cur_mut().emit(Instr::ExportBinding {
+                self.cur_mut().emit(Instr::ReexportBinding {
                     name: exp_id,
-                    val: val_reg,
+                    ns: ns_reg,
+                    src_name: src_id,
                 });
             }
             self.cur_mut().next_reg = save;
             return Ok(());
         }
 
-        // Local `export { a, b as c }`
+        // Local `export { a, b as c }` (or re-export of an imported binding).
         let specs: Vec<ExportSpecifier<B>> = exp
             .specifiers(self.ast)
             .iter()
@@ -1075,13 +1068,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let local = self.module_export_name_str(sp.local(self.ast));
             let exported = self.module_export_name_str(sp.exported(self.ast));
             let save = self.cur().next_reg;
-            let tmp = self.cur_mut().alloc_reg();
-            self.emit_load_var(tmp, &local);
             let exp_id = self.intern_str(&exported);
-            self.cur_mut().emit(Instr::ExportBinding {
-                name: exp_id,
-                val: tmp,
-            });
+            if let Some((ns_local, src_name)) = self.imported_bindings.get(&local).cloned() {
+                let ns_reg = self.cur_mut().alloc_reg();
+                self.emit_load_var(ns_reg, &ns_local);
+                let src_id = self.intern_str(&src_name);
+                self.cur_mut().emit(Instr::ReexportBinding {
+                    name: exp_id,
+                    ns: ns_reg,
+                    src_name: src_id,
+                });
+            } else {
+                let tmp = self.cur_mut().alloc_reg();
+                self.emit_load_var(tmp, &local);
+                self.cur_mut().emit(Instr::ExportBinding {
+                    name: exp_id,
+                    val: tmp,
+                });
+            }
             self.cur_mut().next_reg = save;
         }
         Ok(())

@@ -1321,6 +1321,11 @@ impl Heap {
                 }
                 return obj.slots[slot as usize];
             }
+            if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+            {
+                return val;
+            }
             cur = obj.prototype;
             is_own = false;
         }
@@ -1853,11 +1858,16 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
-        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+        let has_local = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
             dict.contains_key(&key)
         } else {
             self.shapes.lookup_slot(obj.shape_id, key).is_some()
+        };
+        if has_local {
+            return true;
         }
+        matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+            && self.resolve_module_ns_forwarded_prop(obj_id, key).is_some()
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -2015,6 +2025,12 @@ impl Heap {
     /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
+        if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
+            let mut keys = Vec::new();
+            let mut visited = SmallVec::<[ObjId; 8]>::new();
+            self.collect_module_ns_keys(obj_id, true, &mut visited, &mut keys);
+            return keys;
+        }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
         } else {
@@ -2220,6 +2236,129 @@ impl Heap {
         self.get_object_mut(id).rare_mut().exotic = Some(exotic);
         self.sync_object_view(id);
         id
+    }
+
+    /// Allocates a new ES Module Namespace exotic object with `Symbol.toStringTag = "Module"`.
+    pub fn alloc_module_namespace(&mut self) -> ObjId {
+        let ns = self.alloc_exotic_object(None, ExoticObject::ModuleNamespace(Box::default()));
+        let tag_sym = self.well_known_symbols.to_string_tag;
+        let mod_str = self.intern("Module");
+        self.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
+        ns
+    }
+
+    /// Registers an explicit named re-export forwarding entry on a module namespace.
+    pub fn add_module_reexport(
+        &mut self,
+        dst_ns: ObjId,
+        exported_name: StrId,
+        src_ns: ObjId,
+        src_name: StrId,
+    ) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && state
+                .forwards
+                .insert(exported_name, (src_ns, src_name))
+                .is_none()
+        {
+            state.forward_order.push(exported_name);
+        }
+    }
+
+    /// Registers a live `export * from ...` source namespace on a module namespace.
+    pub fn add_module_export_star(&mut self, dst_ns: ObjId, src_ns: ObjId) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && !state.star_sources.contains(&src_ns)
+        {
+            state.star_sources.push(src_ns);
+        }
+    }
+
+    pub(crate) fn resolve_module_ns_forwarded_prop(
+        &self,
+        oid: ObjId,
+        key: StrId,
+    ) -> Option<JsValue> {
+        let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
+        visited.push((oid, key));
+        self.resolve_module_ns_exotic(oid, key, &mut visited)
+    }
+
+    fn resolve_module_ns_prop_inner(
+        &self,
+        oid: ObjId,
+        key: StrId,
+        visited: &mut SmallVec<[(ObjId, StrId); 8]>,
+    ) -> Option<JsValue> {
+        if visited.contains(&(oid, key)) || visited.len() >= 64 {
+            return None;
+        }
+        visited.push((oid, key));
+        let obj = self.get_object(oid);
+        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            if let Some(&val) = dict.get(&key) {
+                return Some(val);
+            }
+        } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
+            return Some(obj.slots[slot as usize]);
+        }
+        self.resolve_module_ns_exotic(oid, key, visited)
+    }
+
+    fn resolve_module_ns_exotic(
+        &self,
+        oid: ObjId,
+        key: StrId,
+        visited: &mut SmallVec<[(ObjId, StrId); 8]>,
+    ) -> Option<JsValue> {
+        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
+            return None;
+        };
+        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
+            return self.resolve_module_ns_prop_inner(target_oid, src_key, visited);
+        }
+        if self.get_str(key) != "default" {
+            for &src_oid in &ns.star_sources {
+                if let Some(val) = self.resolve_module_ns_prop_inner(src_oid, key, visited) {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_module_ns_keys(
+        &self,
+        oid: ObjId,
+        include_default: bool,
+        visited: &mut SmallVec<[ObjId; 8]>,
+        out: &mut Vec<StrId>,
+    ) {
+        if visited.contains(&oid) || visited.len() >= 64 {
+            return;
+        }
+        visited.push(oid);
+        let obj = self.get_object(oid);
+        let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
+            order.as_slice()
+        } else {
+            self.shapes.get(obj.shape_id).keys.as_slice()
+        };
+        for &k in local_keys {
+            if (include_default || self.get_str(k) != "default") && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
+            for &k in &ns.forward_order {
+                if (include_default || self.get_str(k) != "default") && !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            for &src_oid in &ns.star_sources {
+                self.collect_module_ns_keys(src_oid, false, visited, out);
+            }
+        }
     }
 
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
@@ -2554,6 +2693,16 @@ impl Heap {
                                     worklist.push(JsValue::from_obj_id(ta.buffer));
                                 }
                                 ExoticObject::Date(_) => {}
+                                ExoticObject::ModuleNamespace(ns) => {
+                                    for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
+                                        worklist.push(JsValue::from_str_id(exp_name));
+                                        worklist.push(JsValue::from_obj_id(target_oid));
+                                        worklist.push(JsValue::from_str_id(src_name));
+                                    }
+                                    for &src_oid in &ns.star_sources {
+                                        worklist.push(JsValue::from_obj_id(src_oid));
+                                    }
+                                }
                             }
                         }
                     }

@@ -525,6 +525,11 @@ pub enum Instr {
         name: u32,
         val: u16,
     },
+    ReexportBinding {
+        name: u32,
+        ns: u16,
+        src_name: u32,
+    },
     ExportStar {
         ns: u16,
     },
