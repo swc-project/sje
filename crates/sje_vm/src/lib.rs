@@ -468,6 +468,11 @@ mod tests {
         assert_eq!(out, "4,3,2,1|1,9,4|1,2,3,99|3|2|8|1,2,3,4");
 
         let out = run_js(
+            "[[1, 2].findLast((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; }), [1, 2].findLastIndex((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; }), [1, 2].flatMap((v, i, a) => { if (i === 0) a[1] = 8; return [v]; }).join(','), [1, 2].flatMap((v, i, a) => { if (i === 0) a.pop(); return [v]; }).join(',')].join('|');",
+        );
+        assert_eq!(out, "9|0|1,8|1");
+
+        let out = run_js(
             "Array.fromAsync([Promise.resolve(1), Promise.resolve(2)], x => x * 10).then(r => console.log(r.join(',')));",
         );
         assert_eq!(out, "10,20");

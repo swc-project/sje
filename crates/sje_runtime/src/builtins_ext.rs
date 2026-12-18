@@ -1032,12 +1032,24 @@ fn array_flat_map(
     let aid = require_arr(t)?;
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let elems = h.get_array(aid).elements.clone();
+    let len = h.get_array(aid).elements.len();
     let mut out = Vec::new();
-    for (i, v) in elems.into_iter().enumerate() {
-        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+    for i in 0..len {
+        let present = {
+            let elems = &h.get_array(aid).elements;
+            i < elems.len() && !elems[i].is_empty()
+        };
+        if !present {
+            continue;
+        }
+        let v = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
+        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
         if let Some(sub_aid) = mapped.as_arr_id() {
-            out.extend_from_slice(&h.get_array(sub_aid).elements);
+            for &el in &h.get_array(sub_aid).elements {
+                if !el.is_empty() {
+                    out.push(el);
+                }
+            }
         } else {
             out.push(mapped);
         }
@@ -1084,9 +1096,15 @@ fn array_find_last(
     let aid = require_arr(t)?;
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let elems = h.get_array(aid).elements.clone();
-    for (i, v) in elems.into_iter().enumerate().rev() {
-        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+    let len = h.get_array(aid).elements.len();
+    for i in (0..len).rev() {
+        let raw = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
+        let v = if raw.is_empty() {
+            JsValue::UNDEFINED
+        } else {
+            raw
+        };
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
         if h.to_boolean(r) {
             return Ok(v);
         }
@@ -1103,11 +1121,17 @@ fn array_find_last_index(
     let aid = require_arr(t)?;
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let elems = h.get_array(aid).elements.clone();
-    for (i, v) in elems.into_iter().enumerate().rev() {
-        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+    let len = h.get_array(aid).elements.len();
+    for i in (0..len).rev() {
+        let raw = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
+        let v = if raw.is_empty() {
+            JsValue::UNDEFINED
+        } else {
+            raw
+        };
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_number(i as f64), t])?;
         if h.to_boolean(r) {
-            return Ok(JsValue::from_i32(i as i32));
+            return Ok(JsValue::from_number(i as f64));
         }
     }
     Ok(JsValue::from_i32(-1))
