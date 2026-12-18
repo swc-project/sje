@@ -2652,12 +2652,19 @@ fn array_shift(
             return Ok(JsValue::UNDEFINED);
         }
         let first = heap.array_get_index(invoker, aid, 0)?;
-        for k in 1..len {
-            let from_val = heap.array_get_index(invoker, aid, k)?;
-            heap.array_set_index_strict(invoker, aid, k - 1, from_val)?;
-        }
-        heap.array_delete_index_strict(invoker, aid, len - 1)?;
-        heap.array_set_length_strict(aid, len - 1)?;
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(first);
+        let res = (|| -> JsResult<()> {
+            for k in 1..len {
+                let from_val = heap.array_get_index(invoker, aid, k)?;
+                heap.array_set_index_strict(invoker, aid, k - 1, from_val)?;
+            }
+            heap.array_delete_index_strict(invoker, aid, len - 1)?;
+            heap.array_set_length_strict(aid, len - 1)?;
+            Ok(())
+        })();
+        heap.truncate_temp_roots(root_mark);
+        res?;
         return Ok(first);
     }
     if !heap.get_array(aid).length_writable {
@@ -2898,10 +2905,18 @@ fn array_reverse(
         let len = heap.get_array(aid).elements.len();
         for lower in 0..(len / 2) {
             let upper = len - lower - 1;
-            let lower_val = heap.array_get_index(invoker, aid, lower)?;
-            let upper_val = heap.array_get_index(invoker, aid, upper)?;
-            heap.array_set_index_strict(invoker, aid, lower, upper_val)?;
-            heap.array_set_index_strict(invoker, aid, upper, lower_val)?;
+            let root_mark = heap.temp_roots_mark();
+            let step_res = (|| -> JsResult<()> {
+                let lower_val = heap.array_get_index(invoker, aid, lower)?;
+                heap.push_temp_root(lower_val);
+                let upper_val = heap.array_get_index(invoker, aid, upper)?;
+                heap.push_temp_root(upper_val);
+                heap.array_set_index_strict(invoker, aid, lower, upper_val)?;
+                heap.array_set_index_strict(invoker, aid, upper, lower_val)?;
+                Ok(())
+            })();
+            heap.truncate_temp_roots(root_mark);
+            step_res?;
         }
         return Ok(this_val);
     }

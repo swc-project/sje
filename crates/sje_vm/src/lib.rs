@@ -2579,6 +2579,26 @@ mod tests {
             "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-values-error' }; wr = new WeakRef(o); return o; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, enumerable: true, configurable: true }); let err = ''; try { Object.entries(a); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
         );
         assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-shift-getter' }; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.shift().x;",
+        );
+        assert_eq!(out, "kept-from-shift-getter");
+
+        let out = run_js_with_gc(
+            "let stored; const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-reverse-lower' }; }, set() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'upper-' + i }; } return 9; }, set(v) { stored = v; }, configurable: true }); a.reverse();\nstored.x;",
+        );
+        assert_eq!(out, "kept-from-reverse-lower");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-shift-error' }; wr = new WeakRef(o); return o; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.shift(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-reverse-error' }; wr = new WeakRef(o); return o; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.reverse(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
