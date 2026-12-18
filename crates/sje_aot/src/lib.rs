@@ -13,7 +13,7 @@ use sje_vm::Vm;
 
 use crate::{
     codegen::{build_host_isa, compile_to_cranelift},
-    rt_helpers::{AotContext, EXCEPTION_SENTINEL, runtime_symbols},
+    rt_helpers::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, runtime_symbols},
 };
 
 /// Native execution engine backed by Cranelift-compiled machine code with
@@ -21,6 +21,7 @@ use crate::{
 pub struct AotEngine {
     _jit: JITModule,
     entry_ptr: Option<*const u8>,
+    native_fns: Vec<NativeFnEntry>,
     pub compiled_count: usize,
     pub total_count: usize,
 }
@@ -38,11 +39,20 @@ impl AotEngine {
         jit.finalize_definitions().map_err(|e| e.to_string())?;
 
         let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
-        let entry_ptr = fn_ids[0].map(|id| jit.get_finalized_function(id));
+        let native_fns: Vec<NativeFnEntry> = fn_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| NativeFnEntry {
+                ptr: id.map_or(std::ptr::null(), |fid| jit.get_finalized_function(fid)),
+                arity: module.functions[idx].arity,
+            })
+            .collect();
+        let entry_ptr = (!native_fns[0].ptr.is_null()).then_some(native_fns[0].ptr);
 
         Ok(Self {
             _jit: jit,
             entry_ptr,
+            native_fns,
             compiled_count,
             total_count: module.functions.len(),
         })
@@ -74,6 +84,9 @@ impl AotEngine {
             ics_ptrs: ics_ptrs_vec.as_ptr(),
             native_roots_head,
             last_error: None,
+            native_fns_ptr: self.native_fns.as_ptr(),
+            native_fns_len: self.native_fns.len(),
+            native_depth: 0,
         };
 
         let entry_fn: extern "C" fn(*mut AotContext, u64) -> u64 =
@@ -341,6 +354,20 @@ mod tests {
         );
         assert_eq!(out, "0");
         assert!(native_roots_unlinked(&mut heap));
+
+        // Eager GC inside a native `new` constructor after its last use of `this`.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction Box(v) { this.v = v; vmOnly(); }\nconst b = new Box(99); b.v;",
+        );
+        assert_eq!(out, "99");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmThrow() { throw new Error(String(arguments.length)); }\nfunction Bad(v) { this.v = v; vmThrow(); }\nlet r; try { new Bad(7); } catch (e) { r = e.message; }\nr;",
+        );
+        assert_eq!(out, "0");
+        assert!(native_roots_unlinked(&mut heap));
     }
 
     #[test]
@@ -414,5 +441,114 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn run_both_all_native(src: &str) -> (String, String) {
+        let m1 = compile_source(src, "parity.js").unwrap();
+        let mut h1 = Heap::new();
+        let mut vm1 = Vm::new(m1, &mut h1);
+        let v1 = vm1.run(&mut h1).unwrap();
+        let out_vm = h1.value_to_string(v1);
+
+        let m2 = compile_source(src, "parity.js").unwrap();
+        let engine = AotEngine::compile(&m2).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let mut h2 = Heap::new();
+        let mut vm2 = Vm::new(m2, &mut h2);
+        let v2 = engine.execute(&mut vm2, &mut h2).unwrap();
+        let out_aot = h2.value_to_string(v2);
+
+        (out_vm, out_aot)
+    }
+
+    fn run_native_aot_err(src: &str) -> (JsError, bool) {
+        let module = compile_source(src, "dispatch_err.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let err = engine.execute(&mut vm, &mut heap).unwrap_err();
+        (err, native_roots_unlinked(&mut heap))
+    }
+
+    #[test]
+    fn native_dispatch_parity() {
+        let (vm, aot) = run_both_all_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nlet p = new Point(1, 2); const step = new Point(3, 4); for (let i = 0; i < 5; i++) p = p.add(step); [p.x, p.y, p instanceof Point].join(',');",
+        );
+        assert_eq!(vm, "16,22,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function Prim(x) { this.x = x; return 42; }\nfunction NullRet(x) { this.x = x; return null; }\n[new Prim(7).x, new NullRet(8).x].join(',');",
+        );
+        assert_eq!(vm, "7,8");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ObjRet(x) { this.x = x; return { k: x * 2 }; }\nfunction ArrRet(x) { this.x = x; return [x, x + 1]; }\n[new ObjRet(5).k, new ArrRet(3).join(':')].join(',');",
+        );
+        assert_eq!(vm, "10,3:4");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) =
+            run_native_aot_err("function Boom(x) { this.x = x; throw x + 1; }\nnew Boom(41);");
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_all_native(
+            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst fnRef = pack; const o = { m: pack }; [fnRef(1, 2), fnRef(1, 2, 3, 4, 5), o.m(9), o.m(1, 2, 3, 4, 5, 6)].join('|');",
+        );
+        assert_eq!(
+            vm,
+            "1,2,undefined,undefined|1,2,3,4|9,undefined,undefined,undefined|1,2,3,4"
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function readX() { return this.x; }\nconst o = { x: 123, get m() { const junk = []; for (let i = 0; i < 64; i++) junk.push({ a: i }); return readX; } }; o.m();",
+        );
+        assert_eq!(vm, "123");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "const o = { rec(n) { return n <= 0 ? 0 : 1 + this.rec(n - 1); } }; o.rec(1500);",
+        );
+        assert_eq!(vm, "1500");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function rec(n, cb) { return n <= 0 ? 0 : 1 + cb(n - 1, cb); }\nconst f = rec; f(1500, f);",
+        );
+        assert_eq!(vm, "1500");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function make() { return () => this.v; }\nconst o = { v: 77, make }; const f = o.make(); const other = { v: 1, f }; [f(), other.f()].join(',');",
+        );
+        assert_eq!(vm, "77,77");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) =
+            run_native_aot_err("const o = { inf() { return this.inf(); } }; o.inf();");
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (err, unlinked) =
+            run_native_aot_err("function inf(cb) { return cb(cb); }\nconst f = inf; f(f);");
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
     }
 }

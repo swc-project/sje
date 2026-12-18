@@ -6,12 +6,71 @@ use sje_runtime::{
     FastArrayView, FastObjectView, Heap, JsClosure, JsError, JsInvoker, JsResult, NativeRootFrame,
     ShapeIc,
 };
-use sje_value::{JsValue, StrId};
+use sje_value::{FuncId, JsValue, StrId};
 use sje_vm::Vm;
+
+use crate::codegen::MAX_DIRECT_ARITY;
 
 /// Sentinel returned by native code and helpers to signal a pending exception
 /// stored in [`AotContext::last_error`].
 pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
+
+/// Maximum nested native helper-dispatched calls before falling back to [`Vm`]
+/// to preserve deep JavaScript recursion limits without risking host stack overflow.
+const MAX_NATIVE_DEPTH: u32 = 256;
+
+const _: () = {
+    assert!(MAX_DIRECT_ARITY == 4);
+};
+
+/// Compiled native entry point and declared fixed parameter count for a module function.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeFnEntry {
+    pub ptr: *const u8,
+    pub arity: u16,
+}
+
+#[repr(C)]
+struct SingleNativeRoot {
+    header: NativeRootFrame,
+    value: u64,
+}
+
+const _: () = {
+    assert!(
+        core::mem::offset_of!(SingleNativeRoot, value) == core::mem::size_of::<NativeRootFrame>()
+    );
+};
+
+struct NativeRootGuard {
+    head: *mut *const NativeRootFrame,
+    prev: *const NativeRootFrame,
+}
+
+impl Drop for NativeRootGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            *self.head = self.prev;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn with_native_root<R>(ctx: *mut AotContext, val: JsValue, f: impl FnOnce() -> R) -> R {
+    let head = unsafe { (*ctx).native_roots_head };
+    let prev = unsafe { *head };
+    let root = SingleNativeRoot {
+        header: NativeRootFrame { prev, len: 1 },
+        value: val.raw_bits(),
+    };
+    unsafe {
+        *head = (&raw const root).cast::<NativeRootFrame>();
+    }
+    let _guard = NativeRootGuard { head, prev };
+    f()
+}
 
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
@@ -37,6 +96,9 @@ pub struct AotContext {
     /// Offset 7 * ptr_bytes: head of the heap's native GC root frame list.
     pub native_roots_head: *mut *const NativeRootFrame,
     pub last_error: Option<JsError>,
+    pub native_fns_ptr: *const NativeFnEntry,
+    pub native_fns_len: usize,
+    pub native_depth: u32,
 }
 
 impl AotContext {
@@ -758,6 +820,106 @@ unsafe extern "C" fn sje_rt_make_closure(
     }
 }
 
+#[inline(always)]
+fn arg_bits(args: &[JsValue], idx: usize) -> u64 {
+    args.get(idx)
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .raw_bits()
+}
+
+#[inline(always)]
+unsafe fn lookup_native_entry(
+    ctx: *mut AotContext,
+    callee_fid: FuncId,
+    for_construct: bool,
+) -> Option<NativeFnEntry> {
+    if unsafe { (*ctx).native_depth } >= MAX_NATIVE_DEPTH {
+        return None;
+    }
+    let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
+    if cl.bound_this.is_some() || cl.module_exports.is_some() || !cl.upvalues.is_empty() {
+        return None;
+    }
+    if for_construct && (cl.super_ctor.is_some() || cl.field_init.is_some()) {
+        return None;
+    }
+    let idx = cl.proto_id as usize;
+    if idx >= unsafe { (*ctx).native_fns_len } {
+        return None;
+    }
+    let entry = unsafe { *(*ctx).native_fns_ptr.add(idx) };
+    if entry.ptr.is_null() || entry.arity > MAX_DIRECT_ARITY {
+        return None;
+    }
+    Some(entry)
+}
+
+#[inline]
+unsafe fn invoke_native_entry(
+    ctx: *mut AotContext,
+    entry: NativeFnEntry,
+    this_val: u64,
+    args: &[JsValue],
+) -> u64 {
+    let depth = unsafe { (*ctx).native_depth };
+    unsafe { (*ctx).native_depth = depth + 1 };
+    let raw = match entry.arity {
+        0 => {
+            let f: extern "C" fn(*mut AotContext, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val)
+        }
+        1 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg_bits(args, 0))
+        }
+        2 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg_bits(args, 0), arg_bits(args, 1))
+        }
+        3 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(
+                ctx,
+                this_val,
+                arg_bits(args, 0),
+                arg_bits(args, 1),
+                arg_bits(args, 2),
+            )
+        }
+        4 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(
+                ctx,
+                this_val,
+                arg_bits(args, 0),
+                arg_bits(args, 1),
+                arg_bits(args, 2),
+                arg_bits(args, 3),
+            )
+        }
+        _ => unreachable!("validated by lookup_native_entry"),
+    };
+    unsafe { (*ctx).native_depth = depth };
+    raw
+}
+
+#[inline]
+unsafe fn try_call_native(
+    ctx: *mut AotContext,
+    callee_fid: FuncId,
+    this_val: u64,
+    args: &[JsValue],
+) -> Option<u64> {
+    let entry = unsafe { lookup_native_entry(ctx, callee_fid, false) }?;
+    Some(unsafe { invoke_native_entry(ctx, entry, this_val, args) })
+}
+
 unsafe extern "C" fn sje_rt_call(
     ctx: *mut AotContext,
     callee: u64,
@@ -766,9 +928,15 @@ unsafe extern "C" fn sje_rt_call(
 ) -> u64 {
     unsafe {
         let args = args_slice(args_ptr, argc);
+        let callee_val = v(callee);
+        if let Some(fid) = callee_val.as_func_id()
+            && let Some(raw) = try_call_native(ctx, fid, JsValue::UNDEFINED.raw_bits(), args)
+        {
+            return raw;
+        }
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.invoke(heap, v(callee), JsValue::UNDEFINED, args);
+        let res = vm.invoke(heap, callee_val, JsValue::UNDEFINED, args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -786,22 +954,30 @@ unsafe extern "C" fn sje_rt_call_method(
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
         let recv = v(obj);
-        let heap = (*ctx).heap();
-        let vm = (*ctx).vm();
-        let mut ic = vm.prepared.ics[proto_id as usize][ic_idx as usize];
-        let method = match heap.get_property_ic_invoker(vm, recv, key, &mut ic) {
-            Ok(m) => {
-                vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
-                m
-            }
-            Err(e) => {
-                vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
-                (*ctx).refresh_views();
-                (*ctx).last_error = Some(e);
-                return EXCEPTION_SENTINEL;
+        let method = {
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
+            let mut ic = vm.prepared.ics[proto_id as usize][ic_idx as usize];
+            let res = heap.get_property_ic_invoker(vm, recv, key, &mut ic);
+            vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
+            match res {
+                Ok(m) => m,
+                Err(e) => {
+                    (*ctx).refresh_views();
+                    (*ctx).last_error = Some(e);
+                    return EXCEPTION_SENTINEL;
+                }
             }
         };
         let args = args_slice(args_ptr, argc);
+        if let Some(fid) = method.as_func_id()
+            && let Some(entry) = lookup_native_entry(ctx, fid, false)
+        {
+            (*ctx).refresh_views();
+            return invoke_native_entry(ctx, entry, obj, args);
+        }
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
         let res = vm.invoke(heap, method, recv, args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
@@ -850,11 +1026,32 @@ unsafe extern "C" fn sje_rt_construct(
     argc: u32,
 ) -> u64 {
     unsafe {
-        let heap = (*ctx).heap();
-        let vm = (*ctx).vm();
         let args = args_slice(args_ptr, argc);
         let callee_val = v(callee);
-        let res = if let Some(fid) = callee_val.as_func_id() {
+        if let Some(fid) = callee_val.as_func_id() {
+            if let Some(entry) = lookup_native_entry(ctx, fid, true) {
+                let inst = {
+                    let heap = (*ctx).heap();
+                    let proto_obj = heap.closure_prototype(fid);
+                    let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                    inst
+                };
+                let inst_val = JsValue::from_obj_id(inst);
+                let raw = with_native_root(ctx, inst_val, || {
+                    invoke_native_entry(ctx, entry, inst_val.raw_bits(), args)
+                });
+                if raw == EXCEPTION_SENTINEL {
+                    return EXCEPTION_SENTINEL;
+                }
+                return if v(raw).is_object_like() {
+                    raw
+                } else {
+                    inst_val.raw_bits()
+                };
+            }
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
             let proto_obj = heap.closure_prototype(fid);
             let inst = heap.alloc_object_with_proto(Some(proto_obj));
             let cl_proto = heap.get_closure(fid).proto_id;
@@ -866,7 +1063,7 @@ unsafe extern "C" fn sje_rt_construct(
             } else {
                 Ok(())
             };
-            match init_res {
+            let res = match init_res {
                 Ok(()) => vm.call_proto(
                     heap,
                     cl_proto,
@@ -876,8 +1073,13 @@ unsafe extern "C" fn sje_rt_construct(
                     Some(inst),
                 ),
                 Err(e) => Err(e),
-            }
-        } else if let Some(oid) = callee_val.as_obj_id()
+            };
+            (*ctx).refresh_views();
+            return (*ctx).finish(res);
+        }
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = if let Some(oid) = callee_val.as_obj_id()
             && heap.is_proxy_obj(oid)
         {
             heap.proxy_construct(vm, oid, args, callee_val)
