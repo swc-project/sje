@@ -2804,6 +2804,18 @@ fn build_match_array(
     JsValue::from_arr_id(arr_id)
 }
 
+#[inline]
+fn to_length(n: f64) -> u64 {
+    const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= MAX_SAFE_INTEGER as f64 {
+        MAX_SAFE_INTEGER
+    } else {
+        n.trunc() as u64
+    }
+}
+
 fn regexp_exec_internal(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2816,15 +2828,12 @@ fn regexp_exec_internal(
     let k_last = heap.intern("lastIndex");
     let start_u16 = if stateful {
         let li = heap.get_object_prop(re_oid, k_last);
-        let n = heap.to_number_checked(invoker, li)?;
-        if n < 0.0 || n.is_nan() {
-            0
-        } else if n > input.len() as f64 {
+        let len = to_length(heap.to_number_checked(invoker, li)?);
+        if len > input.len() as u64 {
             heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
             return Ok(None);
-        } else {
-            n as usize
         }
+        len as usize
     } else {
         0
     };

@@ -578,6 +578,41 @@ mod tests {
         assert_eq!(run_js("'😀'.replace(/(?<a>.)(?<b>.)/, '$<a>$<b>')"), "😀");
 
         assert_eq!(run_js("'😀'.replace(/(?=.)/g, '')"), "😀");
+
+        assert_eq!(
+            run_js(
+                "const re = /$/g; re.lastIndex = 1.5; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            ",1,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/y; re.lastIndex = 0.9; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re.lastIndex = -3.7; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re.lastIndex = NaN; const m = re.exec('a'); [m[0], m.index, re.lastIndex].join(',')"
+            ),
+            "a,0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /$/g; re.lastIndex = Infinity; const m = re.exec('a'); [m === null, re.lastIndex].join(',')"
+            ),
+            "true,0"
+        );
     }
 
     #[test]
