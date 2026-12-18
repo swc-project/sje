@@ -191,6 +191,9 @@ impl Heap {
                 return self.validate_ordinary_get_invariant(extra, key, trap_result);
             }
         }
+        if let Some(extra) = self.aux_extra_props(target) {
+            return self.validate_ordinary_get_invariant(extra, key, trap_result);
+        }
         Ok(())
     }
 
@@ -436,17 +439,132 @@ impl Heap {
                 .extra_props
                 .and_then(|extra| self.get_own_prop_attrs(extra, key));
         }
-        if target.is_native_fn()
-            && let PropKey::Str(s) = key
-            && (s == self.well_known.name || s == self.well_known.length)
-        {
-            return Some(PropAttrs {
-                kind: PropKind::Data { writable: false },
-                enumerable: false,
-                configurable: true,
+        if let Some(nid) = target.as_native_fn_id() {
+            if let PropKey::Str(s) = key
+                && (s == self.well_known.name || s == self.well_known.length)
+            {
+                return Some(PropAttrs {
+                    kind: PropKind::Data { writable: false },
+                    enumerable: false,
+                    configurable: true,
+                });
+            }
+            return self
+                .native_fn(nid)
+                .extra_props
+                .and_then(|extra| self.get_own_prop_attrs(extra, key));
+        }
+        if let Some(eid) = target.as_err_id() {
+            if let Some(extra) = self.get_error(eid).extra_props
+                && let Some(attrs) = self.get_own_prop_attrs(extra, key)
+            {
+                return Some(attrs);
+            }
+            if let PropKey::Str(s) = key
+                && (s == self.well_known.message || s == self.well_known.stack)
+            {
+                return Some(PropAttrs {
+                    kind: PropKind::Data { writable: true },
+                    enumerable: false,
+                    configurable: true,
+                });
+            }
+            return None;
+        }
+        if let Some(extra) = self.aux_extra_props(target) {
+            return self.get_own_prop_attrs(extra, key);
+        }
+        None
+    }
+
+    fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
+        if let Some(mid) = target.as_map_id() {
+            return self.get_map(mid).extra_props;
+        }
+        if let Some(sid) = target.as_set_id() {
+            return self.get_set(sid).extra_props;
+        }
+        if let Some(eid) = target.as_err_id() {
+            return self.get_error(eid).extra_props;
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            return self.native_fn(nid).extra_props;
+        }
+        None
+    }
+
+    fn ensure_aux_extra_props(&mut self, target: JsValue) -> Option<ObjId> {
+        if let Some(mid) = target.as_map_id() {
+            return Some(match self.get_map(mid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_map_mut(mid).extra_props = Some(id);
+                    id
+                }
+            });
+        }
+        if let Some(sid) = target.as_set_id() {
+            return Some(match self.get_set(sid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_set_mut(sid).extra_props = Some(id);
+                    id
+                }
+            });
+        }
+        if let Some(eid) = target.as_err_id() {
+            return Some(match self.get_error(eid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_error_mut(eid).extra_props = Some(id);
+                    id
+                }
+            });
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            return Some(match self.native_fn(nid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.native_fn_mut(nid).extra_props = Some(id);
+                    id
+                }
             });
         }
         None
+    }
+
+    fn seed_error_builtin_prop(&mut self, eid: sje_value::ErrId, extra: ObjId, key: PropKey) {
+        if self.get_own_prop_attrs(extra, key).is_some() {
+            return;
+        }
+        let PropKey::Str(s) = key else {
+            return;
+        };
+        let init_val = if s == self.well_known.message {
+            Some(JsValue::from_str_id(self.get_error(eid).message))
+        } else if s == self.well_known.stack {
+            let stack = self.get_error(eid).stack.join("\n");
+            let stack_id = self.alloc_string(stack);
+            Some(JsValue::from_str_id(stack_id))
+        } else {
+            None
+        };
+        if let Some(val) = init_val {
+            let _ = self.object_define_own_property(
+                extra,
+                key,
+                Some(val),
+                Some(true),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            );
+        }
     }
 
     fn ordinary_set_on_receiver(
@@ -622,6 +740,12 @@ impl Heap {
         {
             return Ok(false);
         }
+        if let Some(extra) = self.ensure_aux_extra_props(receiver) {
+            if let Some(eid) = receiver.as_err_id() {
+                self.seed_error_builtin_prop(eid, extra, key);
+            }
+            return self.ordinary_set_on_receiver(invoker, JsValue::from_obj_id(extra), key, val);
+        }
         self.set_prop_key_invoker(invoker, receiver, key, val)?;
         Ok(true)
     }
@@ -788,6 +912,17 @@ impl Heap {
                     keys.push(PropKey::Sym(sym));
                 }
             }
+        } else if let Some(extra) = target
+            .as_func_id()
+            .and_then(|fid| self.get_closure(fid).extra_props)
+            .or_else(|| self.aux_extra_props(target))
+        {
+            for s in self.object_own_all_keys_mut(extra) {
+                keys.push(PropKey::Str(s));
+            }
+            for sym in self.object_own_symbols(extra) {
+                keys.push(PropKey::Sym(sym));
+            }
         }
         Ok(keys)
     }
@@ -944,6 +1079,9 @@ impl Heap {
         if target.is_set() {
             return Ok(JsValue::from_obj_id(self.protos.set_proto));
         }
+        if target.is_error() {
+            return Ok(JsValue::from_obj_id(self.protos.error_proto));
+        }
         Ok(JsValue::NULL)
     }
 
@@ -1095,6 +1233,56 @@ impl Heap {
                         true,
                     )));
                 }
+            }
+            if let Some(extra) = self.native_fn(nid).extra_props {
+                return self.get_own_property_descriptor_val(
+                    invoker,
+                    JsValue::from_obj_id(extra),
+                    key,
+                );
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        if let Some(eid) = target.as_err_id() {
+            if let Some(extra) = self.get_error(eid).extra_props
+                && self.get_own_prop_attrs(extra, key).is_some()
+            {
+                return self.get_own_property_descriptor_val(
+                    invoker,
+                    JsValue::from_obj_id(extra),
+                    key,
+                );
+            }
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.message {
+                    let msg = self.get_error(eid).message;
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_str_id(msg),
+                        true,
+                        false,
+                        true,
+                    )));
+                }
+                if s == self.well_known.stack {
+                    let stack = self.get_error(eid).stack.join("\n");
+                    let stack_id = self.alloc_string(stack);
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_str_id(stack_id),
+                        true,
+                        false,
+                        true,
+                    )));
+                }
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        if target.is_map() || target.is_set() {
+            if let Some(extra) = self.aux_extra_props(target) {
+                return self.get_own_property_descriptor_val(
+                    invoker,
+                    JsValue::from_obj_id(extra),
+                    key,
+                );
             }
             return Ok(JsValue::UNDEFINED);
         }
@@ -1402,6 +1590,29 @@ impl Heap {
                     id
                 }
             };
+            return Ok(self
+                .object_define_own_property(
+                    extra,
+                    key,
+                    value,
+                    writable,
+                    get,
+                    set,
+                    enumerable,
+                    configurable,
+                )
+                .is_ok());
+        }
+        if target.is_native_fn()
+            && let PropKey::Str(s) = key
+            && (s == self.well_known.name || s == self.well_known.length)
+        {
+            return Ok(false);
+        }
+        if let Some(extra) = self.ensure_aux_extra_props(target) {
+            if let Some(eid) = target.as_err_id() {
+                self.seed_error_builtin_prop(eid, extra, key);
+            }
             return Ok(self
                 .object_define_own_property(
                     extra,

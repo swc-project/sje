@@ -2704,6 +2704,31 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 3, writable: true, configurable: true }); Object.freeze(a); a[0] = 99; a[1] = 88; a[2] = 77; a.foo = 66; a.length = -1;\n[a[0], a[1], a.length, 'foo' in a].join(',');",
         );
         assert_eq!(out, "3,2,2,false");
+
+        let out = run_js(
+            "const sym = Symbol('k'); const m = new Map(); const p = new Proxy(m, {}); const ok1 = Reflect.set(p, 'tag', 1); const v1 = m.tag; p.tag = 2; p[sym] = 42; const okSym = Reflect.set(p, sym, 99);\n[ok1, v1, m.tag, p.tag, okSym, m[sym], Object.keys(p).join('|')].join(':');",
+        );
+        assert_eq!(out, "true:1:2:2:true:99:tag");
+
+        let out = run_js(
+            "const m = new Map(); const defOk = Reflect.defineProperty(m, 'ro', { value: 9, writable: false, enumerable: false, configurable: false }); const p = new Proxy(m, {}); const pGet = new Proxy(m, { get() { return 10; } }); let err = ''; try { pGet.ro; } catch (e) { err = e.name; }\n[defOk, Reflect.set(p, 'ro', 10), Reflect.set({}, 'ro', 10, m), m.ro, Reflect.getOwnPropertyDescriptor(m, 'ro').writable, err].join(',');",
+        );
+        assert_eq!(out, "true,false,false,9,false,TypeError");
+
+        let out = run_js(
+            "const s = new Set([1]); const p = new Proxy(s, {}); p.tag = 'ok'; const ok2 = Reflect.set(p, 'tag', 'next');\n[s.tag, p.tag, ok2, Reflect.getOwnPropertyDescriptor(s, 'tag').value, Object.keys(p).join('|')].join(':');",
+        );
+        assert_eq!(out, "next:next:true:next:tag");
+
+        let out = run_js(
+            "let e; try { null.x; } catch (err) { e = err; } const p = new Proxy(e, {}); p.code = 500; const r1 = Reflect.set(p, 'message', 'changed'); const d = Reflect.getOwnPropertyDescriptor(e, 'message'); const r2 = Reflect.set(p, 'message', 'again');\n[e.code, p.code, r1, d.value, d.writable, d.enumerable, d.configurable, r2, e.message].join(':');",
+        );
+        assert_eq!(out, "500:500:true:changed:true:false:true:true:again");
+
+        let out = run_js(
+            "const nf = Object.keys; const p = new Proxy(nf, {}); const ok1 = Reflect.set(p, 'tag', 7); p.tag = 8; const okName = Reflect.set(p, 'name', 'x');\n[ok1, nf.tag, p.tag, Reflect.getOwnPropertyDescriptor(nf, 'tag').value, okName, nf.name].join(':');",
+        );
+        assert_eq!(out, "true:8:8:8:false:keys");
     }
 
     fn run_js_with_gc(src: &str) -> String {
