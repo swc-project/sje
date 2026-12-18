@@ -28,3 +28,20 @@ baseline. A manual dispatch runs every target.
 
 The CodSpeed benchmark IDs end with the target architecture, such as
 `fib/run/x86_64`, so the two runners report separate benchmarks.
+
+The [Paired Wall Time workflow](../../.github/workflows/paired-walltime.yml)
+compares a `base` and a `head` revision without CodSpeed. It runs only by
+manual dispatch, for the `optimize-performance` skill. Each architecture builds
+both revisions on one GitHub-hosted runner (`ubuntu-24.04` for x86_64,
+`ubuntu-24.04-arm` for arm64) and runs them in alternating rounds, so both see
+the same runner noise. By default it measures only the targets that depend on a
+changed file:
+
+```sh
+gh workflow run paired-walltime.yml -f base=<base-sha> -f head=<head-sha>
+```
+
+The job summary and the `paired-walltime-<arch>` artifact contain the results.
+Add `-f targets=all` or `-f rounds=<even number>` to change the targets or the
+number of rounds. The workflow must exist on the default branch before it can be
+dispatched.
