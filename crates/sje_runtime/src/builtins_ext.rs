@@ -2878,7 +2878,12 @@ fn internalize_json_property(
                     if new_el.is_undefined() {
                         heap.delete_element(val, JsValue::from_i32(i as i32));
                     } else {
-                        heap.set_element_invoker(invoker, val, JsValue::from_i32(i as i32), new_el)?;
+                        heap.set_element_invoker(
+                            invoker,
+                            val,
+                            JsValue::from_i32(i as i32),
+                            new_el,
+                        )?;
                     }
                     Ok(())
                 })();
