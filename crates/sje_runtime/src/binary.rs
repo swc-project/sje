@@ -1802,34 +1802,54 @@ fn ta_at(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> Js
 }
 
 fn ta_set(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
+    let (oid, _, _) = require_ta(h, t)?;
     let src = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let offset = parse_byte_len(h, inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?;
-    let items: Vec<JsValue> = if let Some(soid) = src.as_obj_id()
+    let Some(cur_len) = h.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
+    if let Some(soid) = src.as_obj_id()
         && matches!(
             h.get_object(soid).exotic(),
             Some(ExoticObject::TypedArray(_))
-        ) {
+        )
+    {
         let Some(slen) = h.typed_array_len_checked(soid) else {
             return Err(JsError::type_error(
                 "Source TypedArray buffer is detached or out of bounds",
             ));
         };
-        (0..slen).map(|i| h.typed_array_get_elem(soid, i)).collect()
-    } else {
-        let k_len = h.well_known.length;
-        let len_v = h.get_property_invoker(inv, src, k_len)?;
-        let slen = h.to_uint32_val(len_v) as usize;
-        let mut v = Vec::with_capacity(slen);
-        for i in 0..slen {
-            v.push(h.get_element_invoker(inv, src, JsValue::from_i32(i as i32))?);
+        if offset.checked_add(slen).is_none_or(|end| end > cur_len) {
+            return Err(JsError::range_error("offset is out of bounds"));
         }
-        v
+        let items: Vec<JsValue> = (0..slen).map(|i| h.typed_array_get_elem(soid, i)).collect();
+        for (i, v) in items.into_iter().enumerate() {
+            h.typed_array_set_elem(inv, oid, offset + i, v)?;
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    if src.is_nullish() {
+        return Err(JsError::type_error(
+            "Cannot convert undefined or null to object",
+        ));
+    }
+    let k_len = h.well_known.length;
+    let len_v = h.get_property_invoker(inv, src, k_len)?;
+    let n = h.to_number_checked(inv, len_v)?;
+    let slen = if n.is_nan() || n <= 0.0 {
+        0usize
+    } else if !n.is_finite() {
+        9_007_199_254_740_991
+    } else {
+        n.trunc().min(9_007_199_254_740_991.0) as usize
     };
-    if offset + items.len() > len {
+    if offset.checked_add(slen).is_none_or(|end| end > cur_len) {
         return Err(JsError::range_error("offset is out of bounds"));
     }
-    for (i, v) in items.into_iter().enumerate() {
+    for i in 0..slen {
+        let v = h.get_element_invoker(inv, src, JsValue::from_number(i as f64))?;
         h.typed_array_set_elem(inv, oid, offset + i, v)?;
     }
     Ok(JsValue::UNDEFINED)

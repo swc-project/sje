@@ -491,6 +491,11 @@ mod tests {
             "let n = 0; const a = new Uint8Array(3).fill({ valueOf() { return ++n; } }); let m = 0; new Uint8Array(0).fill({ valueOf() { return ++m; } }); const b = new ArrayBuffer(4); const u = new Uint8Array(b); let detErr = ''; try { u.fill(1, { valueOf() { b.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [a.join(','), n, m, detErr].join('|');",
         );
         assert_eq!(out, "1,1,1|1|1|TypeError");
+
+        let out = run_js(
+            "const a = new Uint8Array(2); a.set({ length: 2, 0: 7, get 1() { return a[0]; } }); let rangeErr = '', read0 = false; try { a.set({ length: 3, get 0() { read0 = true; return 1; } }); } catch (e) { rangeErr = e.name; } const ov = new Uint8Array([1, 2, 3, 4]); ov.set(ov.subarray(0, 3), 1); [a.join(','), rangeErr, read0, ov.join(',')].join('|');",
+        );
+        assert_eq!(out, "7,7|RangeError|false|1,1,2,3");
     }
 
     #[test]
