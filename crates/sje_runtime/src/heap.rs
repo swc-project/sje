@@ -640,11 +640,11 @@ pub struct Heap {
     pub alloc_since_gc: usize,
     pub gc_threshold: usize,
     pub gc_collections: usize,
+    /// Temporary runtime GC roots held across reentrant JS invocations.
+    pub(crate) temp_roots: Vec<JsValue>,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
-    /// Temporary GC roots held across re-entrant runtime callbacks.
-    pub(crate) temp_roots: Vec<JsValue>,
 }
 
 impl Default for Heap {
@@ -866,8 +866,8 @@ impl Heap {
             alloc_since_gc: 0,
             gc_threshold: 100_000,
             gc_collections: 0,
-            native_roots: core::ptr::null(),
             temp_roots: Vec::new(),
+            native_roots: core::ptr::null(),
         }
     }
 
@@ -2922,6 +2922,26 @@ impl Heap {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Returns the current temporary GC root stack depth for scoped restoration.
+    #[inline]
+    pub fn temp_roots_mark(&self) -> usize {
+        self.temp_roots.len()
+    }
+
+    /// Registers a value as a temporary GC root until truncated back to a saved mark.
+    #[inline]
+    pub fn push_temp_root(&mut self, val: JsValue) {
+        if val.is_heap_ref() {
+            self.temp_roots.push(val);
+        }
+    }
+
+    /// Releases temporary GC roots pushed after `mark`.
+    #[inline]
+    pub fn truncate_temp_roots(&mut self, mark: usize) {
+        self.temp_roots.truncate(mark);
     }
 
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots` and
