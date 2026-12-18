@@ -47,11 +47,15 @@ impl AotContext {
         unsafe { &mut *self.vm }
     }
 
-    /// Synchronizes cached slab base pointers after any operation that may grow
-    /// `Heap::fast_arrays` or `Heap::fast_objects`.
+    /// Synchronizes cached slab and prepared-module base pointers after any
+    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`, or
+    /// `Vm::prepared` (for example via `eval` or `Function`).
     #[inline(always)]
     pub(crate) unsafe fn refresh_views(&mut self) {
         let heap = unsafe { &*self.heap };
+        let vm = unsafe { &*self.vm };
+        self.consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
+        self.str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
     }
@@ -524,13 +528,14 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        if let Some(dst_aid) = v(arr).as_arr_id()
-            && let Ok(items) = heap.collect_iterable(vm, v(src))
-        {
-            heap.get_array_mut(dst_aid)
-                .elements
-                .extend_from_slice(&items);
-            heap.sync_array_view(dst_aid);
+        if let Some(dst_aid) = v(arr).as_arr_id() {
+            let res = heap.collect_iterable(vm, v(src));
+            if let Ok(items) = res {
+                heap.get_array_mut(dst_aid)
+                    .elements
+                    .extend_from_slice(&items);
+                heap.sync_array_view(dst_aid);
+            }
             (*ctx).refresh_views();
         }
     }
@@ -741,6 +746,7 @@ unsafe extern "C" fn sje_rt_call_method(
             }
             Err(e) => {
                 vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
+                (*ctx).refresh_views();
                 (*ctx).last_error = Some(e);
                 return EXCEPTION_SENTINEL;
             }

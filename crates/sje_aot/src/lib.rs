@@ -253,4 +253,19 @@ mod tests {
             &loop_mod.functions[1]
         ));
     }
+
+    #[test]
+    fn dynamic_eval_refreshes_aot_views() {
+        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += eval('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
+        let module = compile_source(src, "eval_refresh.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        assert_eq!(heap.value_to_string(val), "2262|after-eval|2");
+
+        let (vm_out, aot_out) = run_both(src);
+        assert_eq!(vm_out, aot_out);
+    }
 }
