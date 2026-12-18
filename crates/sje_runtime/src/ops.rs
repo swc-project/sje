@@ -1837,18 +1837,12 @@ impl Heap {
                 && let Some(extra) = self.get_array(aid).extra_props
                 && self.has_own_object_prop(extra, k)
             {
-                return self.get_object_prop_invoker(
-                    invoker,
-                    extra,
-                    JsValue::from_obj_id(extra),
-                    pkey,
-                    None,
-                );
+                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
             }
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.array_proto,
-                JsValue::from_obj_id(self.protos.array_proto),
+                target,
                 pkey,
                 None,
             );

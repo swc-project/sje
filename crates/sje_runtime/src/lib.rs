@@ -367,5 +367,49 @@ mod tests {
             heap.get_element(arr, JsValue::from_i32(0)).unwrap(),
             JsValue::from_i32(42)
         );
+
+        struct ReceiverInvoker;
+        impl JsInvoker for ReceiverInvoker {
+            fn invoke(
+                &mut self,
+                _heap: &mut Heap,
+                _callee: JsValue,
+                this_val: JsValue,
+                _args: &[JsValue],
+            ) -> JsResult<JsValue> {
+                Ok(this_val)
+            }
+        }
+        let getter =
+            JsValue::from_native_fn_id(heap.register_native_fn("get", 0, |_, _, t, _| Ok(t)));
+        let k1 = heap.intern("1");
+        heap.object_define_accessor(heap.protos.array_proto, PropKey::Str(k1), getter, false);
+        let hole_aid = heap.alloc_array(vec![JsValue::EMPTY, JsValue::EMPTY]);
+        let hole_arr = JsValue::from_arr_id(hole_aid);
+        let mut inv = ReceiverInvoker;
+        assert_eq!(
+            heap.get_element_invoker(&mut inv, hole_arr, JsValue::from_i32(1))
+                .unwrap(),
+            hole_arr
+        );
+        assert_eq!(
+            heap.get_prop_key_invoker(&mut inv, hole_arr, PropKey::Str(k1))
+                .unwrap(),
+            hole_arr
+        );
+
+        let extra = heap.alloc_object();
+        heap.object_define_accessor(extra, PropKey::Str(k0), getter, false);
+        heap.get_array_mut(hole_aid).extra_props = Some(extra);
+        assert_eq!(
+            heap.get_element_invoker(&mut inv, hole_arr, JsValue::from_i32(0))
+                .unwrap(),
+            hole_arr
+        );
+        assert_eq!(
+            heap.get_prop_key_invoker(&mut inv, hole_arr, PropKey::Str(k0))
+                .unwrap(),
+            hole_arr
+        );
     }
 }

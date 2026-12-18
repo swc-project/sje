@@ -1836,6 +1836,29 @@ mod tests {
         );
         assert_eq!(out, "1,99");
 
+        let run_len_getter = |expr: &str| {
+            run_js(&format!(
+                "Object.defineProperty(Array.prototype, '1', {{ get() {{ return this.length; }}, configurable: true }}); {expr}"
+            ))
+        };
+        let run_tag_getter = |expr: &str| {
+            run_js(&format!(
+                "Object.defineProperty(Array.prototype, '0', {{ get() {{ return this.tag; }}, configurable: true }}); const a = [1, 2]; a.tag = 'arr'; {expr}"
+            ))
+        };
+
+        let out = run_len_getter("[1, 2].flatMap((v, i, a) => (i || a.pop(), [v])).join(',');");
+        assert_eq!(out, "1,1");
+
+        let out = run_tag_getter("a.findLast((_, i) => (i && (a.pop(), a.pop()), !i));");
+        assert_eq!(out, "arr");
+
+        let out = run_len_getter("[1][1];");
+        assert_eq!(out, "1");
+
+        let out = run_len_getter("[1]['1'];");
+        assert_eq!(out, "1");
+
         let out = run_js(
             "[{toString(){return 'b'}},{toString(){return 'a'}}].toSorted().map(x => x.toString()).join(',');",
         );
