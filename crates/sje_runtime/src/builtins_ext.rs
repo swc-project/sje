@@ -2096,7 +2096,7 @@ fn set_intersection(
         while idx < h.get_set(sid).entries.len() {
             if let Some(v) = h.get_set(sid).entries[idx] {
                 let in_other = inv.invoke(h, has_fn, other_val, &[v])?;
-                if h.to_boolean(in_other) && set_has_elem(h, sid, v) {
+                if h.to_boolean(in_other) {
                     set_insert_elem(h, out, v);
                 }
             }
