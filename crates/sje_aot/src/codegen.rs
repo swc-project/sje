@@ -1108,6 +1108,44 @@ fn lower_pure_i32_function<M: Module>(
     b.finalize(cl_module.target_config());
 }
 
+/// Computes the maximum stack-passed argument count across all instructions in `proto`.
+fn max_stack_args(proto: &FunctionProto) -> u32 {
+    let mut max_args: u32 = 0;
+    for &instr in &proto.code {
+        match instr {
+            Instr::Call { argc, .. }
+            | Instr::CallMethod { argc, .. }
+            | Instr::CallKnown { argc, .. }
+            | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            Instr::NewArray { count, .. } => max_args = max_args.max(u32::from(count)),
+            _ => {}
+        }
+    }
+    max_args
+}
+
+/// Conservative upper bound on the native host stack bytes consumed by one
+/// activation of `proto` (its `args_slot`, optional `RootFrame`, Cranelift
+/// register spills, and helper-dispatch trampoline frame).
+pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
+    const FIXED_OVERHEAD_BYTES: u32 = 1024;
+    let args_slot_bytes = max_stack_args(proto).saturating_mul(8);
+    let root_frame_bytes = if proto.code.iter().any(|&instr| may_run_js(instr)) {
+        (core::mem::size_of::<NativeRootFrame>() as u32).saturating_add(
+            u32::from(proto.num_regs)
+                .saturating_add(1)
+                .saturating_mul(8),
+        )
+    } else {
+        0
+    };
+    let spill_bytes = u32::from(proto.num_regs).saturating_mul(24);
+    FIXED_OVERHEAD_BYTES
+        .saturating_add(args_slot_bytes)
+        .saturating_add(root_frame_bytes)
+        .saturating_add(spill_bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_function<M: Module>(
     compiled: &CompiledModule,
@@ -1125,17 +1163,7 @@ fn lower_function<M: Module>(
     let i32_twin_ref = i32_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
     let mut refs = FuncRefs::new(helpers, fn_ids, cl_module);
 
-    let mut max_args: u32 = 0;
-    for &instr in &proto.code {
-        match instr {
-            Instr::Call { argc, .. }
-            | Instr::CallMethod { argc, .. }
-            | Instr::CallKnown { argc, .. }
-            | Instr::Construct { argc, .. } => max_args = max_args.max(argc as u32),
-            Instr::NewArray { count, .. } => max_args = max_args.max(count as u32),
-            _ => {}
-        }
-    }
+    let max_args = max_stack_args(proto);
     let args_slot: Option<StackSlot> = if max_args > 0 {
         Some(b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -2470,7 +2498,7 @@ fn emit_set_elem_inline(
 }
 
 #[inline]
-fn instr_jump_target(instr: Instr) -> Option<u32> {
+pub(crate) fn instr_jump_target(instr: Instr) -> Option<u32> {
     match instr {
         Instr::Jump { target }
         | Instr::JumpIfFalse { target, .. }
