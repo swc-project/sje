@@ -7,31 +7,93 @@ pub mod rt_helpers;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::FuncId as ClFuncId;
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use sje_compiler::{CompiledModule, Instr, compile_source};
+use sje_compiler::{CompiledModule, FunctionProto, Instr, compile_source};
 use sje_runtime::{Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
 use crate::{
-    codegen::{build_host_isa, compile_to_cranelift, estimate_native_frame_bytes},
+    codegen::{
+        build_host_isa, compile_to_cranelift, estimate_native_frame_bytes, instr_jump_target,
+    },
     rt_helpers::{
-        AotContext, EXCEPTION_SENTINEL, MAX_NATIVE_STACK_BYTES, NativeFnEntry,
-        lookup_runtime_symbol,
+        AotContext, EXCEPTION_SENTINEL, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES,
+        NativeFnEntry, lookup_runtime_symbol,
     },
 };
 
 #[derive(Clone, Copy)]
-enum DirectStackState {
+enum HelperDispatchState {
     Unvisited,
     Visiting,
-    Done(Option<u32>),
+    Done(Option<(u32, u32)>),
+}
+
+fn has_backward_jump(proto: &FunctionProto) -> bool {
+    proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| instr_jump_target(instr).is_some_and(|target| target as usize <= pc))
+}
+
+fn may_allocate_without_gc_poll(instr: Instr) -> bool {
+    !matches!(
+        instr,
+        Instr::LoadConst { .. }
+            | Instr::LoadInt { .. }
+            | Instr::LoadUndef { .. }
+            | Instr::LoadNull { .. }
+            | Instr::LoadTrue { .. }
+            | Instr::LoadFalse { .. }
+            | Instr::LoadThis { .. }
+            | Instr::Move { .. }
+            | Instr::Not { .. }
+            | Instr::StrictEq { .. }
+            | Instr::StrictNe { .. }
+            | Instr::Eq { .. }
+            | Instr::Ne { .. }
+            | Instr::Lt { .. }
+            | Instr::Le { .. }
+            | Instr::Gt { .. }
+            | Instr::Ge { .. }
+            | Instr::Jump { .. }
+            | Instr::JumpIfFalse { .. }
+            | Instr::JumpIfTrue { .. }
+            | Instr::JumpIfNullish { .. }
+            | Instr::JumpIfNotNullish { .. }
+            | Instr::LtJumpFalse { .. }
+            | Instr::LeJumpFalse { .. }
+            | Instr::LtIntImmJumpFalse { .. }
+            | Instr::Return { .. }
+            | Instr::Throw { .. }
+            | Instr::Nop
+            | Instr::SetGlobal { .. }
+            | Instr::SetProto { .. }
+            | Instr::ArrayPush { .. }
+            | Instr::Call { .. }
+            | Instr::CallMethod { .. }
+            | Instr::Construct { .. }
+            | Instr::CallSpread { .. }
+            | Instr::CallKnown { .. }
+    )
+}
+
+fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
+    proto
+        .code
+        .iter()
+        .filter(|&&instr| may_allocate_without_gc_poll(instr))
+        .count() as u32
 }
 
 /// Computes the conservative maximum native stack bytes required by each
-/// compiled function and any nested direct native `CallKnown` chain reachable
-/// from it, returning `None` when a function is not compiled, can reach a
-/// direct native recursion cycle, or exceeds `MAX_NATIVE_STACK_BYTES`.
-fn compute_direct_stack_bytes(
+/// compiled function for helper native dispatch, returning `None` when a
+/// function is not compiled, contains or directly calls a loop, can reach a
+/// direct native recursion cycle, exceeds `MAX_NATIVE_STACK_BYTES`, or can
+/// execute more than `MAX_HELPER_UNPOLLED_ALLOC_OPS` allocation-capable
+/// instructions without polling GC.
+fn compute_helper_dispatch_budget(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
 ) -> Vec<Option<u32>> {
@@ -41,25 +103,36 @@ fn compute_direct_stack_bytes(
         .iter()
         .map(estimate_native_frame_bytes)
         .collect();
-    let mut state = vec![DirectStackState::Unvisited; n];
-    let mut stack: Vec<(usize, usize, u32, bool)> = Vec::new();
+    let own_allocs: Vec<u32> = module
+        .functions
+        .iter()
+        .map(count_unpolled_alloc_ops)
+        .collect();
+    let eligible_self = |idx: usize| -> bool {
+        fn_ids[idx].is_some()
+            && own_bytes[idx] <= MAX_NATIVE_STACK_BYTES
+            && own_allocs[idx] <= MAX_HELPER_UNPOLLED_ALLOC_OPS
+            && !has_backward_jump(&module.functions[idx])
+    };
+    let mut state = vec![HelperDispatchState::Unvisited; n];
+    let mut stack: Vec<(usize, usize, u32, u32, bool)> = Vec::new();
 
     for start in 0..n {
-        if !matches!(state[start], DirectStackState::Unvisited) {
+        if !matches!(state[start], HelperDispatchState::Unvisited) {
             continue;
         }
-        if fn_ids[start].is_none() || own_bytes[start] > MAX_NATIVE_STACK_BYTES {
-            state[start] = DirectStackState::Done(None);
+        if !eligible_self(start) {
+            state[start] = HelperDispatchState::Done(None);
             continue;
         }
-        state[start] = DirectStackState::Visiting;
-        stack.push((start, 0, 0, false));
+        state[start] = HelperDispatchState::Visiting;
+        stack.push((start, 0, 0, 0, false));
 
-        while let Some((u, pc, max_callee_bytes, unsafe_path)) = stack.pop() {
+        while let Some((u, pc, max_callee_bytes, sum_callee_allocs, unsafe_path)) = stack.pop() {
             if unsafe_path {
-                state[u] = DirectStackState::Done(None);
+                state[u] = HelperDispatchState::Done(None);
                 if let Some(parent) = stack.last_mut() {
-                    parent.3 = true;
+                    parent.4 = true;
                 }
                 continue;
             }
@@ -67,7 +140,8 @@ fn compute_direct_stack_bytes(
             let code = &module.functions[u].code;
             let mut idx = pc;
             let mut paused = false;
-            let mut cur_max = max_callee_bytes;
+            let mut cur_max_bytes = max_callee_bytes;
+            let mut cur_sum_allocs = sum_callee_allocs;
             let mut cur_unsafe = false;
 
             while idx < code.len() {
@@ -81,26 +155,30 @@ fn compute_direct_stack_bytes(
                     continue;
                 }
                 match state[v] {
-                    DirectStackState::Visiting | DirectStackState::Done(None) => {
+                    HelperDispatchState::Visiting | HelperDispatchState::Done(None) => {
                         cur_unsafe = true;
                         break;
                     }
-                    DirectStackState::Done(Some(callee_bytes)) => {
-                        if own_bytes[u].saturating_add(callee_bytes) > MAX_NATIVE_STACK_BYTES {
+                    HelperDispatchState::Done(Some((callee_bytes, callee_allocs))) => {
+                        cur_max_bytes = cur_max_bytes.max(callee_bytes);
+                        cur_sum_allocs = cur_sum_allocs.saturating_add(callee_allocs);
+                        if own_bytes[u].saturating_add(cur_max_bytes) > MAX_NATIVE_STACK_BYTES
+                            || own_allocs[u].saturating_add(cur_sum_allocs)
+                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
+                        {
                             cur_unsafe = true;
                             break;
                         }
-                        cur_max = cur_max.max(callee_bytes);
                     }
-                    DirectStackState::Unvisited => {
-                        if own_bytes[v] > MAX_NATIVE_STACK_BYTES {
-                            state[v] = DirectStackState::Done(None);
+                    HelperDispatchState::Unvisited => {
+                        if !eligible_self(v) {
+                            state[v] = HelperDispatchState::Done(None);
                             cur_unsafe = true;
                             break;
                         }
-                        stack.push((u, idx, cur_max, false));
-                        state[v] = DirectStackState::Visiting;
-                        stack.push((v, 0, 0, false));
+                        stack.push((u, idx, cur_max_bytes, cur_sum_allocs, false));
+                        state[v] = HelperDispatchState::Visiting;
+                        stack.push((v, 0, 0, 0, false));
                         paused = true;
                         break;
                     }
@@ -111,21 +189,28 @@ fn compute_direct_stack_bytes(
                 continue;
             }
 
-            let total = own_bytes[u].saturating_add(cur_max);
-            let res = if cur_unsafe || total > MAX_NATIVE_STACK_BYTES {
+            let total_bytes = own_bytes[u].saturating_add(cur_max_bytes);
+            let total_allocs = own_allocs[u].saturating_add(cur_sum_allocs);
+            let res = if cur_unsafe
+                || total_bytes > MAX_NATIVE_STACK_BYTES
+                || total_allocs > MAX_HELPER_UNPOLLED_ALLOC_OPS
+            {
                 None
             } else {
-                Some(total)
+                Some((total_bytes, total_allocs))
             };
-            state[u] = DirectStackState::Done(res);
+            state[u] = HelperDispatchState::Done(res);
             if let Some(parent) = stack.last_mut() {
                 match res {
-                    None => parent.3 = true,
-                    Some(bytes) => {
-                        if own_bytes[parent.0].saturating_add(bytes) > MAX_NATIVE_STACK_BYTES {
-                            parent.3 = true;
-                        } else {
-                            parent.2 = parent.2.max(bytes);
+                    None => parent.4 = true,
+                    Some((bytes, allocs)) => {
+                        parent.2 = parent.2.max(bytes);
+                        parent.3 = parent.3.saturating_add(allocs);
+                        if own_bytes[parent.0].saturating_add(parent.2) > MAX_NATIVE_STACK_BYTES
+                            || own_allocs[parent.0].saturating_add(parent.3)
+                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
+                        {
+                            parent.4 = true;
                         }
                     }
                 }
@@ -136,7 +221,7 @@ fn compute_direct_stack_bytes(
     state
         .into_iter()
         .map(|s| match s {
-            DirectStackState::Done(bytes) => bytes,
+            HelperDispatchState::Done(Some((bytes, _))) => Some(bytes),
             _ => None,
         })
         .collect()
@@ -164,7 +249,7 @@ impl AotEngine {
 
         let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
         let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
-        let direct_stack_bytes = compute_direct_stack_bytes(module, &fn_ids);
+        let direct_stack_bytes = compute_helper_dispatch_budget(module, &fn_ids);
         let native_fns: Vec<NativeFnEntry> = fn_ids
             .iter()
             .enumerate()
@@ -489,6 +574,18 @@ mod tests {
         unsafe { (*heap.native_roots_head()).is_null() }
     }
 
+    fn helper_dispatch_entry(src: &str, name: &str) -> bool {
+        let module = compile_source(src, "helper_dispatch.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let idx = module
+            .functions
+            .iter()
+            .position(|proto| module.strings[proto.name_str as usize] == name)
+            .unwrap();
+        !engine.native_fns[idx].ptr.is_null()
+    }
+
     #[test]
     fn native_frames_are_gc_roots() {
         // `vmOnly` uses `arguments`, so the VM runs it and collects garbage
@@ -582,6 +679,56 @@ mod tests {
         assert_eq!(out, "42");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }\nconst o = { m: churn }; o.m(2000);",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }\nconst f = churn; f(2000);",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; this.v = x.v; }\nnew Churn(2000).v;",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }\nfunction wrap(n) { return churn(n); }\nconst o = { m: wrap }; o.m(2000);",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function f0() { return { v: 1 }; }\nfunction f1() { f0(); return f0(); }\nfunction f2() { f1(); return f1(); }\nfunction f3() { f2(); return f2(); }\nfunction f4() { f3(); return f3(); }\nfunction f5() { f4(); return f4(); }\nfunction f6() { f5(); return f5(); }\nfunction f7() { f6(); return f6(); }\nfunction f8() { f7(); return f7(); }\nfunction f9() { f8(); return f8(); }\nfunction f10() { f9(); return f9(); }\nfunction f11() { f10(); return f10(); }\nconst o = { m: f11 }; o.m().v;",
+            32,
+        );
+        assert_eq!(out, "1");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function add(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }";
+        assert!(helper_dispatch_entry(src, "Point"));
+        assert!(helper_dispatch_entry(src, "add"));
+        assert!(!helper_dispatch_entry(src, "churn"));
     }
 
     #[test]

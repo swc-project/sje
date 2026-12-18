@@ -20,6 +20,12 @@ pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 /// uses the VM's heap-backed stack without exhausting the host thread stack.
 pub(crate) const MAX_NATIVE_STACK_BYTES: u32 = 256 * 1024;
 
+/// Maximum unpolled allocation-capable instructions allowed across a loop-free
+/// helper-dispatched function and its direct native `CallKnown` callees.
+/// Functions that contain loops or exceed this bound retain [`Vm`] dispatch so
+/// GC thresholds are polled continuously during execution.
+pub(crate) const MAX_HELPER_UNPOLLED_ALLOC_OPS: u32 = 64;
+
 const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
@@ -883,6 +889,8 @@ unsafe fn run_gc_safepoint(ctx: *mut AotContext) {
     }
 }
 
+/// Dispatches a verified loop-free, allocation-bounded native entry point after
+/// polling the GC threshold on entry.
 #[inline]
 unsafe fn invoke_native_entry(
     ctx: *mut AotContext,

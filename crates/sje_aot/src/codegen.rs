@@ -2498,7 +2498,7 @@ fn emit_set_elem_inline(
 }
 
 #[inline]
-fn instr_jump_target(instr: Instr) -> Option<u32> {
+pub(crate) fn instr_jump_target(instr: Instr) -> Option<u32> {
     match instr {
         Instr::Jump { target }
         | Instr::JumpIfFalse { target, .. }
