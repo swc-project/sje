@@ -272,6 +272,21 @@ mod tests {
         assert_eq!(out, "TypeError");
 
         let out = run_js(
+            "class A { constructor() { return new Uint8Array(2); } }\nclass B extends A { 0 = 263; [1] = { valueOf() { return 9; } }; tag = 'ok'; '01' = 5; }\nconst b = new B(); [b[0], b[1], b.tag, Object.getOwnPropertyDescriptor(b, '01').value].join(',');",
+        );
+        assert_eq!(out, "7,9,ok,5");
+
+        let out = run_js(
+            "class A { constructor() { return new BigInt64Array(1); } }\nclass B extends A { 0 = 42n; }\nclass C extends A { 0 = 1; }\nlet err = ''; try { new C(); } catch (e) { err = e.name; }\n[new B()[0].toString(), err].join(',');",
+        );
+        assert_eq!(out, "42,TypeError");
+
+        let out = run_js(
+            "class A { constructor() { return new Uint8Array(1); } }\nfunction tryKey(k) { class B extends A { [k] = 1; } try { new B(); return 'ok'; } catch (e) { return e.name; } }\n[tryKey(1), tryKey('-0'), tryKey(-1), tryKey(1.5), tryKey('NaN')].join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,TypeError");
+
+        let out = run_js(
             "let n = 0; class C { [++n] = 1; } const a = new C(); const b = new C(); [n, Object.keys(a)[0], Object.keys(b)[0]].join(',');",
         );
         assert_eq!(out, "1,1,1");

@@ -1685,6 +1685,28 @@ impl Heap {
                 }
                 return Ok(());
             }
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let PropKey::Str(s) = key
+                && let Some(num_idx) = canonical_numeric_index_string(self.get_str(s))
+            {
+                let len = self.typed_array_len(oid);
+                if num_idx.is_finite()
+                    && num_idx.fract() == 0.0
+                    && !(num_idx == 0.0 && num_idx.is_sign_negative())
+                    && num_idx >= 0.0
+                    && num_idx < len as f64
+                {
+                    let idx = num_idx as usize;
+                    if idx < len {
+                        return self.typed_array_set_elem(invoker, oid, idx, value);
+                    }
+                }
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define property on TypedArray: invalid index",
+                ));
+            }
             return self.object_define_own_property(
                 oid,
                 key,
@@ -3170,6 +3192,19 @@ impl GcMarkSets {
         } else {
             true
         }
+    }
+}
+
+/// Implements ECMA-262 `CanonicalNumericIndexString`.
+fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+    if s == "-0" {
+        return Some(-0.0);
+    }
+    let n = crate::ops::parse_js_number_str(s);
+    if sje_value::format_js_number(n) == s {
+        Some(n)
+    } else {
+        None
     }
 }
 
