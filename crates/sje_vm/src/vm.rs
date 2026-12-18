@@ -2309,8 +2309,10 @@ impl Vm {
                         .iter()
                         .copied()
                         .collect();
-                    let res = func(heap, self, JsValue::from_obj_id(state), &args)?;
-                    self.regs[dst_idx] = res;
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), &args);
+                    heap.truncate_gc_roots(root_mark);
+                    self.regs[dst_idx] = res?;
                     return Ok(());
                 }
                 Some(ExoticObject::BoundFunction(bf)) => {
@@ -2837,7 +2839,10 @@ impl JsInvoker for Vm {
                 }
                 Some(ExoticObject::BoundNative { func, state }) => {
                     let (func, state) = (*func, *state);
-                    return func(heap, self, JsValue::from_obj_id(state), args);
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), args);
+                    heap.truncate_gc_roots(root_mark);
+                    return res;
                 }
                 Some(ExoticObject::BoundFunction(bf)) => {
                     let target = bf.target;

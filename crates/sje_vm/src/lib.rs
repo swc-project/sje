@@ -532,6 +532,16 @@ mod tests {
         );
         assert_eq!(out, "sync:sync-err");
 
+        let out = run_js_with_gc(
+            "Array.fromAsync([1, 2, 3], x => { for (let i = 0; i < 64; i++) { const junk = { a: i }; } return x * 10; }).then(r => console.log(r.join(',')));",
+        );
+        assert_eq!(out, "10,20,30");
+
+        let out = run_js_with_gc(
+            "const mk = v => ({ get then() { for (let i = 0; i < 64; i++) { const junk = { i }; } return resolve => { for (let i = 0; i < 64; i++) { const junk = { i }; } resolve(v); }; } }); Array.fromAsync([mk(1), mk(2)], x => mk(x + 10)).then(r => console.log(r.join(',')));",
+        );
+        assert_eq!(out, "11,12");
+
         let out = run_js(
             "const raw = String.raw`a\\nb${42}`; ['hi'.isWellFormed(), 'hi'.toWellFormed(), 'a'.localeCompare('b'), 'abcdef'.substr(2, 3), raw, (123.456).toPrecision(4), (123).toExponential(2), true.toString()].join('|');",
         );

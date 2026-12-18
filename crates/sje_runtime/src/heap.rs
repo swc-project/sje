@@ -607,6 +607,8 @@ pub struct Heap {
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
+    /// Temporary GC roots held across re-entrant runtime callbacks.
+    gc_roots: Vec<JsValue>,
 }
 
 impl Default for Heap {
@@ -827,7 +829,30 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             native_roots: core::ptr::null(),
+            gc_roots: Vec::new(),
         }
+    }
+
+    /// Pushes a temporary GC root and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_root(&mut self, val: JsValue) -> usize {
+        let mark = self.gc_roots.len();
+        self.gc_roots.push(val);
+        mark
+    }
+
+    /// Pushes multiple temporary GC roots and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_roots(&mut self, vals: &[JsValue]) -> usize {
+        let mark = self.gc_roots.len();
+        self.gc_roots.extend_from_slice(vals);
+        mark
+    }
+
+    /// Restores the temporary GC root stack to `mark`.
+    #[inline]
+    pub fn truncate_gc_roots(&mut self, mark: usize) {
+        self.gc_roots.truncate(mark);
     }
 
     /// Returns the address of the head of the native GC root frame list.
@@ -2317,8 +2342,10 @@ impl Heap {
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
         let mut marked = GcMarkSets::default();
 
-        let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 20);
+        let mut worklist: Vec<JsValue> =
+            Vec::with_capacity(roots.len() + self.gc_roots.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
+        worklist.extend_from_slice(&self.gc_roots);
         worklist.extend(self.globals.values().copied());
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));

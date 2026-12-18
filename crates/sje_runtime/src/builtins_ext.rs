@@ -1299,7 +1299,10 @@ fn array_from_async(
         return Ok(JsValue::from_obj_id(result_pid));
     }
     let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let items = match heap.collect_iterable(invoker, src) {
+    let root_mark = heap.push_gc_roots(&[JsValue::from_obj_id(result_pid), map_arg, this_arg]);
+    let collected = heap.collect_iterable(invoker, src);
+    heap.truncate_gc_roots(root_mark);
+    let items = match collected {
         Ok(v) => v,
         Err(e) => {
             let ev = crate::promise_iter::error_to_js_value(heap, e);
@@ -1332,7 +1335,9 @@ fn array_from_async(
     heap.set_object_prop(state, k_this, this_arg);
     heap.set_object_prop(state, k_rej, rej_fn);
 
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
     array_from_async_next(heap, invoker, state);
+    heap.truncate_gc_roots(root_mark);
     Ok(JsValue::from_obj_id(result_pid))
 }
 
@@ -1365,7 +1370,10 @@ fn array_from_async_next(heap: &mut Heap, invoker: &mut dyn JsInvoker, state: Ob
         raw_item
     };
     let rej_fn = heap.get_object_prop(state, k_rej);
-    let item_promise = match heap.promise_resolve_value(invoker, item) {
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+    let resolved_promise = heap.promise_resolve_value(invoker, item);
+    heap.truncate_gc_roots(root_mark);
+    let item_promise = match resolved_promise {
         Ok(p) => p,
         Err(e) => {
             let ev = crate::promise_iter::error_to_js_value(heap, e);
@@ -1425,6 +1433,7 @@ fn array_from_async_on_item(
     }
 
     let this_arg = heap.get_object_prop(state, k_this);
+    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
     let mapped = match invoker.invoke(
         heap,
         map_fn,
@@ -1433,12 +1442,16 @@ fn array_from_async_on_item(
     ) {
         Ok(v) => v,
         Err(e) => {
+            heap.truncate_gc_roots(root_mark);
             let ev = crate::promise_iter::error_to_js_value(heap, e);
             heap.reject_promise(pid, ev);
             return Ok(JsValue::UNDEFINED);
         }
     };
-    let mapped_promise = match heap.promise_resolve_value(invoker, mapped) {
+    heap.push_gc_root(mapped);
+    let resolved_mapped = heap.promise_resolve_value(invoker, mapped);
+    heap.truncate_gc_roots(root_mark);
+    let mapped_promise = match resolved_mapped {
         Ok(p) => p,
         Err(e) => {
             let ev = crate::promise_iter::error_to_js_value(heap, e);

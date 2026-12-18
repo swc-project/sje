@@ -304,7 +304,10 @@ impl Heap {
         // Generic thenable check for non-Promise objects.
         if value.is_object_like() {
             let k_then = self.intern("then");
-            match self.get_property_invoker(invoker, value, k_then) {
+            let root_mark = self.push_gc_roots(&[JsValue::from_obj_id(promise_id), value]);
+            let then_prop = self.get_property_invoker(invoker, value, k_then);
+            self.truncate_gc_roots(root_mark);
+            match then_prop {
                 Ok(then_fn) if self.is_callable_val(then_fn) => {
                     let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
                     self.microtasks.push_back(Microtask::Invoke {
@@ -413,92 +416,133 @@ impl Heap {
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
         while let Some(task) = self.microtasks.pop_front() {
-            match task {
-                Microtask::Invoke {
-                    callee,
-                    this_val,
-                    args,
-                } => {
-                    // For thenable calls (`then(resolve, reject)`), synchronous throw rejects via args[1].
-                    if let Err(e) = invoker.invoke(self, callee, this_val, &args)
-                        && args.len() >= 2
-                        && self.is_callable_val(args[1])
-                    {
-                        let ev = error_to_js_value(self, e);
-                        let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+            let root_mark = self.root_microtask(&task);
+            let res = self.run_microtask(invoker, task);
+            self.truncate_gc_roots(root_mark);
+            res?;
+        }
+        Ok(())
+    }
+
+    fn root_microtask(&mut self, task: &Microtask) -> usize {
+        match task {
+            Microtask::Invoke {
+                callee,
+                this_val,
+                args,
+            } => {
+                let mark = self.push_gc_roots(&[*callee, *this_val]);
+                self.push_gc_roots(args);
+                mark
+            }
+            Microtask::PromiseReaction {
+                promise_id,
+                reaction,
+            } => {
+                let mark = self.push_gc_root(JsValue::from_obj_id(*promise_id));
+                match reaction {
+                    PromiseReaction::Then {
+                        on_fulfilled,
+                        on_rejected,
+                        target_promise,
+                    } => {
+                        if let Some(f) = on_fulfilled {
+                            self.push_gc_root(*f);
+                        }
+                        if let Some(f) = on_rejected {
+                            self.push_gc_root(*f);
+                        }
+                        self.push_gc_root(JsValue::from_obj_id(*target_promise));
+                    }
+                    PromiseReaction::ResumeAsync {
+                        gen_obj,
+                        promise_id: target_promise,
+                    } => {
+                        self.push_gc_roots(&[
+                            JsValue::from_obj_id(*gen_obj),
+                            JsValue::from_obj_id(*target_promise),
+                        ]);
                     }
                 }
-                Microtask::PromiseReaction {
-                    promise_id,
-                    reaction,
-                } => {
-                    let status = match self.get_object(promise_id).exotic() {
-                        Some(ExoticObject::Promise(p)) => p.status,
-                        _ => continue,
-                    };
-                    match reaction {
-                        PromiseReaction::Then {
-                            on_fulfilled,
-                            on_rejected,
-                            target_promise,
-                        } => match status {
-                            PromiseStatus::Fulfilled(val) => {
-                                if let Some(handler) = on_fulfilled {
-                                    match invoker.invoke(self, handler, JsValue::UNDEFINED, &[val])
-                                    {
-                                        Ok(res) => {
-                                            self.resolve_promise(invoker, target_promise, res)?
-                                        }
-                                        Err(e) => {
-                                            let ev = error_to_js_value(self, e);
-                                            self.reject_promise(target_promise, ev);
-                                        }
+                mark
+            }
+        }
+    }
+
+    fn run_microtask(&mut self, invoker: &mut dyn JsInvoker, task: Microtask) -> JsResult<()> {
+        match task {
+            Microtask::Invoke {
+                callee,
+                this_val,
+                args,
+            } => {
+                // For thenable calls (`then(resolve, reject)`), synchronous throw rejects via args[1].
+                if let Err(e) = invoker.invoke(self, callee, this_val, &args)
+                    && args.len() >= 2
+                    && self.is_callable_val(args[1])
+                {
+                    let ev = error_to_js_value(self, e);
+                    let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                }
+            }
+            Microtask::PromiseReaction {
+                promise_id,
+                reaction,
+            } => {
+                let status = match self.get_object(promise_id).exotic() {
+                    Some(ExoticObject::Promise(p)) => p.status,
+                    _ => return Ok(()),
+                };
+                match reaction {
+                    PromiseReaction::Then {
+                        on_fulfilled,
+                        on_rejected,
+                        target_promise,
+                    } => match status {
+                        PromiseStatus::Fulfilled(val) => {
+                            if let Some(handler) = on_fulfilled {
+                                match invoker.invoke(self, handler, JsValue::UNDEFINED, &[val]) {
+                                    Ok(res) => {
+                                        self.resolve_promise(invoker, target_promise, res)?
                                     }
-                                } else {
-                                    self.resolve_promise(invoker, target_promise, val)?;
-                                }
-                            }
-                            PromiseStatus::Rejected(reason) => {
-                                if let Some(handler) = on_rejected {
-                                    match invoker.invoke(
-                                        self,
-                                        handler,
-                                        JsValue::UNDEFINED,
-                                        &[reason],
-                                    ) {
-                                        Ok(res) => {
-                                            self.resolve_promise(invoker, target_promise, res)?
-                                        }
-                                        Err(e) => {
-                                            let ev = error_to_js_value(self, e);
-                                            self.reject_promise(target_promise, ev);
-                                        }
+                                    Err(e) => {
+                                        let ev = error_to_js_value(self, e);
+                                        self.reject_promise(target_promise, ev);
                                     }
-                                } else {
-                                    self.reject_promise(target_promise, reason);
                                 }
+                            } else {
+                                self.resolve_promise(invoker, target_promise, val)?;
                             }
-                            PromiseStatus::Pending => {}
-                        },
-                        PromiseReaction::ResumeAsync {
-                            gen_obj,
-                            promise_id: target_promise,
-                        } => match status {
-                            PromiseStatus::Fulfilled(val) => {
-                                invoker.resume_async(self, gen_obj, target_promise, val, false)?;
+                        }
+                        PromiseStatus::Rejected(reason) => {
+                            if let Some(handler) = on_rejected {
+                                match invoker.invoke(self, handler, JsValue::UNDEFINED, &[reason]) {
+                                    Ok(res) => {
+                                        self.resolve_promise(invoker, target_promise, res)?
+                                    }
+                                    Err(e) => {
+                                        let ev = error_to_js_value(self, e);
+                                        self.reject_promise(target_promise, ev);
+                                    }
+                                }
+                            } else {
+                                self.reject_promise(target_promise, reason);
                             }
-                            PromiseStatus::Rejected(reason) => {
-                                invoker.resume_async(
-                                    self,
-                                    gen_obj,
-                                    target_promise,
-                                    reason,
-                                    true,
-                                )?;
-                            }
-                            PromiseStatus::Pending => {}
-                        },
-                    }
+                        }
+                        PromiseStatus::Pending => {}
+                    },
+                    PromiseReaction::ResumeAsync {
+                        gen_obj,
+                        promise_id: target_promise,
+                    } => match status {
+                        PromiseStatus::Fulfilled(val) => {
+                            invoker.resume_async(self, gen_obj, target_promise, val, false)?;
+                        }
+                        PromiseStatus::Rejected(reason) => {
+                            invoker.resume_async(self, gen_obj, target_promise, reason, true)?;
+                        }
+                        PromiseStatus::Pending => {}
+                    },
                 }
             }
         }
