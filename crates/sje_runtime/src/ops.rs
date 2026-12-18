@@ -264,7 +264,48 @@ impl Heap {
         if val.is_set() {
             return "[object Set]".to_owned();
         }
+        if let Some(oid) = val.as_obj_id()
+            && self.is_error_object(oid)
+        {
+            let name_val = self.get_object_prop(oid, self.well_known.name);
+            let name = if name_val.is_undefined() {
+                "Error".to_owned()
+            } else {
+                self.value_to_string(name_val)
+            };
+            let msg_val = self.get_object_prop(oid, self.well_known.message);
+            let msg = if msg_val.is_undefined() {
+                String::new()
+            } else {
+                self.value_to_string(msg_val)
+            };
+            if name.is_empty() {
+                return msg;
+            }
+            if msg.is_empty() {
+                return name;
+            }
+            return format!("{name}: {msg}");
+        }
         "[object Object]".to_owned()
+    }
+
+    /// Returns `true` if `oid` is an error object (marked with `__is_error__` or
+    /// inheriting from `Error.prototype`).
+    pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {
+        if let Some(k) = self.lookup_intern("__is_error__")
+            && self.get_object_prop(oid, k).as_bool() == Some(true)
+        {
+            return true;
+        }
+        let mut cur = self.get_object(oid).prototype;
+        while let Some(p) = cur {
+            if p == self.protos.error_proto {
+                return true;
+            }
+            cur = self.get_object(p).prototype;
+        }
+        false
     }
 
     /// Formats a value for `console.log` readability.

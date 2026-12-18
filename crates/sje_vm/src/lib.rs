@@ -526,6 +526,14 @@ mod tests {
         assert_eq!(out, "URIError,bad,root,true,false");
 
         let out = run_js(
+            "[String(new Error('boom')), new Error('boom').toString(), new TypeError().toString(), Object.prototype.toString.call(new Error('boom')), String(Symbol('x'))].join('|');",
+        );
+        assert_eq!(
+            out,
+            "Error: boom|Error: boom|TypeError|[object Error]|Symbol(x)"
+        );
+
+        let out = run_js(
             "const enc = encodeURIComponent('a b&c=한'); const dec = decodeURIComponent(enc); const uri = encodeURI('https://ex.com/a b?x=1'); [enc, dec, decodeURI(uri)].join('|');",
         );
         assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");

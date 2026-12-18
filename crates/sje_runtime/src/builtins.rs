@@ -1662,14 +1662,18 @@ fn format_i64_radix(mut n: i64, radix: u32) -> String {
 
 fn builtin_string_call(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if args.is_empty() {
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
-    let id = heap.to_js_string(args[0]);
+    if args[0].is_symbol() {
+        let id = heap.to_js_string(args[0]);
+        return Ok(JsValue::from_str_id(id));
+    }
+    let id = heap.to_string_checked(invoker, args[0])?;
     Ok(JsValue::from_str_id(id))
 }
 
@@ -3939,7 +3943,11 @@ fn object_proto_to_string(
         "[object Map]"
     } else if this_val.is_set() {
         "[object Set]"
-    } else if this_val.is_error() {
+    } else if this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_error_object(oid))
+    {
         "[object Error]"
     } else {
         "[object Object]"

@@ -2034,8 +2034,14 @@ fn set_is_disjoint_from(
 
 fn install_extended_errors_and_uri(heap: &mut Heap) {
     let proto_key = heap.well_known.prototype;
-    let call_key = heap.intern("__call__");
     let err_proto = heap.protos.error_proto;
+    let k_name = heap.well_known.name;
+    let k_msg = heap.well_known.message;
+    let err_name = JsValue::from_str_id(heap.well_known.error);
+    let empty_msg = JsValue::from_str_id(heap.well_known.empty);
+    heap.set_object_prop(err_proto, k_name, err_name);
+    heap.set_object_prop(err_proto, k_msg, empty_msg);
+    install_method(heap, err_proto, "toString", 0, error_proto_to_string);
 
     // Upgrade Error constructor to support `{ cause }` and `Error.isError`
     let make_err_ctor = |heap: &mut Heap, name: &'static str| -> ObjId {
@@ -2051,7 +2057,6 @@ fn install_extended_errors_and_uri(heap: &mut Heap) {
             },
         );
         heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(err_proto));
-        let _ = call_key;
         ctor
     };
 
@@ -2086,6 +2091,43 @@ fn install_extended_errors_and_uri(heap: &mut Heap) {
     }
 }
 
+fn error_proto_to_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.toString called on non-object",
+        ));
+    }
+    let k_name = heap.well_known.name;
+    let name_prop = heap.get_property_invoker(invoker, this_val, k_name)?;
+    let name = if name_prop.is_undefined() {
+        "Error".to_owned()
+    } else {
+        let sid = heap.to_string_checked(invoker, name_prop)?;
+        heap.get_str(sid).to_owned()
+    };
+    let k_msg = heap.well_known.message;
+    let msg_prop = heap.get_property_invoker(invoker, this_val, k_msg)?;
+    let msg = if msg_prop.is_undefined() {
+        String::new()
+    } else {
+        let sid = heap.to_string_checked(invoker, msg_prop)?;
+        heap.get_str(sid).to_owned()
+    };
+    let out = if name.is_empty() {
+        msg
+    } else if msg.is_empty() {
+        name
+    } else {
+        format!("{name}: {msg}")
+    };
+    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
 fn error_ctor_with_cause(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2099,12 +2141,13 @@ fn error_ctor_with_cause(
             heap.get_object_prop(oid, k)
         })
         .unwrap_or_else(|| JsValue::from_str_id(heap.well_known.error));
-    let msg = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_default();
+    let msg = match args.first().copied() {
+        Some(v) if !v.is_undefined() => {
+            let sid = heap.to_string_checked(invoker, v)?;
+            heap.get_str(sid).to_owned()
+        }
+        _ => String::new(),
+    };
     let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
     let k_name = heap.well_known.name;
     let k_msg = heap.well_known.message;
@@ -2132,23 +2175,8 @@ fn error_is_error(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if val.is_error() {
-        return Ok(JsValue::TRUE);
-    }
-    if let Some(oid) = val.as_obj_id() {
-        let k = heap.intern("__is_error__");
-        if heap.get_object_prop(oid, k).as_bool() == Some(true) {
-            return Ok(JsValue::TRUE);
-        }
-        let mut cur = heap.get_object(oid).prototype;
-        while let Some(p) = cur {
-            if p == heap.protos.error_proto {
-                return Ok(JsValue::TRUE);
-            }
-            cur = heap.get_object(p).prototype;
-        }
-    }
-    Ok(JsValue::FALSE)
+    let is_err = val.is_error() || val.as_obj_id().is_some_and(|oid| heap.is_error_object(oid));
+    Ok(JsValue::from_bool(is_err))
 }
 
 fn encode_uri_impl(s: &str, preserve_reserved: bool) -> String {

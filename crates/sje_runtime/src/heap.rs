@@ -819,6 +819,12 @@ impl Heap {
         self.captured_output.as_deref().unwrap_or(&[])
     }
 
+    /// Looks up an already-interned string without allocating.
+    #[inline]
+    pub(crate) fn lookup_intern(&self, s: &str) -> Option<StrId> {
+        self.intern_map.get(s).copied()
+    }
+
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
     #[inline]
     pub fn intern(&mut self, s: &str) -> StrId {
