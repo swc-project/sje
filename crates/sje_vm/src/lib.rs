@@ -608,5 +608,57 @@ mod tests {
             "const p = new Proxy({ a: 1, b: 2, c: 3 }, { ownKeys() { return ['a', 'b', 'c']; }, getOwnPropertyDescriptor(t, k) { if (k === 'a') return { enumerable: true, configurable: true }; if (k === 'b') return { enumerable: false, configurable: true }; return undefined; } });\n[Object.keys(p).join(','), Object.values(p).join(','), Object.entries(p).map(e => e.join(':')).join(',')].join('|');",
         );
         assert_eq!(out, "a|1|a:1");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = {};\n[Reflect.set(target, 'x', 2, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "true,1,2");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = Object.preventExtensions({});\n[Reflect.set(target, 'x', 2, receiver), target.x, 'x' in receiver].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = Object.defineProperty({}, 'x', { value: 9, writable: false });\n[Reflect.set(target, 'x', 2, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "false,1,9");
+
+        let out = run_js(
+            "let called = false; const target = { x: 1 }; const receiver = { set x(v) { called = true; } };\n[Reflect.set(target, 'x', 2, receiver), called, target.x].join(',');",
+        );
+        assert_eq!(out, "false,false,1");
+
+        let out = run_js(
+            "let got = ''; const proto = { set x(v) { got = this.tag + ':' + v; } }; const target = Object.create(proto); const receiver = { tag: 'r' };\n[Reflect.set(target, 'x', 7, receiver), got].join(',');",
+        );
+        assert_eq!(out, "true,r:7");
+
+        let out = run_js(
+            "const proto = Object.defineProperty({}, 'x', { value: 1, writable: false }); const target = Object.create(proto); const receiver = {};\n[Reflect.set(target, 'x', 2, receiver), 'x' in receiver].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js(
+            "let seen = ''; const protoProxy = new Proxy({}, { set(t, k, v, r) { seen = k + '=' + v + ':' + r.tag; return true; } }); const target = Object.create(protoProxy);\n[Reflect.set(target, 'k', 5, { tag: 'ok' }), seen].join(',');",
+        );
+        assert_eq!(out, "true,k=5:ok");
+
+        let out = run_js(
+            "const log = []; const rTarget = {}; const receiver = new Proxy(rTarget, { getOwnPropertyDescriptor(t, k) { log.push('gopd:' + k); return Reflect.getOwnPropertyDescriptor(t, k); }, defineProperty(t, k, d) { log.push('def:' + k + '=' + d.value); return Reflect.defineProperty(t, k, d); } });\n[Reflect.set({ x: 1 }, 'x', 8, receiver), rTarget.x, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "true|8|gopd:x,def:x=8");
+
+        let out = run_js("Reflect.set({ x: 1 }, 'x', 2, 42);");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const target = { x: 1 }; const p = new Proxy(target, {}); const receiver = {};\n[Reflect.set(p, 'x', 3, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "true,1,3");
+
+        let out =
+            run_js("const arr = [1, 2]; const p = new Proxy(arr, {}); p[1] = 9;\narr.join(',');");
+        assert_eq!(out, "1,9");
     }
 }

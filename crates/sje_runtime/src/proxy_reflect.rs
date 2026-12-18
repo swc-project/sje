@@ -6,7 +6,7 @@ use sje_value::{JsValue, ObjId};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, PropKey, PropKind},
+    heap::{Heap, JsInvoker, PropAttrs, PropKey, PropKind},
 };
 
 /// Internal slots of an ECMAScript `Proxy` exotic object.
@@ -112,7 +112,258 @@ impl Heap {
             let res = invoker.invoke(self, trap, handler, &[target, k, val, receiver])?;
             return Ok(self.to_boolean(res));
         }
-        self.set_prop_key_invoker(invoker, target, key, val)?;
+        self.ordinary_set(invoker, target, key, val, receiver)
+    }
+
+    /// Performs ECMA-262 `OrdinarySet` / `OrdinarySetWithOwnDescriptor`, writing
+    /// data properties onto `receiver` and invoking accessors with `this = receiver`.
+    pub fn ordinary_set(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+        val: JsValue,
+        receiver: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.is_proxy_obj(oid) {
+                return self.proxy_set(invoker, oid, key, val, receiver);
+            }
+            if receiver == target
+                && let PropKey::Str(s) = key
+                && matches!(
+                    self.get_object(oid).exotic(),
+                    Some(ExoticObject::TypedArray(_))
+                )
+                && let Ok(idx) = self.get_str(s).parse::<usize>()
+            {
+                self.typed_array_set_elem(invoker, oid, idx, val)?;
+                return Ok(true);
+            }
+        }
+
+        let own_desc = match self.get_own_prop_attrs_val(target, key) {
+            Some(attrs) => attrs,
+            None => {
+                let parent = self.get_prototype_of_val(invoker, target)?;
+                if !parent.is_null() {
+                    return self.ordinary_set(invoker, parent, key, val, receiver);
+                }
+                PropAttrs::default()
+            }
+        };
+
+        match own_desc.kind {
+            PropKind::Accessor { set, .. } => {
+                if self.is_callable_val(set) {
+                    invoker.invoke(self, set, receiver, &[val])?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            PropKind::Data { writable: false } => Ok(false),
+            PropKind::Data { writable: true } => {
+                if !receiver.is_object_like() {
+                    return Ok(false);
+                }
+                self.ordinary_set_on_receiver(invoker, receiver, key, val)
+            }
+        }
+    }
+
+    fn get_own_prop_attrs_val(&self, target: JsValue, key: PropKey) -> Option<PropAttrs> {
+        if let Some(oid) = target.as_obj_id() {
+            return self.get_own_prop_attrs(oid, key);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.length {
+                    return Some(PropAttrs {
+                        kind: PropKind::Data { writable: true },
+                        enumerable: false,
+                        configurable: false,
+                    });
+                }
+                if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    return (idx < self.get_array(aid).elements.len())
+                        .then_some(PropAttrs::default());
+                }
+            }
+            return self
+                .get_array(aid)
+                .extra_props
+                .and_then(|extra| self.get_own_prop_attrs(extra, key));
+        }
+        if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.prototype {
+                    return Some(PropAttrs {
+                        kind: PropKind::Data { writable: true },
+                        enumerable: false,
+                        configurable: false,
+                    });
+                }
+                if s == self.well_known.name || s == self.well_known.length {
+                    return Some(PropAttrs {
+                        kind: PropKind::Data { writable: false },
+                        enumerable: false,
+                        configurable: true,
+                    });
+                }
+            }
+            return self
+                .get_closure(fid)
+                .extra_props
+                .and_then(|extra| self.get_own_prop_attrs(extra, key));
+        }
+        if target.is_native_fn()
+            && let PropKey::Str(s) = key
+            && (s == self.well_known.name || s == self.well_known.length)
+        {
+            return Some(PropAttrs {
+                kind: PropKind::Data { writable: false },
+                enumerable: false,
+                configurable: true,
+            });
+        }
+        None
+    }
+
+    fn ordinary_set_on_receiver(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        receiver: JsValue,
+        key: PropKey,
+        val: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(recv_oid) = receiver.as_obj_id() {
+            if self.is_proxy_obj(recv_oid) {
+                let existing = self.proxy_get_own_property_descriptor(invoker, recv_oid, key)?;
+                if !existing.is_undefined() {
+                    let k_get = self.intern("get");
+                    let k_set = self.intern("set");
+                    let has_get =
+                        self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_get))?;
+                    let has_set =
+                        self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_set))?;
+                    if has_get || has_set {
+                        return Ok(false);
+                    }
+                    let k_w = self.intern("writable");
+                    if !self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_w))? {
+                        return Ok(false);
+                    }
+                    let w = self.get_property_invoker(invoker, existing, k_w)?;
+                    if !self.to_boolean(w) {
+                        return Ok(false);
+                    }
+                    let value_desc = self.alloc_object_with_capacity(1);
+                    let k_val = self.intern("value");
+                    self.set_object_prop(value_desc, k_val, val);
+                    return self.proxy_define_property(
+                        invoker,
+                        recv_oid,
+                        key,
+                        JsValue::from_obj_id(value_desc),
+                    );
+                }
+                let desc = self.alloc_data_descriptor_obj(val, true, true, true);
+                return self.proxy_define_property(
+                    invoker,
+                    recv_oid,
+                    key,
+                    JsValue::from_obj_id(desc),
+                );
+            }
+            if let PropKey::Str(s) = key
+                && matches!(
+                    self.get_object(recv_oid).exotic(),
+                    Some(ExoticObject::TypedArray(_))
+                )
+                && let Ok(idx) = self.get_str(s).parse::<usize>()
+            {
+                self.typed_array_set_elem(invoker, recv_oid, idx, val)?;
+                return Ok(true);
+            }
+            if let Some(existing) = self.get_own_prop_attrs(recv_oid, key) {
+                return match existing.kind {
+                    PropKind::Accessor { .. } | PropKind::Data { writable: false } => Ok(false),
+                    PropKind::Data { writable: true } => {
+                        self.force_set_own_raw_value(recv_oid, key, val);
+                        Ok(true)
+                    }
+                };
+            }
+            let obj = self.get_object(recv_oid);
+            if !obj.extensible || obj.sealed || obj.frozen {
+                return Ok(false);
+            }
+            self.force_set_own_raw_value(recv_oid, key, val);
+            return Ok(true);
+        }
+        if let Some(aid) = receiver.as_arr_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.length {
+                    let new_len = self.to_uint32_val(val) as usize;
+                    self.get_array_mut(aid)
+                        .elements
+                        .resize(new_len, JsValue::UNDEFINED);
+                    self.sync_array_view(aid);
+                    return Ok(true);
+                }
+                if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    let arr = self.get_array_mut(aid);
+                    let grew = idx >= arr.elements.len();
+                    if grew {
+                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                    }
+                    arr.elements[idx] = val;
+                    if grew {
+                        self.sync_array_view(aid);
+                    }
+                    return Ok(true);
+                }
+            }
+            let extra = match self.get_array(aid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.ordinary_set_on_receiver(invoker, JsValue::from_obj_id(extra), key, val);
+        }
+        if let Some(fid) = receiver.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.prototype {
+                    if let Some(pid) = val.as_obj_id() {
+                        self.get_closure_mut(fid).prototype = Some(pid);
+                    }
+                    return Ok(true);
+                }
+                if s == self.well_known.name || s == self.well_known.length {
+                    return Ok(false);
+                }
+            }
+            let extra = match self.get_closure(fid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.ordinary_set_on_receiver(invoker, JsValue::from_obj_id(extra), key, val);
+        }
+        if receiver.is_native_fn()
+            && let PropKey::Str(s) = key
+            && (s == self.well_known.name || s == self.well_known.length)
+        {
+            return Ok(false);
+        }
+        self.set_prop_key_invoker(invoker, receiver, key, val)?;
         Ok(true)
     }
 
@@ -547,10 +798,12 @@ impl Heap {
         key: PropKey,
         desc_val: JsValue,
     ) -> JsResult<bool> {
-        let Some(oid) = target.as_obj_id() else {
+        if !target.is_object_like() {
             return Err(JsError::type_error("Target must be an object"));
-        };
-        if self.is_proxy_obj(oid) {
+        }
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
             return self.proxy_define_property(invoker, oid, key, desc_val);
         }
         if !desc_val.is_object_like() {
@@ -573,18 +826,120 @@ impl Heap {
         let set = read_opt(self, invoker, "set")?;
         let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
         let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-        Ok(self
-            .object_define_own_property(
-                oid,
-                key,
-                value,
-                writable,
-                get,
-                set,
-                enumerable,
-                configurable,
-            )
-            .is_ok())
+        if let Some(oid) = target.as_obj_id() {
+            return Ok(self
+                .object_define_own_property(
+                    oid,
+                    key,
+                    value,
+                    writable,
+                    get,
+                    set,
+                    enumerable,
+                    configurable,
+                )
+                .is_ok());
+        }
+        let is_accessor = get.is_some() || set.is_some();
+        let is_data = value.is_some() || writable.is_some();
+        if is_accessor && is_data {
+            return Err(JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
+        if let Some(aid) = target.as_arr_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.length {
+                    if is_accessor || enumerable == Some(true) || configurable == Some(true) {
+                        return Ok(false);
+                    }
+                    if let Some(v) = value {
+                        let new_len = self.to_uint32_val(v) as usize;
+                        self.get_array_mut(aid)
+                            .elements
+                            .resize(new_len, JsValue::UNDEFINED);
+                        self.sync_array_view(aid);
+                    }
+                    return Ok(true);
+                }
+                if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    if is_accessor {
+                        return Ok(false);
+                    }
+                    let arr = self.get_array_mut(aid);
+                    let grew = idx >= arr.elements.len();
+                    if grew {
+                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                    }
+                    if let Some(v) = value {
+                        arr.elements[idx] = v;
+                    }
+                    if grew {
+                        self.sync_array_view(aid);
+                    }
+                    return Ok(true);
+                }
+            }
+            let extra = match self.get_array(aid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                }
+            };
+            return Ok(self
+                .object_define_own_property(
+                    extra,
+                    key,
+                    value,
+                    writable,
+                    get,
+                    set,
+                    enumerable,
+                    configurable,
+                )
+                .is_ok());
+        }
+        if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.prototype {
+                    if is_accessor || enumerable == Some(true) || configurable == Some(true) {
+                        return Ok(false);
+                    }
+                    if let Some(v) = value
+                        && let Some(pid) = v.as_obj_id()
+                    {
+                        self.get_closure_mut(fid).prototype = Some(pid);
+                    }
+                    return Ok(true);
+                }
+                if s == self.well_known.name || s == self.well_known.length {
+                    return Ok(false);
+                }
+            }
+            let extra = match self.get_closure(fid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            };
+            return Ok(self
+                .object_define_own_property(
+                    extra,
+                    key,
+                    value,
+                    writable,
+                    get,
+                    set,
+                    enumerable,
+                    configurable,
+                )
+                .is_ok());
+        }
+        Ok(false)
     }
 }
 
@@ -835,36 +1190,8 @@ fn reflect_set(
     let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
-    if let Some(oid) = target.as_obj_id()
-        && heap.is_proxy_obj(oid)
-    {
-        let ok = heap.proxy_set(invoker, oid, key, val, receiver)?;
-        return Ok(JsValue::from_bool(ok));
-    }
-    if let Some(oid) = target.as_obj_id() {
-        let obj = heap.get_object(oid);
-        if obj.frozen {
-            return Ok(JsValue::FALSE);
-        }
-        if let Some(attrs) = heap.get_own_prop_attrs(oid, key) {
-            match attrs.kind {
-                PropKind::Data { writable: false } => return Ok(JsValue::FALSE),
-                PropKind::Accessor { set, .. } => {
-                    return if heap.is_callable_val(set) {
-                        invoker.invoke(heap, set, receiver, &[val])?;
-                        Ok(JsValue::TRUE)
-                    } else {
-                        Ok(JsValue::FALSE)
-                    };
-                }
-                PropKind::Data { writable: true } => {}
-            }
-        } else if !obj.extensible || obj.sealed {
-            return Ok(JsValue::FALSE);
-        }
-    }
-    heap.set_prop_key_invoker(invoker, target, key, val)?;
-    Ok(JsValue::TRUE)
+    let ok = heap.ordinary_set(invoker, target, key, val, receiver)?;
+    Ok(JsValue::from_bool(ok))
 }
 
 fn reflect_has(
