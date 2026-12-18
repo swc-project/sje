@@ -11,7 +11,8 @@ pub use error::{JsError, JsResult};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
     JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker,
-    PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    PrivateSlot, PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings,
+    WellKnownSymbols,
 };
 pub use ops::PrimitiveHint;
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};

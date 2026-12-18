@@ -1587,6 +1587,62 @@ impl Heap {
         true
     }
 
+    /// Evaluates `lhs instanceof rhs` with `Symbol.hasInstance` support.
+    pub fn instance_of_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        lhs: JsValue,
+        rhs: JsValue,
+    ) -> JsResult<bool> {
+        if !rhs.is_callable() && !rhs.is_object() {
+            return Err(JsError::type_error(
+                "Right-hand side of 'instanceof' is not callable",
+            ));
+        }
+        let has_inst_sym = self.well_known_symbols.has_instance;
+        let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
+        if !has_inst.is_nullish() {
+            if !has_inst.is_callable() {
+                return Err(JsError::type_error("@@hasInstance is not a function"));
+            }
+            let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
+            return Ok(self.to_boolean(res));
+        }
+        self.instance_of(lhs, rhs)
+    }
+
+    /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
+    pub fn dispose_resource(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        resource: JsValue,
+        is_async: bool,
+    ) -> JsResult<()> {
+        if resource.is_nullish() {
+            return Ok(());
+        }
+        if !resource.is_object_like() {
+            return Err(JsError::type_error("Cannot dispose a non-object resource"));
+        }
+        let sym = if is_async {
+            self.well_known_symbols.async_dispose
+        } else {
+            self.well_known_symbols.dispose
+        };
+        let mut method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sym))?;
+        if is_async && method.is_nullish() {
+            let sync_sym = self.well_known_symbols.dispose;
+            method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
+        }
+        if !method.is_callable() {
+            return Err(JsError::type_error(
+                "Object is not disposable (missing Symbol.dispose method)",
+            ));
+        }
+        invoker.invoke(self, method, resource, &[])?;
+        Ok(())
+    }
+
     /// Evaluates `lhs instanceof rhs`.
     pub fn instance_of(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
         if !rhs.is_callable() && !rhs.is_object() {

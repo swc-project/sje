@@ -374,10 +374,12 @@ unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
 
 unsafe extern "C" fn sje_rt_instanceof(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let res = (*ctx)
-            .heap()
-            .instance_of(v(a), v(b))
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .instance_of_invoker(vm, v(a), v(b))
             .map(JsValue::from_bool);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -617,6 +619,9 @@ unsafe extern "C" fn sje_rt_make_closure(
             bound_this,
             is_arrow,
             extra_props: None,
+            home_object: None,
+            super_ctor: None,
+            field_init: None,
         });
         JsValue::from_func_id(fid).raw_bits()
     }
@@ -721,14 +726,25 @@ unsafe extern "C" fn sje_rt_construct(
             let proto_obj = heap.closure_prototype(fid);
             let inst = heap.alloc_object_with_proto(Some(proto_obj));
             let cl_proto = heap.get_closure(fid).proto_id;
-            vm.call_proto(
-                heap,
-                cl_proto,
-                Some(fid),
-                JsValue::from_obj_id(inst),
-                args,
-                Some(inst),
-            )
+            let has_super = heap.get_closure(fid).super_ctor.is_some();
+            let field_init = heap.get_closure(fid).field_init;
+            let init_res = if !has_super && let Some(fi) = field_init {
+                vm.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            match init_res {
+                Ok(()) => vm.call_proto(
+                    heap,
+                    cl_proto,
+                    Some(fid),
+                    JsValue::from_obj_id(inst),
+                    args,
+                    Some(inst),
+                ),
+                Err(e) => Err(e),
+            }
         } else if let Some(oid) = callee_val.as_obj_id()
             && {
                 let no_ctor = heap.intern("__no_construct__");

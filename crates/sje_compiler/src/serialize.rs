@@ -114,6 +114,7 @@ fn encode_function(out: &mut Vec<u8>, f: &FunctionProto) {
     write_u16(out, f.arity);
     out.push(f.has_rest as u8);
     out.push(f.is_arrow as u8);
+    out.push(f.uses_arguments as u8);
     write_u16(out, f.num_regs);
     write_u16(out, f.num_local_cells);
     write_u32(out, f.ic_count);
@@ -149,6 +150,7 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
     let arity = cur.read_u16()?;
     let has_rest = cur.read_u8()? != 0;
     let is_arrow = cur.read_u8()? != 0;
+    let uses_arguments = cur.read_u8()? != 0;
     let num_regs = cur.read_u16()?;
     let num_local_cells = cur.read_u16()?;
     let ic_count = cur.read_u32()?;
@@ -190,6 +192,7 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
         arity,
         has_rest,
         is_arrow,
+        uses_arguments,
         num_regs,
         num_local_cells,
         captured_params,
@@ -393,6 +396,115 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             out.push(u8::from(is_setter));
         }
         Instr::ToString { dst, src } => write_rr(out, 75, dst, src),
+        Instr::GetGlobalOrUndef { dst, name } => {
+            out.push(76);
+            write_u16(out, dst);
+            write_u32(out, name);
+        }
+        Instr::ReboxLocalCell { slot } => {
+            out.push(77);
+            write_u16(out, slot);
+        }
+        Instr::LoadNewTarget { dst } => {
+            out.push(78);
+            write_u16(out, dst);
+        }
+        Instr::LoadArguments { dst } => {
+            out.push(79);
+            write_u16(out, dst);
+        }
+        Instr::FreezeObject { obj } => {
+            out.push(80);
+            write_u16(out, obj);
+        }
+        Instr::SetHomeObject { func, home } => write_rr(out, 81, func, home),
+        Instr::SetSuperCtor { func, super_ctor } => write_rr(out, 82, func, super_ctor),
+        Instr::SetFieldInit { func, init_fn } => write_rr(out, 83, func, init_fn),
+        Instr::SuperCall {
+            dst,
+            args_start,
+            argc,
+        } => write_rrr(out, 84, dst, args_start, argc),
+        Instr::GetSuperProp { dst, key } => {
+            out.push(85);
+            write_u16(out, dst);
+            write_u32(out, key);
+        }
+        Instr::GetSuperElem { dst, key } => write_rr(out, 86, dst, key),
+        Instr::DefinePrivate {
+            obj,
+            slot_id,
+            val,
+            kind,
+        } => {
+            out.push(87);
+            write_u16(out, obj);
+            write_u32(out, slot_id);
+            write_u16(out, val);
+            out.push(kind);
+        }
+        Instr::GetPrivate { dst, obj, slot_id } => {
+            out.push(88);
+            write_u16(out, dst);
+            write_u16(out, obj);
+            write_u32(out, slot_id);
+        }
+        Instr::SetPrivate { obj, slot_id, val } => {
+            out.push(89);
+            write_u16(out, obj);
+            write_u32(out, slot_id);
+            write_u16(out, val);
+        }
+        Instr::HasPrivate { dst, obj, slot_id } => {
+            out.push(90);
+            write_u16(out, dst);
+            write_u16(out, obj);
+            write_u32(out, slot_id);
+        }
+        Instr::PushWith { obj } => {
+            out.push(91);
+            write_u16(out, obj);
+        }
+        Instr::PopWith => out.push(92),
+        Instr::GetWithVar {
+            dst,
+            name,
+            has_lexical,
+        } => {
+            out.push(93);
+            write_u16(out, dst);
+            write_u32(out, name);
+            out.push(u8::from(has_lexical));
+        }
+        Instr::SetWithVar { handled, name, src } => {
+            out.push(94);
+            write_u16(out, handled);
+            write_u32(out, name);
+            write_u16(out, src);
+        }
+        Instr::Dispose { reg, is_async } => {
+            out.push(95);
+            write_u16(out, reg);
+            out.push(u8::from(is_async));
+        }
+        Instr::ThrowTypeError { msg } => {
+            out.push(96);
+            write_u32(out, msg);
+        }
+        Instr::CallWithThis {
+            dst,
+            callee,
+            this_reg,
+            args_start,
+            argc,
+        } => {
+            out.push(97);
+            write_u16(out, dst);
+            write_u16(out, callee);
+            write_u16(out, this_reg);
+            write_u16(out, args_start);
+            write_u16(out, argc);
+        }
         Instr::MakeClosure { dst, proto_id } => {
             out.push(65);
             write_u16(out, dst);
@@ -816,6 +928,96 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         75 => Instr::ToString {
             dst: cur.read_u16()?,
             src: cur.read_u16()?,
+        },
+        76 => Instr::GetGlobalOrUndef {
+            dst: cur.read_u16()?,
+            name: cur.read_u32()?,
+        },
+        77 => Instr::ReboxLocalCell {
+            slot: cur.read_u16()?,
+        },
+        78 => Instr::LoadNewTarget {
+            dst: cur.read_u16()?,
+        },
+        79 => Instr::LoadArguments {
+            dst: cur.read_u16()?,
+        },
+        80 => Instr::FreezeObject {
+            obj: cur.read_u16()?,
+        },
+        81 => Instr::SetHomeObject {
+            func: cur.read_u16()?,
+            home: cur.read_u16()?,
+        },
+        82 => Instr::SetSuperCtor {
+            func: cur.read_u16()?,
+            super_ctor: cur.read_u16()?,
+        },
+        83 => Instr::SetFieldInit {
+            func: cur.read_u16()?,
+            init_fn: cur.read_u16()?,
+        },
+        84 => Instr::SuperCall {
+            dst: cur.read_u16()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
+        },
+        85 => Instr::GetSuperProp {
+            dst: cur.read_u16()?,
+            key: cur.read_u32()?,
+        },
+        86 => Instr::GetSuperElem {
+            dst: cur.read_u16()?,
+            key: cur.read_u16()?,
+        },
+        87 => Instr::DefinePrivate {
+            obj: cur.read_u16()?,
+            slot_id: cur.read_u32()?,
+            val: cur.read_u16()?,
+            kind: cur.read_u8()?,
+        },
+        88 => Instr::GetPrivate {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            slot_id: cur.read_u32()?,
+        },
+        89 => Instr::SetPrivate {
+            obj: cur.read_u16()?,
+            slot_id: cur.read_u32()?,
+            val: cur.read_u16()?,
+        },
+        90 => Instr::HasPrivate {
+            dst: cur.read_u16()?,
+            obj: cur.read_u16()?,
+            slot_id: cur.read_u32()?,
+        },
+        91 => Instr::PushWith {
+            obj: cur.read_u16()?,
+        },
+        92 => Instr::PopWith,
+        93 => Instr::GetWithVar {
+            dst: cur.read_u16()?,
+            name: cur.read_u32()?,
+            has_lexical: cur.read_u8()? != 0,
+        },
+        94 => Instr::SetWithVar {
+            handled: cur.read_u16()?,
+            name: cur.read_u32()?,
+            src: cur.read_u16()?,
+        },
+        95 => Instr::Dispose {
+            reg: cur.read_u16()?,
+            is_async: cur.read_u8()? != 0,
+        },
+        96 => Instr::ThrowTypeError {
+            msg: cur.read_u32()?,
+        },
+        97 => Instr::CallWithThis {
+            dst: cur.read_u16()?,
+            callee: cur.read_u16()?,
+            this_reg: cur.read_u16()?,
+            args_start: cur.read_u16()?,
+            argc: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })
