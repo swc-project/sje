@@ -2872,7 +2872,7 @@ impl Heap {
                     return true;
                 }
                 Some(ExoticObject::Proxy(p)) => {
-                    return !p.revoked && self.is_callable_val(p.target);
+                    return p.is_callable;
                 }
                 _ => {}
             }
@@ -2894,7 +2894,7 @@ impl Heap {
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {
                 Some(ExoticObject::Proxy(p)) => {
-                    return !p.revoked && self.is_constructor_val(p.target);
+                    return p.is_constructor;
                 }
                 Some(ExoticObject::BoundFunction(bf)) => {
                     return self.is_constructor_val(bf.target);

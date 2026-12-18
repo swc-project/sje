@@ -15,6 +15,8 @@ pub struct ProxyState {
     pub target: JsValue,
     pub handler: JsValue,
     pub revoked: bool,
+    pub is_callable: bool,
+    pub is_constructor: bool,
 }
 
 fn parse_canonical_array_index(s: &str) -> Option<usize> {
@@ -1869,6 +1871,8 @@ fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResul
     if let Some(hoid) = handler.as_obj_id() {
         heap.proxy_parts(hoid)?;
     }
+    let is_callable = heap.is_callable_val(target);
+    let is_constructor = is_callable && heap.is_constructor_val(target);
     let proto = heap.protos.object_proto;
     Ok(heap.alloc_exotic_object(
         Some(proto),
@@ -1876,6 +1880,8 @@ fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResul
             target,
             handler,
             revoked: false,
+            is_callable,
+            is_constructor,
         })),
     ))
 }

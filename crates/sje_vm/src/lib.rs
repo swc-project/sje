@@ -2767,6 +2767,19 @@ mod tests {
             out,
             "true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true"
         );
+
+        let out = run_js(
+            "const r = Proxy.revocable(function () {}, {}); const P = new Proxy(r.proxy, { construct() { return { x: 1 }; }, apply() { return 42; } }); const Q = new Proxy(r.proxy, {}); r.revoke(); let e1 = '', e2 = '', e3 = '', e4 = ''; try { new r.proxy(); } catch (e) { e1 = e.name; } try { r.proxy(); } catch (e) { e2 = e.name; } try { new Q(); } catch (e) { e3 = e.name; } try { Q(); } catch (e) { e4 = e.name; }\n[typeof r.proxy, typeof P, new P().x, P(), Reflect.construct(P, []).x, e1, e2, e3, e4].join(',');",
+        );
+        assert_eq!(
+            out,
+            "function,function,1,42,1,TypeError,TypeError,TypeError,TypeError"
+        );
+
+        let out = run_js(
+            "const ra = Proxy.revocable(() => {}, {}); const Pa = new Proxy(ra.proxy, { apply() { return 99; }, construct() { return {}; } }); const ro = Proxy.revocable({}, {}); ra.revoke(); ro.revoke(); let err = ''; try { new Pa(); } catch (e) { err = e.name; }\n[typeof ra.proxy, typeof ro.proxy, Pa(), err].join(',');",
+        );
+        assert_eq!(out, "function,object,99,TypeError");
     }
 
     fn run_js_with_gc(src: &str) -> String {
