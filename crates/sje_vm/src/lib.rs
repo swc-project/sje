@@ -35,6 +35,17 @@ mod tests {
         }
     }
 
+    fn run_js_with_gc(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = 8;
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections > 0);
+        assert_eq!(heap.temp_roots_mark(), 0);
+        heap.value_to_string(val)
+    }
+
     #[test]
     fn arithmetic_control_flow_and_recursion() {
         assert_eq!(run_js("1 + 2 * 3 - 4 / 2"), "5");
@@ -249,6 +260,21 @@ mod tests {
             ),
             "1,2"
         );
+
+        let out = run_js_with_gc(
+            "const o = {}; Object.defineProperties(o, { a: { get value() { return { tag: 'alive' }; } }, b: { get value() { for (let i = 0; i < 64; i++) ({ junk: i }); return 2; } } }); o.a.tag;",
+        );
+        assert_eq!(out, "alive");
+
+        let out = run_js_with_gc(
+            "const o = { x: 42 }; Object.defineProperties(o, { a: { get get() { return function() { return this.x; }; } }, b: { get value() { for (let i = 0; i < 64; i++) ({ junk: i }); return 2; } } }); o.a;",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_with_gc(
+            "const o = {}; try { Object.defineProperties(o, { a: { get value() { return { tag: 'x' }; } }, b: { get value() { for (let i = 0; i < 64; i++) ({ junk: i }); throw 1; } } }); } catch (e) {}\nObject.hasOwn(o, 'a');",
+        );
+        assert_eq!(out, "false");
 
         assert_eq!(
             run_js(

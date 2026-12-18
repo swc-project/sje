@@ -3427,67 +3427,77 @@ fn parse_property_descriptor(
             "Property description must be an object",
         ));
     }
-    let k_enumerable = heap.intern("enumerable");
-    let k_configurable = heap.intern("configurable");
-    let k_value = heap.intern("value");
-    let k_writable = heap.intern("writable");
-    let k_get = heap.intern("get");
-    let k_set = heap.intern("set");
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(desc);
+    let result = (|| {
+        let k_enumerable = heap.intern("enumerable");
+        let k_configurable = heap.intern("configurable");
+        let k_value = heap.intern("value");
+        let k_writable = heap.intern("writable");
+        let k_get = heap.intern("get");
+        let k_set = heap.intern("set");
 
-    let enumerable = if heap.has_property(desc, JsValue::from_str_id(k_enumerable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_enumerable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    let configurable = if heap.has_property(desc, JsValue::from_str_id(k_configurable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_configurable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    let value = if heap.has_property(desc, JsValue::from_str_id(k_value))? {
-        Some(heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_value))?)
-    } else {
-        None
-    };
-    let writable = if heap.has_property(desc, JsValue::from_str_id(k_writable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_writable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
-        let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
-        if !g.is_undefined() && !g.is_callable() {
-            return Err(JsError::type_error("Getter must be a function"));
+        let enumerable = if heap.has_property(desc, JsValue::from_str_id(k_enumerable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_enumerable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let configurable = if heap.has_property(desc, JsValue::from_str_id(k_configurable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_configurable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let value = if heap.has_property(desc, JsValue::from_str_id(k_value))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_value))?;
+            heap.push_temp_root(v);
+            Some(v)
+        } else {
+            None
+        };
+        let writable = if heap.has_property(desc, JsValue::from_str_id(k_writable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_writable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
+            let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
+            if !g.is_undefined() && !g.is_callable() {
+                return Err(JsError::type_error("Getter must be a function"));
+            }
+            heap.push_temp_root(g);
+            Some(g)
+        } else {
+            None
+        };
+        let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
+            let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
+            if !s.is_undefined() && !s.is_callable() {
+                return Err(JsError::type_error("Setter must be a function"));
+            }
+            heap.push_temp_root(s);
+            Some(s)
+        } else {
+            None
+        };
+        if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
+            return Err(JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
         }
-        Some(g)
-    } else {
-        None
-    };
-    let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
-        let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
-        if !s.is_undefined() && !s.is_callable() {
-            return Err(JsError::type_error("Setter must be a function"));
-        }
-        Some(s)
-    } else {
-        None
-    };
-    if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
-        return Err(JsError::type_error(
-            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
-        ));
-    }
-    Ok(ParsedPropertyDescriptor {
-        value,
-        writable,
-        get,
-        set,
-        enumerable,
-        configurable,
-    })
+        Ok(ParsedPropertyDescriptor {
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        })
+    })();
+    heap.truncate_temp_roots(root_mark);
+    result
 }
 
 fn apply_parsed_property_descriptor(
@@ -3554,34 +3564,60 @@ fn object_define_properties(
         ));
     }
     if let Some(props_oid) = props.as_obj_id() {
-        let keys = heap.object_own_all_keys(props_oid);
-        let syms = heap.object_own_symbols(props_oid);
-        let mut descriptors = Vec::with_capacity(keys.len() + syms.len());
-        for k in keys {
-            let pkey = PropKey::Str(k);
-            if heap
-                .get_own_prop_attrs(props_oid, pkey)
-                .is_some_and(|a| a.enumerable)
-            {
-                let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
-                let parsed = parse_property_descriptor(heap, invoker, desc)?;
-                descriptors.push((pkey, parsed));
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(target);
+        heap.push_temp_root(props);
+        let result = (|| -> JsResult<()> {
+            let keys = heap.object_own_all_keys(props_oid);
+            let syms = heap.object_own_symbols(props_oid);
+            let mut descriptors = Vec::with_capacity(keys.len() + syms.len());
+            for k in keys {
+                let pkey = PropKey::Str(k);
+                if heap
+                    .get_own_prop_attrs(props_oid, pkey)
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
+                    let parsed = parse_property_descriptor(heap, invoker, desc)?;
+                    if let Some(v) = parsed.value {
+                        heap.push_temp_root(v);
+                    }
+                    if let Some(g) = parsed.get {
+                        heap.push_temp_root(g);
+                    }
+                    if let Some(s) = parsed.set {
+                        heap.push_temp_root(s);
+                    }
+                    descriptors.push((pkey, parsed));
+                }
             }
-        }
-        for s in syms {
-            let pkey = PropKey::Sym(s);
-            if heap
-                .get_own_prop_attrs(props_oid, pkey)
-                .is_some_and(|a| a.enumerable)
-            {
-                let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
-                let parsed = parse_property_descriptor(heap, invoker, desc)?;
-                descriptors.push((pkey, parsed));
+            for s in syms {
+                let pkey = PropKey::Sym(s);
+                if heap
+                    .get_own_prop_attrs(props_oid, pkey)
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
+                    let parsed = parse_property_descriptor(heap, invoker, desc)?;
+                    if let Some(v) = parsed.value {
+                        heap.push_temp_root(v);
+                    }
+                    if let Some(g) = parsed.get {
+                        heap.push_temp_root(g);
+                    }
+                    if let Some(s) = parsed.set {
+                        heap.push_temp_root(s);
+                    }
+                    descriptors.push((pkey, parsed));
+                }
             }
-        }
-        for (pkey, parsed) in descriptors {
-            apply_parsed_property_descriptor(heap, oid, pkey, parsed)?;
-        }
+            for (pkey, parsed) in descriptors {
+                apply_parsed_property_descriptor(heap, oid, pkey, parsed)?;
+            }
+            Ok(())
+        })();
+        heap.truncate_temp_roots(root_mark);
+        result?;
     }
     Ok(target)
 }
