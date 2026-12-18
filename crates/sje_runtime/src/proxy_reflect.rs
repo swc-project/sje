@@ -555,6 +555,9 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Err(JsError::type_error("Target is not a constructor"));
         };
+        if !self.is_constructor_val(target) {
+            return Err(JsError::type_error("Proxy target is not a constructor"));
+        }
         if let Some(trap) = self.get_proxy_trap(invoker, handler, "construct")? {
             let args_arr = JsValue::from_arr_id(self.alloc_array(args.to_vec()));
             let res = invoker.invoke(self, trap, handler, &[target, args_arr, new_target])?;
@@ -565,7 +568,7 @@ impl Heap {
             }
             return Ok(res);
         }
-        invoker.construct_value(self, target, args)
+        invoker.construct_value_with_new_target(self, target, args, new_target)
     }
 
     /// Dispatches `[[OwnPropertyKeys]]` through a `Proxy` `ownKeys` trap.
@@ -1226,20 +1229,24 @@ fn reflect_construct(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_constructor_val(target) {
+        return Err(JsError::type_error(
+            "Reflect.construct target is not a constructor",
+        ));
+    }
+    let new_target = if let Some(&nt) = args.get(2) {
+        if !heap.is_constructor_val(nt) {
+            return Err(JsError::type_error(
+                "Reflect.construct newTarget is not a constructor",
+            ));
+        }
+        nt
+    } else {
+        target
+    };
     let arg_list = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let call_args = extract_array_like(heap, invoker, arg_list)?;
-    let inst = invoker.construct_value(heap, target, &call_args)?;
-    if let Some(&new_target) = args.get(2)
-        && new_target != target
-        && let Some(inst_oid) = inst.as_obj_id()
-    {
-        let proto_key = heap.well_known.prototype;
-        let nt_proto = heap.get_property_invoker(invoker, new_target, proto_key)?;
-        if let Some(pid) = nt_proto.as_obj_id() {
-            heap.get_object_mut(inst_oid).prototype = Some(pid);
-        }
-    }
-    Ok(inst)
+    invoker.construct_value_with_new_target(heap, target, &call_args, new_target)
 }
 
 fn extract_array_like(

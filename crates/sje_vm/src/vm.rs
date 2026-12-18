@@ -371,6 +371,28 @@ impl Vm {
         args: &[JsValue],
         construct_obj: Option<ObjId>,
     ) -> JsResult<JsValue> {
+        self.call_proto_with_new_target(
+            heap,
+            proto_id,
+            closure_id,
+            this_val,
+            args,
+            construct_obj,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_proto_with_new_target(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        closure_id: Option<FuncId>,
+        this_val: JsValue,
+        args: &[JsValue],
+        construct_obj: Option<ObjId>,
+        new_target_override: Option<JsValue>,
+    ) -> JsResult<JsValue> {
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
             (p.is_generator, p.is_async)
@@ -393,6 +415,9 @@ impl Vm {
             None,
             construct_obj,
         )?;
+        if let Some(nt) = new_target_override {
+            self.frames.last_mut().unwrap().rare_mut().new_target = nt;
+        }
         let result = self.run_loop_outcome(heap, entry_depth);
         if result.is_err() {
             // Unwind any remaining frames belonging to this invocation.
@@ -2410,6 +2435,7 @@ impl Vm {
         };
         let cur_this = self.frames[frame_idx].this_val;
         let cur_construct = self.frames[frame_idx].construct_obj();
+        let cur_new_target = self.frames[frame_idx].new_target();
         let res_val = if let Some(sfid) = sc.as_func_id() {
             let s_proto_id = heap.get_closure(sfid).proto_id;
             let s_super = heap.get_closure(sfid).super_ctor;
@@ -2419,7 +2445,15 @@ impl Vm {
             {
                 self.invoke(heap, fi, cur_this, &[])?;
             }
-            self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
+            self.call_proto_with_new_target(
+                heap,
+                s_proto_id,
+                Some(sfid),
+                cur_this,
+                &args,
+                cur_construct,
+                (!cur_new_target.is_undefined()).then_some(cur_new_target),
+            )?
         } else {
             self.invoke(heap, sc, cur_this, &args)?
         };
@@ -2811,34 +2845,51 @@ impl JsInvoker for Vm {
         )))
     }
 
-    fn construct_value(
+    fn construct_value_with_new_target(
         &mut self,
         heap: &mut Heap,
         target: JsValue,
         args: &[JsValue],
+        new_target: JsValue,
     ) -> JsResult<JsValue> {
         if let Some(fid) = target.as_func_id() {
-            let proto_obj = heap.closure_prototype(fid);
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
             let cl_proto = heap.get_closure(fid).proto_id;
+            let func_proto = &self.prepared.module.functions[cl_proto as usize];
+            if heap.get_closure(fid).is_arrow || func_proto.is_generator || func_proto.is_async {
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
+            let proto_obj = if new_target == target {
+                heap.closure_prototype(fid)
+            } else {
+                let proto_key = heap.well_known.prototype;
+                heap.get_property_invoker(self, new_target, proto_key)?
+                    .as_obj_id()
+                    .unwrap_or_else(|| heap.closure_prototype(fid))
+            };
+            let inst = heap.alloc_object_with_proto(Some(proto_obj));
             let has_super = heap.get_closure(fid).super_ctor.is_some();
             let field_init = heap.get_closure(fid).field_init;
             if !has_super && let Some(fi) = field_init {
                 self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])?;
             }
-            return self.call_proto(
+            return self.call_proto_with_new_target(
                 heap,
                 cl_proto,
                 Some(fid),
                 JsValue::from_obj_id(inst),
                 args,
                 Some(inst),
+                Some(new_target),
             );
         }
-        if let Some(oid) = target.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            return heap.proxy_construct(self, oid, args, target);
+        if let Some(oid) = target.as_obj_id() {
+            if heap.is_proxy_obj(oid) {
+                return heap.proxy_construct(self, oid, args, new_target);
+            }
+            let no_ctor = heap.intern("__no_construct__");
+            if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
         }
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }

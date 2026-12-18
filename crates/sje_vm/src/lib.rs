@@ -688,5 +688,35 @@ mod tests {
             "const inner = new Proxy(Object.freeze({ x: 1 }), {}); let err = ''; try { new Proxy(inner, { get() { return 2; } }).x; } catch (e) { err = e.name; }\nerr;",
         );
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const result = {}; function F() { return result; } function N() {} const o = Reflect.construct(F, [], N);\n[o === result, Object.getPrototypeOf(result) === Object.prototype, Object.getPrototypeOf(result) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_js(
+            "function F(x) { this.x = x; this.isN = new.target === N; this.protoOk = Object.getPrototypeOf(this) === N.prototype; } function N() {} const o = Reflect.construct(F, [7], N);\n[o.x, o.isN, o.protoOk, o instanceof N, o instanceof F].join(',');",
+        );
+        assert_eq!(out, "7,true,true,true,false");
+
+        let out = run_js(
+            "class A { constructor() { this.aNt = new.target === N; } } class B extends A { constructor() { super(); this.bNt = new.target === N; } } function N() {} const o = Reflect.construct(B, [], N);\n[o.aNt, o.bNt, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "let seen = false; function F() {} function N() {} const p = new Proxy(F, { construct(t, args, nt) { seen = nt === N; return Reflect.construct(t, args, nt); } }); const o = Reflect.construct(p, [], N);\n[seen, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "function F() { this.ok = new.target === N; } function N() {} const o = Reflect.construct(new Proxy(F, {}), [], N);\n[o.ok, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const errs = []; for (const fn of [() => Reflect.construct(() => {}, []), () => Reflect.construct(function() {}, [], () => {}), () => Reflect.construct(function() {}, [], Symbol), () => Reflect.construct({}, [])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\nerrs.join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError,TypeError");
     }
 }

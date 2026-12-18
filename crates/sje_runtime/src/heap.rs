@@ -80,6 +80,16 @@ pub trait JsInvoker {
         target: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
+        self.construct_value_with_new_target(heap, target, args, target)
+    }
+
+    fn construct_value_with_new_target(
+        &mut self,
+        heap: &mut Heap,
+        target: JsValue,
+        args: &[JsValue],
+        _new_target: JsValue,
+    ) -> JsResult<JsValue> {
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }
 }
@@ -2237,6 +2247,36 @@ impl Heap {
                     return !p.revoked && self.is_callable_val(p.target);
                 }
                 _ => {}
+            }
+            if let Some(&call_key) = self.intern_map.get("__call__") {
+                return self.has_own_object_prop(oid, call_key);
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `val` can be invoked as a constructor (`new` / `Reflect.construct`).
+    pub fn is_constructor_val(&self, val: JsValue) -> bool {
+        if let Some(fid) = val.as_func_id() {
+            return !self.get_closure(fid).is_arrow;
+        }
+        if val.is_native_fn() {
+            return true;
+        }
+        if let Some(oid) = val.as_obj_id() {
+            match self.get_object(oid).exotic() {
+                Some(ExoticObject::Proxy(p)) => {
+                    return !p.revoked && self.is_constructor_val(p.target);
+                }
+                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                    return false;
+                }
+                _ => {}
+            }
+            if let Some(&no_ctor) = self.intern_map.get("__no_construct__")
+                && self.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+            {
+                return false;
             }
             if let Some(&call_key) = self.intern_map.get("__call__") {
                 return self.has_own_object_prop(oid, call_key);
