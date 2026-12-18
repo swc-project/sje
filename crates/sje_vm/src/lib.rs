@@ -275,6 +275,26 @@ mod tests {
         assert_eq!(out, "body,b,a");
 
         let out = run_js(
+            "const log = []; try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; throw 'err'; } catch (e) { log.push('catch:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "b,a,catch:err");
+
+        let out = run_js(
+            "const log = []; function fail() { throw 'init'; } try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = fail(); } catch (e) { log.push('catch:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "a,catch:init");
+
+        let out = run_js(
+            "const log = []; function f() { using r = { [Symbol.dispose]() { log.push('fn'); } }; throw 'boom'; } try { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "fn,caught:boom");
+
+        let out = run_js(
+            "const log = []; function f() { try { using r = { [Symbol.dispose]() { log.push('r'); } }; return 1; } finally { log.push('fin'); throw 'finErr'; } } try { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "r,fin,caught:finErr");
+
+        let out = run_js(
             "const log = []; const ds = new DisposableStack(); ds.defer(() => log.push('first')); ds.defer(() => log.push('second')); ds.dispose(); [log.join(','), ds.disposed].join('|');",
         );
         assert_eq!(out, "second,first|true");

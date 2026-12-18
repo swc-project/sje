@@ -127,6 +127,19 @@ struct FinallyEntry<B> {
     try_depth: usize,
 }
 
+#[derive(Clone, Copy)]
+struct UsingResource {
+    reg: u16,
+    is_async: bool,
+    start_pc: u32,
+}
+
+struct UsingScope {
+    depth: u32,
+    resources: Vec<UsingResource>,
+    exclusions: Vec<(u32, u32)>,
+}
+
 struct FunctionBuilder<B> {
     name_str: u32,
     arity: u16,
@@ -150,7 +163,7 @@ struct FunctionBuilder<B> {
     loops: Vec<LoopContext>,
     finally_stack: Vec<FinallyEntry<B>>,
     try_exclusions: Vec<Vec<(u32, u32)>>,
-    using_scopes: Vec<(u32, Vec<(u16, bool)>)>,
+    using_scopes: Vec<UsingScope>,
     with_depth: u32,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
@@ -632,6 +645,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_stmt(stmt)?;
         }
 
+        self.emit_using_scope_exit(0);
         let ret_reg = self.cur().completion_reg.unwrap();
         self.cur_mut().emit(Instr::Return { val: ret_reg });
         let main_proto = self.fn_stack.pop().unwrap().finish();
@@ -1209,17 +1223,116 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().scope_depth += 1;
     }
 
+    fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+        let depth = self.cur().scope_depth;
+        let start_pc = self.cur().current_pc();
+        let cur = self.cur_mut();
+        if cur
+            .using_scopes
+            .last()
+            .is_none_or(|scope| scope.depth != depth)
+        {
+            cur.using_scopes.push(UsingScope {
+                depth,
+                resources: Vec::new(),
+                exclusions: Vec::new(),
+            });
+        }
+        cur.using_scopes
+            .last_mut()
+            .unwrap()
+            .resources
+            .push(UsingResource {
+                reg,
+                is_async,
+                start_pc,
+            });
+    }
+
+    fn emit_using_scope_exit(&mut self, depth: u32) {
+        if self
+            .cur()
+            .using_scopes
+            .last()
+            .is_none_or(|scope| scope.depth != depth)
+        {
+            return;
+        }
+        let scope = self.cur_mut().using_scopes.pop().unwrap();
+        if scope.resources.is_empty() {
+            return;
+        }
+
+        let end_pc = self.cur().current_pc();
+        let k = scope.resources.len();
+
+        // Normal-exit path: dispose resources in LIFO order.
+        let mut normal_pcs = vec![0u32; k];
+        for i in (0..k).rev() {
+            normal_pcs[i] = self.cur().current_pc();
+            let res = scope.resources[i];
+            self.cur_mut().emit(Instr::Dispose {
+                reg: res.reg,
+                is_async: res.is_async,
+            });
+        }
+        let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
+
+        // Exceptional-exit path: LIFO disposal ladder preserving the pending exception.
+        let exc_reg = self.cur_mut().alloc_reg();
+        let mut catch_pcs = vec![0u32; k];
+        for i in (0..k).rev() {
+            catch_pcs[i] = self.cur().current_pc();
+            let res = scope.resources[i];
+            self.cur_mut().emit(Instr::Dispose {
+                reg: res.reg,
+                is_async: res.is_async,
+            });
+        }
+        self.cur_mut().emit(Instr::Throw { val: exc_reg });
+
+        let done_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(jump_done, done_pc);
+
+        // Install handlers covering each initialized prefix [start_pc_i, next_start_pc).
+        let cur = self.cur_mut();
+        for i in 0..k {
+            let seg_start = scope.resources[i].start_pc;
+            let seg_end = if i + 1 < k {
+                scope.resources[i + 1].start_pc
+            } else {
+                end_pc
+            };
+            cur.push_handlers_excluding(
+                seg_start,
+                seg_end,
+                catch_pcs[i],
+                exc_reg,
+                &scope.exclusions,
+            );
+        }
+
+        // If a disposer throws on the normal or exceptional path, still dispose earlier resources.
+        for i in 1..k {
+            cur.handlers.push(ExceptionHandler {
+                try_start: normal_pcs[i],
+                try_end: normal_pcs[i] + 1,
+                catch_pc: catch_pcs[i - 1],
+                catch_reg: exc_reg,
+            });
+            cur.handlers.push(ExceptionHandler {
+                try_start: catch_pcs[i],
+                try_end: catch_pcs[i] + 1,
+                catch_pc: catch_pcs[i - 1],
+                catch_reg: exc_reg,
+            });
+        }
+    }
+
     fn leave_scope(&mut self) {
         let depth = self.cur().scope_depth;
         // Dispose any `using` / `await using` resources declared in this block in LIFO order.
-        if let Some((d, _)) = self.cur().using_scopes.last()
-            && *d == depth
-        {
-            let (_, resources) = self.cur_mut().using_scopes.pop().unwrap();
-            for (reg, is_async) in resources.into_iter().rev() {
-                self.cur_mut().emit(Instr::Dispose { reg, is_async });
-            }
-        }
+        self.emit_using_scope_exit(depth);
         let cur = self.cur_mut();
         while cur.locals.last().is_some_and(|l| l.scope_depth == depth) {
             cur.locals.pop();
@@ -1228,16 +1341,33 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
-        let mut to_dispose: Vec<(u16, bool)> = Vec::new();
-        for (d, list) in self.cur().using_scopes.iter().rev() {
-            if *d >= min_depth {
-                for &item in list.iter().rev() {
-                    to_dispose.push(item);
-                }
+        let matching_indices: Vec<usize> = self
+            .cur()
+            .using_scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, scope)| (scope.depth >= min_depth).then_some(idx))
+            .collect();
+        for idx in matching_indices {
+            let resources: Vec<UsingResource> = self.cur().using_scopes[idx]
+                .resources
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            let disp_start = self.cur().current_pc();
+            for res in resources {
+                self.cur_mut().emit(Instr::Dispose {
+                    reg: res.reg,
+                    is_async: res.is_async,
+                });
             }
-        }
-        for (reg, is_async) in to_dispose {
-            self.cur_mut().emit(Instr::Dispose { reg, is_async });
+            let disp_end = self.cur().current_pc();
+            let cur = self.cur_mut();
+            for scope in &mut cur.using_scopes[idx..] {
+                scope.exclusions.push((disp_start, disp_end));
+            }
         }
     }
 
@@ -1440,7 +1570,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::IterClose { iter: ir });
                 }
                 self.emit_active_disposals_above(0);
+                let fin_start = self.cur().current_pc();
                 self.emit_enclosing_finallies(0)?;
+                let fin_end = self.cur().current_pc();
+                if fin_start < fin_end {
+                    for scope in &mut self.cur_mut().using_scopes {
+                        scope.exclusions.push((fin_start, fin_end));
+                    }
+                }
                 self.cur_mut().emit(Instr::Return { val: dst });
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -1597,21 +1734,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
                             }
                             if is_using {
-                                let depth = self.cur().scope_depth;
-                                if self
-                                    .cur()
-                                    .using_scopes
-                                    .last()
-                                    .is_none_or(|(d, _)| *d != depth)
-                                {
-                                    self.cur_mut().using_scopes.push((depth, Vec::new()));
-                                }
-                                self.cur_mut()
-                                    .using_scopes
-                                    .last_mut()
-                                    .unwrap()
-                                    .1
-                                    .push((r, is_async_using));
+                                self.register_using_resource(r, is_async_using);
                             }
                         }
                         VarStorage::LocalCell(slot) => {
@@ -1625,26 +1748,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 }
                                 self.cur_mut().emit(Instr::SetLocalCell { slot, src: tmp });
                                 if is_using {
-                                    let depth = self.cur().scope_depth;
-                                    if self
-                                        .cur()
-                                        .using_scopes
-                                        .last()
-                                        .is_none_or(|(d, _)| *d != depth)
-                                    {
-                                        self.cur_mut().using_scopes.push((depth, Vec::new()));
-                                    }
                                     let keep_reg = self.cur_mut().alloc_reg();
                                     self.cur_mut().emit(Instr::Move {
                                         dst: keep_reg,
                                         src: tmp,
                                     });
-                                    self.cur_mut()
-                                        .using_scopes
-                                        .last_mut()
-                                        .unwrap()
-                                        .1
-                                        .push((keep_reg, is_async_using));
+                                    self.register_using_resource(keep_reg, is_async_using);
                                 } else {
                                     self.cur_mut().next_reg = save;
                                 }
@@ -2543,6 +2652,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_stmt(stmt)?;
         }
 
+        self.emit_using_scope_exit(0);
         let undef = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
