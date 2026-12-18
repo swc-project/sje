@@ -512,6 +512,23 @@ impl Default for FastObjectView {
     }
 }
 
+/// Header of a GC root frame that native code links into the heap.
+///
+/// Native code keeps JavaScript registers in machine registers, where the
+/// garbage collector cannot see them. Each native function therefore owns one
+/// frame on its machine stack: the header is followed by `len` raw
+/// [`JsValue`] bits. The function links the frame on entry, stores its live
+/// values into it before each call that can run JavaScript, and unlinks it on
+/// every exit. [`Heap::collect_garbage`] marks the values of every linked frame.
+#[repr(C)]
+#[derive(Debug)]
+pub struct NativeRootFrame {
+    /// The frame linked before this one, or null.
+    pub prev: *const NativeRootFrame,
+    /// Number of `u64` value slots after the header.
+    pub len: usize,
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -589,6 +606,9 @@ pub struct Heap {
     pub alloc_since_gc: usize,
     pub gc_threshold: usize,
     pub gc_collections: usize,
+
+    /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
+    native_roots: *const NativeRootFrame,
 }
 
 impl Default for Heap {
@@ -809,7 +829,18 @@ impl Heap {
             alloc_since_gc: 0,
             gc_threshold: 100_000,
             gc_collections: 0,
+            native_roots: core::ptr::null(),
         }
+    }
+
+    /// Returns the address of the head of the native GC root frame list.
+    ///
+    /// Native code pushes and pops [`NativeRootFrame`]s through this address.
+    /// A frame may stay linked only while its memory is live and its first
+    /// `len` value slots hold valid `JsValue`s, because
+    /// [`Heap::collect_garbage`] reads and marks every linked frame.
+    pub fn native_roots_head(&mut self) -> *mut *const NativeRootFrame {
+        &raw mut self.native_roots
     }
 
     /// Enables capturing `console.log` output into memory instead of stdout.
@@ -1323,6 +1354,11 @@ impl Heap {
                     cache.slot = slot;
                 }
                 return obj.slots[slot as usize];
+            }
+            if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+            {
+                return val;
             }
             cur = obj.prototype;
             is_own = false;
@@ -1838,19 +1874,23 @@ impl Heap {
             .is_ok())
     }
 
-    /// Reads the raw stored slot value for an own property on `obj_id`.
+    /// Reads the raw stored slot value for an own property on `obj_id`,
+    /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         match key {
-            PropKey::Str(s) => {
-                if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
-                    dict.get(&s).copied()
-                } else {
-                    self.shapes
-                        .lookup_slot(obj.shape_id, s)
-                        .map(|slot| obj.slots[slot as usize])
-                }
+            PropKey::Str(s) => if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                dict.get(&s).copied()
+            } else {
+                self.shapes
+                    .lookup_slot(obj.shape_id, s)
+                    .map(|slot| obj.slots[slot as usize])
             }
+            .or_else(|| {
+                matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                    .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
+                    .flatten()
+            }),
             PropKey::Sym(sym) => obj
                 .rare()
                 .and_then(|r| r.symbol_props.as_ref())
@@ -1936,21 +1976,23 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
-        if let Some(rare) = obj.rare() {
-            if matches!(
-                rare.exotic.as_ref(),
-                Some(crate::exotic::ExoticObject::TypedArray(_))
-            ) && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
-            {
-                return self
-                    .typed_array_len_checked(obj_id)
-                    .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
-            }
-            if let Some(dict) = rare.dict.as_ref() {
-                return dict.contains_key(&key);
-            }
+        if matches!(obj.exotic(), Some(ExoticObject::TypedArray(_)))
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
+        {
+            return self
+                .typed_array_len_checked(obj_id)
+                .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
         }
-        self.shapes.lookup_slot(obj.shape_id, key).is_some()
+        let has_local = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            dict.contains_key(&key)
+        } else {
+            self.shapes.lookup_slot(obj.shape_id, key).is_some()
+        };
+        if has_local {
+            return true;
+        }
+        matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+            && self.resolve_module_ns_forwarded_prop(obj_id, key).is_some()
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -2108,6 +2150,11 @@ impl Heap {
     /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
+        if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
+            let mut keys = Vec::new();
+            self.collect_module_ns_keys(obj_id, &mut keys);
+            return keys;
+        }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
         } else {
@@ -2369,6 +2416,152 @@ impl Heap {
         id
     }
 
+    /// Allocates a new ES Module Namespace exotic object with `Symbol.toStringTag = "Module"`.
+    pub fn alloc_module_namespace(&mut self) -> ObjId {
+        let ns = self.alloc_exotic_object(None, ExoticObject::ModuleNamespace(Box::default()));
+        let tag_sym = self.well_known_symbols.to_string_tag;
+        let mod_str = self.intern("Module");
+        self.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
+        ns
+    }
+
+    /// Registers an explicit named re-export forwarding entry on a module namespace.
+    pub fn add_module_reexport(
+        &mut self,
+        dst_ns: ObjId,
+        exported_name: StrId,
+        src_ns: ObjId,
+        src_name: StrId,
+    ) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && state
+                .forwards
+                .insert(exported_name, (src_ns, src_name))
+                .is_none()
+        {
+            state.forward_order.push(exported_name);
+        }
+    }
+
+    /// Registers a live `export * from ...` source namespace on a module namespace.
+    pub fn add_module_export_star(&mut self, dst_ns: ObjId, src_ns: ObjId) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && !state.star_sources.contains(&src_ns)
+        {
+            state.star_sources.push(src_ns);
+        }
+    }
+
+    pub(crate) fn resolve_module_ns_forwarded_prop(
+        &self,
+        oid: ObjId,
+        key: StrId,
+    ) -> Option<JsValue> {
+        let mut worklist = SmallVec::<[(ObjId, StrId); 8]>::new();
+        let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
+        let mut visited_set: Option<FxHashSet<(ObjId, StrId)>> = None;
+        visited.push((oid, key));
+
+        self.enqueue_module_ns_exotic(oid, key, &mut worklist);
+
+        while let Some((cur_oid, cur_key)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert((cur_oid, cur_key))
+            } else if visited.contains(&(cur_oid, cur_key)) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<(ObjId, StrId)> = visited.iter().copied().collect();
+                let inserted = set.insert((cur_oid, cur_key));
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push((cur_oid, cur_key));
+                true
+            };
+            if !is_new {
+                continue;
+            }
+            let obj = self.get_object(cur_oid);
+            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                if let Some(&val) = dict.get(&cur_key) {
+                    return Some(val);
+                }
+            } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
+                return Some(obj.slots[slot as usize]);
+            }
+            self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
+        }
+        None
+    }
+
+    fn enqueue_module_ns_exotic(
+        &self,
+        oid: ObjId,
+        key: StrId,
+        worklist: &mut SmallVec<[(ObjId, StrId); 8]>,
+    ) {
+        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
+            return;
+        };
+        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
+            worklist.push((target_oid, src_key));
+            return;
+        }
+        if self.get_str(key) != "default" {
+            for &src_oid in ns.star_sources.iter().rev() {
+                worklist.push((src_oid, key));
+            }
+        }
+    }
+
+    fn collect_module_ns_keys(&self, root_oid: ObjId, out: &mut Vec<StrId>) {
+        let mut worklist = SmallVec::<[(ObjId, bool); 8]>::new();
+        let mut visited = SmallVec::<[ObjId; 8]>::new();
+        let mut visited_set: Option<FxHashSet<ObjId>> = None;
+        let mut seen_keys = FxHashSet::default();
+        worklist.push((root_oid, true));
+
+        while let Some((oid, include_default)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert(oid)
+            } else if visited.contains(&oid) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<ObjId> = visited.iter().copied().collect();
+                let inserted = set.insert(oid);
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push(oid);
+                true
+            };
+            if !is_new {
+                continue;
+            }
+            let obj = self.get_object(oid);
+            let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
+                order.as_slice()
+            } else {
+                self.shapes.get(obj.shape_id).keys.as_slice()
+            };
+            for &k in local_keys {
+                if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
+                    out.push(k);
+                }
+            }
+            if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
+                for &k in &ns.forward_order {
+                    if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
+                        out.push(k);
+                    }
+                }
+                for &src_oid in ns.star_sources.iter().rev() {
+                    worklist.push((src_oid, false));
+                }
+            }
+        }
+    }
+
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
     /// exotic callable such as `PromiseResolver`/`BoundNative`, or object with `__call__`).
     pub fn is_callable_val(&self, val: JsValue) -> bool {
@@ -2421,18 +2614,28 @@ impl Heap {
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots` and
     /// built-in globals/prototypes. Returns the number of reclaimed heap slots.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
-        let mut marked_objs = FxHashSet::default();
-        let mut marked_arrs = FxHashSet::default();
-        let mut marked_funcs = FxHashSet::default();
-        let mut marked_upvals = FxHashSet::default();
-        let mut marked_maps = FxHashSet::default();
-        let mut marked_sets = FxHashSet::default();
-        let mut marked_errs = FxHashSet::default();
-        let mut marked_strs = FxHashSet::default();
-        let mut marked_bigints = FxHashSet::default();
+        self.collect_garbage_with_upvalues(roots, &[])
+    }
 
-        let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 20);
+    /// Runs a stop-the-world mark-and-sweep collection starting from `roots`,
+    /// active frame `root_upvalues`, and built-in globals/prototypes.
+    pub fn collect_garbage_with_upvalues(
+        &mut self,
+        roots: &[JsValue],
+        root_upvalues: &[UpvalueId],
+    ) -> usize {
+        let mut marked = GcMarkSets::default();
+
+        let mut worklist: Vec<JsValue> =
+            Vec::with_capacity(roots.len() + root_upvalues.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
+        for &uid in root_upvalues {
+            if marked.upvals.insert(uid.0)
+                && let Some(cell) = &self.upvalues[uid.index()]
+            {
+                worklist.push(cell.value);
+            }
+        }
         worklist.extend(self.globals.values().copied());
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
@@ -2466,6 +2669,18 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        let mut frame = self.native_roots;
+        while !frame.is_null() {
+            // SAFETY: Native code links a frame only while the frame is live and
+            // its first `len` value slots hold valid values; see `native_roots_head`.
+            unsafe {
+                let values = frame.add(1).cast::<u64>();
+                for i in 0..(*frame).len {
+                    worklist.push(JsValue::from_raw_bits(*values.add(i)));
+                }
+                frame = (*frame).prev;
+            }
+        }
 
         let mut live_weak_maps: Vec<ObjId> = Vec::new();
         let mut live_weak_sets: Vec<ObjId> = Vec::new();
@@ -2519,407 +2734,327 @@ impl Heap {
             }
         }
 
-        while let Some(val) = worklist.pop() {
-            if !val.is_heap_ref() {
-                continue;
-            }
-            if let Some(sid) = val.as_str_id() {
-                marked_strs.insert(sid.0);
-            } else if let Some(bid) = val.as_bigint_id() {
-                marked_bigints.insert(bid.0);
-            } else if let Some(oid) = val.as_obj_id() {
-                if !marked_objs.insert(oid.0) {
+        loop {
+            while let Some(val) = worklist.pop() {
+                if !val.is_heap_ref() {
                     continue;
                 }
-                if let Some(obj) = &self.objects[oid.index()] {
-                    if let Some(proto) = obj.prototype {
-                        worklist.push(JsValue::from_obj_id(proto));
+                if let Some(sid) = val.as_str_id() {
+                    marked.strs.insert(sid.0);
+                } else if let Some(bid) = val.as_bigint_id() {
+                    marked.bigints.insert(bid.0);
+                } else if let Some(oid) = val.as_obj_id() {
+                    if !marked.objs.insert(oid.0) {
+                        continue;
                     }
-                    worklist.extend(obj.slots.iter().copied());
-                    if let Some(rare) = obj.rare() {
-                        if let Some(ctor) = rare.constructor_tag {
-                            worklist.push(ctor);
+                    if let Some(obj) = &self.objects[oid.index()] {
+                        if let Some(proto) = obj.prototype {
+                            worklist.push(JsValue::from_obj_id(proto));
                         }
-                        if let Some(dict) = &rare.dict {
-                            for (&k, &v) in dict {
-                                marked_strs.insert(k.0);
-                                worklist.push(v);
+                        worklist.extend(obj.slots.iter().copied());
+                        if let Some(rare) = obj.rare() {
+                            if let Some(ctor) = rare.constructor_tag {
+                                worklist.push(ctor);
                             }
-                        }
-                        if let Some(sym_props) = &rare.symbol_props {
-                            for &v in sym_props.values() {
-                                worklist.push(v);
-                            }
-                        }
-                        if let Some(attrs) = &rare.attrs {
-                            for a in attrs.values() {
-                                if let PropKind::Accessor { get, set } = a.kind {
-                                    worklist.push(get);
-                                    worklist.push(set);
+                            if let Some(dict) = &rare.dict {
+                                for (&k, &v) in dict {
+                                    marked.strs.insert(k.0);
+                                    worklist.push(v);
                                 }
                             }
-                        }
-                        if let Some(privs) = &rare.private_fields {
-                            for p in privs.values() {
-                                match *p {
-                                    PrivateSlot::Data(v) | PrivateSlot::Method(v) => {
-                                        worklist.push(v)
-                                    }
-                                    PrivateSlot::Accessor { get, set } => {
+                            if let Some(sym_props) = &rare.symbol_props {
+                                for &v in sym_props.values() {
+                                    worklist.push(v);
+                                }
+                            }
+                            if let Some(attrs) = &rare.attrs {
+                                for a in attrs.values() {
+                                    if let PropKind::Accessor { get, set } = a.kind {
                                         worklist.push(get);
                                         worklist.push(set);
                                     }
                                 }
                             }
-                        }
-                        if let Some(exotic) = &rare.exotic {
-                            match exotic {
-                                ExoticObject::Generator(g) => {
-                                    if let Some(fid) = g.closure_id {
-                                        worklist.push(JsValue::from_func_id(fid));
-                                    }
-                                    worklist.push(g.this_val);
-                                    worklist.extend(g.regs.iter().copied());
-                                    for &uv in &g.local_cells {
-                                        if marked_upvals.insert(uv.0)
-                                            && let Some(cell) = &self.upvalues[uv.index()]
-                                        {
-                                            worklist.push(cell.value);
+                            if let Some(privs) = &rare.private_fields {
+                                for p in privs.values() {
+                                    match *p {
+                                        PrivateSlot::Data(v) | PrivateSlot::Method(v) => {
+                                            worklist.push(v)
                                         }
-                                    }
-                                    if let Some(ao) = g.arguments_obj {
-                                        worklist.push(JsValue::from_obj_id(ao));
-                                    }
-                                    if let Some(pp) = g.pending_promise {
-                                        worklist.push(JsValue::from_obj_id(pp));
-                                    }
-                                }
-                                ExoticObject::Promise(p) => {
-                                    match p.status {
-                                        PromiseStatus::Fulfilled(v)
-                                        | PromiseStatus::Rejected(v) => worklist.push(v),
-                                        PromiseStatus::Pending => {}
-                                    }
-                                    for r in &p.reactions {
-                                        match r {
-                                            PromiseReaction::Then {
-                                                on_fulfilled,
-                                                on_rejected,
-                                                target_promise,
-                                            } => {
-                                                if let Some(f) = on_fulfilled {
-                                                    worklist.push(*f);
-                                                }
-                                                if let Some(f) = on_rejected {
-                                                    worklist.push(*f);
-                                                }
-                                                worklist
-                                                    .push(JsValue::from_obj_id(*target_promise));
-                                            }
-                                            PromiseReaction::ResumeAsync {
-                                                gen_obj,
-                                                promise_id,
-                                            } => {
-                                                worklist.push(JsValue::from_obj_id(*gen_obj));
-                                                worklist.push(JsValue::from_obj_id(*promise_id));
-                                            }
+                                        PrivateSlot::Accessor { get, set } => {
+                                            worklist.push(get);
+                                            worklist.push(set);
                                         }
                                     }
                                 }
-                                ExoticObject::ArrayIterator { target, .. } => {
-                                    worklist.push(*target);
-                                }
-                                ExoticObject::StringIterator { target, .. } => {
-                                    marked_strs.insert(target.0);
-                                }
-                                ExoticObject::MapIterator { target, .. } => {
-                                    worklist.push(JsValue::from_map_id(*target));
-                                }
-                                ExoticObject::SetIterator { target, .. } => {
-                                    worklist.push(JsValue::from_set_id(*target));
-                                }
-                                ExoticObject::IteratorHelper(h) => match h.as_ref() {
-                                    IteratorHelperState::Map {
-                                        inner, callback, ..
+                            }
+                            if let Some(exotic) = &rare.exotic {
+                                match exotic {
+                                    ExoticObject::Generator(g) => {
+                                        if let Some(fid) = g.closure_id {
+                                            worklist.push(JsValue::from_func_id(fid));
+                                        }
+                                        worklist.push(g.this_val);
+                                        worklist.extend(g.regs.iter().copied());
+                                        for &uv in &g.local_cells {
+                                            if marked.upvals.insert(uv.0)
+                                                && let Some(cell) = &self.upvalues[uv.index()]
+                                            {
+                                                worklist.push(cell.value);
+                                            }
+                                        }
+                                        if let Some(ao) = g.arguments_obj {
+                                            worklist.push(JsValue::from_obj_id(ao));
+                                        }
+                                        if let Some(pp) = g.pending_promise {
+                                            worklist.push(JsValue::from_obj_id(pp));
+                                        }
                                     }
-                                    | IteratorHelperState::Filter {
-                                        inner, callback, ..
-                                    } => {
-                                        worklist.push(*inner);
-                                        worklist.push(*callback);
+                                    ExoticObject::Promise(p) => {
+                                        match p.status {
+                                            PromiseStatus::Fulfilled(v)
+                                            | PromiseStatus::Rejected(v) => worklist.push(v),
+                                            PromiseStatus::Pending => {}
+                                        }
+                                        for r in &p.reactions {
+                                            match r {
+                                                PromiseReaction::Then {
+                                                    on_fulfilled,
+                                                    on_rejected,
+                                                    target_promise,
+                                                } => {
+                                                    if let Some(f) = on_fulfilled {
+                                                        worklist.push(*f);
+                                                    }
+                                                    if let Some(f) = on_rejected {
+                                                        worklist.push(*f);
+                                                    }
+                                                    worklist.push(JsValue::from_obj_id(
+                                                        *target_promise,
+                                                    ));
+                                                }
+                                                PromiseReaction::ResumeAsync {
+                                                    gen_obj,
+                                                    promise_id,
+                                                } => {
+                                                    worklist.push(JsValue::from_obj_id(*gen_obj));
+                                                    worklist
+                                                        .push(JsValue::from_obj_id(*promise_id));
+                                                }
+                                            }
+                                        }
                                     }
-                                    IteratorHelperState::Take { inner, .. }
-                                    | IteratorHelperState::Drop { inner, .. }
-                                    | IteratorHelperState::Wrap { inner, .. } => {
-                                        worklist.push(*inner);
+                                    ExoticObject::ArrayIterator { target, .. } => {
+                                        worklist.push(*target);
                                     }
-                                    IteratorHelperState::FlatMap {
-                                        inner,
-                                        callback,
-                                        current_inner,
+                                    ExoticObject::StringIterator { target, .. } => {
+                                        marked.strs.insert(target.0);
+                                    }
+                                    ExoticObject::MapIterator { target, .. } => {
+                                        worklist.push(JsValue::from_map_id(*target));
+                                    }
+                                    ExoticObject::SetIterator { target, .. } => {
+                                        worklist.push(JsValue::from_set_id(*target));
+                                    }
+                                    ExoticObject::IteratorHelper(h) => match h.as_ref() {
+                                        IteratorHelperState::Map {
+                                            inner, callback, ..
+                                        }
+                                        | IteratorHelperState::Filter {
+                                            inner, callback, ..
+                                        } => {
+                                            worklist.push(*inner);
+                                            worklist.push(*callback);
+                                        }
+                                        IteratorHelperState::Take { inner, .. }
+                                        | IteratorHelperState::Drop { inner, .. }
+                                        | IteratorHelperState::Wrap { inner, .. } => {
+                                            worklist.push(*inner);
+                                        }
+                                        IteratorHelperState::FlatMap {
+                                            inner,
+                                            callback,
+                                            current_inner,
+                                            ..
+                                        } => {
+                                            worklist.push(*inner);
+                                            worklist.push(*callback);
+                                            if let Some(ci) = current_inner {
+                                                worklist.push(*ci);
+                                            }
+                                        }
+                                    },
+                                    ExoticObject::PromiseResolver {
+                                        promise_id,
+                                        already_resolved,
                                         ..
                                     } => {
-                                        worklist.push(*inner);
-                                        worklist.push(*callback);
-                                        if let Some(ci) = current_inner {
-                                            worklist.push(*ci);
+                                        worklist.push(JsValue::from_obj_id(*promise_id));
+                                        worklist.push(JsValue::from_obj_id(*already_resolved));
+                                    }
+                                    ExoticObject::BoundNative { state, .. } => {
+                                        worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::RegExp(_) => {}
+                                    ExoticObject::Proxy(p) => {
+                                        worklist.push(p.target);
+                                        worklist.push(p.handler);
+                                    }
+                                    ExoticObject::WeakMap(_) => {
+                                        live_weak_maps.push(oid);
+                                    }
+                                    ExoticObject::WeakSet(_) => {
+                                        live_weak_sets.push(oid);
+                                    }
+                                    ExoticObject::WeakRef(_) => {
+                                        live_weak_refs.push(oid);
+                                    }
+                                    ExoticObject::FinalizationRegistry(fr) => {
+                                        live_fin_regs.push(oid);
+                                        worklist.push(fr.cleanup_callback);
+                                        for c in &fr.cells {
+                                            worklist.push(c.held_value);
                                         }
                                     }
-                                },
-                                ExoticObject::PromiseResolver {
-                                    promise_id,
-                                    already_resolved,
-                                    ..
-                                } => {
-                                    worklist.push(JsValue::from_obj_id(*promise_id));
-                                    worklist.push(JsValue::from_obj_id(*already_resolved));
-                                }
-                                ExoticObject::BoundNative { state, .. } => {
-                                    worklist.push(JsValue::from_obj_id(*state));
-                                }
-                                ExoticObject::RegExp(_) => {}
-                                ExoticObject::Proxy(p) => {
-                                    worklist.push(p.target);
-                                    worklist.push(p.handler);
-                                }
-                                ExoticObject::WeakMap(_) => {
-                                    live_weak_maps.push(oid);
-                                }
-                                ExoticObject::WeakSet(_) => {
-                                    live_weak_sets.push(oid);
-                                }
-                                ExoticObject::WeakRef(_) => {
-                                    live_weak_refs.push(oid);
-                                }
-                                ExoticObject::FinalizationRegistry(fr) => {
-                                    live_fin_regs.push(oid);
-                                    worklist.push(fr.cleanup_callback);
-                                    for c in &fr.cells {
-                                        worklist.push(c.held_value);
+                                    ExoticObject::ArrayBuffer(_) => {}
+                                    ExoticObject::DataView(dv) => {
+                                        worklist.push(JsValue::from_obj_id(dv.buffer));
+                                    }
+                                    ExoticObject::TypedArray(ta) => {
+                                        worklist.push(JsValue::from_obj_id(ta.buffer));
+                                    }
+                                    ExoticObject::Date(_) => {}
+                                    ExoticObject::ModuleNamespace(ns) => {
+                                        for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
+                                            worklist.push(JsValue::from_str_id(exp_name));
+                                            worklist.push(JsValue::from_obj_id(target_oid));
+                                            worklist.push(JsValue::from_str_id(src_name));
+                                        }
+                                        for &src_oid in &ns.star_sources {
+                                            worklist.push(JsValue::from_obj_id(src_oid));
+                                        }
                                     }
                                 }
-                                ExoticObject::ArrayBuffer(_) => {}
-                                ExoticObject::DataView(dv) => {
-                                    worklist.push(JsValue::from_obj_id(dv.buffer));
-                                }
-                                ExoticObject::TypedArray(ta) => {
-                                    worklist.push(JsValue::from_obj_id(ta.buffer));
-                                }
-                                ExoticObject::Date(_) => {}
                             }
                         }
                     }
-                }
-            } else if let Some(aid) = val.as_arr_id() {
-                if !marked_arrs.insert(aid.0) {
-                    continue;
-                }
-                if let Some(arr) = &self.arrays[aid.index()] {
-                    worklist.extend(arr.elements.iter().copied());
-                    if let Some(extra) = arr.extra_props {
-                        worklist.push(JsValue::from_obj_id(extra));
+                } else if let Some(aid) = val.as_arr_id() {
+                    if !marked.arrs.insert(aid.0) {
+                        continue;
                     }
-                }
-            } else if let Some(fid) = val.as_func_id() {
-                if !marked_funcs.insert(fid.0) {
-                    continue;
-                }
-                if let Some(cl) = &self.closures[fid.index()] {
-                    marked_strs.insert(cl.name.0);
-                    if let Some(proto) = cl.prototype {
-                        worklist.push(JsValue::from_obj_id(proto));
-                    }
-                    if let Some(bt) = cl.bound_this {
-                        worklist.push(bt);
-                    }
-                    if let Some(extra) = cl.extra_props {
-                        worklist.push(JsValue::from_obj_id(extra));
-                    }
-                    if let Some(home) = cl.home_object {
-                        worklist.push(home);
-                    }
-                    if let Some(sc) = cl.super_ctor {
-                        worklist.push(sc);
-                    }
-                    if let Some(fi) = cl.field_init {
-                        worklist.push(fi);
-                    }
-                    if let Some(me) = cl.module_exports {
-                        worklist.push(JsValue::from_obj_id(me));
-                    }
-                    for &uid in &cl.upvalues {
-                        if marked_upvals.insert(uid.0)
-                            && let Some(cell) = &self.upvalues[uid.index()]
-                        {
-                            worklist.push(cell.value);
+                    if let Some(arr) = &self.arrays[aid.index()] {
+                        worklist.extend(arr.elements.iter().copied());
+                        if let Some(extra) = arr.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
                         }
                     }
-                }
-            } else if let Some(mid) = val.as_map_id() {
-                if !marked_maps.insert(mid.0) {
-                    continue;
-                }
-                if let Some(map) = &self.maps[mid.index()] {
-                    for (k, v) in map.entries.iter().flatten() {
-                        worklist.push(*k);
-                        worklist.push(*v);
+                } else if let Some(fid) = val.as_func_id() {
+                    if !marked.funcs.insert(fid.0) {
+                        continue;
                     }
-                }
-            } else if let Some(sid) = val.as_set_id() {
-                if !marked_sets.insert(sid.0) {
-                    continue;
-                }
-                if let Some(set) = &self.sets[sid.index()] {
-                    for v in set.entries.iter().flatten() {
-                        worklist.push(*v);
-                    }
-                }
-            } else if let Some(eid) = val.as_err_id() {
-                if !marked_errs.insert(eid.0) {
-                    continue;
-                }
-                if let Some(err) = &self.errors[eid.index()] {
-                    marked_strs.insert(err.name.0);
-                    marked_strs.insert(err.message.0);
-                }
-            }
-        }
-
-        // Ephemeron fixpoint for live WeakMaps: mark values whose keys are live.
-        let is_val_marked = |v: JsValue,
-                             m_objs: &FxHashSet<u32>,
-                             m_arrs: &FxHashSet<u32>,
-                             m_funcs: &FxHashSet<u32>,
-                             m_maps: &FxHashSet<u32>,
-                             m_sets: &FxHashSet<u32>,
-                             m_errs: &FxHashSet<u32>|
-         -> bool {
-            if let Some(o) = v.as_obj_id() {
-                m_objs.contains(&o.0)
-            } else if let Some(a) = v.as_arr_id() {
-                m_arrs.contains(&a.0)
-            } else if let Some(f) = v.as_func_id() {
-                m_funcs.contains(&f.0)
-            } else if let Some(m) = v.as_map_id() {
-                m_maps.contains(&m.0)
-            } else if let Some(s) = v.as_set_id() {
-                m_sets.contains(&s.0)
-            } else if let Some(e) = v.as_err_id() {
-                m_errs.contains(&e.0)
-            } else {
-                true
-            }
-        };
-
-        if !live_weak_maps.is_empty() {
-            loop {
-                let mut added = false;
-                for &wm_oid in &live_weak_maps {
-                    if let Some(Some(obj)) = self.objects.get(wm_oid.index())
-                        && let Some(ExoticObject::WeakMap(wm)) = obj.exotic()
-                    {
-                        for (&k_bits, &val) in &wm.entries {
-                            let k = JsValue::from_raw_bits(k_bits);
-                            if is_val_marked(
-                                k,
-                                &marked_objs,
-                                &marked_arrs,
-                                &marked_funcs,
-                                &marked_maps,
-                                &marked_sets,
-                                &marked_errs,
-                            ) && !is_val_marked(
-                                val,
-                                &marked_objs,
-                                &marked_arrs,
-                                &marked_funcs,
-                                &marked_maps,
-                                &marked_sets,
-                                &marked_errs,
-                            ) {
-                                worklist.push(val);
-                                added = true;
-                            }
-                        }
-                    }
-                }
-                if !added {
-                    break;
-                }
-                while let Some(val) = worklist.pop() {
-                    if let Some(oid) = val.as_obj_id()
-                        && marked_objs.insert(oid.0)
-                        && let Some(obj) = &self.objects[oid.index()]
-                    {
-                        if let Some(proto) = obj.prototype {
+                    if let Some(cl) = &self.closures[fid.index()] {
+                        marked.strs.insert(cl.name.0);
+                        if let Some(proto) = cl.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
                         }
-                        worklist.extend(obj.slots.iter().copied());
-                    } else if let Some(aid) = val.as_arr_id()
-                        && marked_arrs.insert(aid.0)
-                        && let Some(arr) = &self.arrays[aid.index()]
-                    {
-                        worklist.extend(arr.elements.iter().copied());
-                    } else if let Some(sid) = val.as_str_id() {
-                        marked_strs.insert(sid.0);
-                    } else if let Some(bid) = val.as_bigint_id() {
-                        marked_bigints.insert(bid.0);
-                    } else if let Some(fid) = val.as_func_id() {
-                        marked_funcs.insert(fid.0);
-                    } else if let Some(mid) = val.as_map_id() {
-                        marked_maps.insert(mid.0);
-                    } else if let Some(set_id) = val.as_set_id() {
-                        marked_sets.insert(set_id.0);
-                    } else if let Some(eid) = val.as_err_id() {
-                        marked_errs.insert(eid.0);
+                        if let Some(bt) = cl.bound_this {
+                            worklist.push(bt);
+                        }
+                        if let Some(extra) = cl.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
+                        if let Some(home) = cl.home_object {
+                            worklist.push(home);
+                        }
+                        if let Some(sc) = cl.super_ctor {
+                            worklist.push(sc);
+                        }
+                        if let Some(fi) = cl.field_init {
+                            worklist.push(fi);
+                        }
+                        if let Some(me) = cl.module_exports {
+                            worklist.push(JsValue::from_obj_id(me));
+                        }
+                        for &uid in &cl.upvalues {
+                            if marked.upvals.insert(uid.0)
+                                && let Some(cell) = &self.upvalues[uid.index()]
+                            {
+                                worklist.push(cell.value);
+                            }
+                        }
+                    }
+                } else if let Some(mid) = val.as_map_id() {
+                    if !marked.maps.insert(mid.0) {
+                        continue;
+                    }
+                    if let Some(map) = &self.maps[mid.index()] {
+                        for (k, v) in map.entries.iter().flatten() {
+                            worklist.push(*k);
+                            worklist.push(*v);
+                        }
+                    }
+                } else if let Some(sid) = val.as_set_id() {
+                    if !marked.sets.insert(sid.0) {
+                        continue;
+                    }
+                    if let Some(set) = &self.sets[sid.index()] {
+                        for v in set.entries.iter().flatten() {
+                            worklist.push(*v);
+                        }
+                    }
+                } else if let Some(eid) = val.as_err_id() {
+                    if !marked.errs.insert(eid.0) {
+                        continue;
+                    }
+                    if let Some(err) = &self.errors[eid.index()] {
+                        marked.strs.insert(err.name.0);
+                        marked.strs.insert(err.message.0);
                     }
                 }
+            }
+
+            if live_weak_maps.is_empty() {
+                break;
+            }
+
+            // Ephemeron fixpoint for live WeakMaps: queue unmarked values whose keys are live
+            // so they pass through the full tracer above (including newly discovered weak collections).
+            let mut added = false;
+            for &wm_oid in &live_weak_maps {
+                if let Some(Some(obj)) = self.objects.get(wm_oid.index())
+                    && let Some(ExoticObject::WeakMap(wm)) = obj.exotic()
+                {
+                    for (&k_bits, &val) in &wm.entries {
+                        let k = JsValue::from_raw_bits(k_bits);
+                        if marked.is_marked(k) && !marked.is_marked(val) {
+                            worklist.push(val);
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
             }
         }
 
         // Weak cleanup: prune dead WeakMap/WeakSet entries, clear dead WeakRefs, queue FinalizationRegistry callbacks.
         for &wm_oid in &live_weak_maps {
             if let Some(ExoticObject::WeakMap(wm)) = self.get_object_mut(wm_oid).exotic_mut() {
-                wm.entries.retain(|&k_bits, _| {
-                    is_val_marked(
-                        JsValue::from_raw_bits(k_bits),
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    )
-                });
+                wm.entries
+                    .retain(|&k_bits, _| marked.is_marked(JsValue::from_raw_bits(k_bits)));
             }
         }
         for &ws_oid in &live_weak_sets {
             if let Some(ExoticObject::WeakSet(ws)) = self.get_object_mut(ws_oid).exotic_mut() {
-                ws.entries.retain(|&k_bits| {
-                    is_val_marked(
-                        JsValue::from_raw_bits(k_bits),
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    )
-                });
+                ws.entries
+                    .retain(|&k_bits| marked.is_marked(JsValue::from_raw_bits(k_bits)));
             }
         }
         for &wr_oid in &live_weak_refs {
             if let Some(ExoticObject::WeakRef(wr)) = self.get_object_mut(wr_oid).exotic_mut()
                 && let Some(t) = wr.target
-                && !is_val_marked(
-                    t,
-                    &marked_objs,
-                    &marked_arrs,
-                    &marked_funcs,
-                    &marked_maps,
-                    &marked_sets,
-                    &marked_errs,
-                )
+                && !marked.is_marked(t)
             {
                 wr.target = None;
             }
@@ -2931,15 +3066,7 @@ impl Heap {
             {
                 let cb = fr.cleanup_callback;
                 fr.cells.retain(|cell| {
-                    let alive = is_val_marked(
-                        cell.target,
-                        &marked_objs,
-                        &marked_arrs,
-                        &marked_funcs,
-                        &marked_maps,
-                        &marked_sets,
-                        &marked_errs,
-                    );
+                    let alive = marked.is_marked(cell.target);
                     if !alive {
                         fired.push((cb, cell.held_value));
                     }
@@ -2958,7 +3085,7 @@ impl Heap {
         let mut freed = 0usize;
 
         for (i, slot) in self.objects.iter_mut().enumerate() {
-            if slot.is_some() && !marked_objs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.objs.contains(&(i as u32)) {
                 *slot = None;
                 self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
@@ -2966,7 +3093,7 @@ impl Heap {
             }
         }
         for (i, slot) in self.arrays.iter_mut().enumerate() {
-            if slot.is_some() && !marked_arrs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.arrs.contains(&(i as u32)) {
                 *slot = None;
                 self.fast_arrays[i] = FastArrayView::default();
                 self.free_arrays.push(i as u32);
@@ -2974,35 +3101,35 @@ impl Heap {
             }
         }
         for (i, slot) in self.closures.iter_mut().enumerate() {
-            if slot.is_some() && !marked_funcs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.funcs.contains(&(i as u32)) {
                 *slot = None;
                 self.free_closures.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.upvalues.iter_mut().enumerate() {
-            if slot.is_some() && !marked_upvals.contains(&(i as u32)) {
+            if slot.is_some() && !marked.upvals.contains(&(i as u32)) {
                 *slot = None;
                 self.free_upvalues.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.maps.iter_mut().enumerate() {
-            if slot.is_some() && !marked_maps.contains(&(i as u32)) {
+            if slot.is_some() && !marked.maps.contains(&(i as u32)) {
                 *slot = None;
                 self.free_maps.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.sets.iter_mut().enumerate() {
-            if slot.is_some() && !marked_sets.contains(&(i as u32)) {
+            if slot.is_some() && !marked.sets.contains(&(i as u32)) {
                 *slot = None;
                 self.free_sets.push(i as u32);
                 freed += 1;
             }
         }
         for (i, slot) in self.errors.iter_mut().enumerate() {
-            if slot.is_some() && !marked_errs.contains(&(i as u32)) {
+            if slot.is_some() && !marked.errs.contains(&(i as u32)) {
                 *slot = None;
                 self.free_errors.push(i as u32);
                 freed += 1;
@@ -3011,7 +3138,7 @@ impl Heap {
         for (i, slot) in self.strings.iter_mut().enumerate() {
             if let Some(s) = slot
                 && !s.interned
-                && !marked_strs.contains(&(i as u32))
+                && !marked.strs.contains(&(i as u32))
             {
                 *slot = None;
                 self.free_strings.push(i as u32);
@@ -3019,7 +3146,7 @@ impl Heap {
             }
         }
         for (i, slot) in self.bigints.iter_mut().enumerate() {
-            if slot.is_some() && !marked_bigints.contains(&(i as u32)) {
+            if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;
                 self.free_bigints.push(i as u32);
                 freed += 1;
@@ -3029,6 +3156,47 @@ impl Heap {
         self.alloc_since_gc = 0;
         self.gc_collections += 1;
         freed
+    }
+}
+
+#[derive(Default)]
+struct GcMarkSets {
+    objs: FxHashSet<u32>,
+    arrs: FxHashSet<u32>,
+    funcs: FxHashSet<u32>,
+    upvals: FxHashSet<u32>,
+    maps: FxHashSet<u32>,
+    sets: FxHashSet<u32>,
+    errs: FxHashSet<u32>,
+    strs: FxHashSet<u32>,
+    bigints: FxHashSet<u32>,
+}
+
+impl GcMarkSets {
+    #[inline]
+    fn is_marked(&self, v: JsValue) -> bool {
+        if !v.is_heap_ref() {
+            return true;
+        }
+        if let Some(o) = v.as_obj_id() {
+            self.objs.contains(&o.0)
+        } else if let Some(a) = v.as_arr_id() {
+            self.arrs.contains(&a.0)
+        } else if let Some(f) = v.as_func_id() {
+            self.funcs.contains(&f.0)
+        } else if let Some(m) = v.as_map_id() {
+            self.maps.contains(&m.0)
+        } else if let Some(s) = v.as_set_id() {
+            self.sets.contains(&s.0)
+        } else if let Some(e) = v.as_err_id() {
+            self.errs.contains(&e.0)
+        } else if let Some(s) = v.as_str_id() {
+            self.strs.contains(&s.0)
+        } else if let Some(b) = v.as_bigint_id() {
+            self.bigints.contains(&b.0)
+        } else {
+            true
+        }
     }
 }
 

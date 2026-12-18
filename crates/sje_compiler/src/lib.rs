@@ -6,7 +6,9 @@ pub mod optimizer;
 pub mod serialize;
 
 pub use compiler::{CompileError, compile_module_source, compile_source};
-pub use ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+pub use ir::{
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, UpvalueDesc,
+};
 pub use serialize::{decode_module, encode_module};
 
 #[cfg(test)]
@@ -57,6 +59,17 @@ mod tests {
         assert_eq!(decoded.strings, module.strings);
         assert_eq!(decoded.functions.len(), module.functions.len());
         assert_eq!(decoded.functions[1].code, module.functions[1].code);
+
+        let mod_src = "export * from './a.mjs'; export { x as y } from './b.mjs';";
+        let esm = compile_module_source(mod_src, "barrel.mjs").unwrap();
+        let esm_bytes = encode_module(&esm);
+        let esm_decoded = decode_module(&esm_bytes).unwrap();
+        assert_eq!(esm_decoded.strings, esm.strings);
+        assert_eq!(esm_decoded.module_deps, esm.module_deps);
+        assert_eq!(esm_decoded.functions.len(), esm.functions.len());
+        for (a, b) in esm_decoded.functions.iter().zip(esm.functions.iter()) {
+            assert_eq!(a.code, b.code);
+        }
     }
 
     #[test]
