@@ -1095,6 +1095,9 @@ fn array_copy_within(
         .map(|n| clamp_idx(n, len))
         .unwrap_or(len);
     let count = end.saturating_sub(from).min(len.saturating_sub(to));
+    if h.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
+    }
     let slice = h.get_array(aid).elements[from..from + count].to_vec();
     h.get_array_mut(aid).elements[to..to + count].copy_from_slice(&slice);
     Ok(t)

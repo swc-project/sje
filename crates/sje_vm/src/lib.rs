@@ -168,6 +168,13 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "let hits = 0; const k = 'y'; const o = { get x() { return 1; }, set x(v) { hits++; }, x: 2, set y(v) { hits++; }, [k]: 3 }; [o.x, o.y, hits, Object.getOwnPropertyDescriptor(o, 'x').value].join(',');"
+            ),
+            "2,3,0,2"
+        );
+
+        assert_eq!(
+            run_js(
                 "const o = {}; Object.defineProperty(o, 'a', { value: 7, writable: false, enumerable: false, configurable: false }); o.a = 99; [o.a, Object.keys(o).length, Object.getOwnPropertyNames(o).join(','), Object.getOwnPropertyDescriptor(o, 'a').writable].join(',');"
             ),
             "7,0,a,false"
@@ -238,6 +245,24 @@ mod tests {
             "const fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
         );
         assert_eq!(out, "0,1,2");
+
+        let out = run_js("function f(x) { const get = () => x; 99; var x; return get(); }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const log = []; function f(flag) { try { try { return 1; } finally { log.push('inner'); if (flag) return 2; } } finally { log.push('outer'); } }\n[f(true), f(false), log.join(',')].join('|');",
+        );
+        assert_eq!(out, "2|1|inner,outer,inner,outer");
+
+        let out = run_js(
+            "let n = 0; function f() { try { return 1; } catch (e) { n += 100; } finally { n++; throw 'boom'; } }\nlet caught = ''; try { f(); } catch (e) { caught = e; }\n[n, caught].join(',');",
+        );
+        assert_eq!(out, "1,boom");
+
+        let out = run_js(
+            "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "outer-fin,caught:err");
     }
 
     #[test]
@@ -251,6 +276,109 @@ mod tests {
             "class Counter { #n = 0; get val() { return this.#n; } set val(v) { this.#n = v; } #double(x) { return x * 2; } run() { return this.#double(this.#n); } }\nconst c = new Counter(); c.val = 6; [c.val, c.run(), Object.keys(c).length].join(',');",
         );
         assert_eq!(out, "6,12,0");
+
+        let out = run_js(
+            "let hits = 0; class A { set x(v) { hits++; } set y(v) { hits++; } }\nclass B extends A { x = 1; ['y'] = 2; static z = 3; }\nconst b = new B(); [hits, b.x, b.y, B.z, Object.keys(b).join(',')].join('|');",
+        );
+        assert_eq!(out, "0|1|2|3|x,y");
+
+        let out = run_js(
+            "const target = {}; class A { constructor() { return new Proxy(target, {}); } }\nclass B extends A { x = 1; ['y'] = 2; }\nconst b = new B(); [b.x, b.y, target.x, target.y].join(',');",
+        );
+        assert_eq!(out, "1,2,1,2");
+
+        let out = run_js(
+            "const log = []; class A { constructor() { return new Proxy({}, { defineProperty(t, k, d) { log.push(k + ':' + d.value + ':' + d.writable + ':' + d.enumerable + ':' + d.configurable); return Reflect.defineProperty(t, k, d); } }); } }\nclass B extends A { x = 10; ['y'] = 20; }\nconst b = new B(); [b.x, b.y, log.join('|')].join(';');",
+        );
+        assert_eq!(out, "10;20;x:10:true:true:true|y:20:true:true:true");
+
+        let out = run_js(
+            "class A { constructor() { return new Proxy({}, { defineProperty() { return false; } }); } }\nclass B extends A { x = 1; }\nlet err = ''; try { new B(); } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { constructor() { return new Uint8Array(2); } }\nclass B extends A { 0 = 263; [1] = { valueOf() { return 9; } }; tag = 'ok'; '01' = 5; }\nconst b = new B(); [b[0], b[1], b.tag, Object.getOwnPropertyDescriptor(b, '01').value].join(',');",
+        );
+        assert_eq!(out, "7,9,ok,5");
+
+        let out = run_js(
+            "class A { constructor() { return new BigInt64Array(1); } }\nclass B extends A { 0 = 42n; }\nclass C extends A { 0 = 1; }\nlet err = ''; try { new C(); } catch (e) { err = e.name; }\n[new B()[0].toString(), err].join(',');",
+        );
+        assert_eq!(out, "42,TypeError");
+
+        let out = run_js(
+            "class A { constructor() { return new Uint8Array(1); } }\nfunction tryKey(k) { class B extends A { [k] = 1; } try { new B(); return 'ok'; } catch (e) { return e.name; } }\n[tryKey(1), tryKey('-0'), tryKey(-1), tryKey(1.5), tryKey('NaN')].join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,TypeError");
+
+        let out = run_js(
+            "const sym = Symbol('tag');\nclass AM { constructor() { return new Map(); } }\nclass BM extends AM { x = 1; [sym] = 'ok'; }\nconst m = new BM();\nclass AS { constructor() { return new Set([10]); } }\nclass BS extends AS { x = 3; }\nconst s = new BS();\nclass AE { constructor() { return new Error('boom'); } }\nclass BE extends AE { code = 500; }\nconst e = new BE();\n[m.size, m.x, m[sym], 'x' in m, sym in m, s.size, s.x, e.message, e.code].join(',');",
+        );
+        assert_eq!(out, "0,1,ok,true,true,1,3,boom,500");
+
+        let out = run_js(
+            "let n = 0; class C { [++n] = 1; } const a = new C(); const b = new C(); [n, Object.keys(a)[0], Object.keys(b)[0]].join(',');",
+        );
+        assert_eq!(out, "1,1,1");
+
+        let out = run_js(
+            "const log = []; const kObj = { toString() { log.push('toStr'); return 'p'; } };\nclass C { [kObj] = (log.push('inst'), 10); static [(log.push('sk'), 's')] = (log.push('sv'), 20); }\nconst c1 = new C(); const c2 = new C(); [c1.p, c2.p, C.s, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "10|10|20|toStr,sk,sv,inst,inst");
+
+        let out = run_js(
+            "const classes = []; for (let i = 0; i < 3; i++) { classes.push(class { ['k' + i] = i * 10; }); }\nclasses.map((K, i) => new K()['k' + i]).join(',');",
+        );
+        assert_eq!(out, "0,10,20");
+
+        let out = run_js(
+            "function A() {} const p = A.prototype; class B extends A { [(A.prototype = {}, 'm')]() { return 1; } }\nObject.getPrototypeOf(B.prototype) === p;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; function Base() {} const P = new Proxy(Base, { get(t, k) { if (k === 'prototype') log.push('proto'); return Reflect.get(t, k); } });\nclass B extends P { [(log.push('key'), 'm')]() {} }\n[Object.getPrototypeOf(B.prototype) === Base.prototype, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "true|proto,key");
+
+        let out = run_js(
+            "let caught = ''; try { class C { [{ toString() { throw 'method-key'; } }]() {} } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "method-key");
+
+        let out = run_js(
+            "let caught = ''; try { class C { [{ toString() { throw 'field-key'; } }] = 1; } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "field-key");
+
+        let out = run_js(
+            "let caught = ''; try { const o = { [{ toString() { throw 'obj-key'; } }]: 1 }; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "obj-key");
+
+        let out = run_js(
+            "function make() { return class { #x = 1; static has(o) { return #x in o; } static read(o) { return o.#x; } }; }\nconst A = make(); const B = make(); const a = new A(); let err = ''; try { B.read(a); } catch (e) { err = e.name; }\n[A.has(a), B.has(a), A.read(a), err].join(',');",
+        );
+        assert_eq!(out, "true,false,1,TypeError");
+
+        let out = run_js(
+            "const cs = []; for (let i = 0; i < 2; i++) { cs.push(class { #v = i; static has(o) { return #v in o; } }); }\nconst a = new cs[0](); const b = new cs[1](); [cs[0].has(a), cs[0].has(b), cs[1].has(a), cs[1].has(b)].join(',');",
+        );
+        assert_eq!(out, "true,false,false,true");
+
+        let out = run_js(
+            "let __priv_brand_0 = 42; class C { #x = __priv_brand_0; read() { return this.#x; } }\nnew C().read();",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js("let __cls_key_0 = 99; class C { ['k'] = __cls_key_0; }\nnew C().k;");
+        assert_eq!(out, "99");
+
+        let out = run_js(
+            "let __priv_brand_0 = 10; let __cls_key_1 = 20; class C { #x = __priv_brand_0; ['y'] = __cls_key_1; read() { return this.#x + this.y; } }\nnew C().read();",
+        );
+        assert_eq!(out, "30");
 
         let out = run_js(
             "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",
@@ -268,9 +396,32 @@ mod tests {
         assert_eq!(out, "a\nb|c|,a\\nb,true,15");
 
         let out = run_js(
+            "function tag(s, v) { return [s, v]; }\nfunction f(v) { return tag`x${v}`; }\nconst a = f(1); const b = f(2); const c = tag`x${3}`;\n[a[0] === b[0], a[0].raw === b[0].raw, a[0] === c[0], a[1], b[1], eval('tag`y${4}`')[0][0]].join(',');",
+        );
+        assert_eq!(out, "true,true,false,1,2,y");
+
+        let out = run_js(
+            "function tag(s) { const old = s[0]; const oldRaw = s.raw[0]; s[0] = 'bad'; s.raw[0] = 'badRaw'; s.length = 0; s.raw.length = 0; delete s[0]; let pushed = false; try { s.push('x'); } catch { pushed = true; } return [old, oldRaw, s.length, s.raw.length, Object.isFrozen(s), Object.isFrozen(s.raw), pushed].join(':'); }\nfunction f() { return tag`a\\nb`; }\n[f(), f()].join(',');",
+        );
+        assert_eq!(
+            out,
+            "a\nb:a\\nb:1:1:true:true:true,a\nb:a\\nb:1:1:true:true:true"
+        );
+
+        let out = run_js(
             "const obj = { a: 10, b: 20, [Symbol.unscopables]: { b: true } }; let b = 99; let out = 0; with (obj) { out = a + b; }\nout;",
         );
         assert_eq!(out, "109");
+
+        let out = run_js(
+            "const o = { x: 1 }; let out = 0; with (o) { let x = 2; x = 5; out = x; }\n[out, o.x].join(',');",
+        );
+        assert_eq!(out, "5,1");
+
+        let out = run_js(
+            "const o1 = { x: 1 }; const o2 = { y: 9 }; let r1 = 0; let r2 = 0; with (o1) { let x = 2; with (o2) { r1 = x + y; x = 7; } r2 = x; }\n[r1, r2, o1.x].join(',');",
+        );
+        assert_eq!(out, "11,7,1");
 
         let out = run_js(
             "const f = new Function('a', 'b', 'return a * b + 1'); [eval('2 + 3 * 4'), f(6, 7)].join(',');",
@@ -281,6 +432,56 @@ mod tests {
             "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); }\nlog.join(',');",
         );
         assert_eq!(out, "body,b,a");
+
+        let out = run_js(
+            "const log = []; try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; throw 'err'; } catch (e) { log.push('catch:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "b,a,catch:err");
+
+        let out = run_js(
+            "const log = []; function fail() { throw 'init'; } try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = fail(); } catch (e) { log.push('catch:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "a,catch:init");
+
+        let out = run_js(
+            "const log = []; function f() { using r = { [Symbol.dispose]() { log.push('fn'); } }; throw 'boom'; } try { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "fn,caught:boom");
+
+        let out = run_js(
+            "const log = []; function f() { try { using r = { [Symbol.dispose]() { log.push('r'); } }; return 1; } finally { log.push('fin'); throw 'finErr'; } } try { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "r,fin,caught:finErr");
+
+        let out = run_js(
+            "try { using r = { [Symbol.dispose]() { throw 'dispose'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,dispose,body");
+
+        let out = run_js(
+            "try { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed.name, e.suppressed.error, e.suppressed.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,SuppressedError,d2,body");
+
+        let out = run_js(
+            "const log = []; try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; throw 'body'; } catch (e) { log.push([e.name, e.error, e.suppressed].join(':')); }\nlog.join(',');",
+        );
+        assert_eq!(out, "a,SuppressedError:d2:body");
+
+        let out = run_js(
+            "try { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "function f() { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; return 1; } try { f(); } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "try { using outer = { [Symbol.dispose]() { throw 'out'; } }; { using inner = { [Symbol.dispose]() { throw 'in'; } }; throw 'body'; } } catch (e) { [e.name, e.error, e.suppressed.name, e.suppressed.error, e.suppressed.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,out,SuppressedError,in,body");
 
         let out = run_js(
             "const log = []; const ds = new DisposableStack(); ds.defer(() => log.push('first')); ds.defer(() => log.push('second')); ds.dispose(); [log.join(','), ds.disposed].join('|');",

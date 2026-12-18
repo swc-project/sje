@@ -23,6 +23,7 @@ pub struct PreparedModule {
     pub str_ids: Vec<StrId>,
     pub consts: Vec<JsValue>,
     pub ics: Vec<Vec<ShapeIc>>,
+    pub template_cache: Vec<JsValue>,
     pub call_key: StrId,
     pub construct_key: StrId,
 }
@@ -53,6 +54,7 @@ impl PreparedModule {
             .iter()
             .map(|f| vec![ShapeIc::new(); f.ic_count as usize])
             .collect();
+        let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         let call_key = heap.intern("__call__");
         let construct_key = heap.intern("__construct__");
         Self {
@@ -60,6 +62,7 @@ impl PreparedModule {
             str_ids,
             consts,
             ics,
+            template_cache,
             call_key,
             construct_key,
         }
@@ -516,6 +519,7 @@ impl Vm {
         let str_off = self.prepared.str_ids.len() as u32;
         let const_off = self.prepared.consts.len() as u32;
         let fn_off = self.prepared.module.functions.len() as u32;
+        let site_off = self.prepared.module.template_sites.len() as u32;
 
         let new_str_ids: Vec<StrId> = module.strings.iter().map(|s| heap.intern(s)).collect();
         let new_consts: Vec<JsValue> = module
@@ -539,11 +543,19 @@ impl Vm {
         for func in &mut module.functions {
             func.name_str += str_off;
             for instr in &mut func.code {
-                rebase_instr(instr, str_off, const_off, fn_off);
+                rebase_instr(instr, str_off, const_off, fn_off, site_off);
             }
             self.prepared
                 .ics
                 .push(vec![ShapeIc::new(); func.ic_count as usize]);
+        }
+        for (cooked, raw) in &mut module.template_sites {
+            for idx in cooked {
+                *idx += str_off;
+            }
+            for idx in raw {
+                *idx += str_off;
+            }
         }
 
         self.prepared.str_ids.extend(new_str_ids);
@@ -551,6 +563,14 @@ impl Vm {
         self.prepared.module.strings.extend(module.strings);
         self.prepared.module.constants.extend(module.constants);
         self.prepared.module.functions.extend(module.functions);
+        self.prepared.template_cache.resize(
+            self.prepared.module.template_sites.len() + module.template_sites.len(),
+            JsValue::EMPTY,
+        );
+        self.prepared
+            .module
+            .template_sites
+            .extend(module.template_sites);
         fn_off
     }
 
@@ -1981,6 +2001,32 @@ impl Vm {
                     let v = self.regs[base + val as usize];
                     heap.set_element_invoker(self, target, k, v).map(|()| None)
                 }
+                Instr::DefineOwnProp { obj, key, val } => {
+                    let target = self.regs[base + obj as usize];
+                    let v = self.regs[base + val as usize];
+                    let key_id = self.prepared.str_ids[key as usize];
+                    heap.create_data_property_str(self, target, key_id, v)
+                        .map(|()| None)
+                }
+                Instr::DefineDataProp { obj, key, val } => {
+                    let target = self.regs[base + obj as usize];
+                    let k = self.regs[base + key as usize];
+                    let v = self.regs[base + val as usize];
+                    heap.to_prop_key_invoker(self, k)
+                        .and_then(|pkey| heap.create_data_property(self, target, pkey, v))
+                        .map(|()| None)
+                }
+                Instr::ToPropKey { dst, src } => {
+                    let v = self.regs[base + src as usize];
+                    heap.to_prop_key_invoker(self, v).map(|pkey| {
+                        let out = match pkey {
+                            sje_runtime::PropKey::Str(s) => JsValue::from_str_id(s),
+                            sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
+                        };
+                        self.regs[base + dst as usize] = out;
+                        None
+                    })
+                }
                 Instr::DeleteElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
@@ -2035,12 +2081,50 @@ impl Vm {
                     let v = self.regs[base + obj as usize];
                     if let Some(oid) = v.as_obj_id() {
                         heap.object_freeze(oid);
-                    } else if let Some(aid) = v.as_arr_id()
-                        && let Some(extra) = heap.get_array(aid).extra_props
-                    {
-                        heap.object_freeze(extra);
+                    } else if let Some(aid) = v.as_arr_id() {
+                        heap.array_freeze(aid);
                     }
                     Ok(None)
+                }
+                Instr::GetTemplateObject { dst, site_id } => {
+                    let cached = self.prepared.template_cache[site_id as usize];
+                    if cached != JsValue::EMPTY {
+                        self.regs[base + dst as usize] = cached;
+                        Ok(None)
+                    } else {
+                        let (cooked_ids, raw_ids) =
+                            &self.prepared.module.template_sites[site_id as usize];
+                        let cooked_elems: Vec<JsValue> = cooked_ids
+                            .iter()
+                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                            .collect();
+                        let raw_elems: Vec<JsValue> = raw_ids
+                            .iter()
+                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                            .collect();
+                        let raw_aid = heap.alloc_array(raw_elems);
+                        let raw_val = JsValue::from_arr_id(raw_aid);
+                        let cooked_aid = heap.alloc_array(cooked_elems);
+                        let cooked_val = JsValue::from_arr_id(cooked_aid);
+                        let raw_key = heap.intern("raw");
+                        let extra = heap.alloc_object();
+                        heap.get_array_mut(cooked_aid).extra_props = Some(extra);
+                        heap.object_define_own_property(
+                            extra,
+                            PropKey::Str(raw_key),
+                            Some(raw_val),
+                            Some(false),
+                            None,
+                            None,
+                            Some(false),
+                            Some(false),
+                        )?;
+                        heap.array_freeze(raw_aid);
+                        heap.array_freeze(cooked_aid);
+                        self.prepared.template_cache[site_id as usize] = cooked_val;
+                        self.regs[base + dst as usize] = cooked_val;
+                        Ok(None)
+                    }
                 }
                 Instr::SetHomeObject { func, home } => {
                     if let Some(fid) = self.regs[base + func as usize].as_func_id() {
@@ -2089,38 +2173,66 @@ impl Vm {
                         None
                     })
                 }
+                Instr::AllocPrivateBrand { dst } => {
+                    let brand = heap.alloc_private_brand();
+                    self.regs[base + dst as usize] = JsValue::from_i32(brand as i32);
+                    Ok(None)
+                }
                 Instr::DefinePrivate {
                     obj,
+                    brand,
                     slot_id,
                     val,
                     kind,
                 } => {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
                     let res = match kind {
-                        0 => heap.define_private_slot(target, slot_id, PrivateSlot::Data(v)),
-                        1 => heap.define_private_slot(target, slot_id, PrivateSlot::Method(v)),
-                        2 => heap.define_private_accessor(target, slot_id, v, false),
-                        _ => heap.define_private_accessor(target, slot_id, v, true),
+                        0 => heap.define_private_slot(target, key, PrivateSlot::Data(v)),
+                        1 => heap.define_private_slot(target, key, PrivateSlot::Method(v)),
+                        2 => heap.define_private_accessor(target, key, v, false),
+                        _ => heap.define_private_accessor(target, key, v, true),
                     };
                     res.map(|()| None)
                 }
-                Instr::GetPrivate { dst, obj, slot_id } => {
+                Instr::GetPrivate {
+                    dst,
+                    obj,
+                    brand,
+                    slot_id,
+                } => {
                     let target = self.regs[base + obj as usize];
-                    heap.get_private_slot(self, target, slot_id).map(|v| {
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.get_private_slot(self, target, key).map(|v| {
                         self.regs[base + dst as usize] = v;
                         None
                     })
                 }
-                Instr::SetPrivate { obj, slot_id, val } => {
+                Instr::SetPrivate {
+                    obj,
+                    brand,
+                    slot_id,
+                    val,
+                } => {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
-                    heap.set_private_slot(self, target, slot_id, v)
-                        .map(|()| None)
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.set_private_slot(self, target, key, v).map(|()| None)
                 }
-                Instr::HasPrivate { dst, obj, slot_id } => {
+                Instr::HasPrivate {
+                    dst,
+                    obj,
+                    brand,
+                    slot_id,
+                } => {
                     let target = self.regs[base + obj as usize];
-                    heap.has_private_slot(target, slot_id).map(|b| {
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.has_private_slot(target, key).map(|b| {
                         self.regs[base + dst as usize] = JsValue::from_bool(b);
                         None
                     })
@@ -2149,13 +2261,21 @@ impl Vm {
                 Instr::GetWithVar {
                     dst,
                     name,
+                    limit,
                     has_lexical,
                 } => {
                     let key_id = self.prepared.str_ids[name as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
                         .rare
                         .as_ref()
-                        .map(|r| r.with_stack.iter().rev().copied().collect())
+                        .map(|r| {
+                            r.with_stack
+                                .iter()
+                                .rev()
+                                .take(limit as usize)
+                                .copied()
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;
@@ -2199,13 +2319,25 @@ impl Vm {
                         }
                     }
                 }
-                Instr::SetWithVar { handled, name, src } => {
+                Instr::SetWithVar {
+                    handled,
+                    name,
+                    src,
+                    limit,
+                } => {
                     let key_id = self.prepared.str_ids[name as usize];
                     let val = self.regs[base + src as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
                         .rare
                         .as_ref()
-                        .map(|r| r.with_stack.iter().rev().copied().collect())
+                        .map(|r| {
+                            r.with_stack
+                                .iter()
+                                .rev()
+                                .take(limit as usize)
+                                .copied()
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;
@@ -2244,6 +2376,17 @@ impl Vm {
                     let res_val = self.regs[base + reg as usize];
                     heap.dispose_resource(self, res_val, is_async)
                         .map(|()| None)
+                }
+                Instr::MakeSuppressedError {
+                    dst,
+                    error,
+                    suppressed,
+                } => {
+                    let err_val = self.regs[base + error as usize];
+                    let sup_val = self.regs[base + suppressed as usize];
+                    self.regs[base + dst as usize] =
+                        heap.alloc_suppressed_error(err_val, sup_val, None);
+                    Ok(None)
                 }
                 Instr::ThrowTypeError { msg } => {
                     let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
@@ -2902,6 +3045,11 @@ impl Vm {
         );
         roots.extend_from_slice(&self.regs);
         roots.extend_from_slice(&self.prepared.consts);
+        for &v in &self.prepared.template_cache {
+            if v != JsValue::EMPTY {
+                roots.push(v);
+            }
+        }
         for state in self.module_states.values() {
             match state {
                 ModuleEvalState::Instantiated { eval_fn, .. }
@@ -3066,9 +3214,10 @@ fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
     obj
 }
 
-fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
+fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, site_off: u32) {
     match instr {
         Instr::LoadConst { idx, .. } => *idx += const_off,
+        Instr::GetTemplateObject { site_id, .. } => *site_id += site_off,
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
@@ -3076,6 +3225,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
         | Instr::SetWithVar { name, .. } => *name += str_off,
         Instr::GetProp { key, .. }
         | Instr::SetProp { key, .. }
+        | Instr::DefineOwnProp { key, .. }
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
         Instr::ThrowTypeError { msg } => *msg += str_off,

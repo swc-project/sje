@@ -127,6 +127,20 @@ struct LoopContext {
 struct FinallyEntry<B> {
     stmts: Vec<Stmt<B>>,
     loop_depth: usize,
+    try_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct UsingResource {
+    reg: u16,
+    is_async: bool,
+    start_pc: u32,
+}
+
+struct UsingScope {
+    depth: u32,
+    resources: Vec<UsingResource>,
+    exclusions: Vec<(u32, u32)>,
 }
 
 struct ReturnUnwindEntry {
@@ -159,9 +173,10 @@ struct FunctionBuilder<B> {
     scope_depth: u32,
     loops: Vec<LoopContext>,
     finally_stack: Vec<FinallyEntry<B>>,
+    try_exclusions: Vec<Vec<(u32, u32)>>,
     return_unwind_stack: Vec<ReturnUnwindEntry>,
-    using_scopes: Vec<(u32, Vec<(u16, bool)>)>,
-    with_depth: u32,
+    using_scopes: Vec<UsingScope>,
+    with_scopes: Vec<u32>,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
 }
@@ -192,9 +207,10 @@ impl<B> FunctionBuilder<B> {
             scope_depth: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
+            try_exclusions: Vec::new(),
             return_unwind_stack: Vec::new(),
             using_scopes: Vec::new(),
-            with_depth: 0,
+            with_scopes: Vec::new(),
             completion_reg: None,
         }
     }
@@ -236,6 +252,59 @@ impl<B> FunctionBuilder<B> {
     #[inline]
     fn current_pc(&self) -> u32 {
         self.code.len() as u32
+    }
+
+    fn push_handlers_excluding(
+        &mut self,
+        start: u32,
+        end: u32,
+        catch_pc: u32,
+        catch_reg: u16,
+        exclusions: &[(u32, u32)],
+    ) {
+        if start >= end {
+            return;
+        }
+        let mut ranges: Vec<(u32, u32)> = exclusions
+            .iter()
+            .filter_map(|&(ex_s, ex_e)| {
+                let s = ex_s.max(start);
+                let e = ex_e.min(end);
+                (s < e).then_some((s, e))
+            })
+            .collect();
+        if ranges.is_empty() {
+            self.handlers.push(ExceptionHandler {
+                try_start: start,
+                try_end: end,
+                catch_pc,
+                catch_reg,
+            });
+            return;
+        }
+        ranges.sort_unstable();
+        let mut cursor = start;
+        for (ex_s, ex_e) in ranges {
+            if ex_s > cursor {
+                self.handlers.push(ExceptionHandler {
+                    try_start: cursor,
+                    try_end: ex_s,
+                    catch_pc,
+                    catch_reg,
+                });
+            }
+            if ex_e > cursor {
+                cursor = ex_e;
+            }
+        }
+        if cursor < end {
+            self.handlers.push(ExceptionHandler {
+                try_start: cursor,
+                try_end: end,
+                catch_pc,
+                catch_reg,
+            });
+        }
     }
 
     fn patch_jump(&mut self, jump_pc: usize, target: u32) {
@@ -288,12 +357,33 @@ impl<B> FunctionBuilder<B> {
     }
 
     fn lookup_local(&self, name: &str) -> Option<VarStorage> {
+        self.lookup_local_with_depth(name).map(|(s, _)| s)
+    }
+
+    fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some(b.storage);
+                return Some((b.storage, b.scope_depth));
             }
         }
         None
+    }
+
+    /// Number of active `with` scopes entered inside the lexical binding of `name`
+    /// (or all active `with` scopes if `name` is not declared in this function).
+    fn inner_with_count(&self, name: &str) -> u16 {
+        if self.with_scopes.is_empty() {
+            return 0;
+        }
+        match self.lookup_local_with_depth(name) {
+            Some((_, local_depth)) => self
+                .with_scopes
+                .iter()
+                .rev()
+                .take_while(|&&wd| wd >= local_depth)
+                .count() as u16,
+            None => self.with_scopes.len() as u16,
+        }
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
@@ -333,6 +423,7 @@ struct ModuleCompiler<'a, 's, B> {
     string_map: FxHashMap<String, u32>,
     constants: Vec<ConstValue>,
     functions: Vec<Option<FunctionProto>>,
+    template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     fn_stack: Vec<FunctionBuilder<B>>,
     /// Symbols that are captured by an inner function and must live in upvalue cells.
     captured_symbols: FxHashSet<SymbolId>,
@@ -343,8 +434,8 @@ struct ModuleCompiler<'a, 's, B> {
     known_functions_by_name: FxHashMap<String, (SymbolId, u32)>,
     /// Top-level `const` bindings that throw TypeError on reassignment.
     const_globals: FxHashSet<String>,
-    /// Lexically nested class private name tables (`#name -> unique slot_id`).
-    private_scopes: Vec<FxHashMap<String, u32>>,
+    /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
+    private_scopes: Vec<(String, FxHashMap<String, u32>)>,
     next_private_slot: u32,
     /// Whether this compilation unit is an ES Module.
     is_module: bool,
@@ -354,6 +445,8 @@ struct ModuleCompiler<'a, 's, B> {
     exported_locals: FxHashMap<String, Vec<String>>,
     /// Counter for synthetic module namespace locals.
     next_ns_id: u32,
+    /// Counter for synthetic compiler-internal locals (computed class keys, private brands).
+    next_synth_id: u32,
     /// Static ES module dependencies recorded in source order during compilation.
     module_deps: Vec<ModuleDep>,
 }
@@ -368,6 +461,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             string_map: FxHashMap::default(),
             constants: Vec::with_capacity(64),
             functions: Vec::new(),
+            template_sites: Vec::new(),
             fn_stack: Vec::new(),
             captured_symbols,
             known_functions: FxHashMap::default(),
@@ -379,26 +473,96 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             imported_bindings: FxHashMap::default(),
             exported_locals: FxHashMap::default(),
             next_ns_id: 0,
+            next_synth_id: 0,
             module_deps: Vec::new(),
         }
     }
 
-    fn resolve_private_slot(&self, name: &str) -> Option<u32> {
-        for scope in self.private_scopes.iter().rev() {
+    fn resolve_private_slot(&self, name: &str) -> Option<(String, u32)> {
+        for (brand_var, scope) in self.private_scopes.iter().rev() {
             if let Some(&slot) = scope.get(name) {
-                return Some(slot);
+                return Some((brand_var.clone(), slot));
             }
         }
         None
     }
 
+    fn resolve_private_or_err(&self, pname: &str) -> Result<(String, u32), CompileError> {
+        self.resolve_private_slot(pname)
+            .ok_or_else(|| CompileError {
+                message: format!(
+                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
+                ),
+            })
+    }
+
     fn alloc_private_slot(&mut self, name: &str) -> u32 {
         let id = self.next_private_slot;
         self.next_private_slot += 1;
-        if let Some(top) = self.private_scopes.last_mut() {
+        if let Some((_, top)) = self.private_scopes.last_mut() {
             top.insert(name.to_owned(), id);
         }
         id
+    }
+
+    fn emit_define_private(&mut self, obj: u16, pname: &str, val: u16, kind: u8) {
+        let (brand_var, slot_id) = self.resolve_private_slot(pname).unwrap();
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::DefinePrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+            kind,
+        });
+        self.cur_mut().next_reg = save;
+    }
+
+    fn emit_get_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::GetPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    fn emit_set_private(&mut self, obj: u16, pname: &str, val: u16) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::SetPrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    fn emit_has_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::HasPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     fn is_const_binding(&self, name: &str) -> bool {
@@ -443,6 +607,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .into_iter()
                 .map(|f| f.expect("finalized function proto"))
                 .collect(),
+            template_sites: self.template_sites,
             module_deps: self.module_deps,
         }
     }
@@ -653,6 +818,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_stmt(stmt)?;
         }
 
+        self.emit_using_scope_exit(0);
         let ret_reg = self.cur().completion_reg.unwrap();
         self.cur_mut().emit(Instr::Return { val: ret_reg });
         let main_proto = self.fn_stack.pop().unwrap().finish();
@@ -719,8 +885,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Some(VarStorage::Upvalue(uv_idx))
     }
 
+    fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
+        let storage = self
+            .resolve_variable(name)
+            .expect("synthetic lexical variable must exist");
+        match storage {
+            VarStorage::LocalReg(r) => {
+                if dst != r {
+                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                }
+            }
+            VarStorage::LocalCell(slot) => {
+                self.cur_mut().emit(Instr::GetLocalCell { dst, slot });
+            }
+            VarStorage::Upvalue(idx) => {
+                self.cur_mut().emit(Instr::GetUpval { dst, idx });
+            }
+        }
+    }
+
     fn emit_load_var(&mut self, dst: u16, name: &str) {
-        if self.cur().with_depth > 0 {
+        let with_limit = self.cur().inner_with_count(name);
+        if with_limit > 0 {
             let name_id = self.intern_str(name);
             let lexical = self.resolve_variable(name);
             let has_lexical = lexical.is_some();
@@ -742,6 +928,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::GetWithVar {
                 dst,
                 name: name_id,
+                limit: with_limit,
                 has_lexical,
             });
             return;
@@ -787,7 +974,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_store_var(&mut self, name: &str, src: u16) {
-        if self.cur().with_depth > 0 {
+        let with_limit = self.cur().inner_with_count(name);
+        if with_limit > 0 {
             let name_id = self.intern_str(name);
             let save = self.cur().next_reg;
             let handled = self.cur_mut().alloc_reg();
@@ -795,6 +983,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 handled,
                 name: name_id,
                 src,
+                limit: with_limit,
             });
             let skip = self.cur_mut().emit(Instr::JumpIfTrue {
                 cond: handled,
@@ -1239,17 +1428,134 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().scope_depth += 1;
     }
 
+    fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+        let depth = self.cur().scope_depth;
+        let start_pc = self.cur().current_pc();
+        let cur = self.cur_mut();
+        if cur
+            .using_scopes
+            .last()
+            .is_none_or(|scope| scope.depth != depth)
+        {
+            cur.using_scopes.push(UsingScope {
+                depth,
+                resources: Vec::new(),
+                exclusions: Vec::new(),
+            });
+        }
+        cur.using_scopes
+            .last_mut()
+            .unwrap()
+            .resources
+            .push(UsingResource {
+                reg,
+                is_async,
+                start_pc,
+            });
+    }
+
+    fn emit_using_scope_exit(&mut self, depth: u32) {
+        if self
+            .cur()
+            .using_scopes
+            .last()
+            .is_none_or(|scope| scope.depth != depth)
+        {
+            return;
+        }
+        let scope = self.cur_mut().using_scopes.pop().unwrap();
+        if scope.resources.is_empty() {
+            return;
+        }
+
+        let end_pc = self.cur().current_pc();
+        let k = scope.resources.len();
+
+        // Normal-exit path: dispose resources in LIFO order.
+        let mut normal_pcs = vec![0u32; k];
+        for i in (0..k).rev() {
+            normal_pcs[i] = self.cur().current_pc();
+            let res = scope.resources[i];
+            self.cur_mut().emit(Instr::Dispose {
+                reg: res.reg,
+                is_async: res.is_async,
+            });
+        }
+        let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
+
+        // Exceptional-exit path: LIFO disposal ladder preserving the pending exception
+        // and chaining disposal failures into SuppressedError(new_error, pending_error).
+        let exc_reg = self.cur_mut().alloc_reg();
+        let disp_err_reg = self.cur_mut().alloc_reg();
+        let mut catch_pcs = vec![0u32; k];
+        let mut step_try_pcs = vec![0u32; k];
+        let mut step_wrap_pcs = vec![0u32; k];
+        for i in (0..k).rev() {
+            catch_pcs[i] = self.cur().current_pc();
+            step_try_pcs[i] = self.cur().current_pc();
+            let res = scope.resources[i];
+            self.cur_mut().emit(Instr::Dispose {
+                reg: res.reg,
+                is_async: res.is_async,
+            });
+            let jump_next = self.cur_mut().emit(Instr::Jump { target: 0 });
+            step_wrap_pcs[i] = self.cur().current_pc();
+            self.cur_mut().emit(Instr::MakeSuppressedError {
+                dst: exc_reg,
+                error: disp_err_reg,
+                suppressed: exc_reg,
+            });
+            let next_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(jump_next, next_pc);
+        }
+        self.cur_mut().emit(Instr::Throw { val: exc_reg });
+
+        let done_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(jump_done, done_pc);
+
+        // Install handlers covering each initialized prefix [start_pc_i, next_start_pc).
+        let cur = self.cur_mut();
+        for i in 0..k {
+            let seg_start = scope.resources[i].start_pc;
+            let seg_end = if i + 1 < k {
+                scope.resources[i + 1].start_pc
+            } else {
+                end_pc
+            };
+            cur.push_handlers_excluding(
+                seg_start,
+                seg_end,
+                catch_pcs[i],
+                exc_reg,
+                &scope.exclusions,
+            );
+        }
+
+        // If a disposer throws on the normal path, dispose earlier resources with that error pending.
+        for i in 1..k {
+            cur.handlers.push(ExceptionHandler {
+                try_start: normal_pcs[i],
+                try_end: normal_pcs[i] + 1,
+                catch_pc: catch_pcs[i - 1],
+                catch_reg: exc_reg,
+            });
+        }
+
+        // If a disposer throws on the exceptional path, chain into SuppressedError and continue.
+        for i in 0..k {
+            cur.handlers.push(ExceptionHandler {
+                try_start: step_try_pcs[i],
+                try_end: step_try_pcs[i] + 1,
+                catch_pc: step_wrap_pcs[i],
+                catch_reg: disp_err_reg,
+            });
+        }
+    }
+
     fn leave_scope(&mut self) {
         let depth = self.cur().scope_depth;
         // Dispose any `using` / `await using` resources declared in this block in LIFO order.
-        if let Some((d, _)) = self.cur().using_scopes.last()
-            && *d == depth
-        {
-            let (_, resources) = self.cur_mut().using_scopes.pop().unwrap();
-            for (reg, is_async) in resources.into_iter().rev() {
-                self.cur_mut().emit(Instr::Dispose { reg, is_async });
-            }
-        }
+        self.emit_using_scope_exit(depth);
         let cur = self.cur_mut();
         while cur.locals.last().is_some_and(|l| l.scope_depth == depth) {
             cur.locals.pop();
@@ -1258,16 +1564,82 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
-        let mut to_dispose: Vec<(u16, bool)> = Vec::new();
-        for (d, list) in self.cur().using_scopes.iter().rev() {
-            if *d >= min_depth {
-                for &item in list.iter().rev() {
-                    to_dispose.push(item);
+        let matching_indices: Vec<usize> = self
+            .cur()
+            .using_scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, scope)| (scope.depth >= min_depth).then_some(idx))
+            .collect();
+        for idx in matching_indices {
+            let resources: Vec<UsingResource> = self.cur().using_scopes[idx].resources.clone();
+            let k = resources.len();
+            if k == 0 {
+                continue;
+            }
+            let disp_start = self.cur().current_pc();
+            let mut normal_pcs = vec![0u32; k];
+            for i in (0..k).rev() {
+                normal_pcs[i] = self.cur().current_pc();
+                let res = resources[i];
+                self.cur_mut().emit(Instr::Dispose {
+                    reg: res.reg,
+                    is_async: res.is_async,
+                });
+            }
+            if k > 1 {
+                let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
+                let exc_reg = self.cur_mut().alloc_reg();
+                let disp_err_reg = self.cur_mut().alloc_reg();
+                let mut catch_pcs = vec![0u32; k - 1];
+                let mut step_try_pcs = vec![0u32; k - 1];
+                let mut step_wrap_pcs = vec![0u32; k - 1];
+                for i in (0..k - 1).rev() {
+                    catch_pcs[i] = self.cur().current_pc();
+                    step_try_pcs[i] = self.cur().current_pc();
+                    let res = resources[i];
+                    self.cur_mut().emit(Instr::Dispose {
+                        reg: res.reg,
+                        is_async: res.is_async,
+                    });
+                    let jump_next = self.cur_mut().emit(Instr::Jump { target: 0 });
+                    step_wrap_pcs[i] = self.cur().current_pc();
+                    self.cur_mut().emit(Instr::MakeSuppressedError {
+                        dst: exc_reg,
+                        error: disp_err_reg,
+                        suppressed: exc_reg,
+                    });
+                    let next_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(jump_next, next_pc);
+                }
+                self.cur_mut().emit(Instr::Throw { val: exc_reg });
+                let done_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(jump_done, done_pc);
+
+                let cur = self.cur_mut();
+                for i in 1..k {
+                    cur.handlers.push(ExceptionHandler {
+                        try_start: normal_pcs[i],
+                        try_end: normal_pcs[i] + 1,
+                        catch_pc: catch_pcs[i - 1],
+                        catch_reg: exc_reg,
+                    });
+                }
+                for i in 0..k - 1 {
+                    cur.handlers.push(ExceptionHandler {
+                        try_start: step_try_pcs[i],
+                        try_end: step_try_pcs[i] + 1,
+                        catch_pc: step_wrap_pcs[i],
+                        catch_reg: disp_err_reg,
+                    });
                 }
             }
-        }
-        for (reg, is_async) in to_dispose {
-            self.cur_mut().emit(Instr::Dispose { reg, is_async });
+            let disp_end = self.cur().current_pc();
+            let cur = self.cur_mut();
+            for scope in &mut cur.using_scopes[idx..] {
+                scope.exclusions.push((disp_start, disp_end));
+            }
         }
     }
 
@@ -1291,6 +1663,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
             }
+            let fin_start = self.cur().current_pc();
             self.enter_scope();
             for &s in &entry.stmts {
                 if let Err(e) = self.compile_stmt(s) {
@@ -1299,6 +1672,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.leave_scope();
+            let fin_end = self.cur().current_pc();
+            let cur = self.cur_mut();
+            for ex in &mut cur.try_exclusions[entry.try_depth..] {
+                ex.push((fin_start, fin_end));
+            }
             popped_finallies.push(entry);
             if result.is_err() {
                 break;
@@ -1505,7 +1883,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().emit(Instr::IterClose { iter: ir });
                     }
                     self.emit_active_disposals_above(0);
+                    let fin_start = self.cur().current_pc();
                     self.emit_enclosing_finallies(0)?;
+                    let fin_end = self.cur().current_pc();
+                    if fin_start < fin_end {
+                        for scope in &mut self.cur_mut().using_scopes {
+                            scope.exclusions.push((fin_start, fin_end));
+                        }
+                    }
                     self.cur_mut().emit(Instr::Return { val: dst });
                 }
                 self.cur_mut().next_reg = save;
@@ -1525,9 +1910,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let obj_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(with_stmt.object(self.ast), obj_reg)?;
                 self.cur_mut().emit(Instr::PushWith { obj: obj_reg });
-                self.cur_mut().with_depth += 1;
+                let depth = self.cur().scope_depth;
+                self.cur_mut().with_scopes.push(depth);
                 let res = self.compile_stmt(with_stmt.body(self.ast));
-                self.cur_mut().with_depth -= 1;
+                self.cur_mut().with_scopes.pop();
                 self.cur_mut().emit(Instr::PopWith);
                 self.cur_mut().next_reg = save;
                 res
@@ -1682,21 +2068,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 self.emit_live_export_sync(&name, r);
                             }
                             if is_using {
-                                let depth = self.cur().scope_depth;
-                                if self
-                                    .cur()
-                                    .using_scopes
-                                    .last()
-                                    .is_none_or(|(d, _)| *d != depth)
-                                {
-                                    self.cur_mut().using_scopes.push((depth, Vec::new()));
-                                }
-                                self.cur_mut()
-                                    .using_scopes
-                                    .last_mut()
-                                    .unwrap()
-                                    .1
-                                    .push((r, is_async_using));
+                                self.register_using_resource(r, is_async_using);
                             }
                         }
                         VarStorage::LocalCell(slot) => {
@@ -1713,26 +2085,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     self.emit_live_export_sync(&name, tmp);
                                 }
                                 if is_using {
-                                    let depth = self.cur().scope_depth;
-                                    if self
-                                        .cur()
-                                        .using_scopes
-                                        .last()
-                                        .is_none_or(|(d, _)| *d != depth)
-                                    {
-                                        self.cur_mut().using_scopes.push((depth, Vec::new()));
-                                    }
                                     let keep_reg = self.cur_mut().alloc_reg();
                                     self.cur_mut().emit(Instr::Move {
                                         dst: keep_reg,
                                         src: tmp,
                                     });
-                                    self.cur_mut()
-                                        .using_scopes
-                                        .last_mut()
-                                        .unwrap()
-                                        .1
-                                        .push((keep_reg, is_async_using));
+                                    self.register_using_resource(keep_reg, is_async_using);
                                 } else {
                                     self.cur_mut().next_reg = save;
                                 }
@@ -1758,26 +2116,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     self.emit_live_export_sync(&name, tmp);
                                 }
                                 if is_using {
-                                    let depth = self.cur().scope_depth;
-                                    if self
-                                        .cur()
-                                        .using_scopes
-                                        .last()
-                                        .is_none_or(|(d, _)| *d != depth)
-                                    {
-                                        self.cur_mut().using_scopes.push((depth, Vec::new()));
-                                    }
                                     let keep_reg = self.cur_mut().alloc_reg();
                                     self.cur_mut().emit(Instr::Move {
                                         dst: keep_reg,
                                         src: tmp,
                                     });
-                                    self.cur_mut()
-                                        .using_scopes
-                                        .last_mut()
-                                        .unwrap()
-                                        .1
-                                        .push((keep_reg, is_async_using));
+                                    self.register_using_resource(keep_reg, is_async_using);
                                 } else {
                                     self.cur_mut().next_reg = save;
                                 }
@@ -2538,11 +2882,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .collect()
         });
 
+        let try_depth = self.cur().try_exclusions.len();
+        self.cur_mut().try_exclusions.push(Vec::new());
+
         if let Some(ref stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
             self.cur_mut().finally_stack.push(FinallyEntry {
                 stmts: stmts.clone(),
                 loop_depth,
+                try_depth,
             });
             if self.cur().is_generator {
                 let ret_reg = self.cur_mut().alloc_reg();
@@ -2576,12 +2924,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let catch_pc = self.cur().current_pc();
             let catch_reg = self.cur_mut().alloc_reg();
 
-            self.cur_mut().handlers.push(ExceptionHandler {
+            let catch_exclusions = self.cur().try_exclusions[try_depth].clone();
+            self.cur_mut().push_handlers_excluding(
                 try_start,
                 try_end,
                 catch_pc,
                 catch_reg,
-            });
+                &catch_exclusions,
+            );
 
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
@@ -2603,6 +2953,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let outer_try_end = self.cur().current_pc();
+        let exclusions = self.cur_mut().try_exclusions.pop().unwrap();
 
         if let Some(stmts) = fin_stmts {
             self.cur_mut().finally_stack.pop();
@@ -2623,12 +2974,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // Abrupt exception path: catch any uncaught throw from try/catch, run finally, then rethrow.
             let exc_finally_pc = self.cur().current_pc();
             let exc_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().handlers.push(ExceptionHandler {
-                try_start: outer_try_start,
-                try_end: outer_try_end,
-                catch_pc: exc_finally_pc,
-                catch_reg: exc_reg,
-            });
+            self.cur_mut().push_handlers_excluding(
+                outer_try_start,
+                outer_try_end,
+                exc_finally_pc,
+                exc_reg,
+                &exclusions,
+            );
             self.enter_scope();
             for &s in &stmts {
                 self.compile_stmt(s)?;
@@ -2803,6 +3155,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_stmt(stmt)?;
         }
 
+        self.emit_using_scope_exit(0);
         let undef = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
@@ -3061,25 +3414,169 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|id| self.ast.get_node_in_sub_range(id))
             .collect();
 
-        // Push a fresh private scope for this class body and pre-register all `#private` names.
-        self.private_scopes.push(FxHashMap::default());
-        for &elem in &elements {
-            match self.ast.class_element_data(elem) {
-                ClassElementData::MethodDefinition(md) => {
-                    if !md.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(md.key(self.ast))
-                        && self.private_scopes.last().unwrap().get(&pname).is_none()
-                    {
-                        self.alloc_private_slot(&pname);
+        // Capture outer declaration scope before entering any synthetic class scope so the
+        // class binding remains visible after the synthetic scope is left.
+        let outer_is_global = self.cur().is_top_level && self.cur().scope_depth == 0;
+        let is_module_top =
+            self.is_module && self.cur().is_top_level && self.cur().scope_depth == 1;
+        let decl_storage = if bind_decl
+            && !outer_is_global
+            && let Some(ref cname) = name
+        {
+            let storage = if is_module_top {
+                self.resolve_variable(cname).unwrap_or_else(|| {
+                    let sym = cls
+                        .id(self.ast)
+                        .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
+                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                    self.cur_mut().declare_local(cname.clone(), captured)
+                })
+            } else {
+                let sym = cls
+                    .id(self.ast)
+                    .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
+                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                self.cur_mut().declare_local(cname.clone(), captured)
+            };
+            Some(storage)
+        } else {
+            None
+        };
+
+        let has_computed_keys =
+            elements
+                .iter()
+                .any(|&elem| match self.ast.class_element_data(elem) {
+                    ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
+                    ClassElementData::MethodDefinition(md) => {
+                        md.kind(self.ast) != MethodDefinitionKind::Constructor
+                            && md.computed(self.ast)
                     }
+                    _ => false,
+                });
+        let has_private_members =
+            elements
+                .iter()
+                .any(|&elem| match self.ast.class_element_data(elem) {
+                    ClassElementData::MethodDefinition(md) => {
+                        !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
+                    }
+                    ClassElementData::PropertyDefinition(pd) => {
+                        !pd.computed(self.ast) && self.private_key_name(pd.key(self.ast)).is_some()
+                    }
+                    _ => false,
+                });
+        let entered_class_scope = has_computed_keys || has_private_members;
+        if entered_class_scope {
+            self.enter_scope();
+        }
+
+        let save = self.cur().next_reg;
+
+        // Allocate a fresh runtime private brand per class evaluation if this class declares private members.
+        if has_private_members {
+            let synth_id = self.next_synth_id;
+            self.next_synth_id += 1;
+            let brand_var = format!("<priv_brand:{synth_id}>");
+            let storage = self
+                .cur_mut()
+                .declare_local_with_const(brand_var.clone(), true, true);
+            let VarStorage::LocalCell(slot) = storage else {
+                unreachable!()
+            };
+            let brand_save = self.cur().next_reg;
+            let brand_reg = self.cur_mut().alloc_reg();
+            self.cur_mut()
+                .emit(Instr::AllocPrivateBrand { dst: brand_reg });
+            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+            self.cur_mut().emit(Instr::SetLocalCell {
+                slot,
+                src: brand_reg,
+            });
+            self.cur_mut().next_reg = brand_save;
+
+            self.private_scopes.push((brand_var, FxHashMap::default()));
+            for &elem in &elements {
+                match self.ast.class_element_data(elem) {
+                    ClassElementData::MethodDefinition(md) => {
+                        if !md.computed(self.ast)
+                            && let Some(pname) = self.private_key_name(md.key(self.ast))
+                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                        {
+                            self.alloc_private_slot(&pname);
+                        }
+                    }
+                    ClassElementData::PropertyDefinition(pd) => {
+                        if !pd.computed(self.ast)
+                            && let Some(pname) = self.private_key_name(pd.key(self.ast))
+                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                        {
+                            self.alloc_private_slot(&pname);
+                        }
+                    }
+                    _ => {}
                 }
-                ClassElementData::PropertyDefinition(pd) => {
-                    if !pd.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                        && self.private_scopes.last().unwrap().get(&pname).is_none()
-                    {
-                        self.alloc_private_slot(&pname);
-                    }
+            }
+        }
+
+        // Evaluate heritage (`extends`) and capture its `prototype` before computed
+        // element keys run (ECMA-262 ClassDefinitionEvaluation).
+        let proto_key = self.intern_str("prototype");
+        let super_info = if let Some(super_cls) = cls.super_class(self.ast) {
+            let super_reg = self.cur_mut().alloc_reg();
+            self.compile_expr_into(super_cls, super_reg)?;
+            let super_proto_reg = self.cur_mut().alloc_reg();
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: super_proto_reg,
+                obj: super_reg,
+                key: proto_key,
+                ic,
+            });
+            Some((super_reg, super_proto_reg))
+        } else {
+            None
+        };
+
+        // Evaluate all computed element property keys once in source order at class definition time.
+        let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
+        let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
+        for (elem_idx, &elem) in elements.iter().enumerate() {
+            match self.ast.class_element_data(elem) {
+                ClassElementData::PropertyDefinition(pd) if pd.computed(self.ast) => {
+                    let key_save = self.cur().next_reg;
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
+                    self.cur_mut().emit(Instr::ToPropKey {
+                        dst: key_reg,
+                        src: key_reg,
+                    });
+                    let synth_id = self.next_synth_id;
+                    self.next_synth_id += 1;
+                    let synth_name = format!("<cls_key:{synth_id}>");
+                    let storage =
+                        self.cur_mut()
+                            .declare_local_with_const(synth_name.clone(), true, true);
+                    let VarStorage::LocalCell(slot) = storage else {
+                        unreachable!()
+                    };
+                    self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+                    self.cur_mut()
+                        .emit(Instr::SetLocalCell { slot, src: key_reg });
+                    self.cur_mut().next_reg = key_save;
+                    computed_field_keys.insert(elem_idx, synth_name);
+                }
+                ClassElementData::MethodDefinition(md)
+                    if md.kind(self.ast) != MethodDefinitionKind::Constructor
+                        && md.computed(self.ast) =>
+                {
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                    self.cur_mut().emit(Instr::ToPropKey {
+                        dst: key_reg,
+                        src: key_reg,
+                    });
+                    computed_method_keys.insert(elem_idx, key_reg);
                 }
                 _ => {}
             }
@@ -3093,30 +3590,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut static_methods = Vec::new();
         let mut static_inits = Vec::new();
 
-        for &elem in &elements {
+        for (elem_idx, &elem) in elements.iter().enumerate() {
             match self.ast.class_element_data(elem) {
                 ClassElementData::MethodDefinition(md) => {
                     if md.kind(self.ast) == MethodDefinitionKind::Constructor {
                         ctor_fn = Some(md.value(self.ast));
                     } else if md.r#static(self.ast) {
-                        static_methods.push(md);
+                        static_methods.push((elem_idx, md));
                     } else if !md.computed(self.ast)
                         && self.private_key_name(md.key(self.ast)).is_some()
                     {
                         instance_private_methods.push(md);
                     } else {
-                        instance_methods.push(md);
+                        instance_methods.push((elem_idx, md));
                     }
                 }
                 ClassElementData::PropertyDefinition(pd) => {
                     if pd.r#static(self.ast) {
-                        static_inits.push(elem);
+                        static_inits.push((elem_idx, elem));
                     } else {
-                        instance_fields.push(pd);
+                        instance_fields.push((elem_idx, pd));
                     }
                 }
                 ClassElementData::StaticBlock(_) => {
-                    static_inits.push(elem);
+                    static_inits.push((elem_idx, elem));
                 }
                 _ => {}
             }
@@ -3163,7 +3660,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 // Install instance private methods & accessors first.
                 for md in &instance_private_methods {
                     let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let slot_id = self.resolve_private_slot(&pname).unwrap();
                     let mproto = self.compile_function_into(md.value(self.ast), None, false)?;
                     let mreg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::MakeClosure {
@@ -3175,16 +3671,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         MethodDefinitionKind::Set => 3u8,
                         _ => 1u8,
                     };
-                    self.cur_mut().emit(Instr::DefinePrivate {
-                        obj: this_reg,
-                        slot_id,
-                        val: mreg,
-                        kind,
-                    });
+                    self.emit_define_private(this_reg, &pname, mreg, kind);
                 }
 
                 // Initialize instance fields (public and private).
-                for pd in &instance_fields {
+                for &(elem_idx, pd) in &instance_fields {
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(init_expr) = pd.value(self.ast) {
                         self.compile_expr_into(init_expr, val_reg)?;
@@ -3194,29 +3685,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        let slot_id = self.resolve_private_slot(&pname).unwrap();
-                        self.cur_mut().emit(Instr::DefinePrivate {
-                            obj: this_reg,
-                            slot_id,
-                            val: val_reg,
-                            kind: 0,
-                        });
-                    } else if pd.computed(self.ast) {
+                        self.emit_define_private(this_reg, &pname, val_reg, 0);
+                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.emit_load_lexical_var(key_reg, key_var);
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: this_reg,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_str(&fname);
-                        let ic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: this_reg,
                             key: key_id,
                             val: val_reg,
-                            ic,
                         });
                     }
                 }
@@ -3236,9 +3719,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             proto_id: ctor_proto_id,
         });
 
-        let save = self.cur().next_reg;
         let proto_reg = self.cur_mut().alloc_reg();
-        let proto_key = self.intern_str("prototype");
         let ic = self.cur_mut().alloc_ic();
         self.cur_mut().emit(Instr::GetProp {
             dst: proto_reg,
@@ -3268,17 +3749,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
-        if let Some(super_cls) = cls.super_class(self.ast) {
-            let super_reg = self.cur_mut().alloc_reg();
-            let super_proto_reg = self.cur_mut().alloc_reg();
-            self.compile_expr_into(super_cls, super_reg)?;
-            let ic2 = self.cur_mut().alloc_ic();
-            self.cur_mut().emit(Instr::GetProp {
-                dst: super_proto_reg,
-                obj: super_reg,
-                key: proto_key,
-                ic: ic2,
-            });
+        if let Some((super_reg, super_proto_reg)) = super_info {
             self.cur_mut().emit(Instr::SetProto {
                 obj: proto_reg,
                 proto: super_proto_reg,
@@ -3287,11 +3758,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: dst,
                 super_ctor: super_reg,
             });
-            self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Install instance public methods & getters/setters on prototype.
-        for md in instance_methods {
+        for (elem_idx, md) in instance_methods {
             let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -3302,12 +3772,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: fn_reg,
                 home: proto_reg,
             });
-            self.emit_install_class_method(proto_reg, fn_reg, md)?;
+            self.emit_install_class_method(
+                proto_reg,
+                fn_reg,
+                md,
+                computed_method_keys.get(&elem_idx).copied(),
+            )?;
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Install static methods & getters/setters on constructor.
-        for md in static_methods {
+        for (elem_idx, md) in static_methods {
             let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -3321,50 +3796,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                let slot_id = self.resolve_private_slot(&pname).unwrap();
                 let kind = match md.kind(self.ast) {
                     MethodDefinitionKind::Get => 2u8,
                     MethodDefinitionKind::Set => 3u8,
                     _ => 1u8,
                 };
-                self.cur_mut().emit(Instr::DefinePrivate {
-                    obj: dst,
-                    slot_id,
-                    val: fn_reg,
-                    kind,
-                });
+                self.emit_define_private(dst, &pname, fn_reg, kind);
             } else {
-                self.emit_install_class_method(dst, fn_reg, md)?;
+                self.emit_install_class_method(
+                    dst,
+                    fn_reg,
+                    md,
+                    computed_method_keys.get(&elem_idx).copied(),
+                )?;
             }
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Bind class declaration name before static fields/blocks run (ECMA-262).
         if bind_decl && let Some(ref cname) = name {
-            if self.cur().is_top_level && self.cur().scope_depth == 0 {
+            if outer_is_global {
                 let name_id = self.intern_str(cname);
                 self.cur_mut().emit(Instr::SetGlobal {
                     name: name_id,
                     src: dst,
                 });
-            } else {
-                let is_module_top =
-                    self.is_module && self.cur().is_top_level && self.cur().scope_depth == 1;
-                let storage = if is_module_top {
-                    self.resolve_variable(cname).unwrap_or_else(|| {
-                        let sym = cls
-                            .id(self.ast)
-                            .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                        let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                        self.cur_mut().declare_local(cname.clone(), captured)
-                    })
-                } else {
-                    let sym = cls
-                        .id(self.ast)
-                        .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                    self.cur_mut().declare_local(cname.clone(), captured)
-                };
+            } else if let Some(storage) = decl_storage {
                 self.emit_store_storage(storage, dst);
                 if is_module_top {
                     self.emit_live_export_sync(cname, dst);
@@ -3373,7 +3830,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Execute static fields & static blocks in source order with `this = classCtor`.
-        for elem in static_inits {
+        for (elem_idx, elem) in static_inits {
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) => {
                     let val_reg = self.cur_mut().alloc_reg();
@@ -3411,29 +3868,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        let slot_id = self.resolve_private_slot(&pname).unwrap();
-                        self.cur_mut().emit(Instr::DefinePrivate {
-                            obj: dst,
-                            slot_id,
-                            val: val_reg,
-                            kind: 0,
-                        });
-                    } else if pd.computed(self.ast) {
+                        self.emit_define_private(dst, &pname, val_reg, 0);
+                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.emit_load_lexical_var(key_reg, key_var);
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_str(&fname);
-                        let sic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
-                            ic: sic,
                         });
                     }
                 }
@@ -3479,7 +3928,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
-        self.private_scopes.pop();
+        if has_private_members {
+            self.private_scopes.pop();
+        }
+        if entered_class_scope {
+            self.leave_scope();
+        }
         self.cur_mut().next_reg = save;
         Ok(name)
     }
@@ -3489,22 +3943,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         target_obj: u16,
         fn_reg: u16,
         md: MethodDefinition<B>,
+        precomputed_key: Option<u16>,
     ) -> Result<(), CompileError> {
         let kind = md.kind(self.ast);
         if kind == MethodDefinitionKind::Get || kind == MethodDefinitionKind::Set {
-            let key_reg = self.cur_mut().alloc_reg();
-            if md.computed(self.ast) {
-                self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-                let sid = self.intern_str(&mname);
-                let cid = self.add_const(ConstValue::Str(sid));
-                self.cur_mut().emit(Instr::LoadConst {
-                    dst: key_reg,
-                    idx: cid,
-                });
+            let key_reg = if let Some(kreg) = precomputed_key {
+                kreg
             } else {
-                self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            }
+                let key_reg = self.cur_mut().alloc_reg();
+                if md.computed(self.ast) {
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
+                    let sid = self.intern_str(&mname);
+                    let cid = self.add_const(ConstValue::Str(sid));
+                    self.cur_mut().emit(Instr::LoadConst {
+                        dst: key_reg,
+                        idx: cid,
+                    });
+                } else {
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                }
+                key_reg
+            };
             self.cur_mut().emit(Instr::DefineAccessor {
                 obj: target_obj,
                 key: key_reg,
@@ -3513,22 +3973,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             return Ok(());
         }
-        if md.computed(self.ast) {
+        if let Some(key_reg) = precomputed_key {
+            self.cur_mut().emit(Instr::DefineDataProp {
+                obj: target_obj,
+                key: key_reg,
+                val: fn_reg,
+            });
+        } else if md.computed(self.ast) {
             let key_reg = self.cur_mut().alloc_reg();
             self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            self.cur_mut().emit(Instr::SetElem {
+            self.cur_mut().emit(Instr::DefineDataProp {
                 obj: target_obj,
                 key: key_reg,
                 val: fn_reg,
             });
         } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
             let key_id = self.intern_str(&mname);
-            let mic = self.cur_mut().alloc_ic();
-            self.cur_mut().emit(Instr::SetProp {
+            self.cur_mut().emit(Instr::DefineOwnProp {
                 obj: target_obj,
                 key: key_id,
                 val: fn_reg,
-                ic: mic,
             });
         }
         Ok(())
@@ -3702,7 +4166,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     UnaryOperator::Typeof => {
                         // Safe `typeof undeclaredVar` returns "undefined" instead of throwing.
-                        if self.cur().with_depth == 0
+                        if self.cur().with_scopes.is_empty()
                             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
@@ -3992,16 +4456,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let ExprData::PrivateIdentifier(pi) = self.ast.expr_data(left_expr)
         {
             let pname = self.ast.get_utf8(pi.name(self.ast)).to_owned();
-            let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                message: format!("SyntaxError: Private field '#{pname}' must be declared in an enclosing class"),
-            })?;
             let save = self.cur().next_reg;
             let rhs = self.compile_operand(right_expr)?;
-            self.cur_mut().emit(Instr::HasPrivate {
-                dst,
-                obj: rhs,
-                slot_id,
-            });
+            self.emit_has_private(dst, rhs, &pname)?;
             self.cur_mut().next_reg = save;
             return Ok(());
         }
@@ -4089,12 +4546,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(arg) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                if self.is_const_binding(&name) {
+                let no_inner_with = self.cur().inner_with_count(&name) == 0;
+                if no_inner_with && self.is_const_binding(&name) {
                     let msg = self.intern_str("Assignment to constant variable.");
                     self.cur_mut().emit(Instr::ThrowTypeError { msg });
                     return Ok(());
                 }
-                if self.cur().with_depth == 0
+                if no_inner_with
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
                 {
                     if prefix {
@@ -4145,16 +4603,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: val_reg,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(val_reg, obj_reg, &pname)?;
                     if !prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
@@ -4163,11 +4612,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         Instr::Dec { reg: val_reg }
                     });
-                    self.cur_mut().emit(Instr::SetPrivate {
-                        obj: obj_reg,
-                        slot_id,
-                        val: val_reg,
-                    });
+                    self.emit_set_private(obj_reg, &pname, val_reg)?;
                     if prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
@@ -4262,7 +4707,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
                 let save = self.cur().next_reg;
-                let lhs = if self.cur().with_depth == 0
+                let lhs = if self.cur().inner_with_count(&name) == 0
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
                 {
                     r
@@ -4291,32 +4736,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: cur_reg,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(cur_reg, obj_reg, &pname)?;
                     if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
                         self.compile_expr_into(right, dst)?;
-                        self.cur_mut().emit(Instr::SetPrivate {
-                            obj: obj_reg,
-                            slot_id,
-                            val: dst,
-                        });
+                        self.emit_set_private(obj_reg, &pname, dst)?;
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
                         self.emit_compound_op(op, dst, cur_reg, right)?;
-                        self.cur_mut().emit(Instr::SetPrivate {
-                            obj: obj_reg,
-                            slot_id,
-                            val: dst,
-                        });
+                        self.emit_set_private(obj_reg, &pname, dst)?;
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
@@ -4525,16 +4953,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::SetPrivate {
-                        obj: obj_reg,
-                        slot_id,
-                        val: val_reg,
-                    });
+                    self.emit_set_private(obj_reg, &pname, val_reg)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
@@ -4601,16 +5020,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !mem.computed(self.ast)
             && let Some(pname) = self.private_key_name(mem.property(self.ast))
         {
-            let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                message: format!(
-                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                ),
-            })?;
-            self.cur_mut().emit(Instr::GetPrivate {
-                dst,
-                obj: obj_reg,
-                slot_id,
-            });
+            self.emit_get_private(dst, obj_reg, &pname)?;
         } else if !mem.computed(self.ast)
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
@@ -4680,16 +5090,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(dst, obj_reg, &pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
@@ -4730,17 +5131,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !mem.computed(self.ast)
                         && let Some(pname) = self.private_key_name(mem.property(self.ast))
                     {
-                        let slot_id =
-                            self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                                message: format!(
-                                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                                ),
-                            })?;
-                        self.cur_mut().emit(Instr::GetPrivate {
-                            dst: callee_reg,
-                            obj: this_reg,
-                            slot_id,
-                        });
+                        self.emit_get_private(callee_reg, this_reg, &pname)?;
                     } else if !mem.computed(self.ast)
                         && let Some(key_name) =
                             self.static_property_key_name(mem.property(self.ast))
@@ -4887,64 +5278,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|id| self.ast.get_node_in_sub_range(id))
             .collect();
 
-        let raw_arr = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::NewArray {
-            dst: raw_arr,
-            start: 0,
-            count: 0,
-        });
-        let cooked_arr = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::NewArray {
-            dst: cooked_arr,
-            start: 0,
-            count: 0,
-        });
-        let tmp = self.cur_mut().alloc_reg();
+        let mut cooked_ids = Vec::with_capacity(quasis.len());
+        let mut raw_ids = Vec::with_capacity(quasis.len());
         for &q in &quasis {
             let cooked = self
                 .ast
                 .get_wtf8(q.cooked(self.ast))
                 .to_string_lossy()
                 .into_owned();
-            let csid = self.intern_str(&cooked);
-            let ccid = self.add_const(ConstValue::Str(csid));
-            self.cur_mut().emit(Instr::LoadConst {
-                dst: tmp,
-                idx: ccid,
-            });
-            self.cur_mut().emit(Instr::ArrayPush {
-                arr: cooked_arr,
-                val: tmp,
-            });
-
+            cooked_ids.push(self.intern_str(&cooked));
             let raw = self.ast.get_utf8(q.raw(self.ast)).to_owned();
-            let rsid = self.intern_str(&raw);
-            let rcid = self.add_const(ConstValue::Str(rsid));
-            self.cur_mut().emit(Instr::LoadConst {
-                dst: tmp,
-                idx: rcid,
-            });
-            self.cur_mut().emit(Instr::ArrayPush {
-                arr: raw_arr,
-                val: tmp,
-            });
+            raw_ids.push(self.intern_str(&raw));
         }
-        self.cur_mut().emit(Instr::FreezeObject { obj: raw_arr });
-        let raw_key = self.intern_str("raw");
-        let ric = self.cur_mut().alloc_ic();
-        self.cur_mut().emit(Instr::SetProp {
-            obj: cooked_arr,
-            key: raw_key,
-            val: raw_arr,
-            ic: ric,
-        });
-        self.cur_mut().emit(Instr::FreezeObject { obj: cooked_arr });
+        let site_id = self.template_sites.len() as u32;
+        self.template_sites.push((cooked_ids, raw_ids));
 
         let argc = (1 + exprs.len()) as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
-        self.cur_mut().emit(Instr::Move {
+        self.cur_mut().emit(Instr::GetTemplateObject {
             dst: args_start,
-            src: cooked_arr,
+            site_id,
         });
         for (i, e) in exprs.into_iter().enumerate() {
             self.compile_expr_into(e, args_start + 1 + i as u16)?;
@@ -5185,16 +5538,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(callee_reg, this_reg, &pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
                 {
@@ -5414,7 +5758,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if p.computed(self.ast) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
@@ -5422,17 +5766,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().next_reg = val_reg + 1;
                     } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
                         let key_id = self.intern_str(&kname);
-                        let ic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
-                            ic,
                         });
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
@@ -5502,6 +5844,17 @@ fn compute_captured_symbols(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
     captured
 }
 
-fn enclosing_function_scope(semantic: &Semantic<'_>, scope_id: ScopeId) -> ScopeId {
-    semantic.scope(scope_id).hoist_target
+fn enclosing_function_scope(semantic: &Semantic<'_>, mut scope_id: ScopeId) -> ScopeId {
+    loop {
+        let scope = semantic.scope(scope_id);
+        if scope.kind.is_hoist_target()
+            || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
+        {
+            return scope_id;
+        }
+        match scope.parent {
+            Some(parent) => scope_id = parent,
+            None => return scope_id,
+        }
+    }
 }
