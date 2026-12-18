@@ -6,7 +6,9 @@ pub mod optimizer;
 pub mod serialize;
 
 pub use compiler::{CompileError, compile_module_source, compile_source};
-pub use ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+pub use ir::{
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ReturnHandler, UpvalueDesc,
+};
 pub use serialize::{decode_module, encode_module};
 
 #[cfg(test)]
@@ -50,13 +52,18 @@ mod tests {
 
     #[test]
     fn sjec_binary_roundtrip() {
-        let src = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\nsum(100);";
+        let src = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\nfunction* gen() { try { yield 1; } finally { yield 2; } }\nsum(100);";
         let module = compile_source(src, "sum.js").unwrap();
         let bytes = encode_module(&module);
         let decoded = decode_module(&bytes).unwrap();
         assert_eq!(decoded.strings, module.strings);
         assert_eq!(decoded.functions.len(), module.functions.len());
         assert_eq!(decoded.functions[1].code, module.functions[1].code);
+        assert!(!module.functions[2].return_handlers.is_empty());
+        assert_eq!(
+            decoded.functions[2].return_handlers,
+            module.functions[2].return_handlers
+        );
     }
 
     #[test]

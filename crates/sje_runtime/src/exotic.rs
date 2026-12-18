@@ -53,6 +53,9 @@ pub struct GeneratorState {
     pub pending_promise: Option<ObjId>,
     /// FIFO request queue for `async function*` `.next()`/`.return()`/`.throw()` calls.
     pub async_queue: VecDeque<AsyncGenRequest>,
+    /// True while awaiting an external `asyncGen.return(val)` argument that must
+    /// resume the suspended generator frame to run active cleanup handlers.
+    pub awaiting_return_resume: bool,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.

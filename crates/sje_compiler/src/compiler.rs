@@ -7,7 +7,10 @@ use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
 use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SyntaxChecks};
 
 use crate::{
-    ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc},
+    ir::{
+        CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ReturnHandler,
+        UpvalueDesc,
+    },
     optimizer::optimize_module,
 };
 
@@ -137,6 +140,7 @@ struct FunctionBuilder<B> {
     is_top_level: bool,
     code: Vec<Instr>,
     handlers: Vec<ExceptionHandler>,
+    return_handlers: Vec<ReturnHandler>,
     ic_count: u32,
     next_reg: u16,
     max_regs: u16,
@@ -168,6 +172,7 @@ impl<B> FunctionBuilder<B> {
             is_top_level,
             code: Vec::with_capacity(64),
             handlers: Vec::new(),
+            return_handlers: Vec::new(),
             ic_count: 0,
             next_reg: param_regs,
             max_regs: param_regs.max(1),
@@ -306,6 +311,7 @@ impl<B> FunctionBuilder<B> {
             upvalues: self.upvalues,
             ic_count: self.ic_count,
             handlers: self.handlers,
+            return_handlers: self.return_handlers,
             code: self.code,
         }
     }
@@ -2053,6 +2059,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
             self.cur_mut().emit(Instr::Throw { val: err_reg });
+
+            if self.cur().is_generator {
+                let ret_pc = self.cur().current_pc();
+                let ret_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().return_handlers.push(ReturnHandler {
+                    try_start: body_try_start,
+                    try_end: body_try_end,
+                    handler_pc: ret_pc,
+                    ret_reg,
+                });
+                let iters_to_close: Vec<u16> = self
+                    .cur()
+                    .loops
+                    .iter()
+                    .rev()
+                    .filter_map(|l| l.iter_close)
+                    .collect();
+                for ir in iters_to_close {
+                    self.cur_mut().emit(Instr::IterClose { iter: ir });
+                }
+                self.emit_active_disposals_above(0);
+                self.emit_enclosing_finallies(0)?;
+                self.cur_mut().emit(Instr::Return { val: ret_reg });
+            }
         }
 
         let loop_end = self.cur().current_pc();
@@ -2328,6 +2358,35 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             self.leave_scope();
             self.cur_mut().emit(Instr::Throw { val: exc_reg });
+
+            if self.cur().is_generator {
+                let ret_finally_pc = self.cur().current_pc();
+                let ret_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().return_handlers.push(ReturnHandler {
+                    try_start: outer_try_start,
+                    try_end: outer_try_end,
+                    handler_pc: ret_finally_pc,
+                    ret_reg,
+                });
+                self.enter_scope();
+                for &s in &stmts {
+                    self.compile_stmt(s)?;
+                }
+                self.leave_scope();
+                let iters_to_close: Vec<u16> = self
+                    .cur()
+                    .loops
+                    .iter()
+                    .rev()
+                    .filter_map(|l| l.iter_close)
+                    .collect();
+                for ir in iters_to_close {
+                    self.cur_mut().emit(Instr::IterClose { iter: ir });
+                }
+                self.emit_active_disposals_above(0);
+                self.emit_enclosing_finallies(0)?;
+                self.cur_mut().emit(Instr::Return { val: ret_reg });
+            }
 
             let done_pc = self.cur().current_pc();
             self.cur_mut().patch_jump(jump_done, done_pc);

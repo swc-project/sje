@@ -1,6 +1,8 @@
 //! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
 
-use crate::ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+use crate::ir::{
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ReturnHandler, UpvalueDesc,
+};
 
 const MAGIC: &[u8; 4] = b"SJEC";
 const FORMAT_VERSION: u32 = 1;
@@ -141,6 +143,14 @@ fn encode_function(out: &mut Vec<u8>, f: &FunctionProto) {
         write_u16(out, h.catch_reg);
     }
 
+    write_u32(out, f.return_handlers.len() as u32);
+    for rh in &f.return_handlers {
+        write_u32(out, rh.try_start);
+        write_u32(out, rh.try_end);
+        write_u32(out, rh.handler_pc);
+        write_u16(out, rh.ret_reg);
+    }
+
     write_u32(out, f.code.len() as u32);
     for instr in &f.code {
         encode_instr(out, *instr);
@@ -185,6 +195,17 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
         });
     }
 
+    let rh_len = cur.read_u32()? as usize;
+    let mut return_handlers = Vec::with_capacity(rh_len);
+    for _ in 0..rh_len {
+        return_handlers.push(ReturnHandler {
+            try_start: cur.read_u32()?,
+            try_end: cur.read_u32()?,
+            handler_pc: cur.read_u32()?,
+            ret_reg: cur.read_u16()?,
+        });
+    }
+
     let code_len = cur.read_u32()? as usize;
     let mut code = Vec::with_capacity(code_len);
     for _ in 0..code_len {
@@ -205,6 +226,7 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
         upvalues,
         ic_count,
         handlers,
+        return_handlers,
         code,
     })
 }

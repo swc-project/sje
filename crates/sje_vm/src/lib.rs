@@ -478,6 +478,51 @@ mod tests {
             "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.reject('ret-err')).catch(e => console.log('rej:' + e));",
         );
         assert_eq!(out, "rej:ret-err");
+
+        let out = run_js(
+            "let cleaned = false; function* g() { try { yield 1; } finally { cleaned = true; } }\nconst i = g(); const a = i.next(); const b = i.return(42); [a.value, b.value, b.done, cleaned].join(',');",
+        );
+        assert_eq!(out, "1,42,true,true");
+
+        let out = run_js(
+            "function* g() { try { yield 1; } finally { yield 2; } }\nconst i = g(); [i.next(), i.return(42), i.next()].map(r => r.value + ':' + r.done).join(',');",
+        );
+        assert_eq!(out, "1:false,2:false,42:true");
+
+        let out = run_js(
+            "function* g() { try { yield 1; } finally { return 99; } }\nconst i = g(); i.next(); const r = i.return(42); r.value + ':' + r.done;",
+        );
+        assert_eq!(out, "99:true");
+
+        let out = run_js(
+            "function* g() { try { yield 1; } finally { throw 'fin-err'; } }\nconst i = g(); i.next(); try { i.return(42); 'no'; } catch (e) { 'caught:' + e; }",
+        );
+        assert_eq!(out, "caught:fin-err");
+
+        let out = run_js(
+            "let cleaned = false; function* g() { try { yield 1; yield 2; } finally { cleaned = true; } }\nfor (const x of g()) { if (x === 1) break; }\ncleaned;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('inner'); } }\nfunction* outer() { try { for (const x of inner()) { yield x; } } finally { log.push('outer'); } }\nconst i = outer(); i.next(); const r = i.return(7); [r.value, r.done, log.join('-')].join(',');",
+        );
+        assert_eq!(out, "7,true,inner-outer");
+
+        let out = run_js(
+            "let cleaned = false; async function* g() { try { yield 1; } finally { await 0; cleaned = true; } }\n(async () => { const i = g(); const a = await i.next(); const b = await i.return(Promise.resolve(42)); console.log([a.value, b.value, b.done, cleaned].join(',')); })();",
+        );
+        assert_eq!(out, "1,42,true,true");
+
+        let out = run_js(
+            "async function* g() { try { yield 1; } finally { yield 2; } }\n(async () => { const i = g(); const r = [await i.next(), await i.return(42), await i.next()]; console.log(r.map(x => x.value + ':' + x.done).join(',')); })();",
+        );
+        assert_eq!(out, "1:false,2:false,42:true");
+
+        let out = run_js(
+            "async function* g() { try { yield 1; } finally { return Promise.resolve(99); } }\n(async () => { const i = g(); await i.next(); const r = await i.return(42); console.log(r.value + ':' + r.done); })();",
+        );
+        assert_eq!(out, "99:true");
     }
 
     #[test]

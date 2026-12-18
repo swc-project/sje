@@ -31,6 +31,17 @@ fn optimize_function(func: &mut FunctionProto) {
             is_target[h.catch_pc as usize] = true;
         }
     }
+    for rh in &func.return_handlers {
+        if (rh.try_start as usize) < is_target.len() {
+            is_target[rh.try_start as usize] = true;
+        }
+        if (rh.try_end as usize) < is_target.len() {
+            is_target[rh.try_end as usize] = true;
+        }
+        if (rh.handler_pc as usize) < is_target.len() {
+            is_target[rh.handler_pc as usize] = true;
+        }
+    }
 
     // Pass 1: Peephole instruction fusion (replacing fused instructions with Nop
     // first so all offsets remain valid until compaction).
@@ -168,6 +179,11 @@ fn optimize_function(func: &mut FunctionProto) {
         h.try_start = pc_map[h.try_start as usize];
         h.try_end = pc_map[h.try_end as usize];
         h.catch_pc = pc_map[h.catch_pc as usize];
+    }
+    for rh in &mut func.return_handlers {
+        rh.try_start = pc_map[rh.try_start as usize];
+        rh.try_end = pc_map[rh.try_end as usize];
+        rh.handler_pc = pc_map[rh.handler_pc as usize];
     }
     func.code = compacted;
 }
