@@ -3073,16 +3073,23 @@ fn array_reduce(
         }
         (heap.array_read_index(invoker, aid, 0)?, 1)
     };
-    for i in start..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        acc = invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[acc, el, JsValue::from_i32(i as i32), this_val],
-        )?;
-    }
-    Ok(acc)
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(acc);
+    let res = (|| {
+        for i in start..len {
+            let el = heap.array_read_index(invoker, aid, i)?;
+            acc = invoker.invoke(
+                heap,
+                cb,
+                JsValue::UNDEFINED,
+                &[acc, el, JsValue::from_i32(i as i32), this_val],
+            )?;
+            heap.temp_roots[root_len] = acc;
+        }
+        Ok(acc)
+    })();
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn array_reduce_right(
@@ -3104,16 +3111,23 @@ fn array_reduce_right(
         }
         (heap.array_read_index(invoker, aid, len - 1)?, len - 1)
     };
-    for i in (0..start_rev).rev() {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        acc = invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[acc, el, JsValue::from_i32(i as i32), this_val],
-        )?;
-    }
-    Ok(acc)
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(acc);
+    let res = (|| {
+        for i in (0..start_rev).rev() {
+            let el = heap.array_read_index(invoker, aid, i)?;
+            acc = invoker.invoke(
+                heap,
+                cb,
+                JsValue::UNDEFINED,
+                &[acc, el, JsValue::from_i32(i as i32), this_val],
+            )?;
+            heap.temp_roots[root_len] = acc;
+        }
+        Ok(acc)
+    })();
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn array_some(

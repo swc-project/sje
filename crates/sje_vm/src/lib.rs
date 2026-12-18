@@ -2669,6 +2669,26 @@ mod tests {
             "const trap = new Proxy((t, thisArg, argList) => argList[0].v, { get apply() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return undefined; } }); const p = new Proxy(() => {}, { apply: trap });\np({ v: 'kept-proxy-trap-args' });",
         );
         assert_eq!(out, "kept-proxy-trap-args");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return 0; }, configurable: true });\na.reduce((acc, x, i) => (i === 0 ? { v: 'kept-reduce-acc' } : acc), null).v;",
+        );
+        assert_eq!(out, "kept-reduce-acc");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return 0; }, configurable: true });\na.reduceRight((acc, x, i) => (i === 1 ? { v: 'kept-reduce-right-acc' } : acc), null).v;",
+        );
+        assert_eq!(out, "kept-reduce-right-acc");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '1', { get() { throw new Error('reduce-boom'); }, configurable: true }); let err = ''; try { a.reduce((acc, x, i) => { const o = { v: 'released-reduce-acc' }; wr = new WeakRef(o); return o; }, null); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "reduce-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { throw new Error('reduce-right-boom'); }, configurable: true }); let err = ''; try { a.reduceRight((acc, x, i) => { const o = { v: 'released-reduce-right-acc' }; wr = new WeakRef(o); return o; }, null); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "reduce-right-boom,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
