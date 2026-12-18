@@ -556,6 +556,16 @@ mod tests {
         assert_eq!(out, "125");
 
         let out = run_js(
+            "function Pair(a, b) { this.a = a; this.b = b; }\nconst B = Pair.bind({ a: 99 }, 7); const inst = new B(3); [inst.a, inst.b, inst instanceof Pair, inst instanceof B, B.name, B.length].join('|');",
+        );
+        assert_eq!(out, "7|3|true|true|bound Pair|1");
+
+        let out = run_js(
+            "function Triple(a, b, c) { this.sum = a + b + c; }\nconst B1 = Triple.bind(null, 1); const B2 = B1.bind(null, 20); const inst = new B2(300); [inst.sum, inst instanceof Triple, new (Function.prototype.bind.call(Date, null, 0))().getTime()].join('|');",
+        );
+        assert_eq!(out, "321|true|0");
+
+        let out = run_js(
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");

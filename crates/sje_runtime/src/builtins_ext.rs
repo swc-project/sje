@@ -14,7 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::{
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
-    exotic::ExoticObject,
+    exotic::{BoundFunctionState, ExoticObject},
     heap::{Heap, JsInvoker, NativeFn},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
 };
@@ -2407,7 +2407,7 @@ fn install_extended_function_and_json(heap: &mut Heap) {
 
 fn function_bind(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -2422,44 +2422,43 @@ fn function_bind(
     } else {
         Vec::new()
     };
-    let state = heap.alloc_object_with_capacity(3);
-    let k_target = heap.intern("__bound_target__");
-    let k_this = heap.intern("__bound_this__");
-    let k_args = heap.intern("__bound_args__");
-    let args_arr = heap.alloc_array(bound_args);
-    heap.set_object_prop(state, k_target, this_val);
-    heap.set_object_prop(state, k_this, bound_this);
-    heap.set_object_prop(state, k_args, JsValue::from_arr_id(args_arr));
+
+    let len_key = heap.well_known.length;
+    let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
+    let bound_len = if target_len_val.is_number() {
+        let n = heap.to_number(target_len_val);
+        let l = if n.is_nan() {
+            0.0
+        } else if n.is_infinite() {
+            n.max(0.0)
+        } else {
+            n.trunc().max(0.0)
+        };
+        (l - bound_args.len() as f64).max(0.0)
+    } else {
+        0.0
+    };
+
+    let name_key = heap.well_known.name;
+    let target_name_val = heap.get_property_invoker(invoker, this_val, name_key)?;
+    let target_name = target_name_val
+        .as_str_id()
+        .map(|sid| heap.get_str(sid).to_owned())
+        .unwrap_or_default();
+    let bound_name = format!("bound {target_name}");
+
     let bound_obj = heap.alloc_exotic_object(
         Some(heap.protos.function_proto),
-        ExoticObject::BoundNative {
-            func: bound_function_invoke,
-            state,
-        },
+        ExoticObject::BoundFunction(Box::new(BoundFunctionState {
+            target: this_val,
+            bound_this,
+            bound_args,
+        })),
     );
+    heap.set_object_prop(bound_obj, len_key, JsValue::from_number(bound_len));
+    let bound_name_val = JsValue::from_str_id(heap.alloc_string(bound_name));
+    heap.set_object_prop(bound_obj, name_key, bound_name_val);
     Ok(JsValue::from_obj_id(bound_obj))
-}
-
-fn bound_function_invoke(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
-    call_args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(soid) = state_val.as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let k_target = heap.intern("__bound_target__");
-    let k_this = heap.intern("__bound_this__");
-    let k_args = heap.intern("__bound_args__");
-    let target = heap.get_object_prop(soid, k_target);
-    let bound_this = heap.get_object_prop(soid, k_this);
-    let mut final_args = match heap.get_object_prop(soid, k_args).as_arr_id() {
-        Some(aid) => heap.get_array(aid).elements.clone(),
-        None => Vec::new(),
-    };
-    final_args.extend_from_slice(call_args);
-    invoker.invoke(heap, target, bound_this, &final_args)
 }
 
 fn function_to_string(

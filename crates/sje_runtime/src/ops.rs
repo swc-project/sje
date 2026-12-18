@@ -1797,6 +1797,13 @@ impl Heap {
         if !lhs.is_object_like() {
             return Ok(false);
         }
+        let mut rhs = rhs;
+        while let Some(oid) = rhs.as_obj_id()
+            && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
+                self.get_object(oid).exotic()
+        {
+            rhs = bf.target;
+        }
         let target_proto = if let Some(fid) = rhs.as_func_id() {
             Some(self.closure_prototype(fid))
         } else {

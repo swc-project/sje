@@ -1945,6 +1945,22 @@ impl Vm {
                             None
                         })
                     } else if let Some(oid) = callee_val.as_obj_id()
+                        && matches!(
+                            heap.get_object(oid).exotic(),
+                            Some(ExoticObject::BoundFunction(_))
+                        )
+                    {
+                        let call_args: SmallVec<[JsValue; 8]> =
+                            self.regs[base + args_start as usize
+                                ..base + args_start as usize + argc as usize]
+                                .iter()
+                                .copied()
+                                .collect();
+                        self.construct_value(heap, callee_val, &call_args).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    } else if let Some(oid) = callee_val.as_obj_id()
                         && {
                             let no_ctor = heap.intern("__no_construct__");
                             heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
@@ -2294,6 +2310,17 @@ impl Vm {
                         .copied()
                         .collect();
                     let res = func(heap, self, JsValue::from_obj_id(state), &args)?;
+                    self.regs[dst_idx] = res;
+                    return Ok(());
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + argc);
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(&self.regs[args_start..args_start + argc]);
+                    let res = self.invoke(heap, target, bound_this, &final_args)?;
                     self.regs[dst_idx] = res;
                     return Ok(());
                 }
@@ -2812,6 +2839,15 @@ impl JsInvoker for Vm {
                     let (func, state) = (*func, *state);
                     return func(heap, self, JsValue::from_obj_id(state), args);
                 }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(args);
+                    return self.invoke(heap, target, bound_this, &final_args);
+                }
                 Some(ExoticObject::Proxy(_)) => {
                     return heap.proxy_apply(self, oid, this_val, args);
                 }
@@ -2854,6 +2890,14 @@ impl JsInvoker for Vm {
             );
         }
         if let Some(oid) = target.as_obj_id() {
+            if let Some(ExoticObject::BoundFunction(bf)) = heap.get_object(oid).exotic() {
+                let inner_target = bf.target;
+                let mut final_args: SmallVec<[JsValue; 8]> =
+                    SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                final_args.extend_from_slice(&bf.bound_args);
+                final_args.extend_from_slice(args);
+                return self.construct_value(heap, inner_target, &final_args);
+            }
             if heap.is_proxy_obj(oid) {
                 return heap.proxy_construct(self, oid, args, target);
             }

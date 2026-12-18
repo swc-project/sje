@@ -2236,7 +2236,11 @@ impl Heap {
         }
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {
-                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                Some(
+                    ExoticObject::PromiseResolver { .. }
+                    | ExoticObject::BoundNative { .. }
+                    | ExoticObject::BoundFunction(_),
+                ) => {
                     return true;
                 }
                 Some(ExoticObject::Proxy(p)) => {
@@ -2530,6 +2534,11 @@ impl Heap {
                                 }
                                 ExoticObject::BoundNative { state, .. } => {
                                     worklist.push(JsValue::from_obj_id(*state));
+                                }
+                                ExoticObject::BoundFunction(bf) => {
+                                    worklist.push(bf.target);
+                                    worklist.push(bf.bound_this);
+                                    worklist.extend_from_slice(&bf.bound_args);
                                 }
                                 ExoticObject::RegExp(_) => {}
                                 ExoticObject::Proxy(p) => {
