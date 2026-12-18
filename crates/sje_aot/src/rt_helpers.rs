@@ -863,43 +863,7 @@ unsafe extern "C" fn sje_rt_construct(
         let vm = (*ctx).vm();
         let args = args_slice(args_ptr, argc);
         let callee_val = v(callee);
-        let res = if let Some(fid) = callee_val.as_func_id() {
-            let proto_obj = heap.closure_prototype(fid);
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
-            let cl_proto = heap.get_closure(fid).proto_id;
-            let has_super = heap.get_closure(fid).super_ctor.is_some();
-            let field_init = heap.get_closure(fid).field_init;
-            let init_res = if !has_super && let Some(fi) = field_init {
-                vm.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            match init_res {
-                Ok(()) => vm.call_proto(
-                    heap,
-                    cl_proto,
-                    Some(fid),
-                    JsValue::from_obj_id(inst),
-                    args,
-                    Some(inst),
-                ),
-                Err(e) => Err(e),
-            }
-        } else if let Some(oid) = callee_val.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            heap.proxy_construct(vm, oid, args, callee_val)
-        } else if let Some(oid) = callee_val.as_obj_id()
-            && {
-                let no_ctor = heap.intern("__no_construct__");
-                heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
-            }
-        {
-            Err(JsError::type_error("Target is not a constructor"))
-        } else {
-            vm.invoke(heap, callee_val, JsValue::UNDEFINED, args)
-        };
+        let res = vm.construct_value(heap, callee_val, args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
