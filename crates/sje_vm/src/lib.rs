@@ -2685,6 +2685,41 @@ mod tests {
             "const r = /a/g; r.lastIndex = { valueOf() { for (let i = 0; i < 64; i++) String(i); return 0; } }; r.exec({ toString() { return 'a' + 'b'; } }).input;",
         );
         assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "RegExp.prototype.toString.call({ get source() { return 'x'.repeat(2); }, get flags() { for (let i = 0; i < 64; i++) String(i); return 'g'; } });",
+        );
+        assert_eq!(out, "/xx/g");
+
+        let out = run_js_with_gc(
+            "Object.values({ get a() { return 'x'.repeat(2); }, get b() { for (let i = 0; i < 64; i++) String(i); return 'y'; } }).join(',');",
+        );
+        assert_eq!(out, "xx,y");
+
+        let out = run_js_with_gc(
+            "Object.entries({ get a() { return 'x'.repeat(2); }, get b() { for (let i = 0; i < 64; i++) String(i); return 'y'; } }).map(e => e.join(':')).join(',');",
+        );
+        assert_eq!(out, "a:xx,b:y");
+
+        let out = run_js_with_gc(
+            "new Map([{ get 0() { return 'x'.repeat(2); }, get 1() { for (let i = 0; i < 64; i++) String(i); return 42; } }]).get('xx');",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_with_gc(
+            "const o = {}; Reflect.defineProperty(o, 'p', { get value() { return 'x'.repeat(2); }, get writable() { for (let i = 0; i < 64; i++) String(i); return true; } }); o.p;",
+        );
+        assert_eq!(out, "xx");
+
+        let out = run_js_with_gc(
+            "Reflect.apply((a, b) => a + b, null, { length: 2, get 0() { return 'x'.repeat(2); }, get 1() { for (let i = 0; i < 64; i++) String(i); return 'y'; } });",
+        );
+        assert_eq!(out, "xxy");
+
+        let out = run_js_with_gc(
+            "String.raw({ get raw() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return '-'; } });",
+        );
+        assert_eq!(out, "a-b");
     }
 
     #[test]

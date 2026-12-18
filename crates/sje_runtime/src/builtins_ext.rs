@@ -1635,23 +1635,28 @@ fn string_raw(
     let tmpl = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let k_raw = h.intern("raw");
     let raw = h.get_property_invoker(inv, tmpl, k_raw)?;
-    let k_len = h.well_known.length;
-    let len_v = h.get_property_invoker(inv, raw, k_len)?;
-    let lit_count = h.to_uint32_val(len_v) as usize;
-    if lit_count == 0 {
-        return Ok(JsValue::from_str_id(h.well_known.empty));
-    }
-    let mut out = String::new();
-    for i in 0..lit_count {
-        let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
-        let sid = h.to_string_checked(inv, seg)?;
-        out.push_str(h.get_str(sid));
-        if i + 1 < lit_count && i + 1 < a.len() {
-            let sub_sid = h.to_string_checked(inv, a[i + 1])?;
-            out.push_str(h.get_str(sub_sid));
+    let root_mark = h.push_gc_root(raw);
+    let res = (|| -> JsResult<JsValue> {
+        let k_len = h.well_known.length;
+        let len_v = h.get_property_invoker(inv, raw, k_len)?;
+        let lit_count = h.to_uint32_val(len_v) as usize;
+        if lit_count == 0 {
+            return Ok(JsValue::from_str_id(h.well_known.empty));
         }
-    }
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
+        let mut out = String::new();
+        for i in 0..lit_count {
+            let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
+            let sid = h.to_string_checked(inv, seg)?;
+            out.push_str(h.get_str(sid));
+            if i + 1 < lit_count && i + 1 < a.len() {
+                let sub_sid = h.to_string_checked(inv, a[i + 1])?;
+                out.push_str(h.get_str(sub_sid));
+            }
+        }
+        Ok(JsValue::from_str_id(h.alloc_string(out)))
+    })();
+    h.truncate_gc_roots(root_mark);
+    res
 }
 
 // ============================================================================

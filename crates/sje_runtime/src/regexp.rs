@@ -2711,7 +2711,10 @@ fn regexp_to_string(
     let k_src = heap.intern("source");
     let k_flg = heap.intern("flags");
     let src_v = heap.get_property_invoker(invoker, this_val, k_src)?;
-    let flg_v = heap.get_property_invoker(invoker, this_val, k_flg)?;
+    let root_mark = heap.push_gc_root(src_v);
+    let flg_res = heap.get_property_invoker(invoker, this_val, k_flg);
+    heap.truncate_gc_roots(root_mark);
+    let flg_v = flg_res?;
     let s1 = heap.value_to_string(src_v);
     let s2 = heap.value_to_string(flg_v);
     Ok(JsValue::from_str_id(
