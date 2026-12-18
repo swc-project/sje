@@ -119,23 +119,28 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(JsValue::UNDEFINED);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "get")? {
-            let k = self.prop_key_to_js(key);
-            let trap_result = invoker.invoke(self, trap, handler, &[target, k, receiver])?;
-            let root_len = self.temp_roots.len();
-            self.temp_roots.push(trap_result);
-            self.temp_roots.push(k);
-            let validation = self.validate_proxy_get_result(invoker, target, key, trap_result);
-            self.temp_roots.truncate(root_len);
-            validation?;
-            return Ok(trap_result);
-        }
-        if let Some(toid) = target.as_obj_id()
-            && self.is_proxy_obj(toid)
-        {
-            return self.proxy_get(invoker, toid, key, receiver);
-        }
-        self.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
+        let k = self.prop_key_to_js(key);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        self.push_temp_root(receiver);
+        let res = (|| -> JsResult<JsValue> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "get")? {
+                let trap_result = invoker.invoke(self, trap, handler, &[target, k, receiver])?;
+                self.push_temp_root(trap_result);
+                self.validate_proxy_get_result(invoker, target, key, trap_result)?;
+                return Ok(trap_result);
+            }
+            if let Some(toid) = target.as_obj_id()
+                && self.is_proxy_obj(toid)
+            {
+                return self.proxy_get(invoker, toid, key, receiver);
+            }
+            self.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     fn validate_proxy_get_result(
@@ -298,12 +303,22 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "set")? {
-            let k = self.prop_key_to_js(key);
-            let res = invoker.invoke(self, trap, handler, &[target, k, val, receiver])?;
-            return Ok(self.to_boolean(res));
-        }
-        self.ordinary_set(invoker, target, key, val, receiver)
+        let k = self.prop_key_to_js(key);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        self.push_temp_root(val);
+        self.push_temp_root(receiver);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "set")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k, val, receiver])?;
+                return Ok(self.to_boolean(res));
+            }
+            self.ordinary_set(invoker, target, key, val, receiver)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Performs ECMA-262 `OrdinarySet` / `OrdinarySetWithOwnDescriptor`, writing
@@ -578,42 +593,57 @@ impl Heap {
     ) -> JsResult<bool> {
         if let Some(recv_oid) = receiver.as_obj_id() {
             if self.is_proxy_obj(recv_oid) {
-                let existing = self.proxy_get_own_property_descriptor(invoker, recv_oid, key)?;
-                if !existing.is_undefined() {
-                    let k_get = self.intern("get");
-                    let k_set = self.intern("set");
-                    let has_get =
-                        self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_get))?;
-                    let has_set =
-                        self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_set))?;
-                    if has_get || has_set {
-                        return Ok(false);
+                let k = self.prop_key_to_js(key);
+                let root_mark = self.temp_roots_mark();
+                self.push_temp_root(receiver);
+                self.push_temp_root(k);
+                self.push_temp_root(val);
+                let res = (|| -> JsResult<bool> {
+                    let existing =
+                        self.proxy_get_own_property_descriptor(invoker, recv_oid, key)?;
+                    if !existing.is_undefined() {
+                        self.push_temp_root(existing);
+                        let k_get = self.intern("get");
+                        let k_set = self.intern("set");
+                        let has_get = self.has_property_invoker(
+                            invoker,
+                            existing,
+                            JsValue::from_str_id(k_get),
+                        )?;
+                        let has_set = self.has_property_invoker(
+                            invoker,
+                            existing,
+                            JsValue::from_str_id(k_set),
+                        )?;
+                        if has_get || has_set {
+                            return Ok(false);
+                        }
+                        let k_w = self.intern("writable");
+                        if !self.has_property_invoker(
+                            invoker,
+                            existing,
+                            JsValue::from_str_id(k_w),
+                        )? {
+                            return Ok(false);
+                        }
+                        let w = self.get_property_invoker(invoker, existing, k_w)?;
+                        if !self.to_boolean(w) {
+                            return Ok(false);
+                        }
+                        let value_desc = self.alloc_object_with_capacity(1);
+                        let value_desc_val = JsValue::from_obj_id(value_desc);
+                        self.push_temp_root(value_desc_val);
+                        let k_val = self.intern("value");
+                        self.set_object_prop(value_desc, k_val, val);
+                        return self.proxy_define_property(invoker, recv_oid, key, value_desc_val);
                     }
-                    let k_w = self.intern("writable");
-                    if !self.has_property_invoker(invoker, existing, JsValue::from_str_id(k_w))? {
-                        return Ok(false);
-                    }
-                    let w = self.get_property_invoker(invoker, existing, k_w)?;
-                    if !self.to_boolean(w) {
-                        return Ok(false);
-                    }
-                    let value_desc = self.alloc_object_with_capacity(1);
-                    let k_val = self.intern("value");
-                    self.set_object_prop(value_desc, k_val, val);
-                    return self.proxy_define_property(
-                        invoker,
-                        recv_oid,
-                        key,
-                        JsValue::from_obj_id(value_desc),
-                    );
-                }
-                let desc = self.alloc_data_descriptor_obj(val, true, true, true);
-                return self.proxy_define_property(
-                    invoker,
-                    recv_oid,
-                    key,
-                    JsValue::from_obj_id(desc),
-                );
+                    let desc = self.alloc_data_descriptor_obj(val, true, true, true);
+                    let desc_val = JsValue::from_obj_id(desc);
+                    self.push_temp_root(desc_val);
+                    self.proxy_define_property(invoker, recv_oid, key, desc_val)
+                })();
+                self.truncate_temp_roots(root_mark);
+                return res;
             }
             if let PropKey::Str(s) = key
                 && matches!(
@@ -762,13 +792,20 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "has")? {
-            let k = self.prop_key_to_js(key);
-            let res = invoker.invoke(self, trap, handler, &[target, k])?;
-            return Ok(self.to_boolean(res));
-        }
         let k = self.prop_key_to_js(key);
-        self.has_property_invoker(invoker, target, k)
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "has")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k])?;
+                return Ok(self.to_boolean(res));
+            }
+            self.has_property_invoker(invoker, target, k)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[Delete]]` (`delete`) through a `Proxy` trap.
@@ -781,13 +818,20 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "deleteProperty")? {
-            let k = self.prop_key_to_js(key);
-            let res = invoker.invoke(self, trap, handler, &[target, k])?;
-            return Ok(self.to_boolean(res));
-        }
         let k = self.prop_key_to_js(key);
-        self.delete_element_invoker(invoker, target, k)
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "deleteProperty")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k])?;
+                return Ok(self.to_boolean(res));
+            }
+            self.delete_element_invoker(invoker, target, k)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[Call]]` through a `Proxy` `apply` trap.
@@ -867,24 +911,32 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(Vec::new());
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "ownKeys")? {
-            let arr_val = invoker.invoke(self, trap, handler, &[target])?;
-            let items = self.collect_iterable(invoker, arr_val)?;
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(sym) = item.as_sym_id() {
-                    out.push(PropKey::Sym(sym));
-                } else if let Some(s) = item.as_str_id() {
-                    out.push(PropKey::Str(self.intern_str_id(s)));
-                } else {
-                    return Err(JsError::type_error(
-                        "Proxy ownKeys trap must return strings or symbols",
-                    ));
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        let res = (|| -> JsResult<Vec<PropKey>> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "ownKeys")? {
+                let arr_val = invoker.invoke(self, trap, handler, &[target])?;
+                self.push_temp_root(arr_val);
+                let items = self.collect_iterable(invoker, arr_val)?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(sym) = item.as_sym_id() {
+                        out.push(PropKey::Sym(sym));
+                    } else if let Some(s) = item.as_str_id() {
+                        out.push(PropKey::Str(self.intern_str_id(s)));
+                    } else {
+                        return Err(JsError::type_error(
+                            "Proxy ownKeys trap must return strings or symbols",
+                        ));
+                    }
                 }
+                return Ok(out);
             }
-            return Ok(out);
-        }
-        self.ordinary_own_keys(target)
+            self.ordinary_own_keys(target)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     pub fn ordinary_own_keys(&mut self, target: JsValue) -> JsResult<Vec<PropKey>> {
@@ -938,16 +990,23 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(JsValue::NULL);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "getPrototypeOf")? {
-            let res = invoker.invoke(self, trap, handler, &[target])?;
-            if !res.is_null() && !res.is_object_like() {
-                return Err(JsError::type_error(
-                    "'getPrototypeOf' on proxy: trap returned neither object nor null",
-                ));
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        let res = (|| -> JsResult<JsValue> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "getPrototypeOf")? {
+                let res = invoker.invoke(self, trap, handler, &[target])?;
+                if !res.is_null() && !res.is_object_like() {
+                    return Err(JsError::type_error(
+                        "'getPrototypeOf' on proxy: trap returned neither object nor null",
+                    ));
+                }
+                return Ok(res);
             }
-            return Ok(res);
-        }
-        self.get_prototype_of_val(invoker, target)
+            self.get_prototype_of_val(invoker, target)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[SetPrototypeOf]]` through a `Proxy` trap.
@@ -960,11 +1019,19 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "setPrototypeOf")? {
-            let res = invoker.invoke(self, trap, handler, &[target, proto])?;
-            return Ok(self.to_boolean(res));
-        }
-        self.set_prototype_of_val(invoker, target, proto)
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(proto);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "setPrototypeOf")? {
+                let res = invoker.invoke(self, trap, handler, &[target, proto])?;
+                return Ok(self.to_boolean(res));
+            }
+            self.set_prototype_of_val(invoker, target, proto)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[IsExtensible]]` through a `Proxy` trap.
@@ -976,17 +1043,24 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "isExtensible")? {
-            let res = invoker.invoke(self, trap, handler, &[target])?;
-            return Ok(self.to_boolean(res));
-        }
-        if let Some(toid) = target.as_obj_id() {
-            if self.is_proxy_obj(toid) {
-                return self.proxy_is_extensible(invoker, toid);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "isExtensible")? {
+                let res = invoker.invoke(self, trap, handler, &[target])?;
+                return Ok(self.to_boolean(res));
             }
-            return Ok(self.get_object(toid).is_extensible());
-        }
-        Ok(true)
+            if let Some(toid) = target.as_obj_id() {
+                if self.is_proxy_obj(toid) {
+                    return self.proxy_is_extensible(invoker, toid);
+                }
+                return Ok(self.get_object(toid).is_extensible());
+            }
+            Ok(true)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[PreventExtensions]]` through a `Proxy` trap.
@@ -998,17 +1072,24 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "preventExtensions")? {
-            let res = invoker.invoke(self, trap, handler, &[target])?;
-            return Ok(self.to_boolean(res));
-        }
-        if let Some(toid) = target.as_obj_id() {
-            if self.is_proxy_obj(toid) {
-                return self.proxy_prevent_extensions(invoker, toid);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "preventExtensions")? {
+                let res = invoker.invoke(self, trap, handler, &[target])?;
+                return Ok(self.to_boolean(res));
             }
-            self.object_prevent_extensions(toid);
-        }
-        Ok(true)
+            if let Some(toid) = target.as_obj_id() {
+                if self.is_proxy_obj(toid) {
+                    return self.proxy_prevent_extensions(invoker, toid);
+                }
+                self.object_prevent_extensions(toid);
+            }
+            Ok(true)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[GetOwnProperty]]` through a `Proxy` trap.
@@ -1021,17 +1102,25 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(JsValue::UNDEFINED);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")? {
-            let k = self.prop_key_to_js(key);
-            let res = invoker.invoke(self, trap, handler, &[target, k])?;
-            if !res.is_undefined() && !res.is_object_like() {
-                return Err(JsError::type_error(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
-                ));
+        let k = self.prop_key_to_js(key);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        let res = (|| -> JsResult<JsValue> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k])?;
+                if !res.is_undefined() && !res.is_object_like() {
+                    return Err(JsError::type_error(
+                        "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                    ));
+                }
+                return Ok(res);
             }
-            return Ok(res);
-        }
-        self.get_own_property_descriptor_val(invoker, target, key)
+            self.get_own_property_descriptor_val(invoker, target, key)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Dispatches `[[DefineOwnProperty]]` through a `Proxy` trap.
@@ -1045,12 +1134,21 @@ impl Heap {
         let Some((target, handler)) = self.proxy_parts(proxy_oid)? else {
             return Ok(false);
         };
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "defineProperty")? {
-            let k = self.prop_key_to_js(key);
-            let res = invoker.invoke(self, trap, handler, &[target, k, desc_obj])?;
-            return Ok(self.to_boolean(res));
-        }
-        self.define_property_from_desc(invoker, target, key, desc_obj)
+        let k = self.prop_key_to_js(key);
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        self.push_temp_root(handler);
+        self.push_temp_root(k);
+        self.push_temp_root(desc_obj);
+        let res = (|| -> JsResult<bool> {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "defineProperty")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k, desc_obj])?;
+                return Ok(self.to_boolean(res));
+            }
+            self.define_property_from_desc(invoker, target, key, desc_obj)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Helper: reads prototype of any JS value (handling Proxy transparently).
@@ -1372,26 +1470,30 @@ impl Heap {
                 let Some((proxy_target, handler)) = self.proxy_parts(oid)? else {
                     return Ok(false);
                 };
-                if let Some(trap) =
-                    self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
-                {
-                    let res = invoker.invoke(
-                        self,
-                        trap,
-                        handler,
-                        &[proxy_target, JsValue::from_str_id(key)],
-                    )?;
-                    if res.is_undefined() {
-                        return Ok(false);
+                let key_val = JsValue::from_str_id(key);
+                let root_mark = self.temp_roots_mark();
+                self.push_temp_root(proxy_target);
+                self.push_temp_root(handler);
+                self.push_temp_root(key_val);
+                let res = (|| -> JsResult<bool> {
+                    if let Some(trap) =
+                        self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
+                    {
+                        let res = invoker.invoke(self, trap, handler, &[proxy_target, key_val])?;
+                        if res.is_undefined() {
+                            return Ok(false);
+                        }
+                        if !res.is_object_like() {
+                            return Err(JsError::type_error(
+                                "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                            ));
+                        }
+                        return Ok(true);
                     }
-                    if !res.is_object_like() {
-                        return Err(JsError::type_error(
-                            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
-                        ));
-                    }
-                    return Ok(true);
-                }
-                return self.has_own_property_invoker(invoker, proxy_target, key);
+                    self.has_own_property_invoker(invoker, proxy_target, key)
+                })();
+                self.truncate_temp_roots(root_mark);
+                return res;
             }
             return Ok(self.has_own_object_prop(oid, key));
         }

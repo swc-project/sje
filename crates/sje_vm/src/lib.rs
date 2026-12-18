@@ -3291,6 +3291,31 @@ mod tests {
             "let e1 = '', e2 = ''; try { Array.prototype.values.call({ length: { valueOf() { throw new RangeError('boom'); } }, 0: 7 }).next(); } catch (e) { e1 = e.name + ':' + e.message; } try { Array.prototype.values.call({ length: Symbol('s'), 0: 7 }).next(); } catch (e) { e2 = e.name; }\n[e1, e2].join('|');",
         );
         assert_eq!(out, "RangeError:boom|TypeError");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } return Reflect.defineProperty; } }); Reflect.set(p, 'x', 1);\np.x;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({ x: 0 }, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } return Reflect.defineProperty; } }); Reflect.set(p, 'x', 2);\np.x;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_with_temp_root_gc(
+            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } throw new Error('boom'); } }); let err = ''; try { Reflect.set(p, 'x', 1); } catch (e) { err = e.message; }\nerr;",
+        );
+        assert_eq!(out, "boom");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { ownKeys() { return { get [Symbol.iterator]() { for (let i = 0; i < 64; i++) { const junk = {}; } return function* () { yield 'a'; yield 'b'; }; } }; } });\nReflect.ownKeys(p).join(',');",
+        );
+        assert_eq!(out, "a,b");
     }
 
     fn run_js_with_gc(src: &str) -> String {
