@@ -2645,6 +2645,40 @@ mod tests {
     }
 
     #[test]
+    fn array_push_length_and_native_dispatch() {
+        let out = run_js(
+            "const a = []; let r = 0; for (let i = 0; i < 64; i++) { r = a.push(i * 2); }\n`${r}:${a.length}:${a[0]}:${a[63]}`;",
+        );
+        assert_eq!(out, "64:64:0:126");
+
+        let out = run_js("const a = [1]; `${a.push()}:${a.push(2, 3, 4)}:${a.join(',')}`;");
+        assert_eq!(out, "1:4:1,2,3,4");
+
+        let out = run_js_err("const a = Object.freeze([1, 2]); a.push(3)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("`${[].length}:${[10, 20, 30].length}`;");
+        assert_eq!(out, "0:3");
+
+        let out = run_js(
+            "`${''.length}:${'hello'.length}:${'한글'.length}:${'😀'.length}:${'a😀b'.length}`;",
+        );
+        assert_eq!(out, "0:5:2:2:4");
+
+        let out = run_js("const a = [10, 20]; `${a.pop()}:${Math.max()}`;");
+        assert_eq!(out, "20:-Infinity");
+
+        let out = run_js("`${Math.abs(-42)}:${Number('123')}`;");
+        assert_eq!(out, "42:123");
+
+        let out = run_js("`${Math.max(3, 9)}:${'hello'.indexOf('l', 3)}`;");
+        assert_eq!(out, "9:3");
+
+        let out = run_js("`${Math.max(1, 5, 3)}:${Math.max(1, 5, 3, 9, 2)}`;");
+        assert_eq!(out, "5:9");
+    }
+
+    #[test]
     fn vm_proto_transition_and_global_ic_invalidation() {
         let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",

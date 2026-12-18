@@ -9,8 +9,8 @@ use std::{
 use sje_compiler::{CompiledModule, ConstValue, Instr, compile_module_source, compile_source};
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FastObjectView, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, JsClosure, JsError, JsInvoker, JsResult, PrivateSlot, PromiseReaction,
-    PromiseStatus, PropKey, ShapeIc, UpvalueId,
+    GeneratorStatus, Heap, JsClosure, JsError, JsInvoker, JsResult, NativeFn, PrivateSlot,
+    PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
@@ -1922,9 +1922,9 @@ impl Vm {
                         }
                         Instr::GetProp { dst, obj, key, ic } => {
                             let target = regs[obj as usize];
-                            let ic_idx = ic as usize;
-                            if let Some(oid) = target.as_obj_id()
-                                && let Some(val) = heap
+                            if let Some(oid) = target.as_obj_id() {
+                                let ic_idx = ic as usize;
+                                if let Some(val) = heap
                                     .get_object_prop_ic_fast(oid, &prepared.ics[proto_id][ic_idx])
                                     .or_else(|| {
                                         get_object_prop_proto_ic_fast(
@@ -1933,13 +1933,21 @@ impl Vm {
                                             &prepared.ic_ext[proto_id][ic_idx],
                                         )
                                     })
-                            {
-                                regs[dst as usize] = val;
-                            } else if let Some(aid) = target.as_arr_id()
-                                && prepared.str_ids[key as usize] == heap.well_known.length
-                            {
-                                regs[dst as usize] =
-                                    JsValue::from_number(heap.get_array(aid).elements.len() as f64);
+                                {
+                                    regs[dst as usize] = val;
+                                } else {
+                                    break InnerExit::Slow(instr);
+                                }
+                            } else if prepared.str_ids[key as usize] == heap.well_known.length {
+                                if let Some(aid) = target.as_arr_id() {
+                                    regs[dst as usize] =
+                                        from_usize_len(heap.get_array(aid).elements.len());
+                                } else if let Some(sid) = target.as_str_id() {
+                                    regs[dst as usize] =
+                                        from_usize_len(heap.get_string(sid).utf16_len());
+                                } else {
+                                    break InnerExit::Slow(instr);
+                                }
                             } else {
                                 break InnerExit::Slow(instr);
                             }
@@ -2040,14 +2048,23 @@ impl Vm {
                             argc,
                             ic,
                         } => {
-                            break InnerExit::CallMethod {
-                                dst,
-                                obj,
-                                key,
-                                args_start,
-                                argc,
-                                ic,
-                            };
+                            if argc == 1
+                                && let Some(aid) = regs[obj as usize].as_arr_id()
+                                && prepared.str_ids[key as usize] == heap.well_known.push
+                                && let Some(len) =
+                                    heap.array_push_one_fast(aid, regs[args_start as usize])
+                            {
+                                regs[dst as usize] = from_usize_len(len);
+                            } else {
+                                break InnerExit::CallMethod {
+                                    dst,
+                                    obj,
+                                    key,
+                                    args_start,
+                                    argc,
+                                    ic,
+                                };
+                            }
                         }
                         Instr::Construct {
                             dst,
@@ -2159,34 +2176,37 @@ impl Vm {
                 } => {
                     self.frames[frame_idx].pc = pc;
                     let recv = self.regs[base + obj as usize];
-                    let ic_idx = ic as usize;
-                    let mut ic_val = self.prepared.ics[proto_id][ic_idx];
-                    let method_res = if let Some(oid) = recv.as_obj_id()
-                        && let Some(val) =
+                    let method_res = if let Some(oid) = recv.as_obj_id() {
+                        let ic_idx = ic as usize;
+                        let mut ic_val = self.prepared.ics[proto_id][ic_idx];
+                        if let Some(val) =
                             heap.get_object_prop_ic_fast(oid, &ic_val).or_else(|| {
                                 get_object_prop_proto_ic_fast(
                                     heap,
                                     oid,
                                     &self.prepared.ic_ext[proto_id][ic_idx],
                                 )
-                            }) {
-                        Ok(val)
+                            })
+                        {
+                            Ok(val)
+                        } else {
+                            let key_id = self.prepared.str_ids[key as usize];
+                            let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
+                            self.prepared.ics[proto_id][ic_idx] = ic_val;
+                            if r.is_ok() {
+                                try_populate_proto_read(
+                                    heap,
+                                    oid,
+                                    key_id,
+                                    &ic_val,
+                                    &mut self.prepared.ic_ext[proto_id][ic_idx],
+                                );
+                            }
+                            r
+                        }
                     } else {
                         let key_id = self.prepared.str_ids[key as usize];
-                        let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
-                        self.prepared.ics[proto_id][ic_idx] = ic_val;
-                        if r.is_ok()
-                            && let Some(oid) = recv.as_obj_id()
-                        {
-                            try_populate_proto_read(
-                                heap,
-                                oid,
-                                key_id,
-                                &ic_val,
-                                &mut self.prepared.ic_ext[proto_id][ic_idx],
-                            );
-                        }
-                        r
+                        heap.get_prop_key_invoker(self, recv, PropKey::Str(key_id))
                     };
                     let res = match method_res {
                         Ok(method_val) => self.dispatch_call_from_regs(
@@ -2551,25 +2571,29 @@ impl Vm {
             }
             Instr::GetProp { dst, obj, key, ic } => {
                 let target = self.regs[base + obj as usize];
-                let ic_idx = ic as usize;
-                let mut ic_val = self.prepared.ics[proto_id][ic_idx];
                 let key_id = self.prepared.str_ids[key as usize];
-                let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
-                self.prepared.ics[proto_id][ic_idx] = ic_val;
-                if res.is_ok()
-                    && let Some(oid) = target.as_obj_id()
-                {
-                    try_populate_proto_read(
-                        heap,
-                        oid,
-                        key_id,
-                        &ic_val,
-                        &mut self.prepared.ic_ext[proto_id][ic_idx],
-                    );
+                if let Some(oid) = target.as_obj_id() {
+                    let ic_idx = ic as usize;
+                    let mut ic_val = self.prepared.ics[proto_id][ic_idx];
+                    let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
+                    self.prepared.ics[proto_id][ic_idx] = ic_val;
+                    if res.is_ok() {
+                        try_populate_proto_read(
+                            heap,
+                            oid,
+                            key_id,
+                            &ic_val,
+                            &mut self.prepared.ic_ext[proto_id][ic_idx],
+                        );
+                    }
+                    let v = res?;
+                    self.regs[base + dst as usize] = v;
+                    Ok(())
+                } else {
+                    let v = heap.get_prop_key_invoker(self, target, PropKey::Str(key_id))?;
+                    self.regs[base + dst as usize] = v;
+                    Ok(())
                 }
-                let v = res?;
-                self.regs[base + dst as usize] = v;
-                Ok(())
             }
             Instr::SetProp { obj, key, val, ic } => {
                 let target = self.regs[base + obj as usize];
@@ -3438,11 +3462,7 @@ impl Vm {
         }
         if let Some(nid) = callee_val.as_native_fn_id() {
             let func = heap.native_fn(nid).func;
-            let args: SmallVec<[JsValue; 8]> = self.regs[args_start..args_start + argc]
-                .iter()
-                .copied()
-                .collect();
-            let res = func(heap, self, this_val, &args)?;
+            let res = self.call_native_from_regs(heap, func, this_val, args_start, argc)?;
             self.regs[dst_idx] = res;
             return Ok(());
         }
@@ -3459,12 +3479,9 @@ impl Vm {
                 }
                 Some(ExoticObject::BoundNative { func, state }) => {
                     let (func, state) = (*func, *state);
-                    let args: SmallVec<[JsValue; 8]> = self.regs[args_start..args_start + argc]
-                        .iter()
-                        .copied()
-                        .collect();
-                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
-                    let res = func(heap, self, JsValue::from_obj_id(state), &args);
+                    let state_val = JsValue::from_obj_id(state);
+                    let root_mark = heap.push_gc_root(state_val);
+                    let res = self.call_native_from_regs(heap, func, state_val, args_start, argc);
                     heap.truncate_gc_roots(root_mark);
                     self.regs[dst_idx] = res?;
                     return Ok(());
@@ -3494,11 +3511,7 @@ impl Vm {
             let call_fn = heap.get_object_prop(oid, self.prepared.call_key);
             if let Some(nid) = call_fn.as_native_fn_id() {
                 let func = heap.native_fn(nid).func;
-                let args: SmallVec<[JsValue; 8]> = self.regs[args_start..args_start + argc]
-                    .iter()
-                    .copied()
-                    .collect();
-                let res = func(heap, self, this_val, &args)?;
+                let res = self.call_native_from_regs(heap, func, this_val, args_start, argc)?;
                 self.regs[dst_idx] = res;
                 return Ok(());
             }
@@ -3507,6 +3520,33 @@ impl Vm {
             "{} is not a function",
             heap.value_to_string(callee_val)
         )))
+    }
+
+    #[inline(always)]
+    fn call_native_from_regs(
+        &mut self,
+        heap: &mut Heap,
+        func: NativeFn,
+        this_val: JsValue,
+        args_start: usize,
+        argc: usize,
+    ) -> JsResult<JsValue> {
+        match argc {
+            0 => func(heap, self, this_val, &[]),
+            1 => {
+                let args = [self.regs[args_start]];
+                func(heap, self, this_val, &args)
+            }
+            2 => {
+                let args = [self.regs[args_start], self.regs[args_start + 1]];
+                func(heap, self, this_val, &args)
+            }
+            _ => {
+                let args: SmallVec<[JsValue; 8]> =
+                    SmallVec::from_slice(&self.regs[args_start..args_start + argc]);
+                func(heap, self, this_val, &args)
+            }
+        }
     }
 
     fn handle_exception(&mut self, heap: &mut Heap, err: &JsError, min_depth: usize) -> bool {
