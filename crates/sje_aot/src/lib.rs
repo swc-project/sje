@@ -1318,21 +1318,75 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function doLoops(x) { let a = 0; do { a++; } while (a < x); let b = 0; do { b++; } while (b <= x); let c = x; do { c--; } while (c > 0); let d = x; do { d--; } while (d >= 0); return [a, b, c, d].join(':'); }\ndoLoops(3);",
+            "function doLt(x) { let a = 0; do { a++; } while (a < x); return a; }\ndoLt(3);",
         );
-        assert_eq!(vm, "3:4:0:-1");
+        assert_eq!(vm, "3");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function doFloatNan(n) { const z = n / 0; let a = 0; do { a++; } while (z < 1); let b = 0; do { b++; } while (z <= 1); let c = 0; do { c++; } while (z > 1); let d = 0; do { d++; } while (z >= 1); return [a, b, c, d].join(':'); }\ndoFloatNan(0);",
+            "function doLe(x) { let b = 0; do { b++; } while (b <= x); return b; }\ndoLe(3);",
         );
-        assert_eq!(vm, "1:1:1:1");
+        assert_eq!(vm, "4");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function doEqNeNot() { let a = 0; do { a++; } while (a === 1); let b = 0; do { b++; } while (b !== 3); let c = 0; let done = false; do { c++; if (c === 2) done = true; } while (!done); let d = 0; const nan = 0 / 0; do { d++; } while (nan === nan); return [a, b, c, d].join(':'); }\ndoEqNeNot();",
+            "function doGt(x) { let c = x; do { c--; } while (c > 0); return c; }\ndoGt(3);",
         );
-        assert_eq!(vm, "2:3:2:1");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doGe(x) { let d = x; do { d--; } while (d >= 0); return d; }\ndoGe(3);",
+        );
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNanLt(n) { const z = n / 0; let a = 0; do { a++; } while (z < 1); return a; }\ndoNanLt(0);",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNanLe(n) { const z = n / 0; let b = 0; do { b++; } while (z <= 1); return b; }\ndoNanLe(0);",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNanGt(n) { const z = n / 0; let c = 0; do { c++; } while (z > 1); return c; }\ndoNanGt(0);",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNanGe(n) { const z = n / 0; let d = 0; do { d++; } while (z >= 1); return d; }\ndoNanGe(0);",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doEq() { let a = 0; do { a++; } while (a === 1); return a; }\ndoEq();",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNe() { let b = 0; do { b++; } while (b !== 3); return b; }\ndoNe();",
+        );
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNot() { let c = 0; let done = false; do { c++; if (c === 2) done = true; } while (!done); return c; }\ndoNot();",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doNanEq() { let d = 0; const nan = 0 / 0; do { d++; } while (nan === nan); return d; }\ndoNanEq();",
+        );
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
