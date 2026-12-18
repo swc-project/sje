@@ -38,6 +38,16 @@ impl RegSetTable {
         &mut self.words[start..start + self.stride]
     }
 
+    /// Returns `true` if register `reg` is set in row `pc`, or conservatively
+    /// returns `true` when the table is empty (uncomputed).
+    #[inline]
+    pub(crate) fn contains_or_unknown(&self, pc: usize, reg: u16) -> bool {
+        if self.stride == 0 {
+            return true;
+        }
+        slice_contains(self.row(pc), reg)
+    }
+
     /// Iterates the registers in row `pc` below `num_regs`, in ascending order.
     #[inline]
     pub(crate) fn iter_row(&self, pc: usize, num_regs: usize) -> RegSetIter<'_> {
@@ -469,11 +479,31 @@ fn forward_must_into<F>(
     }
 }
 
-/// For each instruction, the registers that must be rooted during a runtime
-/// call it makes: the registers it reads and the registers live after it,
-/// except the registers that cannot hold a heap reference or still hold an
-/// unchanged argument (which the caller roots for the duration of the call).
-pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> RegSetTable {
+/// Result of register liveness and GC-root analysis for one native function.
+pub(crate) struct FunctionLiveness {
+    /// For each instruction, the registers that must be rooted during a runtime
+    /// call it makes. Empty when `need_call_roots` is `false`.
+    pub(crate) call_roots: RegSetTable,
+    /// For each instruction, the registers live on exit from that instruction
+    /// along any outgoing CFG edge. Empty when `need_live_out` is `false`.
+    pub(crate) live_out: RegSetTable,
+}
+
+/// Computes backward register liveness (`live_out`) and/or runtime-call GC
+/// root sets (`call_roots`) for `proto`, sharing the backward liveness pass.
+pub(crate) fn analyze(
+    proto: &FunctionProto,
+    constants: &[ConstValue],
+    need_call_roots: bool,
+    need_live_out: bool,
+) -> FunctionLiveness {
+    if !need_call_roots && !need_live_out {
+        return FunctionLiveness {
+            call_roots: RegSetTable::empty(),
+            live_out: RegSetTable::empty(),
+        };
+    }
+
     let code = &proto.code;
     let num_regs = proto.num_regs as usize;
     let stride = num_regs.div_ceil(64);
@@ -510,8 +540,25 @@ pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> Reg
         }
     }
 
+    if !need_call_roots {
+        return FunctionLiveness {
+            call_roots: RegSetTable::empty(),
+            live_out,
+        };
+    }
+
+    let (mut call_roots, saved_live_out) = if need_live_out {
+        let copy = RegSetTable {
+            words: live_out.words.clone(),
+            stride,
+        };
+        (copy, live_out)
+    } else {
+        (live_out, RegSetTable::empty())
+    };
+
     // Start with registers read by the instruction or live after it.
-    slice_union_with(&mut live_out.words, &uses.words);
+    slice_union_with(&mut call_roots.words, &uses.words);
 
     // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
     // Registers other than the parameters start as `undefined`.
@@ -521,7 +568,7 @@ pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> Reg
     forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, known| {
         transfer_non_heap(instr, defs[pc], constants, known);
     });
-    for (out_w, &nh_w) in live_out.words.iter_mut().zip(&live_in.words) {
+    for (out_w, &nh_w) in call_roots.words.iter_mut().zip(&live_in.words) {
         *out_w &= !nh_w;
     }
 
@@ -533,9 +580,12 @@ pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> Reg
     forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, args| {
         transfer_args(instr, defs[pc], args);
     });
-    for (out_w, &arg_w) in live_out.words.iter_mut().zip(&live_in.words) {
+    for (out_w, &arg_w) in call_roots.words.iter_mut().zip(&live_in.words) {
         *out_w &= !arg_w;
     }
 
-    live_out
+    FunctionLiveness {
+        call_roots,
+        live_out: saved_live_out,
+    }
 }

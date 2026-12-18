@@ -1262,4 +1262,109 @@ mod tests {
         assert_eq!(vm, "4");
         assert_eq!(vm, aot);
     }
+
+    #[test]
+    fn branch_fusion_and_bitwise_parity() {
+        let (vm, aot) = run_both_all_native(
+            "function gt(a, b) { if (a > b) return 1; return 0; }\n[gt(5, 4), gt(4, 4), gt('b', 'a'), gt('a', 'b'), gt({}, 4), gt(true, 0)].join(',');",
+        );
+        assert_eq!(vm, "1,0,1,0,0,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function gtF(a, b) { const z = a / 1; if (z > b) return 1; return 0; }\n[gtF(4.5, 4), gtF(0 / 0, 4), gtF(4, 0 / 0), gtF(-0.0, 0), gtF(1 / 0, 4), gtF(-1 / 0, 4)].join(',');",
+        );
+        assert_eq!(vm, "1,0,0,0,1,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ge(a, b) { if (a >= b) return 1; return 0; }\n[ge(4, 4), ge(3, 4), ge('b', 'b'), ge('a', 'b')].join(',');",
+        );
+        assert_eq!(vm, "1,0,1,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function geF(a, b) { const z = a / 1; if (z >= b) return 1; return 0; }\n[geF(4.0, 4), geF(0 / 0, 0), geF(0, 0 / 0), geF(-0.0, 0), geF(1 / 0, 4)].join(',');",
+        );
+        assert_eq!(vm, "1,0,0,1,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ltLe(a, b) { const z = a / 1; let r = 0; if (z < b) r += 1; if (z <= b) r += 2; if (z < 5) r += 4; return r; }\n[ltLe(3, 5), ltLe(5, 5), ltLe(0 / 0, 5), ltLe(-0.0, 0), ltLe(1 / 0, 5), ltLe(-1 / 0, 5)].join(',');",
+        );
+        assert_eq!(vm, "7,2,0,6,0,7");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function eq(a, b) { if (a === b) return 1; return 0; }\nconst o = {}; [eq(3, 3), eq(3, 4), eq(0 / 0, 0 / 0), eq(-0.0, 0), eq(1 / 0, 1 / 0), eq('ab', 'a' + 'b'), eq(o, o), eq(o, {})].join(',');",
+        );
+        assert_eq!(vm, "1,0,0,1,1,1,1,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ne(a, b) { if (a !== b) return 1; return 0; }\nconst o = {}; [ne(3, 3), ne(3, 4), ne(0 / 0, 0 / 0), ne(-0.0, 0), ne(1 / 0, 1 / 0), ne('ab', 'a' + 'b'), ne(o, o), ne(o, {})].join(',');",
+        );
+        assert_eq!(vm, "0,1,1,0,0,0,0,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function notBr(v) { if (!v) return 1; return 0; }\n[notBr(false), notBr(true), notBr(0), notBr(1), notBr(-0.0), notBr(0 / 0), notBr(''), notBr('x'), notBr({}), notBr(null), notBr(undefined)].join(',');",
+        );
+        assert_eq!(vm, "1,0,1,0,1,1,1,0,0,1,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doLoops(x) { let a = 0; do { a++; } while (a < x); let b = 0; do { b++; } while (b <= x); let c = x; do { c--; } while (c > 0); let d = x; do { d--; } while (d >= 0); return [a, b, c, d].join(':'); }\ndoLoops(3);",
+        );
+        assert_eq!(vm, "3:4:0:-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doFloatNan(n) { const z = n / 0; let a = 0; do { a++; } while (z < 1); let b = 0; do { b++; } while (z <= 1); let c = 0; do { c++; } while (z > 1); let d = 0; do { d++; } while (z >= 1); return [a, b, c, d].join(':'); }\ndoFloatNan(0);",
+        );
+        assert_eq!(vm, "1:1:1:1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function doEqNeNot() { let a = 0; do { a++; } while (a === 1); let b = 0; do { b++; } while (b !== 3); let c = 0; let done = false; do { c++; if (c === 2) done = true; } while (!done); let d = 0; const nan = 0 / 0; do { d++; } while (nan === nan); return [a, b, c, d].join(':'); }\ndoEqNeNot();",
+        );
+        assert_eq!(vm, "2:3:2:1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function liveCmp(x) { let b = x > 4; if (b) x += 10; return b + ':' + x; }\n[liveCmp(5), liveCmp(2)].join(',');",
+        );
+        assert_eq!(vm, "true:15,false:2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function liveNotAndEq(x, y) { let n = !x; if (n) y += 1; let eq = x === y; if (eq) y += 2; return [n, eq, y].join(':'); }\n[liveNotAndEq(false, 0), liveNotAndEq(1, 1)].join(',');",
+        );
+        assert_eq!(vm, "true:false:1,false:true:3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function logicalKeep(x) { return [(x > 4) || false, (x > 4) && true, (x === 5) || 'no'].join(':'); }\n[logicalKeep(5), logicalKeep(2)].join(',');",
+        );
+        assert_eq!(vm, "true:true:true,false:false:no");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function bitFloatLit() { return [(3.9) & 1, (3.9) | 0, (3.9) ^ 1, (3.9) << 2, (-7.9) >> 1].join(','); }\nbitFloatLit();",
+        );
+        assert_eq!(vm, "1,3,2,12,-4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function bitNoFloatFunc(x) { return [x & 1, x | 0, x ^ 5, x << 2, x >> 1].join(','); }\nbitNoFloatFunc(3.9);",
+        );
+        assert_eq!(vm, "1,3,6,12,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function bitOverflow(x) { const a = x * 1000000; return [a | 0, a & 255].join(','); }\nbitOverflow(3000);",
+        );
+        assert_eq!(vm, "-1294967296,0");
+        assert_eq!(vm, aot);
+    }
 }
