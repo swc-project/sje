@@ -3014,18 +3014,25 @@ fn array_map(
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = heap.get_array(aid).elements.len();
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let mapped = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        out.push(mapped);
-    }
-    Ok(JsValue::from_arr_id(heap.alloc_array(out)))
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let el = heap.array_read_index(invoker, aid, i)?;
+            let mapped = invoker.invoke(
+                heap,
+                cb,
+                this_arg,
+                &[el, JsValue::from_i32(i as i32), this_val],
+            )?;
+            heap.push_temp_root(mapped);
+            out.push(mapped);
+        }
+        Ok(out)
+    })();
+    let out = res.map(|vals| JsValue::from_arr_id(heap.alloc_array(vals)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn array_filter(
@@ -3038,20 +3045,30 @@ fn array_filter(
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = heap.get_array(aid).elements.len();
-    let mut out = Vec::new();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let keep = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        if heap.to_boolean(keep) {
-            out.push(el);
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut out = Vec::new();
+        for i in 0..len {
+            let el = heap.array_read_index(invoker, aid, i)?;
+            let el_mark = heap.temp_roots_mark();
+            heap.push_temp_root(el);
+            let keep = invoker.invoke(
+                heap,
+                cb,
+                this_arg,
+                &[el, JsValue::from_i32(i as i32), this_val],
+            )?;
+            if heap.to_boolean(keep) {
+                out.push(el);
+            } else {
+                heap.truncate_temp_roots(el_mark);
+            }
         }
-    }
-    Ok(JsValue::from_arr_id(heap.alloc_array(out)))
+        Ok(out)
+    })();
+    let out = res.map(|vals| JsValue::from_arr_id(heap.alloc_array(vals)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn array_reduce(
@@ -3190,19 +3207,26 @@ fn array_find(
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = heap.get_array(aid).elements.len();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let res = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        if heap.to_boolean(res) {
-            return Ok(el);
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<JsValue> {
+        for i in 0..len {
+            let el = heap.array_read_index(invoker, aid, i)?;
+            heap.push_temp_root(el);
+            let res = invoker.invoke(
+                heap,
+                cb,
+                this_arg,
+                &[el, JsValue::from_i32(i as i32), this_val],
+            )?;
+            heap.truncate_temp_roots(root_mark);
+            if heap.to_boolean(res) {
+                return Ok(el);
+            }
         }
-    }
-    Ok(JsValue::UNDEFINED)
+        Ok(JsValue::UNDEFINED)
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res
 }
 
 fn array_find_index(

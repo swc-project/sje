@@ -2729,6 +2729,36 @@ mod tests {
             "const nf = Object.keys; const p = new Proxy(nf, {}); const ok1 = Reflect.set(p, 'tag', 7); p.tag = 8; const okName = Reflect.set(p, 'name', 'x');\n[ok1, nf.tag, p.tag, Reflect.getOwnPropertyDescriptor(nf, 'tag').value, okName, nf.name].join(':');",
         );
         assert_eq!(out, "true:8:8:8:false:keys");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-filter-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.filter(() => true)[0].x;",
+        );
+        assert_eq!(out, "kept-from-filter-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-from-filter-error' }; wr = new WeakRef(o); return o; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('filter-boom'); }, configurable: true }); let err = ''; try { a.filter(() => true); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "filter-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.map((_, i) => (i === 0 ? { x: 'kept-from-map' } : 0))[0].x;",
+        );
+        assert_eq!(out, "kept-from-map");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '1', { get() { throw new Error('map-boom'); }, configurable: true }); let err = ''; try { a.map(() => { const o = { x: 'released-from-map-error' }; wr = new WeakRef(o); return o; }); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "map-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-find' }; }, configurable: true });\n[a.find(() => { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return true; }).x, a.findLast(() => { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return true; }).x].join('|');",
+        );
+        assert_eq!(out, "kept-from-find|kept-from-find");
+
+        let out = run_js_with_gc(
+            "const a = [0];\na.flatMap(() => { const sub = [0, 0]; Reflect.defineProperty(sub, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return { x: 'kept-from-flat-map' }; }, configurable: true }); Reflect.defineProperty(sub, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return sub; })[0].x;",
+        );
+        assert_eq!(out, "kept-from-flat-map");
     }
 
     fn run_js_with_gc(src: &str) -> String {

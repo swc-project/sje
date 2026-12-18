@@ -920,26 +920,29 @@ fn array_flat_map(
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = h.get_array(aid).elements.len();
-    let root_len = h.temp_roots.len();
+    let root_mark = h.temp_roots_mark();
     let res = (|| {
         let mut out = Vec::new();
         for i in 0..len {
             let v = h.array_read_index(inv, aid, i)?;
             let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
             if let Some(sub_aid) = mapped.as_arr_id() {
+                let sub_mark = h.temp_roots_mark();
+                h.push_temp_root(mapped);
                 let items = h.array_read_all(inv, sub_aid)?;
+                h.truncate_temp_roots(sub_mark);
                 h.temp_roots.extend_from_slice(&items);
                 out.extend(items);
             } else {
-                h.temp_roots.push(mapped);
+                h.push_temp_root(mapped);
                 out.push(mapped);
             }
         }
         Ok(out)
     })();
-    h.temp_roots.truncate(root_len);
-    let out = res?;
-    Ok(JsValue::from_arr_id(h.alloc_array(out)))
+    let out = res.map(|vals| JsValue::from_arr_id(h.alloc_array(vals)));
+    h.truncate_temp_roots(root_mark);
+    out
 }
 
 fn array_copy_within(
@@ -999,14 +1002,21 @@ fn array_find_last(
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = h.get_array(aid).elements.len();
-    for i in (0..len).rev() {
-        let v = h.array_read_index(inv, aid, i)?;
-        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
-        if h.to_boolean(r) {
-            return Ok(v);
+    let root_mark = h.temp_roots_mark();
+    let res = (|| -> JsResult<JsValue> {
+        for i in (0..len).rev() {
+            let v = h.array_read_index(inv, aid, i)?;
+            h.push_temp_root(v);
+            let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+            h.truncate_temp_roots(root_mark);
+            if h.to_boolean(r) {
+                return Ok(v);
+            }
         }
-    }
-    Ok(JsValue::UNDEFINED)
+        Ok(JsValue::UNDEFINED)
+    })();
+    h.truncate_temp_roots(root_mark);
+    res
 }
 
 fn array_find_last_index(
