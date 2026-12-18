@@ -304,6 +304,36 @@ mod tests {
             "function* g() { yield 1; return 7; }\nlet a, b, c; [a, b = 9, c] = g(); [a, b, String(c)].join(',');",
         );
         assert_eq!(out, "1,9,undefined");
+
+        let out = run_js(
+            "Array.prototype[Symbol.iterator] = function* () { yield 9; }; const a = []; for (const x of [1]) a.push(x); [a.join(','), [...[1]].join(',')].join('|');",
+        );
+        assert_eq!(out, "9|9");
+
+        let out = run_js(
+            "Object.defineProperty(Array.prototype, Symbol.iterator, { configurable: true, get() { return function* () { yield 42; }; } }); [...[1, 2]].join(',');",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js(
+            "String.prototype[Symbol.iterator] = function* () { yield 'X'; }; [...'ab'].join(',');",
+        );
+        assert_eq!(out, "X");
+
+        let out = run_js(
+            "Map.prototype[Symbol.iterator] = function* () { yield 'm'; }; [...new Map([['a', 1]])].join(',');",
+        );
+        assert_eq!(out, "m");
+
+        let out = run_js(
+            "Set.prototype[Symbol.iterator] = function* () { yield 's'; }; [...new Set([1, 2])].join(',');",
+        );
+        assert_eq!(out, "s");
+
+        let out = run_js(
+            "const orig = Iterator.prototype.next; Iterator.prototype.next = function() { const r = orig.call(this); return r.done ? r : { value: r.value * 10, done: false }; }; [...[1, 2]].join(',');",
+        );
+        assert_eq!(out, "10,20");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
 //! Promises, AggregateError, and FIFO microtask queue.
 
-use sje_value::{JsValue, MapId, ObjId, SetId, StrId};
+use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
 
 use crate::{
     error::{JsError, JsResult},
@@ -9,7 +9,7 @@ use crate::{
         ExoticObject, GeneratorResumeKind, IterKind, IteratorHelperState, Microtask,
         PromiseReaction, PromiseState, PromiseStatus,
     },
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, PropKey, PropKind},
 };
 
 /// Creates an `{ value, done }` IteratorResult object.
@@ -55,7 +55,15 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     install_method(heap, iter_proto, "some", 1, iter_helper_some);
     install_method(heap, iter_proto, "every", 1, iter_helper_every);
     install_method(heap, iter_proto, "find", 1, iter_helper_find);
-    install_method(heap, iter_proto, "next", 0, builtin_iter_next);
+    let next_key = heap.intern("next");
+    let builtin_next_id = heap.register_native_fn("next", 0, builtin_iter_next);
+    heap.set_object_prop(
+        iter_proto,
+        next_key,
+        JsValue::from_native_fn_id(builtin_next_id),
+    );
+    heap.builtin_iter_fns.next_key = Some(next_key);
+    heap.builtin_iter_fns.builtin_iter_next = Some(builtin_next_id);
     install_method(heap, iter_proto, "return", 1, builtin_iter_return);
 
     // Iterator global object with Iterator.from
@@ -106,10 +114,12 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
         JsValue::from_native_fn_id(arr_entries),
     );
     heap.set_object_symbol_prop(arr_proto, sym_iter, JsValue::from_native_fn_id(arr_values));
+    heap.builtin_iter_fns.arr_values = Some(arr_values);
 
     let str_iter = heap.register_native_fn("[Symbol.iterator]", 0, string_iterator);
     let str_proto = heap.protos.string_proto;
     heap.set_object_symbol_prop(str_proto, sym_iter, JsValue::from_native_fn_id(str_iter));
+    heap.builtin_iter_fns.str_iter = Some(str_iter);
 
     let map_entries = heap.register_native_fn("entries", 0, map_entries_iter);
     let map_keys = heap.register_native_fn("keys", 0, map_keys_iter);
@@ -126,6 +136,7 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     heap.set_object_prop(map_proto, k_keys, JsValue::from_native_fn_id(map_keys));
     heap.set_object_prop(map_proto, k_values, JsValue::from_native_fn_id(map_values));
     heap.set_object_symbol_prop(map_proto, sym_iter, JsValue::from_native_fn_id(map_entries));
+    heap.builtin_iter_fns.map_entries = Some(map_entries);
 
     let set_values = heap.register_native_fn("values", 0, set_values_iter);
     let set_entries = heap.register_native_fn("entries", 0, set_entries_iter);
@@ -141,6 +152,7 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
         JsValue::from_native_fn_id(set_entries),
     );
     heap.set_object_symbol_prop(set_proto, sym_iter, JsValue::from_native_fn_id(set_values));
+    heap.builtin_iter_fns.set_values = Some(set_values);
 
     // --- Promise & Promise.prototype ---
     let promise_proto = heap.protos.promise_proto;
@@ -583,29 +595,53 @@ impl Heap {
             // Fall back to sync iterator when @@asyncIterator is absent.
         }
 
-        // Fast paths for built-in iterables when not overridden.
+        // Fast paths for built-in iterables when neither instance nor prototype
+        // has overridden `Symbol.iterator`.
+        let sym_iter = self.well_known_symbols.iterator;
         if let Some(aid) = iterable.as_arr_id() {
-            let custom = self.get_array(aid).extra_props.and_then(|e| {
-                let s = self.well_known_symbols.iterator;
-                self.has_own_object_symbol_prop(e, s)
-                    .then(|| self.get_object_symbol_prop(e, s))
-            });
-            if custom.is_none() {
+            let has_own = self
+                .get_array(aid)
+                .extra_props
+                .is_some_and(|e| self.has_own_object_symbol_prop(e, sym_iter));
+            if !has_own
+                && self.is_builtin_proto_symbol_fn(
+                    self.protos.array_proto,
+                    sym_iter,
+                    self.builtin_iter_fns.arr_values,
+                )
+            {
                 let it = self.alloc_array_iterator(iterable, IterKind::Values);
                 return Ok(JsValue::from_obj_id(it));
             }
         } else if let Some(sid) = iterable.as_str_id() {
-            let it = self.alloc_string_iterator(sid);
-            return Ok(JsValue::from_obj_id(it));
+            if self.is_builtin_proto_symbol_fn(
+                self.protos.string_proto,
+                sym_iter,
+                self.builtin_iter_fns.str_iter,
+            ) {
+                let it = self.alloc_string_iterator(sid);
+                return Ok(JsValue::from_obj_id(it));
+            }
         } else if let Some(mid) = iterable.as_map_id() {
-            let it = self.alloc_map_iterator(mid, IterKind::Entries);
-            return Ok(JsValue::from_obj_id(it));
-        } else if let Some(set_id) = iterable.as_set_id() {
+            if self.is_builtin_proto_symbol_fn(
+                self.protos.map_proto,
+                sym_iter,
+                self.builtin_iter_fns.map_entries,
+            ) {
+                let it = self.alloc_map_iterator(mid, IterKind::Entries);
+                return Ok(JsValue::from_obj_id(it));
+            }
+        } else if let Some(set_id) = iterable.as_set_id()
+            && self.is_builtin_proto_symbol_fn(
+                self.protos.set_proto,
+                sym_iter,
+                self.builtin_iter_fns.set_values,
+            )
+        {
             let it = self.alloc_set_iterator(set_id, IterKind::Values);
             return Ok(JsValue::from_obj_id(it));
         }
 
-        let sym_iter = self.well_known_symbols.iterator;
         let method = self.get_symbol_method(invoker, iterable, sym_iter)?;
         if !self.is_callable_val(method) {
             return Err(JsError::type_error("Value is not iterable"));
@@ -617,13 +653,83 @@ impl Heap {
         Ok(iter)
     }
 
+    #[inline]
+    fn is_builtin_proto_symbol_fn(
+        &self,
+        proto: ObjId,
+        sym: SymId,
+        expected: Option<NativeFnId>,
+    ) -> bool {
+        let Some(expected_id) = expected else {
+            return false;
+        };
+        let Some(rare) = self.get_object(proto).rare() else {
+            return false;
+        };
+        let Some(&val) = rare.symbol_props.as_ref().and_then(|m| m.get(&sym)) else {
+            return false;
+        };
+        if val != JsValue::from_native_fn_id(expected_id) {
+            return false;
+        }
+        rare.attrs
+            .as_ref()
+            .and_then(|a| a.get(&PropKey::Sym(sym)))
+            .is_none_or(|attrs| matches!(attrs.kind, PropKind::Data { .. }))
+    }
+
+    #[inline]
+    fn is_builtin_proto_str_fn(
+        &self,
+        proto: ObjId,
+        key: Option<StrId>,
+        expected: Option<NativeFnId>,
+    ) -> bool {
+        let (Some(key), Some(expected_id)) = (key, expected) else {
+            return false;
+        };
+        let obj = self.get_object(proto);
+        let val = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            let Some(&v) = dict.get(&key) else {
+                return false;
+            };
+            v
+        } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
+            obj.slots[slot as usize]
+        } else {
+            return false;
+        };
+        if val != JsValue::from_native_fn_id(expected_id) {
+            return false;
+        }
+        obj.rare()
+            .and_then(|r| r.attrs.as_ref())
+            .and_then(|a| a.get(&PropKey::Str(key)))
+            .is_none_or(|attrs| matches!(attrs.kind, PropKind::Data { .. }))
+    }
+
+    #[inline]
+    fn can_fast_step_builtin_iter(&self, oid: ObjId) -> bool {
+        let Some(next_key) = self.builtin_iter_fns.next_key else {
+            return false;
+        };
+        let obj = self.get_object(oid);
+        obj.prototype == Some(self.protos.iterator_proto)
+            && !self.has_own_object_prop(oid, next_key)
+            && self.is_builtin_proto_str_fn(
+                self.protos.iterator_proto,
+                Some(next_key),
+                self.builtin_iter_fns.builtin_iter_next,
+            )
+    }
+
     fn get_symbol_method(
         &mut self,
         invoker: &mut dyn JsInvoker,
         val: JsValue,
-        sym: sje_value::SymId,
+        sym: SymId,
     ) -> JsResult<JsValue> {
-        self.get_prop_key_invoker(invoker, val, crate::heap::PropKey::Sym(sym))
+        self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))
     }
 
     /// Steps an iterator once, returning `(value, done)` without allocating an
@@ -633,7 +739,9 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         iter: JsValue,
     ) -> JsResult<(JsValue, bool)> {
-        if let Some(oid) = iter.as_obj_id() {
+        if let Some(oid) = iter.as_obj_id()
+            && self.can_fast_step_builtin_iter(oid)
+        {
             match self.get_object(oid).exotic() {
                 Some(ExoticObject::ArrayIterator { .. }) => {
                     return Ok(self.step_array_iterator(oid));
@@ -707,13 +815,25 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         iterable: JsValue,
     ) -> JsResult<Vec<JsValue>> {
-        // Fast path for plain arrays without custom @@iterator.
+        // Fast path for plain arrays without custom @@iterator or Iterator.prototype.next.
         if let Some(aid) = iterable.as_arr_id() {
-            let has_custom = self.get_array(aid).extra_props.is_some_and(|e| {
-                let s = self.well_known_symbols.iterator;
-                self.has_own_object_symbol_prop(e, s)
-            });
-            if !has_custom {
+            let sym_iter = self.well_known_symbols.iterator;
+            let has_custom = self
+                .get_array(aid)
+                .extra_props
+                .is_some_and(|e| self.has_own_object_symbol_prop(e, sym_iter));
+            if !has_custom
+                && self.is_builtin_proto_symbol_fn(
+                    self.protos.array_proto,
+                    sym_iter,
+                    self.builtin_iter_fns.arr_values,
+                )
+                && self.is_builtin_proto_str_fn(
+                    self.protos.iterator_proto,
+                    self.builtin_iter_fns.next_key,
+                    self.builtin_iter_fns.builtin_iter_next,
+                )
+            {
                 return Ok(self.get_array(aid).elements.clone());
             }
         }

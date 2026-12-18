@@ -529,6 +529,17 @@ pub struct NativeRootFrame {
     pub len: usize,
 }
 
+/// Original built-in iterator method IDs used to guard fast-path iteration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuiltinIterFns {
+    pub arr_values: Option<NativeFnId>,
+    pub str_iter: Option<NativeFnId>,
+    pub map_entries: Option<NativeFnId>,
+    pub set_values: Option<NativeFnId>,
+    pub builtin_iter_next: Option<NativeFnId>,
+    pub next_key: Option<StrId>,
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -584,6 +595,7 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    pub builtin_iter_fns: BuiltinIterFns,
 
     /// Next unique runtime brand ID for private class fields.
     pub next_private_brand: u32,
@@ -817,6 +829,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
             captured_output: None,
