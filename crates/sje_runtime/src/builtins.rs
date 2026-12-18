@@ -3422,44 +3422,55 @@ fn object_keys(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            let own_keys = heap.proxy_own_keys(invoker, oid)?;
-            let k_enum = heap.intern("enumerable");
-            let mut out = Vec::new();
-            for k in own_keys {
-                if let PropKey::Str(s) = k
-                    && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
-                {
-                    out.push(JsValue::from_str_id(s));
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        if let Some(oid) = target.as_obj_id() {
+            if heap.is_proxy_obj(oid) {
+                let own_keys = heap.proxy_own_keys(invoker, oid)?;
+                for &k in &own_keys {
+                    if let PropKey::Str(s) = k {
+                        heap.push_temp_root(JsValue::from_str_id(s));
+                    }
                 }
+                let k_enum = heap.intern("enumerable");
+                let mut out = Vec::new();
+                for k in own_keys {
+                    if let PropKey::Str(s) = k
+                        && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
+                    {
+                        out.push(JsValue::from_str_id(s));
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok(heap
+                    .object_own_keys_mut(oid)
+                    .into_iter()
+                    .map(JsValue::from_str_id)
+                    .collect())
             }
-            out
+        } else if let Some(aid) = target.as_arr_id() {
+            let len = heap.get_array(aid).elements.len();
+            let extra = heap.get_array(aid).extra_props;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let s = heap.intern(&i.to_string());
+                if let Some(e) = extra
+                    && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                    && !attrs.enumerable
+                {
+                    continue;
+                }
+                out.push(JsValue::from_str_id(s));
+            }
+            Ok(out)
         } else {
-            heap.object_own_keys_mut(oid)
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect()
+            Ok(Vec::new())
         }
-    } else if let Some(aid) = target.as_arr_id() {
-        let len = heap.get_array(aid).elements.len();
-        let extra = heap.get_array(aid).extra_props;
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let s = heap.intern(&i.to_string());
-            if let Some(e) = extra
-                && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
-                && !attrs.enumerable
-            {
-                continue;
-            }
-            out.push(JsValue::from_str_id(s));
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(keys)))
+    })();
+    let out = res.map(|keys| JsValue::from_arr_id(heap.alloc_array(keys)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn object_values(
@@ -3469,50 +3480,68 @@ fn object_values(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let mut vals = Vec::new();
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            let own_keys = heap.proxy_own_keys(invoker, oid)?;
-            let k_enum = heap.intern("enumerable");
-            for k in own_keys {
-                if let PropKey::Str(s) = k
-                    && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
-                {
-                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?;
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut vals = Vec::new();
+        if let Some(oid) = target.as_obj_id() {
+            if heap.is_proxy_obj(oid) {
+                let own_keys = heap.proxy_own_keys(invoker, oid)?;
+                for &k in &own_keys {
+                    if let PropKey::Str(s) = k {
+                        heap.push_temp_root(JsValue::from_str_id(s));
+                    }
+                }
+                let k_enum = heap.intern("enumerable");
+                for k in own_keys {
+                    if let PropKey::Str(s) = k
+                        && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
+                    {
+                        let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?;
+                        heap.push_temp_root(v);
+                        vals.push(v);
+                    }
+                }
+            } else {
+                let keys = heap.object_own_keys_mut(oid);
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
+                    heap.push_temp_root(v);
                     vals.push(v);
                 }
             }
-        } else {
-            let keys = heap.object_own_keys_mut(oid);
-            for k in keys {
-                let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
-                vals.push(v);
-            }
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        if heap.get_array(aid).extra_props.is_some() {
-            let len = heap.get_array(aid).elements.len();
-            for i in 0..len {
-                let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                    continue;
-                };
-                let s = heap.intern(&i.to_string());
-                if let Some(e) = heap.get_array(aid).extra_props
-                    && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
-                {
-                    if !attrs.enumerable {
+        } else if let Some(aid) = target.as_arr_id() {
+            if heap.get_array(aid).extra_props.is_some() {
+                let len = heap.get_array(aid).elements.len();
+                for i in 0..len {
+                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
                         continue;
-                    }
-                    vals.push(heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?);
-                } else {
-                    vals.push(elem);
+                    };
+                    let s = heap.intern(&i.to_string());
+                    let v = if let Some(e) = heap.get_array(aid).extra_props
+                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                    {
+                        if !attrs.enumerable {
+                            continue;
+                        }
+                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else {
+                        elem
+                    };
+                    heap.push_temp_root(v);
+                    vals.push(v);
                 }
+            } else {
+                vals = heap.get_array(aid).elements.clone();
             }
-        } else {
-            vals = heap.get_array(aid).elements.clone();
         }
-    }
-    Ok(JsValue::from_arr_id(heap.alloc_array(vals)))
+        Ok(vals)
+    })();
+    let out = res.map(|vals| JsValue::from_arr_id(heap.alloc_array(vals)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn object_entries(
@@ -3522,60 +3551,79 @@ fn object_entries(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let mut pairs = Vec::new();
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            let own_keys = heap.proxy_own_keys(invoker, oid)?;
-            let k_enum = heap.intern("enumerable");
-            for k in own_keys {
-                if let PropKey::Str(s) = k
-                    && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
-                {
-                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?;
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut pairs = Vec::new();
+        if let Some(oid) = target.as_obj_id() {
+            if heap.is_proxy_obj(oid) {
+                let own_keys = heap.proxy_own_keys(invoker, oid)?;
+                for &k in &own_keys {
+                    if let PropKey::Str(s) = k {
+                        heap.push_temp_root(JsValue::from_str_id(s));
+                    }
+                }
+                let k_enum = heap.intern("enumerable");
+                for k in own_keys {
+                    if let PropKey::Str(s) = k
+                        && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
+                    {
+                        let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?;
+                        let pair = JsValue::from_arr_id(
+                            heap.alloc_array(vec![JsValue::from_str_id(s), v]),
+                        );
+                        heap.push_temp_root(pair);
+                        pairs.push(pair);
+                    }
+                }
+            } else {
+                let keys = heap.object_own_keys_mut(oid);
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     let pair =
-                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(s), v]));
+                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
+                    heap.push_temp_root(pair);
                     pairs.push(pair);
                 }
             }
-        } else {
-            let keys = heap.object_own_keys_mut(oid);
-            for k in keys {
-                let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
-                let pair = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
-                pairs.push(pair);
-            }
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        if heap.get_array(aid).extra_props.is_some() {
-            let len = heap.get_array(aid).elements.len();
-            for i in 0..len {
-                let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                    continue;
-                };
-                let s = heap.intern(&i.to_string());
-                let v = if let Some(e) = heap.get_array(aid).extra_props
-                    && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
-                {
-                    if !attrs.enumerable {
+        } else if let Some(aid) = target.as_arr_id() {
+            if heap.get_array(aid).extra_props.is_some() {
+                let len = heap.get_array(aid).elements.len();
+                for i in 0..len {
+                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
                         continue;
-                    }
-                    heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                } else {
-                    elem
-                };
-                pairs.push(JsValue::from_arr_id(
-                    heap.alloc_array(vec![JsValue::from_str_id(s), v]),
-                ));
-            }
-        } else {
-            let elems = heap.get_array(aid).elements.clone();
-            for (i, v) in elems.into_iter().enumerate() {
-                let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
-                pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
+                    };
+                    let s = heap.intern(&i.to_string());
+                    let v = if let Some(e) = heap.get_array(aid).extra_props
+                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                    {
+                        if !attrs.enumerable {
+                            continue;
+                        }
+                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else {
+                        elem
+                    };
+                    let pair =
+                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(s), v]));
+                    heap.push_temp_root(pair);
+                    pairs.push(pair);
+                }
+            } else {
+                let elems = heap.get_array(aid).elements.clone();
+                for (i, v) in elems.into_iter().enumerate() {
+                    let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
+                    pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
+                }
             }
         }
-    }
-    Ok(JsValue::from_arr_id(heap.alloc_array(pairs)))
+        Ok(pairs)
+    })();
+    let out = res.map(|pairs| JsValue::from_arr_id(heap.alloc_array(pairs)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn object_assign(

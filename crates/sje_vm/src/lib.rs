@@ -2559,6 +2559,26 @@ mod tests {
             "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { a.push(3); return { x: 'kept-from-spread-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); const res = [...a];\n[res[0].x, res[1], res[2]].join(',');",
         );
         assert_eq!(out, "kept-from-spread-getter,2,3");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-values-getter' }; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, enumerable: true, configurable: true });\nObject.values(a)[0].x;",
+        );
+        assert_eq!(out, "kept-from-values-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-entries-getter' }; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, enumerable: true, configurable: true }); const e = Object.entries(a);\n[e[0][0], e[0][1].x].join(':');",
+        );
+        assert_eq!(out, "0:kept-from-entries-getter");
+
+        let out = run_js_with_gc(
+            "const o = {}; Reflect.defineProperty(o, 'a', { get() { return { x: 'kept-obj-entry' }; }, enumerable: true }); Reflect.defineProperty(o, 'b', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, enumerable: true });\n[Object.values(o)[0].x, Object.entries(o)[0][1].x].join('|');",
+        );
+        assert_eq!(out, "kept-obj-entry|kept-obj-entry");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-values-error' }; wr = new WeakRef(o); return o; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, enumerable: true, configurable: true }); let err = ''; try { Object.entries(a); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
