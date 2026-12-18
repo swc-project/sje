@@ -2064,8 +2064,7 @@ impl Heap {
         let obj = self.get_object(obj_id);
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
             let mut keys = Vec::new();
-            let mut visited = SmallVec::<[ObjId; 8]>::new();
-            self.collect_module_ns_keys(obj_id, true, &mut visited, &mut keys);
+            self.collect_module_ns_keys(obj_id, &mut keys);
             return keys;
         }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
@@ -2316,84 +2315,107 @@ impl Heap {
         oid: ObjId,
         key: StrId,
     ) -> Option<JsValue> {
+        let mut worklist = SmallVec::<[(ObjId, StrId); 8]>::new();
         let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
+        let mut visited_set: Option<FxHashSet<(ObjId, StrId)>> = None;
         visited.push((oid, key));
-        self.resolve_module_ns_exotic(oid, key, &mut visited)
-    }
 
-    fn resolve_module_ns_prop_inner(
-        &self,
-        oid: ObjId,
-        key: StrId,
-        visited: &mut SmallVec<[(ObjId, StrId); 8]>,
-    ) -> Option<JsValue> {
-        if visited.contains(&(oid, key)) || visited.len() >= 64 {
-            return None;
-        }
-        visited.push((oid, key));
-        let obj = self.get_object(oid);
-        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
-            if let Some(&val) = dict.get(&key) {
-                return Some(val);
+        self.enqueue_module_ns_exotic(oid, key, &mut worklist);
+
+        while let Some((cur_oid, cur_key)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert((cur_oid, cur_key))
+            } else if visited.contains(&(cur_oid, cur_key)) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<(ObjId, StrId)> = visited.iter().copied().collect();
+                let inserted = set.insert((cur_oid, cur_key));
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push((cur_oid, cur_key));
+                true
+            };
+            if !is_new {
+                continue;
             }
-        } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
-            return Some(obj.slots[slot as usize]);
-        }
-        self.resolve_module_ns_exotic(oid, key, visited)
-    }
-
-    fn resolve_module_ns_exotic(
-        &self,
-        oid: ObjId,
-        key: StrId,
-        visited: &mut SmallVec<[(ObjId, StrId); 8]>,
-    ) -> Option<JsValue> {
-        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
-            return None;
-        };
-        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
-            return self.resolve_module_ns_prop_inner(target_oid, src_key, visited);
-        }
-        if self.get_str(key) != "default" {
-            for &src_oid in &ns.star_sources {
-                if let Some(val) = self.resolve_module_ns_prop_inner(src_oid, key, visited) {
+            let obj = self.get_object(cur_oid);
+            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                if let Some(&val) = dict.get(&cur_key) {
                     return Some(val);
                 }
+            } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
+                return Some(obj.slots[slot as usize]);
             }
+            self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
         }
         None
     }
 
-    fn collect_module_ns_keys(
+    fn enqueue_module_ns_exotic(
         &self,
         oid: ObjId,
-        include_default: bool,
-        visited: &mut SmallVec<[ObjId; 8]>,
-        out: &mut Vec<StrId>,
+        key: StrId,
+        worklist: &mut SmallVec<[(ObjId, StrId); 8]>,
     ) {
-        if visited.contains(&oid) || visited.len() >= 64 {
+        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
+            return;
+        };
+        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
+            worklist.push((target_oid, src_key));
             return;
         }
-        visited.push(oid);
-        let obj = self.get_object(oid);
-        let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            order.as_slice()
-        } else {
-            self.shapes.get(obj.shape_id).keys.as_slice()
-        };
-        for &k in local_keys {
-            if (include_default || self.get_str(k) != "default") && !out.contains(&k) {
-                out.push(k);
+        if self.get_str(key) != "default" {
+            for &src_oid in ns.star_sources.iter().rev() {
+                worklist.push((src_oid, key));
             }
         }
-        if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
-            for &k in &ns.forward_order {
-                if (include_default || self.get_str(k) != "default") && !out.contains(&k) {
+    }
+
+    fn collect_module_ns_keys(&self, root_oid: ObjId, out: &mut Vec<StrId>) {
+        let mut worklist = SmallVec::<[(ObjId, bool); 8]>::new();
+        let mut visited = SmallVec::<[ObjId; 8]>::new();
+        let mut visited_set: Option<FxHashSet<ObjId>> = None;
+        let mut seen_keys = FxHashSet::default();
+        worklist.push((root_oid, true));
+
+        while let Some((oid, include_default)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert(oid)
+            } else if visited.contains(&oid) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<ObjId> = visited.iter().copied().collect();
+                let inserted = set.insert(oid);
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push(oid);
+                true
+            };
+            if !is_new {
+                continue;
+            }
+            let obj = self.get_object(oid);
+            let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
+                order.as_slice()
+            } else {
+                self.shapes.get(obj.shape_id).keys.as_slice()
+            };
+            for &k in local_keys {
+                if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
                     out.push(k);
                 }
             }
-            for &src_oid in &ns.star_sources {
-                self.collect_module_ns_keys(src_oid, false, visited, out);
+            if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
+                for &k in &ns.forward_order {
+                    if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
+                        out.push(k);
+                    }
+                }
+                for &src_oid in ns.star_sources.iter().rev() {
+                    worklist.push((src_oid, false));
+                }
             }
         }
     }

@@ -527,6 +527,22 @@ mod tests {
         run_esm_with_gc(entry_src, modules, None)
     }
 
+    fn run_esm_star_barrel(count: usize, entry_src: &str) -> String {
+        let mut owned: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("m{i}.mjs"), format!("export const v{i} = {i};")))
+            .collect();
+        let barrel: String = (0..count)
+            .map(|i| format!("export * from './m{i}.mjs';"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        owned.push(("barrel.mjs".to_string(), barrel));
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        run_esm(entry_src, &refs)
+    }
+
     #[test]
     fn es_modules() {
         let out = run_esm(
@@ -710,6 +726,21 @@ mod tests {
             ],
         );
         assert_eq!(out, "1,10,1|2,20");
+
+        let out = run_esm_star_barrel(
+            70,
+            "import * as ns from './barrel.mjs'; export default [ns.v0, ns.v63, ns.v69, Object.keys(ns).length].join(',');",
+        );
+        assert_eq!(out, "0,63,69,70");
+
+        let out = run_esm(
+            "import * as ns from './a.mjs'; export default [ns.a, ns.b, String(ns.missing), Object.keys(ns).sort().join(',')].join('|');",
+            &[
+                ("a.mjs", "export * from './b.mjs'; export const a = 1;"),
+                ("b.mjs", "export * from './a.mjs'; export const b = 2;"),
+            ],
+        );
+        assert_eq!(out, "1|2|undefined|a,b");
 
         let out = run_esm(
             "import './a.mjs'; import './b.mjs'; console.log('entry');",
