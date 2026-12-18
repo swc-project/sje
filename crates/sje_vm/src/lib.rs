@@ -3316,6 +3316,54 @@ mod tests {
             "const p = new Proxy({}, { ownKeys() { return { get [Symbol.iterator]() { for (let i = 0; i < 64; i++) { const junk = {}; } return function* () { yield 'a'; yield 'b'; }; } }; } });\nReflect.ownKeys(p).join(',');",
         );
         assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "let log = ''; class B {} class D extends B { constructor() { log += 'D'; super(); } } function Base() {} const N = new Proxy(Base, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log;\n[order, r instanceof Base, Object.getPrototypeOf(r) === Base.prototype, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "DP,true,true,true");
+
+        let out = run_js(
+            "class B {} class D extends B { constructor() { super(); } } function N() {} const r = Reflect.construct(D, [], N);\n[r instanceof N, r instanceof D, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js(
+            "let log = ''; class A { constructor() { log += 'A'; } } class B extends A { constructor() { log += 'B'; super(); } } class C extends B { constructor() { log += 'C'; super(); } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(C, [], N); const order = log;\n[order, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "CBPA,true");
+
+        let out = run_js(
+            "let log = ''; class B {} class D extends B { constructor() { log += 'D'; return { ok: 1 }; } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N);\n[log, r.ok].join(',');",
+        );
+        assert_eq!(out, "D,1");
+
+        let out = run_js(
+            "let log = ''; class D extends Error { constructor() { log += 'D'; super('boom'); } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log;\n[order, r.message, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "DP,boom,true");
+
+        let out = run_js(
+            "const log = []; class B { bx = (log.push('bx'), 1); constructor() { log.push('B'); } } class D extends B { dx = (log.push('dx'), 2); constructor() { log.push('D1'); super(); log.push('D2'); } } const N = new Proxy(function () {}, { get(t, k) { if (k === 'prototype') log.push('P'); return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log.join(',');\n[order, r.bx, r.dx, Object.getPrototypeOf(r) === N.prototype].join('|');",
+        );
+        assert_eq!(out, "D1,P,bx,B,dx,D2|1|2|true");
+
+        let out = run_js_err_name("class B {} class D extends B { constructor() {} } new D();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {} class D extends B { constructor() { super(); return 42; } } new D();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { constructor() { return new Map([['k', 7]]); } } class B extends A { constructor() { super(); } } const m = new B();\nm.get('k');",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "class B {} class D extends B { constructor() { super(); } } const N = new Proxy(function () {}, { get() { return 42; } });\nObject.getPrototypeOf(Reflect.construct(D, [], N)) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
     }
 
     fn run_js_with_gc(src: &str) -> String {

@@ -106,7 +106,7 @@ impl PreparedModule {
 #[derive(Default)]
 struct FrameRareData {
     local_cells: SmallVec<[UpvalueId; 4]>,
-    construct_obj: Option<ObjId>,
+    construct_val: JsValue,
     new_target: JsValue,
     arguments_obj: Option<ObjId>,
     with_stack: Vec<ObjId>,
@@ -129,15 +129,11 @@ impl CallFrame {
     fn rare_mut(&mut self) -> &mut FrameRareData {
         self.rare.get_or_insert_with(|| {
             Box::new(FrameRareData {
+                construct_val: JsValue::UNDEFINED,
                 new_target: JsValue::UNDEFINED,
                 ..Default::default()
             })
         })
-    }
-
-    #[inline]
-    fn construct_obj(&self) -> Option<ObjId> {
-        self.rare.as_ref().and_then(|r| r.construct_obj)
     }
 
     #[inline]
@@ -929,7 +925,7 @@ impl Vm {
             ret_dst: None,
             rare: Some(Box::new(FrameRareData {
                 local_cells,
-                construct_obj: None,
+                construct_val: JsValue::UNDEFINED,
                 new_target: JsValue::UNDEFINED,
                 arguments_obj,
                 with_stack: Vec::new(),
@@ -993,7 +989,7 @@ impl Vm {
             ret_dst: None,
             rare: Some(Box::new(FrameRareData {
                 local_cells,
-                construct_obj: None,
+                construct_val: JsValue::UNDEFINED,
                 new_target: JsValue::UNDEFINED,
                 arguments_obj,
                 with_stack: Vec::new(),
@@ -1367,7 +1363,7 @@ impl Vm {
             };
             Some(Box::new(FrameRareData {
                 local_cells,
-                construct_obj,
+                construct_val: construct_obj.map_or(JsValue::UNDEFINED, JsValue::from_obj_id),
                 new_target,
                 arguments_obj,
                 with_stack: Vec::new(),
@@ -1434,7 +1430,7 @@ impl Vm {
         };
         Box::new(FrameRareData {
             local_cells,
-            construct_obj,
+            construct_val: construct_obj.map_or(JsValue::UNDEFINED, JsValue::from_obj_id),
             new_target,
             arguments_obj,
             with_stack: Vec::new(),
@@ -2154,10 +2150,38 @@ impl Vm {
                 InnerExit::Return(mut ret_val) => {
                     let finished = self.frames.pop().unwrap();
                     self.regs.truncate(finished.base);
-                    if let Some(inst) = finished.construct_obj()
-                        && !ret_val.is_object_like()
-                    {
-                        ret_val = JsValue::from_obj_id(inst);
+                    if let Some(rare) = finished.rare.as_ref() {
+                        if !rare.new_target.is_undefined()
+                            && finished
+                                .closure_id
+                                .is_some_and(|cid| heap.get_closure(cid).super_ctor.is_some())
+                        {
+                            if !ret_val.is_object_like() {
+                                if !ret_val.is_undefined() {
+                                    cold_path();
+                                    let err = JsError::type_error(
+                                        "Derived constructors may only return object or undefined",
+                                    );
+                                    if !self.handle_exception(heap, &err, min_depth) {
+                                        return Err(err);
+                                    }
+                                    continue 'frame;
+                                }
+                                if rare.construct_val.is_undefined() {
+                                    cold_path();
+                                    let err = JsError::reference_error(
+                                        "Must call super constructor in derived class before returning from derived constructor",
+                                    );
+                                    if !self.handle_exception(heap, &err, min_depth) {
+                                        return Err(err);
+                                    }
+                                    continue 'frame;
+                                }
+                                ret_val = rare.construct_val;
+                            }
+                        } else if !rare.construct_val.is_undefined() && !ret_val.is_object_like() {
+                            ret_val = rare.construct_val;
+                        }
                     }
                     if self.frames.len() <= min_depth {
                         return Ok(FrameOutcome::Returned(ret_val));
@@ -2291,29 +2315,49 @@ impl Vm {
                     self.frames[frame_idx].pc = pc;
                     let callee_val = self.regs[base + callee as usize];
                     let res = if let Some(fid) = callee_val.as_func_id() {
-                        let proto_obj = heap.closure_prototype(fid);
-                        let inst = heap.alloc_object_with_proto(Some(proto_obj));
                         let (has_super, field_init) = {
                             let cl = heap.get_closure(fid);
                             (cl.super_ctor.is_some(), cl.field_init)
                         };
-                        let init_res = if !has_super && let Some(fi) = field_init {
-                            self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
-                                .map(|_| ())
+                        if has_super {
+                            let call_args: SmallVec<[JsValue; 8]> = self.regs[base
+                                + args_start as usize
+                                ..base + args_start as usize + argc as usize]
+                                .iter()
+                                .copied()
+                                .collect();
+                            self.construct_value_with_new_target(
+                                heap, callee_val, &call_args, callee_val,
+                            )
+                            .map(|v| {
+                                self.regs[base + dst as usize] = v;
+                            })
                         } else {
-                            Ok(())
-                        };
-                        match init_res {
-                            Ok(()) => self.dispatch_call_from_regs(
-                                heap,
-                                callee_val,
-                                JsValue::from_obj_id(inst),
-                                base + args_start as usize,
-                                argc as usize,
-                                base + dst as usize,
-                                Some(inst),
-                            ),
-                            Err(e) => Err(e),
+                            let proto_obj = heap.closure_prototype(fid);
+                            let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                            let init_res = if let Some(fi) = field_init {
+                                let root_mark = heap.temp_roots_mark();
+                                heap.push_temp_root(JsValue::from_obj_id(inst));
+                                let r = self
+                                    .invoke(heap, fi, JsValue::from_obj_id(inst), &[])
+                                    .map(|_| ());
+                                heap.truncate_temp_roots(root_mark);
+                                r
+                            } else {
+                                Ok(())
+                            };
+                            match init_res {
+                                Ok(()) => self.dispatch_call_from_regs(
+                                    heap,
+                                    callee_val,
+                                    JsValue::from_obj_id(inst),
+                                    base + args_start as usize,
+                                    argc as usize,
+                                    base + dst as usize,
+                                    Some(inst),
+                                ),
+                                Err(e) => Err(e),
+                            }
                         }
                     } else {
                         self.exec_construct_slow(heap, base, dst, callee_val, args_start, argc)
@@ -3671,9 +3715,7 @@ impl Vm {
             }
             if let Some(rare) = &f.rare {
                 roots.push(rare.new_target);
-                if let Some(oid) = rare.construct_obj {
-                    roots.push(JsValue::from_obj_id(oid));
-                }
+                roots.push(rare.construct_val);
                 if let Some(arg_oid) = rare.arguments_obj {
                     roots.push(JsValue::from_obj_id(arg_oid));
                 }
@@ -3720,44 +3762,25 @@ impl Vm {
             self.regs[base + args_start as usize..base + args_start as usize + argc as usize]
                 .to_vec()
         };
-        let cur_this = self.frames[frame_idx].this_val;
-        let cur_construct = self.frames[frame_idx].construct_obj();
         let cur_new_target = self.frames[frame_idx].new_target();
-        let res_val = if let Some(sfid) = sc.as_func_id() {
-            let s_proto_id = heap.get_closure(sfid).proto_id;
-            let s_super = heap.get_closure(sfid).super_ctor;
-            let s_field_init = heap.get_closure(sfid).field_init;
-            if s_super.is_none()
-                && let Some(fi) = s_field_init
-            {
-                self.invoke(heap, fi, cur_this, &[])?;
-            }
-            if cur_new_target.is_undefined() {
-                self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
-            } else {
-                self.call_proto_with_new_target(
-                    heap,
-                    s_proto_id,
-                    Some(sfid),
-                    cur_this,
-                    &args,
-                    cur_construct,
-                    cur_new_target,
-                )?
-            }
-        } else if cur_new_target.is_undefined() {
-            self.construct_value(heap, sc, &args)?
+        let effective_new_target = if cur_new_target.is_undefined() {
+            JsValue::from_func_id(fid)
         } else {
-            self.construct_value_with_new_target(heap, sc, &args, cur_new_target)?
+            cur_new_target
         };
+        let root_mark = heap.temp_roots_mark();
+        for &arg in &args {
+            heap.push_temp_root(arg);
+        }
+        let res_val = self.construct_value_with_new_target(heap, sc, &args, effective_new_target);
+        heap.truncate_temp_roots(root_mark);
+        let res_val = res_val?;
         let effective_this = if res_val.is_object_like() {
             self.frames[frame_idx].this_val = res_val;
-            if let Some(oid) = res_val.as_obj_id() {
-                self.frames[frame_idx].rare_mut().construct_obj = Some(oid);
-            }
+            self.frames[frame_idx].rare_mut().construct_val = res_val;
             res_val
         } else {
-            cur_this
+            self.frames[frame_idx].this_val
         };
         if let Some(fi) = field_init {
             self.invoke(heap, fi, effective_this, &[])?;
@@ -4148,18 +4171,29 @@ impl JsInvoker for Vm {
             if heap.get_closure(fid).is_arrow || func_proto.is_generator || func_proto.is_async {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
+            let has_super = heap.get_closure(fid).super_ctor.is_some();
+            if has_super {
+                return self.call_proto_with_new_target(
+                    heap,
+                    cl_proto,
+                    Some(fid),
+                    JsValue::UNDEFINED,
+                    args,
+                    None,
+                    new_target,
+                );
+            }
             let proto_obj = if new_target == target {
                 heap.closure_prototype(fid)
             } else {
                 let proto_key = heap.well_known.prototype;
                 heap.get_property_invoker(self, new_target, proto_key)?
                     .as_obj_id()
-                    .unwrap_or_else(|| heap.closure_prototype(fid))
+                    .unwrap_or(heap.protos.object_proto)
             };
             let inst = heap.alloc_object_with_proto(Some(proto_obj));
-            let has_super = heap.get_closure(fid).super_ctor.is_some();
             let field_init = heap.get_closure(fid).field_init;
-            if !has_super && let Some(fi) = field_init {
+            if let Some(fi) = field_init {
                 let root_mark = heap.temp_roots_mark();
                 heap.push_temp_root(JsValue::from_obj_id(inst));
                 let init_res = self.invoke(heap, fi, JsValue::from_obj_id(inst), &[]);
