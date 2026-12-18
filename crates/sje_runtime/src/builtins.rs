@@ -3854,38 +3854,46 @@ fn object_group_by(
             if done {
                 break;
             }
-            let key_val = match invoker.invoke(
-                heap,
-                cb,
-                JsValue::UNDEFINED,
-                &[item, JsValue::from_number(i as f64)],
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = heap.iterator_close(invoker, record.iterator);
-                    return Err(err);
-                }
-            };
-            let key_prim = if key_val.is_object_like() {
-                match heap.to_primitive(invoker, key_val, PrimitiveHint::String) {
+            let item_mark = heap.temp_roots_mark();
+            heap.push_temp_root(item);
+            let step_res = (|| -> JsResult<()> {
+                let key_val = match invoker.invoke(
+                    heap,
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[item, JsValue::from_number(i as f64)],
+                ) {
                     Ok(v) => v,
                     Err(err) => {
                         let _ = heap.iterator_close(invoker, record.iterator);
                         return Err(err);
                     }
+                };
+                let key_prim = if key_val.is_object_like() {
+                    heap.push_temp_root(key_val);
+                    match heap.to_primitive(invoker, key_val, PrimitiveHint::String) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = heap.iterator_close(invoker, record.iterator);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    key_val
+                };
+                let pkey = heap.to_prop_key(key_prim);
+                let existing = heap.get_own_raw_value(result, pkey);
+                if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
+                    heap.get_array_mut(arr_id).elements.push(item);
+                    heap.sync_array_view(arr_id);
+                } else {
+                    let arr_id = heap.alloc_array(vec![item]);
+                    heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
                 }
-            } else {
-                key_val
-            };
-            let pkey = heap.to_prop_key(key_prim);
-            let existing = heap.get_own_raw_value(result, pkey);
-            if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
-                heap.get_array_mut(arr_id).elements.push(item);
-                heap.sync_array_view(arr_id);
-            } else {
-                let arr_id = heap.alloc_array(vec![item]);
-                heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
-            }
+                Ok(())
+            })();
+            heap.truncate_temp_roots(item_mark);
+            step_res?;
             i += 1;
         }
         Ok(())

@@ -1483,34 +1483,40 @@ fn map_group_by(
             if done {
                 break;
             }
-            let key = match inv.invoke(
-                h,
-                cb,
-                JsValue::UNDEFINED,
-                &[item, JsValue::from_number(i as f64)],
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = h.iterator_close(inv, record.iterator);
-                    return Err(err);
-                }
-            };
-            let ck = h.to_collection_key(key);
-            let existing_aid =
-                h.get_map(mid).index.get(&ck).and_then(|&slot| {
+            let item_mark = h.temp_roots_mark();
+            h.push_temp_root(item);
+            let step_res = (|| -> JsResult<()> {
+                let key = match inv.invoke(
+                    h,
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[item, JsValue::from_number(i as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = h.iterator_close(inv, record.iterator);
+                        return Err(err);
+                    }
+                };
+                let ck = h.to_collection_key(key);
+                let existing_aid = h.get_map(mid).index.get(&ck).and_then(|&slot| {
                     h.get_map(mid).entries[slot].and_then(|(_, v)| v.as_arr_id())
                 });
-            if let Some(aid) = existing_aid {
-                h.get_array_mut(aid).elements.push(item);
-                h.sync_array_view(aid);
-            } else {
-                let aid = h.alloc_array(vec![item]);
-                let map = h.get_map_mut(mid);
-                let slot = map.entries.len();
-                map.entries.push(Some((key, JsValue::from_arr_id(aid))));
-                map.index.insert(ck, slot);
-                map.len += 1;
-            }
+                if let Some(aid) = existing_aid {
+                    h.get_array_mut(aid).elements.push(item);
+                    h.sync_array_view(aid);
+                } else {
+                    let aid = h.alloc_array(vec![item]);
+                    let map = h.get_map_mut(mid);
+                    let slot = map.entries.len();
+                    map.entries.push(Some((key, JsValue::from_arr_id(aid))));
+                    map.index.insert(ck, slot);
+                    map.len += 1;
+                }
+                Ok(())
+            })();
+            h.truncate_temp_roots(item_mark);
+            step_res?;
             i += 1;
         }
         Ok(())

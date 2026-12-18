@@ -355,6 +355,26 @@ mod tests {
             "let reads = 0; const src = { [Symbol.iterator]() { let i = 0; const fn = () => (i < 2 ? { value: ++i, done: false } : { value: undefined, done: true }); return { get next() { reads++; return fn; } }; } }; Object.groupBy(src, () => 'k'); reads;",
         );
         assert_eq!(out, "1");
+
+        let out = run_js_with_temp_root_gc(
+            "const it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: { id: ++i }, done: false } : { value: undefined, done: true }; } }; } }; Object.groupBy(it, () => ({ toString() { const keep = []; for (let j = 0; j < 64; j++) keep.push({ junk: j }); return 'k'; } })).k.map(o => o.id).join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js_with_temp_root_gc(
+            "const it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: { id: ++i }, done: false } : { value: undefined, done: true }; } }; } }; Object.groupBy(it, () => ({ [Symbol.toPrimitive]() { const keep = []; for (let j = 0; j < 64; j++) keep.push({ junk: j }); return 'k'; } })).k.map(o => o.id).join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js_with_temp_root_gc(
+            "let closed = false; const it = { [Symbol.iterator]() { let i = 0; return { next() { return i++ < 2 ? { value: { id: i }, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; try { Object.groupBy(it, () => ({ toString() { const keep = []; for (let j = 0; j < 64; j++) keep.push({ junk: j }); throw 1; } })); } catch (e) {}\nclosed;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_with_temp_root_gc(
+            "const it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: { id: ++i }, done: false } : { value: undefined, done: true }; } }; } }; Map.groupBy(it, () => { const keep = []; for (let j = 0; j < 64; j++) keep.push({ junk: j }); return 'k'; }).get('k').map(o => o.id).join(',');",
+        );
+        assert_eq!(out, "1,2");
     }
 
     #[test]
