@@ -496,6 +496,11 @@ mod tests {
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");
+
+        let out = run_js(
+            "JSON.stringify([1, 2], function(k, v) { if (k === '0') this.pop(); return v; });",
+        );
+        assert_eq!(out, "[1,null]");
     }
 
     fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {

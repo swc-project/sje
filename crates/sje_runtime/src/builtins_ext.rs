@@ -2416,7 +2416,13 @@ fn serialize_json_prop(
         } else {
             let mut items = Vec::with_capacity(len);
             for i in 0..len {
-                let elem = heap.get_array(aid).elements[i];
+                let raw_elem =
+                    heap.get_element_invoker(invoker, val, JsValue::from_number(i as f64))?;
+                let elem = if raw_elem.is_empty() {
+                    JsValue::UNDEFINED
+                } else {
+                    raw_elem
+                };
                 let ik = i.to_string();
                 let ser = serialize_json_prop(
                     heap,
