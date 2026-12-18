@@ -17,7 +17,7 @@ hero:
 features:
   - title: Run JavaScript
     icon: /terminal.svg
-    details: Evaluate an expression or run a script. SJE uses the virtual machine for functions it can't compile to native code.
+    details: Evaluate an expression, run a script, or run an ES module. SJE uses the virtual machine for functions it can't compile to native code.
   - title: Save bytecode
     icon: /layers.svg
     details: Compile a script once to a .sjec file. Load it directly to skip parsing and bytecode generation on later runs.

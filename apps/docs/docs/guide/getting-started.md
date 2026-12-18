@@ -1,7 +1,7 @@
 # Getting started
 
 SJE is a JavaScript runtime built on [SWC Next](https://github.com/swc-project/swc-next).
-It runs synchronous JavaScript. Check [compatibility](./compatibility.md) before you try a script that uses Node.js or browser APIs.
+It runs JavaScript scripts and ES modules. Check [compatibility](./compatibility.md) before you try a script that uses Node.js or browser APIs.
 
 ## Build SJE
 
@@ -46,4 +46,4 @@ sje run hello.js
 The script prints `42`. When you run a file, use `console.log` to print a value.
 SJE does not print the last expression automatically.
 
-Next, [compile the same script](./compilation.md) to bytecode or a native object file.
+Next, [compile the same script](./compilation.md) to bytecode or a native object file, or [run an ES module](./modules.md).
