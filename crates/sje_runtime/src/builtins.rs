@@ -3265,33 +3265,46 @@ fn array_flat(
         .filter(|v| !v.is_undefined())
         .map(|v| heap.to_int32_val(v).max(0) as usize)
         .unwrap_or(1);
-    let root_len = heap.temp_roots.len();
-    let res = (|| {
+    let source_len = heap.get_array(aid).elements.len();
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<Vec<JsValue>> {
         let mut out = Vec::new();
-        let elems = heap.array_read_all(invoker, aid)?;
-        heap.temp_roots.extend_from_slice(&elems);
-        flatten_into(heap, invoker, &elems, depth, &mut out)?;
+        flatten_into(heap, invoker, aid, source_len, depth, &mut out)?;
         Ok(out)
     })();
-    heap.temp_roots.truncate(root_len);
-    let out = res?;
-    Ok(JsValue::from_arr_id(heap.alloc_array(out)))
+    let out = res.map(|vals| JsValue::from_arr_id(heap.alloc_array(vals)));
+    heap.truncate_temp_roots(root_mark);
+    out
 }
 
 fn flatten_into(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    elems: &[JsValue],
+    aid: sje_value::ArrId,
+    source_len: usize,
     depth: usize,
     out: &mut Vec<JsValue>,
 ) -> JsResult<()> {
-    for &el in elems {
+    for idx in 0..source_len {
+        let Some(raw) = heap.get_array(aid).elements.get(idx).copied() else {
+            continue;
+        };
+        if raw.is_empty() {
+            let has_extra = heap.get_array(aid).extra_props.is_some_and(|extra| {
+                let key = heap.intern(&idx.to_string());
+                heap.has_own_object_prop(extra, key)
+            });
+            if !has_extra {
+                continue;
+            }
+        }
+        let el = heap.array_read_index(invoker, aid, idx)?;
+        heap.push_temp_root(el);
         if depth > 0
             && let Some(sub) = el.as_arr_id()
         {
-            let sub_elems = heap.array_read_all(invoker, sub)?;
-            heap.temp_roots.extend_from_slice(&sub_elems);
-            flatten_into(heap, invoker, &sub_elems, depth - 1, out)?;
+            let sub_len = heap.get_array(sub).elements.len();
+            flatten_into(heap, invoker, sub, sub_len, depth - 1, out)?;
         } else {
             out.push(el);
         }

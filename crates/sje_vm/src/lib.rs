@@ -2624,6 +2624,31 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let e1 = '', e2 = ''; try { a.push(3); } catch (e) { e1 = e.name; } try { a.unshift(0); } catch (e) { e2 = e.name; }\n[e1, e2, a[0], a[1], a.length].join(',');",
         );
         assert_eq!(out, "TypeError,TypeError,1,2,2");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { a[1] = 9; return 1; }, configurable: true });\na.flat().join(',');",
+        );
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "const log = []; const inner = [0]; Reflect.defineProperty(inner, '0', { get() { log.push('inner0'); return 'i'; }, configurable: true }); const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { log.push('outer0'); return inner; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { log.push('outer1'); return 'o'; }, configurable: true });\n[a.flat().join(','), log.join(',')].join('|');",
+        );
+        assert_eq!(out, "i,o|outer0,inner0,outer1");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { a.length = 1; return 1; }, configurable: true }); const b = [[1], 2]; Reflect.defineProperty(b[0], '0', { get() { b.push(3); return 1; }, configurable: true });\n[a.flat().join(','), a.flat().length, b.flat().join(',')].join('|');",
+        );
+        assert_eq!(out, "1|1|1,2");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { const sub = [0, 0]; Reflect.defineProperty(sub, '0', { get() { return { x: 'kept-from-flat-nested' }; }, configurable: true }); Reflect.defineProperty(sub, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'nested-' + i }; } return 2; }, configurable: true }); return sub; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'outer-' + i }; } return 3; }, configurable: true }); const res = a.flat();\n[res[0].x, res[1], res[2]].join(',');",
+        );
+        assert_eq!(out, "kept-from-flat-nested,2,3");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-flat-error' }; wr = new WeakRef(o); return [o]; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.flat(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
