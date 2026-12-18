@@ -2351,6 +2351,44 @@ mod tests {
         ]
     }
 
+    fn encode_single_instr(instr: Instr) -> Vec<u8> {
+        let mut raw = [MaybeUninit::<u8>::uninit(); MAX_INSTR_BYTES];
+        let len = {
+            let mut w = BufWriter::new(&mut raw);
+            encode_instr(&mut w, instr);
+            w.written()
+        };
+        raw[..len]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect()
+    }
+
+    fn decode_tail(instr: Instr) -> (Result<Instr, DecodeErr>, usize, Result<Instr, DecodeErr>) {
+        let bytes = encode_single_instr(instr);
+        let mut cur = Reader { rest: &bytes };
+        let decoded = decode_instr_tail(&mut cur);
+        let remaining = cur.rest.len();
+        let mut trunc = Reader {
+            rest: &bytes[..bytes.len() - 1],
+        };
+        let truncated = decode_instr_tail(&mut trunc);
+        (decoded, remaining, truncated)
+    }
+
+    fn encode_single_function(func: &FunctionProto) -> Vec<u8> {
+        let mut raw = vec![MaybeUninit::<u8>::uninit(); FUNC_MIN_BYTES + 256];
+        let len = {
+            let mut w = BufWriter::new(&mut raw);
+            encode_function(&mut w, func);
+            w.written()
+        };
+        raw[..len]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect()
+    }
+
     #[test]
     fn roundtrip_benchmark_fixtures() {
         let fib = compile_source(
@@ -2439,49 +2477,750 @@ mod tests {
 
         // Exercise `decode_instr_tail` directly on every instruction variant with zero trailing bytes
         // and verify single-byte truncation returns EOF.
-        for instr in all_instr_variants() {
-            let mut raw = vec![MaybeUninit::<u8>::uninit(); MAX_INSTR_BYTES];
-            let len = {
-                let mut w = BufWriter::new(&mut raw);
-                encode_instr(&mut w, instr);
-                w.written()
-            };
-            let bytes: Vec<u8> = raw[..len]
-                .iter()
-                .map(|b| unsafe { b.assume_init() })
-                .collect();
+        let instr = Instr::LoadConst { dst: 1, idx: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-            if len < MAX_INSTR_BYTES {
-                let mut cur = Reader { rest: &bytes };
-                assert_eq!(decode_instr_tail(&mut cur), Ok(instr));
-                assert!(cur.rest.is_empty());
-            }
+        let instr = Instr::LoadInt { dst: 3, imm: -42 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-            let mut trunc = Reader {
-                rest: &bytes[..len - 1],
-            };
-            assert_eq!(decode_instr_tail(&mut trunc), Err(DecodeErr::Eof));
-        }
+        let instr = Instr::LoadUndef { dst: 4 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadNull { dst: 5 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadTrue { dst: 6 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadFalse { dst: 7 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadThis { dst: 8 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Move { dst: 9, src: 10 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetGlobal { dst: 11, name: 12 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetGlobal { name: 13, src: 14 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetUpval { dst: 15, idx: 16 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetUpval { idx: 17, src: 18 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetLocalCell { dst: 19, slot: 20 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetLocalCell { slot: 21, src: 22 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Add {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::AddIntImm {
+            dst: 1,
+            lhs: 2,
+            imm: -3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Sub {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SubIntImm {
+            dst: 1,
+            lhs: 2,
+            imm: -4,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Mul {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Div {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Rem {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Pow {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Neg { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::BitNot { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::BitAnd {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::BitOr {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::BitXor {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Shl {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Shr {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Ushr {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Inc { reg: 7 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Dec { reg: 8 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ToNumber { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Not { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::TypeOf { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::StrictEq {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::StrictNe {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Eq {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Ne {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Lt {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Le {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Gt {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Ge {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::In {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::InstanceOf {
+            dst: 1,
+            lhs: 2,
+            rhs: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Jump { target: 99 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::JumpIfFalse {
+            cond: 1,
+            target: 100,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::JumpIfTrue {
+            cond: 2,
+            target: 101,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::JumpIfNullish {
+            val: 3,
+            target: 102,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::JumpIfNotNullish {
+            val: 4,
+            target: 103,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LtJumpFalse {
+            lhs: 1,
+            rhs: 2,
+            target: 104,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LeJumpFalse {
+            lhs: 1,
+            rhs: 2,
+            target: 105,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LtIntImmJumpFalse {
+            lhs: 1,
+            imm: -5,
+            target: 106,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::NewObject { dst: 1, cap: 8 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::NewArray {
+            dst: 1,
+            start: 2,
+            count: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ArrayPush { arr: 1, val: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ArraySpread { arr: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ObjectSpread { obj: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetProp {
+            dst: 1,
+            obj: 2,
+            key: 300,
+            ic: 400,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetProp {
+            obj: 1,
+            key: 301,
+            val: 2,
+            ic: 401,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetElem {
+            dst: 1,
+            obj: 2,
+            key: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetElem {
+            obj: 1,
+            key: 2,
+            val: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DeleteElem {
+            dst: 1,
+            obj: 2,
+            key: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ObjectKeys { dst: 1, obj: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetProto { obj: 1, proto: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::MakeClosure {
+            dst: 1,
+            proto_id: 500,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Call {
+            dst: 1,
+            callee: 2,
+            args_start: 3,
+            argc: 4,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::CallMethod {
+            dst: 1,
+            obj: 2,
+            key: 600,
+            args_start: 3,
+            argc: 4,
+            ic: 700,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::CallKnown {
+            dst: 1,
+            proto_id: 601,
+            args_start: 2,
+            argc: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::CallSpread {
+            dst: 1,
+            callee: 2,
+            this_reg: 3,
+            args_arr: 4,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Construct {
+            dst: 1,
+            callee: 2,
+            args_start: 3,
+            argc: 4,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Return { val: 1 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Throw { val: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Nop;
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DefineAccessor {
+            obj: 1,
+            key: 2,
+            func: 3,
+            is_setter: true,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ToString { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetGlobalOrUndef { dst: 1, name: 800 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ReboxLocalCell { slot: 9 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadNewTarget { dst: 10 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadArguments { dst: 11 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::FreezeObject { obj: 12 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetHomeObject { func: 1, home: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetSuperCtor {
+            func: 1,
+            super_ctor: 2,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetFieldInit {
+            func: 1,
+            init_fn: 2,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SuperCall {
+            dst: 1,
+            args_start: 2,
+            argc: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetSuperProp { dst: 1, key: 801 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetSuperElem { dst: 1, key: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DefinePrivate {
+            obj: 1,
+            brand: 2,
+            slot_id: 802,
+            val: 3,
+            kind: 2,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetPrivate {
+            dst: 1,
+            obj: 2,
+            brand: 3,
+            slot_id: 803,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetPrivate {
+            obj: 1,
+            brand: 2,
+            slot_id: 804,
+            val: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::HasPrivate {
+            dst: 1,
+            obj: 2,
+            brand: 3,
+            slot_id: 805,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::PushWith { obj: 1 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::PopWith;
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetWithVar {
+            dst: 1,
+            name: 806,
+            limit: 2,
+            has_lexical: true,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::SetWithVar {
+            handled: 1,
+            name: 807,
+            src: 2,
+            limit: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Dispose {
+            reg: 1,
+            is_async: true,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ThrowTypeError { msg: 808 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::CallWithThis {
+            dst: 1,
+            callee: 2,
+            this_reg: 3,
+            args_start: 4,
+            argc: 5,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetIterator {
+            dst: 1,
+            src: 2,
+            is_async: true,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::IterStep {
+            dst_val: 1,
+            dst_done: 2,
+            iter: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::IterClose { iter: 4 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Yield { dst: 1, val: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::Await { dst: 1, val: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::NewRegExp {
+            dst: 1,
+            pattern: 809,
+            flags: 810,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ImportModule {
+            dst: 1,
+            spec: 811,
+            is_json: true,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DynamicImport {
+            dst: 1,
+            spec: 2,
+            opts: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::LoadImportMeta { dst: 1 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ExportBinding { name: 812, val: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ExportStar { ns: 3 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ReexportBinding {
+            name: 813,
+            ns: 4,
+            src_name: 814,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DefineOwnProp {
+            obj: 1,
+            key: 815,
+            val: 2,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::DefineDataProp {
+            obj: 1,
+            key: 2,
+            val: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ToPropKey { dst: 1, src: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::AllocPrivateBrand { dst: 5 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::GetTemplateObject {
+            dst: 1,
+            site_id: 816,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::MakeSuppressedError {
+            dst: 1,
+            error: 2,
+            suppressed: 3,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
         // Exercise `decode_function` directly with `CallMethod` at the exact end of the buffer.
         let func = minimal_function(vec![tail_call_method]);
-        let mut func_buf = vec![MaybeUninit::<u8>::uninit(); FUNC_MIN_BYTES + 256];
-        let func_len = {
-            let mut w = BufWriter::new(&mut func_buf);
-            encode_function(&mut w, &func);
-            w.written()
-        };
-        let func_bytes: Vec<u8> = func_buf[..func_len]
-            .iter()
-            .map(|b| unsafe { b.assume_init() })
-            .collect();
+        let func_bytes = encode_single_function(&func);
         let mut cur = Reader { rest: &func_bytes };
         let dec = decode_function(&mut cur).unwrap();
         assert_eq!(dec.code, func.code);
         assert!(cur.rest.is_empty());
 
         let mut trunc_func = Reader {
-            rest: &func_bytes[..func_len - 1],
+            rest: &func_bytes[..func_bytes.len() - 1],
         };
         assert_eq!(
             decode_function(&mut trunc_func).unwrap_err(),
