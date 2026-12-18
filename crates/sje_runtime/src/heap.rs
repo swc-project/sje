@@ -1386,6 +1386,11 @@ impl Heap {
                 }
                 return obj.slots[slot as usize];
             }
+            if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+            {
+                return val;
+            }
             cur = obj.prototype;
             is_own = false;
         }
@@ -1820,19 +1825,23 @@ impl Heap {
         Ok(())
     }
 
-    /// Reads the raw stored slot value for an own property on `obj_id`.
+    /// Reads the raw stored slot value for an own property on `obj_id`,
+    /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         match key {
-            PropKey::Str(s) => {
-                if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
-                    dict.get(&s).copied()
-                } else {
-                    self.shapes
-                        .lookup_slot(obj.shape_id, s)
-                        .map(|slot| obj.slots[slot as usize])
-                }
+            PropKey::Str(s) => if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                dict.get(&s).copied()
+            } else {
+                self.shapes
+                    .lookup_slot(obj.shape_id, s)
+                    .map(|slot| obj.slots[slot as usize])
             }
+            .or_else(|| {
+                matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                    .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
+                    .flatten()
+            }),
             PropKey::Sym(sym) => obj
                 .rare()
                 .and_then(|r| r.symbol_props.as_ref())
@@ -1918,11 +1927,16 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
-        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+        let has_local = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
             dict.contains_key(&key)
         } else {
             self.shapes.lookup_slot(obj.shape_id, key).is_some()
+        };
+        if has_local {
+            return true;
         }
+        matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+            && self.resolve_module_ns_forwarded_prop(obj_id, key).is_some()
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -2080,6 +2094,11 @@ impl Heap {
     /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
+        if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
+            let mut keys = Vec::new();
+            self.collect_module_ns_keys(obj_id, &mut keys);
+            return keys;
+        }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
         } else {
@@ -2287,6 +2306,152 @@ impl Heap {
         id
     }
 
+    /// Allocates a new ES Module Namespace exotic object with `Symbol.toStringTag = "Module"`.
+    pub fn alloc_module_namespace(&mut self) -> ObjId {
+        let ns = self.alloc_exotic_object(None, ExoticObject::ModuleNamespace(Box::default()));
+        let tag_sym = self.well_known_symbols.to_string_tag;
+        let mod_str = self.intern("Module");
+        self.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
+        ns
+    }
+
+    /// Registers an explicit named re-export forwarding entry on a module namespace.
+    pub fn add_module_reexport(
+        &mut self,
+        dst_ns: ObjId,
+        exported_name: StrId,
+        src_ns: ObjId,
+        src_name: StrId,
+    ) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && state
+                .forwards
+                .insert(exported_name, (src_ns, src_name))
+                .is_none()
+        {
+            state.forward_order.push(exported_name);
+        }
+    }
+
+    /// Registers a live `export * from ...` source namespace on a module namespace.
+    pub fn add_module_export_star(&mut self, dst_ns: ObjId, src_ns: ObjId) {
+        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
+            && !state.star_sources.contains(&src_ns)
+        {
+            state.star_sources.push(src_ns);
+        }
+    }
+
+    pub(crate) fn resolve_module_ns_forwarded_prop(
+        &self,
+        oid: ObjId,
+        key: StrId,
+    ) -> Option<JsValue> {
+        let mut worklist = SmallVec::<[(ObjId, StrId); 8]>::new();
+        let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
+        let mut visited_set: Option<FxHashSet<(ObjId, StrId)>> = None;
+        visited.push((oid, key));
+
+        self.enqueue_module_ns_exotic(oid, key, &mut worklist);
+
+        while let Some((cur_oid, cur_key)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert((cur_oid, cur_key))
+            } else if visited.contains(&(cur_oid, cur_key)) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<(ObjId, StrId)> = visited.iter().copied().collect();
+                let inserted = set.insert((cur_oid, cur_key));
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push((cur_oid, cur_key));
+                true
+            };
+            if !is_new {
+                continue;
+            }
+            let obj = self.get_object(cur_oid);
+            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                if let Some(&val) = dict.get(&cur_key) {
+                    return Some(val);
+                }
+            } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
+                return Some(obj.slots[slot as usize]);
+            }
+            self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
+        }
+        None
+    }
+
+    fn enqueue_module_ns_exotic(
+        &self,
+        oid: ObjId,
+        key: StrId,
+        worklist: &mut SmallVec<[(ObjId, StrId); 8]>,
+    ) {
+        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
+            return;
+        };
+        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
+            worklist.push((target_oid, src_key));
+            return;
+        }
+        if self.get_str(key) != "default" {
+            for &src_oid in ns.star_sources.iter().rev() {
+                worklist.push((src_oid, key));
+            }
+        }
+    }
+
+    fn collect_module_ns_keys(&self, root_oid: ObjId, out: &mut Vec<StrId>) {
+        let mut worklist = SmallVec::<[(ObjId, bool); 8]>::new();
+        let mut visited = SmallVec::<[ObjId; 8]>::new();
+        let mut visited_set: Option<FxHashSet<ObjId>> = None;
+        let mut seen_keys = FxHashSet::default();
+        worklist.push((root_oid, true));
+
+        while let Some((oid, include_default)) = worklist.pop() {
+            let is_new = if let Some(set) = &mut visited_set {
+                set.insert(oid)
+            } else if visited.contains(&oid) {
+                false
+            } else if visited.len() >= 16 {
+                let mut set: FxHashSet<ObjId> = visited.iter().copied().collect();
+                let inserted = set.insert(oid);
+                visited_set = Some(set);
+                inserted
+            } else {
+                visited.push(oid);
+                true
+            };
+            if !is_new {
+                continue;
+            }
+            let obj = self.get_object(oid);
+            let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
+                order.as_slice()
+            } else {
+                self.shapes.get(obj.shape_id).keys.as_slice()
+            };
+            for &k in local_keys {
+                if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
+                    out.push(k);
+                }
+            }
+            if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
+                for &k in &ns.forward_order {
+                    if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
+                        out.push(k);
+                    }
+                }
+                for &src_oid in ns.star_sources.iter().rev() {
+                    worklist.push((src_oid, false));
+                }
+            }
+        }
+    }
+
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
     /// exotic callable such as `PromiseResolver`/`BoundNative`, or object with `__call__`).
     pub fn is_callable_val(&self, val: JsValue) -> bool {
@@ -2343,12 +2508,30 @@ impl Heap {
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots` and
     /// built-in globals/prototypes. Returns the number of reclaimed heap slots.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
+        self.collect_garbage_with_upvalues(roots, &[])
+    }
+
+    /// Runs a stop-the-world mark-and-sweep collection starting from `roots`,
+    /// active frame `root_upvalues`, and built-in globals/prototypes.
+    pub fn collect_garbage_with_upvalues(
+        &mut self,
+        roots: &[JsValue],
+        root_upvalues: &[UpvalueId],
+    ) -> usize {
         let mut marked = GcMarkSets::default();
 
-        let mut worklist: Vec<JsValue> =
-            Vec::with_capacity(roots.len() + self.gc_roots.len() + self.globals.len() + 20);
+        let mut worklist: Vec<JsValue> = Vec::with_capacity(
+            roots.len() + self.gc_roots.len() + root_upvalues.len() + self.globals.len() + 20,
+        );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.gc_roots);
+        for &uid in root_upvalues {
+            if marked.upvals.insert(uid.0)
+                && let Some(cell) = &self.upvalues[uid.index()]
+            {
+                worklist.push(cell.value);
+            }
+        }
         worklist.extend(self.globals.values().copied());
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
@@ -2637,6 +2820,16 @@ impl Heap {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
                                     ExoticObject::Date(_) => {}
+                                    ExoticObject::ModuleNamespace(ns) => {
+                                        for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
+                                            worklist.push(JsValue::from_str_id(exp_name));
+                                            worklist.push(JsValue::from_obj_id(target_oid));
+                                            worklist.push(JsValue::from_str_id(src_name));
+                                        }
+                                        for &src_oid in &ns.star_sources {
+                                            worklist.push(JsValue::from_obj_id(src_oid));
+                                        }
+                                    }
                                 }
                             }
                         }

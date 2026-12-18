@@ -1,6 +1,7 @@
 //! Exotic object payloads (Generators, Promises, Iterators, and future built-ins)
 //! stored inside [`crate::heap::ObjectRareData`] so plain JS objects pay zero overhead.
 
+use rustc_hash::FxHashMap;
 use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
 use smallvec::SmallVec;
 
@@ -196,6 +197,19 @@ pub enum ExoticObject {
     TypedArray(Box<crate::binary::TypedArrayState>),
     /// ECMAScript `Date` storing UTC epoch milliseconds (`f64::NAN` for Invalid Date).
     Date(f64),
+    /// ECMAScript Module Namespace exotic object with live re-export forwarding.
+    ModuleNamespace(Box<ModuleNamespaceState>),
+}
+
+/// Forwarding state for an ES Module Namespace exotic object.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleNamespaceState {
+    /// Explicit named re-exports: `exported_name -> (source_namespace, source_name)`.
+    pub forwards: FxHashMap<StrId, (ObjId, StrId)>,
+    /// Insertion-ordered keys in `forwards` for deterministic key enumeration.
+    pub forward_order: Vec<StrId>,
+    /// Source module namespaces registered via `export * from ...`.
+    pub star_sources: Vec<ObjId>,
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.
