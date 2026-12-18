@@ -2689,6 +2689,21 @@ mod tests {
             "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { throw new Error('reduce-right-boom'); }, configurable: true }); let err = ''; try { a.reduceRight((acc, x, i) => { const o = { v: 'released-reduce-right-acc' }; wr = new WeakRef(o); return o; }, null); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
         );
         assert_eq!(out, "reduce-right-boom,true");
+
+        let out = run_js(
+            "let box = 0; let recvOk = false; const a = [0]; Reflect.defineProperty(a, '0', { set(v) { box = v; recvOk = this === a; }, configurable: true }); Object.freeze(a); a[0] = 7;\n[box, recvOk, Reflect.getOwnPropertyDescriptor(a, '0').configurable, Reflect.set(a, '0', 11), box].join(',');",
+        );
+        assert_eq!(out, "7,true,false,true,11");
+
+        let out = run_js(
+            "let box = 0; let recvOk = false; const a = [0]; Reflect.defineProperty(a, 'foo', { set(v) { box = v; recvOk = this === a; }, configurable: true }); Object.freeze(a); a.foo = 9;\n[box, recvOk].join(',');",
+        );
+        assert_eq!(out, "9,true");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 3, writable: true, configurable: true }); Object.freeze(a); a[0] = 99; a[1] = 88; a[2] = 77; a.foo = 66; a.length = -1;\n[a[0], a[1], a.length, 'foo' in a].join(',');",
+        );
+        assert_eq!(out, "3,2,2,false");
     }
 
     fn run_js_with_gc(src: &str) -> String {

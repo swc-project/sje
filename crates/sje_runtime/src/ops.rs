@@ -1665,12 +1665,10 @@ impl Heap {
         }
 
         if let Some(aid) = target.as_arr_id() {
-            if self.get_array(aid).frozen {
-                return Ok(());
-            }
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
-                    if !self.get_array(aid).length_writable {
+                    let arr = self.get_array(aid);
+                    if !arr.length_writable || arr.frozen {
                         return Ok(());
                     }
                     let new_len = self.validate_array_length(invoker, value)?;
@@ -1682,17 +1680,22 @@ impl Heap {
                         && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
                     {
                         match attrs.kind {
-                            PropKind::Data { writable: false } => return Ok(()),
                             PropKind::Accessor { set, .. } => {
                                 if self.is_callable_val(set) {
                                     invoker.invoke(self, set, target, &[value])?;
                                 }
                                 return Ok(());
                             }
+                            PropKind::Data { writable: false } => return Ok(()),
                             PropKind::Data { writable: true } => {
+                                if self.get_array(aid).frozen {
+                                    return Ok(());
+                                }
                                 self.force_set_own_raw_value(extra, pkey, value);
                             }
                         }
+                    } else if self.get_array(aid).frozen {
+                        return Ok(());
                     }
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
@@ -1708,6 +1711,18 @@ impl Heap {
                     }
                     return Ok(());
                 }
+            }
+            if let Some(extra) = self.get_array(aid).extra_props
+                && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
+                && let PropKind::Accessor { set, .. } = attrs.kind
+            {
+                if self.is_callable_val(set) {
+                    invoker.invoke(self, set, target, &[value])?;
+                }
+                return Ok(());
+            }
+            if self.get_array(aid).frozen {
+                return Ok(());
             }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,
