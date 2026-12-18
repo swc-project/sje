@@ -14,7 +14,7 @@ use sje_vm::Vm;
 
 use crate::{
     codegen::{
-        build_host_isa, compile_to_cranelift, estimate_native_frame_bytes, instr_jump_target,
+        build_host_isa, compile_to_cranelift, estimate_native_frame_bytes, has_backward_jump,
     },
     rt_helpers::{
         AotContext, EXCEPTION_SENTINEL, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES,
@@ -27,14 +27,6 @@ enum HelperDispatchState {
     Unvisited,
     Visiting,
     Done(Option<(u32, u32)>),
-}
-
-fn has_backward_jump(proto: &FunctionProto) -> bool {
-    proto
-        .code
-        .iter()
-        .enumerate()
-        .any(|(pc, &instr)| instr_jump_target(instr).is_some_and(|target| target as usize <= pc))
 }
 
 fn may_allocate_without_gc_poll(instr: Instr) -> bool {
@@ -499,6 +491,18 @@ mod tests {
             "const p = new Proxy({ n: 3 }, { get(t, k) { return Reflect.get(t, k) * 2; } }); const wm = new WeakMap(); wm.set(p, 'ok'); ['abc123'.match(/\\d+/)[0], p.n, wm.get(p)].join(',');",
         );
         assert_eq!(vm, "123,6,ok");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const a = [1]; a.tag = true; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\na[0];",
+        );
+        assert_eq!(vm, "7");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const a = [1]; a.tag = true; Reflect.defineProperty(a, '0', { value: 2, writable: false, configurable: true }); a[0] = 9;\na[0];",
+        );
+        assert_eq!(vm, "2");
         assert_eq!(vm, aot);
 
         // Layer 5 TypedArray, DataView, base64/hex, and Atomics parity
@@ -1340,5 +1344,154 @@ mod tests {
         let repeated_obj = compile_object(fib_src, "fib");
         assert_eq!(repeated_fib, first_fib);
         assert_eq!(repeated_obj, first_obj);
+    }
+
+    fn assert_pure_f64(src: &str, expected: bool) {
+        let module = compile_source(src, "pure_f64.js").unwrap();
+        assert_eq!(
+            codegen::is_pure_f64_eligible(&module, 1, &module.functions[1]),
+            expected
+        );
+    }
+
+    #[test]
+    fn pure_f64_twin_parity() {
+        let mandelbrot = "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }";
+        assert_pure_f64(mandelbrot, true);
+        let obj = emit_object_bytes(&compile_source(mandelbrot, "m.js").unwrap(), "m").unwrap();
+        assert!(!obj.is_empty());
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(32);"));
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot('16');"));
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(undefined);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        assert_pure_f64("function f(a) { return a + 1.5; }", false);
+
+        assert_pure_f64(
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }",
+            false,
+        );
+
+        let zero_arg = "function floatLoop() { let s = 0; for (let x = 0.5; x < 5; x = x + 1) s = s + x; return s; }";
+        assert_pure_f64(zero_arg, true);
+        let (vm, aot) = run_both_native(&format!("{zero_arg}\nfloatLoop();"));
+        assert_eq!(vm, "12.5");
+        assert_eq!(vm, aot);
+
+        let nan_cmp = "function f(x) { let acc = 0; for (let i = 0; i < 3; i++) { const n = x / 0; if (n < 1) acc += 1; if (n <= 1) acc += 2; if (n > 4) acc += 4; if (n >= 4) acc += 8; if (n === n) acc += 16; if (n !== n) acc += 32; if (!n) acc += 64; if (n) acc += 128; } return acc; }";
+        assert_pure_f64(nan_cmp, true);
+        let (vm, aot) = run_both_native(&format!("{nan_cmp}\nf(0);"));
+        assert_eq!(vm, "288");
+        assert_eq!(vm, aot);
+
+        let neg_zero =
+            "function f(n) { let v = 0; for (let i = 0; i < n; i++) v = -0.0; return v; }";
+        assert_pure_f64(neg_zero, true);
+        let (vm, aot) = run_both_native(&format!("{neg_zero}\nObject.is(f(2), -0);"));
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{neg_zero}\nObject.is(f(0), 0);"));
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let inf_nan =
+            "function f(x, y) { let r = 0; for (let i = 0; i < 2; i++) r = x / y; return r; }";
+        assert_pure_f64(inf_nan, true);
+        let (vm, aot) = run_both_native(&format!("{inf_nan}\nf(1, 0);"));
+        assert_eq!(vm, "Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{inf_nan}\nf(-1, 0);"));
+        assert_eq!(vm, "-Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{inf_nan}\nf(0, 0);"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{inf_nan}\nf('6', '2');"));
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{inf_nan}\nf(undefined, 2);"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let dec_neg =
+            "function f(n) { let s = 0; for (let i = n; i > 0; i--) s = s + i / 2; return -s; }";
+        assert_pure_f64(dec_neg, true);
+        let (vm, aot) = run_both_native(&format!("{dec_neg}\nf(4);"));
+        assert_eq!(vm, "-5");
+        assert_eq!(vm, aot);
+
+        let int_ret =
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s = s + 0.5 + 0.5; return s; }";
+        assert_pure_f64(int_ret, true);
+        let val = run_native_aot(&format!("{int_ret}\nf(7);")).unwrap();
+        assert_eq!(val.as_i32(), Some(7));
+
+        let bounds =
+            "function f(x) { let r = x; for (let i = 0; i < 1; i++) r = r / 1; return r; }";
+        assert_pure_f64(bounds, true);
+        let min_val = run_native_aot(&format!("{bounds}\nf(-2147483648);")).unwrap();
+        assert_eq!(min_val.as_i32(), Some(i32::MIN));
+
+        let max_val = run_native_aot(&format!("{bounds}\nf(2147483647);")).unwrap();
+        assert_eq!(max_val.as_i32(), Some(i32::MAX));
+
+        let big_val = run_native_aot(&format!("{bounds}\nf(2147483648);")).unwrap();
+        assert_eq!(big_val.as_i32(), None);
+        assert_eq!(big_val.raw_bits(), 2_147_483_648.0_f64.to_bits());
+
+        let neg_zero_val = run_native_aot(&format!("{bounds}\nf(-0.0);")).unwrap();
+        assert_eq!(neg_zero_val.as_i32(), None);
+        assert_eq!(neg_zero_val.raw_bits(), (-0.0_f64).to_bits());
+
+        let nan_val = run_native_aot(&format!("{inf_nan}\nf(0, 0);")).unwrap();
+        assert_eq!(nan_val.raw_bits(), JsValue::NAN.raw_bits());
+
+        let mixed = "function f(n) { let x = 0; for (let i = 0; i < n; i++) { if (i > 1.5) x = true; } return x ? 1 : 0; }";
+        assert_pure_f64(mixed, false);
+        let (vm, aot) = run_both_native(&format!("{mixed}\nf(3);"));
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let truthy_and_eq = "function f(a) { let s = 0; let i = 0; do { const b = i === 0; if (b === true) s += 1; if (b !== false) s += 2; if (a === false) s += 4; if (a !== false) s += 8; if (!a) s += 16; if (a || i) s += 32; if (b || !b) s += 64; i = i + 0.5; } while (i < 1); return s; }";
+        assert_pure_f64(truthy_and_eq, true);
+        let (vm, aot) = run_both_native(&format!("{truthy_and_eq}\nf(-0.0);"));
+        assert_eq!(vm, "211");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{truthy_and_eq}\nf(0 / 0);"));
+        assert_eq!(vm, "211");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{truthy_and_eq}\nf(1.5);"));
+        assert_eq!(vm, "211");
+        assert_eq!(vm, aot);
+
+        let mixed_or = "function f(a) { let s = 0; for (let i = 0; i < 2; i++) { const b = i === 0; if (a || b) s += 0.5; } return s; }";
+        assert_pure_f64(mixed_or, false);
+        let (vm, aot) = run_both_native(&format!("{mixed_or}\nf(0);"));
+        assert_eq!(vm, "0.5");
+        assert_eq!(vm, aot);
+
+        let obj_arg =
+            "function f(n) { let s = 0; for (let i = 0; i < 2; i++) s = s + n / 2; return s; }";
+        assert_pure_f64(obj_arg, true);
+        let (vm, aot) = run_both_native(&format!("{obj_arg}\nf({{ valueOf() {{ return 3; }} }});"));
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
+
+        let err =
+            run_native_aot(&format!("{obj_arg}\nf({{ valueOf() {{ throw 42; }} }});")).unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
     }
 }
