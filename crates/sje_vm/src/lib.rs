@@ -2231,6 +2231,36 @@ mod tests {
             "function F() {} Reflect.defineProperty(F, 'prototype', { writable: false }); const p = new Proxy(F, { get() { return {}; } }); let err = ''; try { p.prototype; } catch (e) { err = e.name; }\nerr;",
         );
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.map((x) => x)[0], a.slice()[0], a.join(','), a.at(0), a.concat([3])[0]].join('|');",
+        );
+        assert_eq!(out, "7|7|7,2|7|7");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true }); const seen = []; a.forEach((x) => seen.push(x));\n[seen.join(','), a.filter((x) => x > 5).join(','), a.reduce((s, x) => s + x), a.reduceRight((s, x) => s - x)].join('|');",
+        );
+        assert_eq!(out, "7,2|7|9|-5");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.indexOf(7), a.lastIndexOf(7), a.includes(7), a.some((x) => x === 7), a.every((x) => x >= 2), a.find((x) => x > 5), a.findIndex((x) => x > 5)].join(',');",
+        );
+        assert_eq!(out, "0,0,true,true,true,7,0");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.findLast((x) => x > 5), a.findLastIndex((x) => x > 5), a.toReversed().join(','), a.toSorted((x, y) => x - y).join(','), a.toSpliced(1, 0, 9).join(','), a.with(1, 8).join(',')].join('|');",
+        );
+        assert_eq!(out, "7|0|2,7|2,7|7,9,2|7,8");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { return 7; }, configurable: true }); const b = [1]; Reflect.defineProperty(b, '0', { get() { return [5, 6]; }, configurable: true });\n[a.flat().join(','), b.flatMap((x) => x).join(','), [...b[0]].join(','), JSON.stringify(a)].join('|');",
+        );
+        assert_eq!(out, "7,2|5,6|5,6|[[7],2]");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true }); const vals = []; for (const v of a) vals.push(v); const sum = Reflect.apply((x, y) => x + y, null, a);\n[vals.join(','), sum].join('|');",
+        );
+        assert_eq!(out, "7,2|9");
     }
 
     fn run_js_with_gc(src: &str) -> String {

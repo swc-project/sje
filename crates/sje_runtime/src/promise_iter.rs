@@ -811,7 +811,7 @@ impl Heap {
         {
             match self.get_object(oid).exotic() {
                 Some(ExoticObject::ArrayIterator { .. }) => {
-                    return self.step_array_iterator(oid);
+                    return self.step_array_iterator(invoker, oid);
                 }
                 Some(ExoticObject::StringIterator { .. }) => {
                     return Ok(self.step_string_iterator(oid));
@@ -901,7 +901,7 @@ impl Heap {
                     self.builtin_iter_fns.builtin_iter_next,
                 )
             {
-                return Ok(self.get_array(aid).elements.clone());
+                return self.array_read_all(invoker, aid);
             }
         }
         let iter = self.get_iterator(invoker, iterable, false)?;
@@ -916,7 +916,11 @@ impl Heap {
         Ok(out)
     }
 
-    fn step_array_iterator(&mut self, oid: ObjId) -> JsResult<(JsValue, bool)> {
+    fn step_array_iterator(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+    ) -> JsResult<(JsValue, bool)> {
         let (target, idx, kind) = match self.get_object(oid).exotic() {
             Some(ExoticObject::ArrayIterator {
                 target,
@@ -963,24 +967,15 @@ impl Heap {
             };
             return Ok((val, false));
         }
-        let (len, elem) = if let Some(aid) = target.as_arr_id() {
-            let elems = &self.get_array(aid).elements;
-            if idx < elems.len() {
-                (elems.len(), elems[idx])
-            } else {
-                (elems.len(), JsValue::UNDEFINED)
-            }
+        let len = if let Some(aid) = target.as_arr_id() {
+            self.get_array(aid).elements.len()
         } else if let Some(toid) = target.as_obj_id() {
             let k_len = self.well_known.length;
-            let len = self.to_number(self.get_object_prop(toid, k_len)) as usize;
-            if idx < len {
-                let k = self.alloc_string(idx.to_string());
-                (len, self.get_object_prop(toid, k))
-            } else {
-                (len, JsValue::UNDEFINED)
-            }
+            let len_val = self.get_property_invoker(invoker, target, k_len)?;
+            let _ = toid;
+            self.to_uint32_val(len_val) as usize
         } else {
-            (0, JsValue::UNDEFINED)
+            0
         };
         if idx >= len {
             if let Some(ExoticObject::ArrayIterator { target, .. }) =
@@ -996,11 +991,22 @@ impl Heap {
             *index = idx + 1;
         }
         let val = match kind {
-            IterKind::Values => elem,
             IterKind::Keys => JsValue::from_number(idx as f64),
-            IterKind::Entries => {
-                let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
-                JsValue::from_arr_id(pair)
+            IterKind::Values | IterKind::Entries => {
+                let elem = if let Some(aid) = target.as_arr_id() {
+                    self.array_read_index(invoker, aid, idx)?
+                } else if target.as_obj_id().is_some() {
+                    let k = self.alloc_string(idx.to_string());
+                    self.get_property_invoker(invoker, target, k)?
+                } else {
+                    JsValue::UNDEFINED
+                };
+                if matches!(kind, IterKind::Entries) {
+                    let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+                    JsValue::from_arr_id(pair)
+                } else {
+                    elem
+                }
             }
         };
         Ok((val, false))
@@ -1467,7 +1473,7 @@ fn builtin_iter_next(
         ));
     };
     let (val, done) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid)?,
+        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(invoker, oid)?,
         Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
         Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
         Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),

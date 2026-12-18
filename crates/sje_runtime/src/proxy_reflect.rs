@@ -1451,6 +1451,61 @@ impl Heap {
         self.get_prop_key_with_receiver_invoker(invoker, arr_val, PropKey::Str(key), arr_val)
     }
 
+    /// Reads element `idx` of array `aid`, routing through descriptor-aware
+    /// property lookup when `extra_props` is present.
+    #[inline]
+    pub(crate) fn array_read_index(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        aid: ArrId,
+        idx: usize,
+    ) -> JsResult<JsValue> {
+        if self.get_array(aid).extra_props.is_some() {
+            return self.array_get_index(invoker, aid, idx);
+        }
+        Ok(self
+            .get_array(aid)
+            .elements
+            .get(idx)
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED))
+    }
+
+    /// Reads elements `start..end` of array `aid`, honoring indexed accessors
+    /// when `extra_props` is present.
+    pub(crate) fn array_read_range(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        aid: ArrId,
+        start: usize,
+        end: usize,
+    ) -> JsResult<Vec<JsValue>> {
+        if self.get_array(aid).extra_props.is_none() {
+            let elems = &self.get_array(aid).elements;
+            let clamped_end = end.min(elems.len());
+            if start >= clamped_end {
+                return Ok(Vec::new());
+            }
+            return Ok(elems[start..clamped_end].to_vec());
+        }
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        for i in start..end {
+            out.push(self.array_get_index(invoker, aid, i)?);
+        }
+        Ok(out)
+    }
+
+    /// Reads all elements `0..len` of array `aid`, honoring indexed accessors
+    /// when `extra_props` is present.
+    pub(crate) fn array_read_all(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        aid: ArrId,
+    ) -> JsResult<Vec<JsValue>> {
+        let len = self.get_array(aid).elements.len();
+        self.array_read_range(invoker, aid, 0, len)
+    }
+
     pub(crate) fn array_set_index_strict(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -1691,7 +1746,7 @@ fn extract_array_like(
         ));
     }
     if let Some(aid) = val.as_arr_id() {
-        return Ok(heap.get_array(aid).elements.clone());
+        return heap.array_read_all(invoker, aid);
     }
     let k_len = heap.well_known.length;
     let len_v = heap.get_property_invoker(invoker, val, k_len)?;
