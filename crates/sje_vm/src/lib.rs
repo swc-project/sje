@@ -452,6 +452,9 @@ mod tests {
         );
         assert_eq!(out, "string|true|0|0");
 
+        let out = run_js("class D extends Date { constructor() { super(0); } }\nnew D().getTime();");
+        assert_eq!(out, "0");
+
         let out = run_js(
             "const sp = Math.sumPrecise([1e20, 0.1, -1e20]); [sp, Math.f16round(1.337), Math.cosh(0), Math.sinh(0), Math.expm1(0), Math.log1p(0)].join(',');",
         );

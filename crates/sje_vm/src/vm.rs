@@ -2466,7 +2466,7 @@ impl Vm {
             }
             self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
         } else {
-            self.invoke(heap, sc, cur_this, &args)?
+            self.construct_value(heap, sc, &args)?
         };
         let effective_this = if res_val.is_object_like() {
             self.frames[frame_idx].this_val = res_val;
