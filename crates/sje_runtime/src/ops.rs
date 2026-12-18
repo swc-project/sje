@@ -1023,22 +1023,24 @@ impl Heap {
         pkey: PropKey,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<JsValue> {
-        if self.is_proxy_obj(obj_id) {
-            return self.proxy_get(invoker, obj_id, pkey, JsValue::from_obj_id(obj_id));
-        }
-        if let PropKey::Str(key) = pkey
-            && matches!(
-                self.get_object(obj_id).exotic(),
-                Some(
-                    crate::exotic::ExoticObject::ArrayBuffer(_)
-                        | crate::exotic::ExoticObject::DataView(_)
-                        | crate::exotic::ExoticObject::TypedArray(_)
+        if self.get_object(obj_id).has_exotic() {
+            if self.is_proxy_obj(obj_id) {
+                return self.proxy_get(invoker, obj_id, pkey, JsValue::from_obj_id(obj_id));
+            }
+            if let PropKey::Str(key) = pkey
+                && matches!(
+                    self.get_object(obj_id).exotic(),
+                    Some(
+                        crate::exotic::ExoticObject::ArrayBuffer(_)
+                            | crate::exotic::ExoticObject::DataView(_)
+                            | crate::exotic::ExoticObject::TypedArray(_)
+                    )
                 )
-            )
-        {
-            let ks = self.get_str(key).to_owned();
-            if let Some(val) = self.binary_get_prop(obj_id, &ks) {
-                return Ok(val);
+            {
+                let ks = self.get_str(key).to_owned();
+                if let Some(val) = self.binary_get_prop(obj_id, &ks) {
+                    return Ok(val);
+                }
             }
         }
         let mut cur = Some(obj_id);
@@ -1048,7 +1050,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found = match pkey {
                 PropKey::Str(key) => {
-                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                    if let Some(dict) = obj.dict() {
                         dict.get(&key).copied().map(|v| (v, None))
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
@@ -1067,10 +1069,7 @@ impl Heap {
                     .map(|v| (v, None)),
             };
             if let Some((val, cache_info)) = found {
-                if let Some(attrs) = obj
-                    .rare()
-                    .and_then(|r| r.attrs.as_ref())
-                    .and_then(|a| a.get(&pkey).copied())
+                if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey).copied())
                     && let PropKind::Accessor { get, .. } = attrs.kind
                 {
                     if get.is_callable() {
@@ -1085,6 +1084,7 @@ impl Heap {
                 return Ok(val);
             }
             if let PropKey::Str(key) = pkey
+                && obj.has_exotic()
                 && matches!(
                     obj.exotic(),
                     Some(crate::exotic::ExoticObject::ModuleNamespace(_))
@@ -1482,6 +1482,55 @@ impl Heap {
         value: JsValue,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<()> {
+        if let PropKey::Str(key) = pkey {
+            let obj = self.get_object(obj_id);
+            if obj.is_fast_shape() {
+                let shape_id = obj.shape_id;
+                if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    if let Some(cache) = ic {
+                        cache.shape_id = shape_id;
+                        cache.slot = slot;
+                    }
+                    return Ok(());
+                }
+                let first_proto = obj.prototype;
+                let mut cur = first_proto;
+                let mut proto_needs_check = false;
+                while let Some(pid) = cur {
+                    let p = self.get_object(pid);
+                    if p.may_intercept_proto_set() {
+                        proto_needs_check = true;
+                        break;
+                    }
+                    cur = p.prototype;
+                }
+                if proto_needs_check
+                    && let Some(pid) = first_proto
+                    && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
+                {
+                    match attrs.kind {
+                        PropKind::Accessor { set, .. } => {
+                            if set.is_callable() {
+                                invoker.invoke(
+                                    self,
+                                    set,
+                                    JsValue::from_obj_id(obj_id),
+                                    &[value],
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: false } => {
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: true } => {}
+                    }
+                }
+                self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
+                return Ok(());
+            }
+        }
         let receiver = JsValue::from_obj_id(obj_id);
         if self.is_proxy_obj(obj_id) {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;

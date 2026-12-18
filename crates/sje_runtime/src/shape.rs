@@ -9,6 +9,18 @@ pub const IC_UNINITIALIZED: u32 = u32::MAX;
 /// Maximum number of inline shape transitions before falling back to dictionary mode.
 pub const MAX_SHAPE_PROPERTIES: usize = 64;
 
+/// Maximum number of keys scanned linearly before populating `key_to_slot`.
+const SMALL_SHAPE_LINEAR_LIMIT: usize = 8;
+
+/// Number of inline transition entries stored directly in each `Shape`.
+///
+/// While `transitions` is empty, `inline_transitions[..inline_transitions_len]`
+/// holds every outgoing edge with zero heap allocation. Once a shape has more
+/// than `INLINE_TRANSITIONS` outgoing edges, all edges are stored in
+/// `transitions` and `inline_transitions` acts as a 2-entry MRU cache so hot
+/// hubs like `EMPTY_SHAPE_ID` still hit without hashing.
+const INLINE_TRANSITIONS: usize = 2;
+
 /// Monomorphic property inline cache slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +51,10 @@ impl ShapeIc {
 pub struct Shape {
     pub id: u32,
     pub keys: Vec<StrId>,
-    pub key_to_slot: FxHashMap<StrId, u32>,
-    pub transitions: FxHashMap<StrId, u32>,
+    key_to_slot: FxHashMap<StrId, u32>,
+    inline_transitions: [(StrId, u32); INLINE_TRANSITIONS],
+    inline_transitions_len: u8,
+    transitions: FxHashMap<StrId, u32>,
 }
 
 /// Arena of immutable transition-tree shapes.
@@ -66,6 +80,8 @@ impl ShapeTable {
                 id: 0,
                 keys: Vec::new(),
                 key_to_slot: FxHashMap::default(),
+                inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
+                inline_transitions_len: 0,
                 transitions: FxHashMap::default(),
             }],
         }
@@ -79,20 +95,49 @@ impl ShapeTable {
     /// Looks up the slot index of `key` in `shape_id`.
     #[inline]
     pub fn lookup_slot(&self, shape_id: u32, key: StrId) -> Option<u32> {
-        self.shapes[shape_id as usize]
-            .key_to_slot
-            .get(&key)
-            .copied()
+        let shape = &self.shapes[shape_id as usize];
+        let len = shape.keys.len();
+        if len == 0 {
+            return None;
+        }
+        if len <= SMALL_SHAPE_LINEAR_LIMIT {
+            for (i, &k) in shape.keys.iter().enumerate() {
+                if k == key {
+                    return Some(i as u32);
+                }
+            }
+            return None;
+        }
+        shape.key_to_slot.get(&key).copied()
     }
 
     /// Transitions `shape_id` by appending `key`, returning `(new_shape_id, slot_index)`.
     /// Returns `None` if adding `key` exceeds `MAX_SHAPE_PROPERTIES`.
+    #[inline]
     pub fn transition(&mut self, shape_id: u32, key: StrId) -> Option<(u32, u32)> {
-        if let Some(&next_id) = self.shapes[shape_id as usize].transitions.get(&key) {
-            let slot = self.shapes[next_id as usize].keys.len() as u32 - 1;
+        let shape = &mut self.shapes[shape_id as usize];
+        let slot = shape.keys.len() as u32;
+        let inline_len = shape.inline_transitions_len as usize;
+        if inline_len > 0 {
+            if shape.inline_transitions[0].0 == key {
+                return Some((shape.inline_transitions[0].1, slot));
+            }
+            if inline_len > 1 && shape.inline_transitions[1].0 == key {
+                return Some((shape.inline_transitions[1].1, slot));
+            }
+        }
+        if !shape.transitions.is_empty()
+            && let Some(&next_id) = shape.transitions.get(&key)
+        {
+            shape.inline_transitions[1] = shape.inline_transitions[0];
+            shape.inline_transitions[0] = (key, next_id);
             return Some((next_id, slot));
         }
+        self.transition_slow(shape_id, key)
+    }
 
+    #[cold]
+    fn transition_slow(&mut self, shape_id: u32, key: StrId) -> Option<(u32, u32)> {
         let current_len = self.shapes[shape_id as usize].keys.len();
         if current_len >= MAX_SHAPE_PROPERTIES {
             return None;
@@ -100,20 +145,52 @@ impl ShapeTable {
 
         let new_id = self.shapes.len() as u32;
         let slot = current_len as u32;
-        let mut keys = self.shapes[shape_id as usize].keys.clone();
+        let mut keys = Vec::with_capacity(current_len + 1);
+        keys.extend_from_slice(&self.shapes[shape_id as usize].keys);
         keys.push(key);
-        let mut key_to_slot = self.shapes[shape_id as usize].key_to_slot.clone();
-        key_to_slot.insert(key, slot);
+
+        let key_to_slot = if keys.len() > SMALL_SHAPE_LINEAR_LIMIT {
+            let parent = &self.shapes[shape_id as usize];
+            if parent.key_to_slot.is_empty() {
+                let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+                for (i, &k) in keys.iter().enumerate() {
+                    map.insert(k, i as u32);
+                }
+                map
+            } else {
+                let mut map = parent.key_to_slot.clone();
+                map.insert(key, slot);
+                map
+            }
+        } else {
+            FxHashMap::default()
+        };
 
         self.shapes.push(Shape {
             id: new_id,
             keys,
             key_to_slot,
+            inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
+            inline_transitions_len: 0,
             transitions: FxHashMap::default(),
         });
-        self.shapes[shape_id as usize]
-            .transitions
-            .insert(key, new_id);
+
+        let parent = &mut self.shapes[shape_id as usize];
+        let inline_len = parent.inline_transitions_len as usize;
+        if parent.transitions.is_empty() && inline_len < INLINE_TRANSITIONS {
+            parent.inline_transitions[inline_len] = (key, new_id);
+            parent.inline_transitions_len = (inline_len + 1) as u8;
+        } else {
+            if parent.transitions.is_empty() {
+                for &(k, next_id) in &parent.inline_transitions[..inline_len] {
+                    parent.transitions.insert(k, next_id);
+                }
+            }
+            parent.transitions.insert(key, new_id);
+            parent.inline_transitions[1] = parent.inline_transitions[0];
+            parent.inline_transitions[0] = (key, new_id);
+            parent.inline_transitions_len = INLINE_TRANSITIONS as u8;
+        }
         Some((new_id, slot))
     }
 }
