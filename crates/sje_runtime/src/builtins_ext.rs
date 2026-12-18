@@ -1494,7 +1494,7 @@ fn map_group_by(
                 ) {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = h.iterator_close(inv, record.iterator);
+                        h.iterator_close_on_error(inv, record.iterator, &err);
                         return Err(err);
                     }
                 };

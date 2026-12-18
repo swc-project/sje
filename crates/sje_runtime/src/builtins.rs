@@ -3865,7 +3865,7 @@ fn object_group_by(
                 ) {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = heap.iterator_close(invoker, record.iterator);
+                        heap.iterator_close_on_error(invoker, record.iterator, &err);
                         return Err(err);
                     }
                 };
@@ -3874,7 +3874,7 @@ fn object_group_by(
                     match heap.to_primitive(invoker, key_val, PrimitiveHint::String) {
                         Ok(v) => v,
                         Err(err) => {
-                            let _ = heap.iterator_close(invoker, record.iterator);
+                            heap.iterator_close_on_error(invoker, record.iterator, &err);
                             return Err(err);
                         }
                     }

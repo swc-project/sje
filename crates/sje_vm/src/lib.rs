@@ -390,6 +390,21 @@ mod tests {
             "const it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: { id: ++i }, done: false } : { value: undefined, done: true }; } }; } }; Map.groupBy(it, () => { const keep = []; for (let j = 0; j < 64; j++) keep.push({ junk: j }); return 'k'; }).get('k').map(o => o.id).join(',');",
         );
         assert_eq!(out, "1,2");
+
+        let out = run_js_with_temp_root_gc(
+            "let closed = false; let got = ''; const it = { [Symbol.iterator]() { let i = 0; return { next() { return i++ < 2 ? { value: i, done: false } : { value: undefined, done: true }; }, return() { closed = true; const keep = []; for (let j = 0; j < 64; j++) keep.push({ tag: 'junk-' + j }); return { value: undefined, done: true }; } }; } }; try { Object.groupBy(it, () => { throw { tag: 'cb-err' }; }); } catch (e) { got = e.tag; }\nclosed + ':' + got;",
+        );
+        assert_eq!(out, "true:cb-err");
+
+        let out = run_js_with_temp_root_gc(
+            "let closed = false; let got = ''; const it = { [Symbol.iterator]() { let i = 0; return { next() { return i++ < 2 ? { value: i, done: false } : { value: undefined, done: true }; }, return() { closed = true; const keep = []; for (let j = 0; j < 64; j++) keep.push({ tag: 'junk-' + j }); return { value: undefined, done: true }; } }; } }; try { Object.groupBy(it, () => ({ toString() { throw { tag: 'key-err' }; } })); } catch (e) { got = e.tag; }\nclosed + ':' + got;",
+        );
+        assert_eq!(out, "true:key-err");
+
+        let out = run_js_with_temp_root_gc(
+            "let closed = false; let got = ''; const it = { [Symbol.iterator]() { let i = 0; return { next() { return i++ < 2 ? { value: i, done: false } : { value: undefined, done: true }; }, return() { closed = true; const keep = []; for (let j = 0; j < 64; j++) keep.push({ tag: 'junk-' + j }); return { value: undefined, done: true }; } }; } }; try { Map.groupBy(it, () => { throw { tag: 'map-err' }; }); } catch (e) { got = e.tag; }\nclosed + ':' + got;",
+        );
+        assert_eq!(out, "true:map-err");
     }
 
     #[test]

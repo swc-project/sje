@@ -921,6 +921,21 @@ impl Heap {
         Ok(())
     }
 
+    /// Closes `iter` after an abrupt completion while keeping any thrown value rooted across GC.
+    pub fn iterator_close_on_error(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+        err: &JsError,
+    ) {
+        let root_mark = self.temp_roots_mark();
+        if let JsError::Thrown(val) = *err {
+            self.push_temp_root(val);
+        }
+        let _ = self.iterator_close(invoker, iter);
+        self.truncate_temp_roots(root_mark);
+    }
+
     /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
     pub fn collect_iterable(
         &mut self,
