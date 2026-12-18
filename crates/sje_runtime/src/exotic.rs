@@ -1,6 +1,8 @@
 //! Exotic object payloads (Generators, Promises, Iterators, and future built-ins)
 //! stored inside [`crate::heap::ObjectRareData`] so plain JS objects pay zero overhead.
 
+use std::collections::VecDeque;
+
 use rustc_hash::FxHashMap;
 use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
 use smallvec::SmallVec;
@@ -20,8 +22,17 @@ pub enum GeneratorResumeKind {
 pub enum GeneratorStatus {
     SuspendedStart,
     SuspendedYield,
+    SuspendedAwait,
     Executing,
     Completed,
+}
+
+/// Queued `.next()` / `.return()` / `.throw()` request for an `async function*`.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncGenRequest {
+    pub kind: GeneratorResumeKind,
+    pub val: JsValue,
+    pub promise_id: ObjId,
 }
 
 /// Suspended VM frame owned by a `Generator`, `AsyncFunction`, or `AsyncGenerator`.
@@ -38,9 +49,14 @@ pub struct GeneratorState {
     pub is_async: bool,
     pub is_generator: bool,
     pub yield_dst: u16,
-    /// When an `async function*` suspends on an internal `await` while servicing
-    /// a `.next()`/`.return()`/`.throw()` call, stores the pending result Promise.
+    /// When an `async` function or `async function*` executes or suspends on an
+    /// internal `await`, stores the active result Promise so GC keeps it alive.
     pub pending_promise: Option<ObjId>,
+    /// FIFO request queue for `async function*` `.next()`/`.return()`/`.throw()` calls.
+    pub async_queue: VecDeque<AsyncGenRequest>,
+    /// True while awaiting an external `asyncGen.return(val)` argument that must
+    /// resume the suspended generator frame to run active cleanup handlers.
+    pub awaiting_return_resume: bool,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
@@ -62,6 +78,9 @@ pub enum PromiseReaction {
     },
     /// Internal `await` continuation resuming an `async` function or `async function*`.
     ResumeAsync { gen_obj: ObjId, promise_id: ObjId },
+    /// Awaits the argument of an external `asyncGen.return(val)` call before
+    /// settling the queued request and draining subsequent requests.
+    AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
 }
 
 /// Internal slots of an ECMAScript `Promise` object.
