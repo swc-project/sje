@@ -882,38 +882,40 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         iterable: JsValue,
     ) -> JsResult<Vec<JsValue>> {
-        // Fast path for plain arrays without custom @@iterator or Iterator.prototype.next.
-        if let Some(aid) = iterable.as_arr_id() {
-            let sym_iter = self.well_known_symbols.iterator;
-            let has_custom = self
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| self.has_own_object_symbol_prop(e, sym_iter));
-            if !has_custom
-                && self.is_builtin_proto_symbol_fn(
-                    self.protos.array_proto,
-                    sym_iter,
-                    self.builtin_iter_fns.arr_values,
-                )
-                && self.is_builtin_proto_str_fn(
-                    self.protos.iterator_proto,
-                    self.builtin_iter_fns.next_key,
-                    self.builtin_iter_fns.builtin_iter_next,
-                )
-            {
-                return self.array_read_all(invoker, aid);
-            }
+        // Fast path for plain arrays without auxiliary descriptors, custom @@iterator,
+        // or overridden Iterator.prototype.next.
+        if let Some(aid) = iterable.as_arr_id()
+            && self.get_array(aid).extra_props.is_none()
+            && self.is_builtin_proto_symbol_fn(
+                self.protos.array_proto,
+                self.well_known_symbols.iterator,
+                self.builtin_iter_fns.arr_values,
+            )
+            && self.is_builtin_proto_str_fn(
+                self.protos.iterator_proto,
+                self.builtin_iter_fns.next_key,
+                self.builtin_iter_fns.builtin_iter_next,
+            )
+        {
+            return Ok(self.get_array(aid).elements.clone());
         }
         let iter = self.get_iterator(invoker, iterable, false)?;
-        let mut out = Vec::new();
-        loop {
-            let (val, done) = self.iterator_step(invoker, iter)?;
-            if done {
-                break;
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(iter);
+        let res = (|| {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iterator_step(invoker, iter)?;
+                if done {
+                    break;
+                }
+                self.temp_roots.push(val);
+                out.push(val);
             }
-            out.push(val);
-        }
-        Ok(out)
+            Ok(out)
+        })();
+        self.temp_roots.truncate(root_len);
+        res
     }
 
     fn step_array_iterator(

@@ -2296,6 +2296,21 @@ mod tests {
             "const a = Object.freeze([1]); const r = {}; const ok = Reflect.set(a, '0', 2, r);\n[ok, a[0], '0' in r].join(',');",
         );
         assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const a = [0]; Reflect.defineProperty(a, '0', { get() { a.push(2); return 1; }, configurable: true });\n[...a].join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const a = [0, 99]; let secondRead = false; Reflect.defineProperty(a, '0', { get() { a.length = 1; return 1; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { secondRead = true; return 2; }, configurable: true });\n[[...a].join(','), secondRead].join('|');",
+        );
+        assert_eq!(out, "1|false");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { a.push(3); return { x: 'kept-from-spread-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); const res = [...a];\n[res[0].x, res[1], res[2]].join(',');",
+        );
+        assert_eq!(out, "kept-from-spread-getter,2,3");
     }
 
     fn run_js_with_gc(src: &str) -> String {
