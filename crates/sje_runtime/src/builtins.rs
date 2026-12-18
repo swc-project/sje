@@ -2538,11 +2538,20 @@ fn require_array(this_val: JsValue) -> JsResult<sje_value::ArrId> {
 
 fn array_push(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if heap.get_array(aid).extra_props.is_some() {
+        let mut len = heap.get_array(aid).elements.len();
+        for &arg in args {
+            heap.array_set_index_strict(invoker, aid, len, arg)?;
+            len += 1;
+        }
+        heap.array_set_length_strict(aid, len)?;
+        return Ok(JsValue::from_number(len as f64));
+    }
     if !heap.get_array(aid).length_writable {
         return Err(JsError::type_error(
             "Cannot assign to read only property 'length' of array",
@@ -2557,11 +2566,23 @@ fn array_push(
 
 fn array_pop(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if heap.get_array(aid).extra_props.is_some() {
+        let len = heap.get_array(aid).elements.len();
+        if len == 0 {
+            heap.array_set_length_strict(aid, 0)?;
+            return Ok(JsValue::UNDEFINED);
+        }
+        let new_len = len - 1;
+        let popped = heap.array_get_index(invoker, aid, new_len)?;
+        heap.array_delete_index_strict(invoker, aid, new_len)?;
+        heap.array_set_length_strict(aid, new_len)?;
+        return Ok(popped);
+    }
     if !heap.get_array(aid).length_writable {
         return Err(JsError::type_error(
             "Cannot assign to read only property 'length' of array",
@@ -2578,11 +2599,26 @@ fn array_pop(
 
 fn array_shift(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if heap.get_array(aid).extra_props.is_some() {
+        let len = heap.get_array(aid).elements.len();
+        if len == 0 {
+            heap.array_set_length_strict(aid, 0)?;
+            return Ok(JsValue::UNDEFINED);
+        }
+        let first = heap.array_get_index(invoker, aid, 0)?;
+        for k in 1..len {
+            let from_val = heap.array_get_index(invoker, aid, k)?;
+            heap.array_set_index_strict(invoker, aid, k - 1, from_val)?;
+        }
+        heap.array_delete_index_strict(invoker, aid, len - 1)?;
+        heap.array_set_length_strict(aid, len - 1)?;
+        return Ok(first);
+    }
     if !heap.get_array(aid).length_writable {
         return Err(JsError::type_error(
             "Cannot assign to read only property 'length' of array",
@@ -2600,11 +2636,26 @@ fn array_shift(
 
 fn array_unshift(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if heap.get_array(aid).extra_props.is_some() {
+        let len = heap.get_array(aid).elements.len();
+        let arg_count = args.len();
+        if arg_count > 0 {
+            for k in (0..len).rev() {
+                let from_val = heap.array_get_index(invoker, aid, k)?;
+                heap.array_set_index_strict(invoker, aid, k + arg_count, from_val)?;
+            }
+            for (j, &val) in args.iter().enumerate() {
+                heap.array_set_index_strict(invoker, aid, j, val)?;
+            }
+        }
+        heap.array_set_length_strict(aid, len + arg_count)?;
+        return Ok(JsValue::from_number((len + arg_count) as f64));
+    }
     if !heap.get_array(aid).length_writable {
         return Err(JsError::type_error(
             "Cannot assign to read only property 'length' of array",
@@ -2669,16 +2720,11 @@ fn array_slice(
 
 fn array_splice(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
-    if !heap.get_array(aid).length_writable {
-        return Err(JsError::type_error(
-            "Cannot assign to read only property 'length' of array",
-        ));
-    }
     let len = heap.get_array(aid).elements.len() as i32;
     let start = args
         .first()
@@ -2695,6 +2741,38 @@ fn array_splice(
             .clamp(0, (len as usize - start) as i32) as usize
     };
     let insert = if args.len() > 2 { &args[2..] } else { &[] };
+    if heap.get_array(aid).extra_props.is_some() {
+        let len = len as usize;
+        let item_count = insert.len();
+        let mut removed = Vec::with_capacity(delete_count);
+        for k in 0..delete_count {
+            removed.push(heap.array_get_index(invoker, aid, start + k)?);
+        }
+        if item_count < delete_count {
+            for k in start..(len - delete_count) {
+                let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
+                heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+            }
+            for k in (len - delete_count + item_count..len).rev() {
+                heap.array_delete_index_strict(invoker, aid, k)?;
+            }
+        } else if item_count > delete_count {
+            for k in (start..(len - delete_count)).rev() {
+                let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
+                heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+            }
+        }
+        for (i, &val) in insert.iter().enumerate() {
+            heap.array_set_index_strict(invoker, aid, start + i, val)?;
+        }
+        heap.array_set_length_strict(aid, len - delete_count + item_count)?;
+        return Ok(JsValue::from_arr_id(heap.alloc_array(removed)));
+    }
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let removed: Vec<JsValue> = heap
         .get_array_mut(aid)
         .elements
@@ -2748,11 +2826,22 @@ fn array_join(
 
 fn array_reverse(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if heap.get_array(aid).extra_props.is_some() {
+        let len = heap.get_array(aid).elements.len();
+        for lower in 0..(len / 2) {
+            let upper = len - lower - 1;
+            let lower_val = heap.array_get_index(invoker, aid, lower)?;
+            let upper_val = heap.array_get_index(invoker, aid, upper)?;
+            heap.array_set_index_strict(invoker, aid, lower, upper_val)?;
+            heap.array_set_index_strict(invoker, aid, upper, lower_val)?;
+        }
+        return Ok(this_val);
+    }
     heap.get_array_mut(aid).elements.reverse();
     Ok(this_val)
 }
@@ -3072,7 +3161,7 @@ fn array_find_index(
 
 fn array_fill(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -3092,7 +3181,13 @@ fn array_fill(
     let start = resolve(args.get(1).copied(), 0);
     let end = resolve(args.get(2).copied(), len);
     if start < end {
-        heap.get_array_mut(aid).elements[start..end].fill(val);
+        if heap.get_array(aid).extra_props.is_some() {
+            for k in start..end {
+                heap.array_set_index_strict(invoker, aid, k, val)?;
+            }
+        } else {
+            heap.get_array_mut(aid).elements[start..end].fill(val);
+        }
     }
     Ok(this_val)
 }
@@ -3136,7 +3231,16 @@ fn array_sort(
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
-    let mut elems = heap.get_array(aid).elements.clone();
+    let mut elems = if heap.get_array(aid).extra_props.is_some() {
+        let len = heap.get_array(aid).elements.len();
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(heap.array_get_index(invoker, aid, i)?);
+        }
+        out
+    } else {
+        heap.get_array(aid).elements.clone()
+    };
     if let Some(cmp_fn) = cmp {
         // Stable merge sort with JS comparator.
         merge_sort_js(&mut elems, heap, invoker, cmp_fn)?;
@@ -3148,8 +3252,14 @@ fn array_sort(
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         elems = keyed.into_iter().map(|(_, v)| v).collect();
     }
-    heap.get_array_mut(aid).elements = elems;
-    heap.sync_array_view(aid);
+    if heap.get_array(aid).extra_props.is_some() {
+        for (i, v) in elems.into_iter().enumerate() {
+            heap.array_set_index_strict(invoker, aid, i, v)?;
+        }
+    } else {
+        heap.get_array_mut(aid).elements = elems;
+        heap.sync_array_view(aid);
+    }
     Ok(this_val)
 }
 

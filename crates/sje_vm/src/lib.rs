@@ -1318,6 +1318,46 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 1, configurable: false }); const ok = Reflect.defineProperty(a, 'length', { value: 0, writable: false });\n[ok, a.length, Reflect.getOwnPropertyDescriptor(a, 'length').writable].join(',');",
         );
         assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, '0', { value: 2, configurable: true }); const popped = a.pop();\n[popped, a.length, a[0] === undefined, Reflect.getOwnPropertyDescriptor(a, '0') === undefined].join(',');",
+        );
+        assert_eq!(out, "2,0,true,true");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, '0', { get() { return 42; }, configurable: true }); const popped = a.pop();\n[popped, a.length, a[0] === undefined].join(',');",
+        );
+        assert_eq!(out, "42,0,true");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; Reflect.defineProperty(a, '2', { value: 30, configurable: true }); const removed = a.splice(1, 1);\n[removed.join(','), a.length, a[1], a[2] === undefined, Reflect.getOwnPropertyDescriptor(a, '2') === undefined].join(',');",
+        );
+        assert_eq!(out, "2,2,30,true,true");
+
+        let out = run_js(
+            "let setVal = 0; const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 10; }, set(v) { setVal = v; }, configurable: true }); a.reverse();\n[setVal, a[1]].join(',');",
+        );
+        assert_eq!(out, "2,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 10, writable: false, configurable: true }); let err = ''; try { a.fill(9); } catch (e) { err = e.name; }\n[err, a[0]].join(',');",
+        );
+        assert_eq!(out, "TypeError,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 9; }, configurable: true }); a.copyWithin(1, 0, 1);\na[1];",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "let box = 3; const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return box; }, set(v) { box = v; }, configurable: true }); a.sort((x, y) => x - y);\n[box, a[0], a[1]].join(',');",
+        );
+        assert_eq!(out, "2,2,3");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 10; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { value: 20, configurable: true }); const first = a.shift();\n[first, a.length, a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "10,1,true,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {

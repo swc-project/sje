@@ -957,6 +957,20 @@ fn array_copy_within(
         .map(|n| clamp_idx(n, len))
         .unwrap_or(len);
     let count = end.saturating_sub(from).min(len.saturating_sub(to));
+    if h.get_array(aid).extra_props.is_some() {
+        if from < to && to < from + count {
+            for offset in (0..count).rev() {
+                let val = h.array_get_index(inv, aid, from + offset)?;
+                h.array_set_index_strict(inv, aid, to + offset, val)?;
+            }
+        } else {
+            for offset in 0..count {
+                let val = h.array_get_index(inv, aid, from + offset)?;
+                h.array_set_index_strict(inv, aid, to + offset, val)?;
+            }
+        }
+        return Ok(t);
+    }
     let slice = h.get_array(aid).elements[from..from + count].to_vec();
     h.get_array_mut(aid).elements[to..to + count].copy_from_slice(&slice);
     Ok(t)
