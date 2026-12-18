@@ -478,6 +478,11 @@ mod tests {
         assert_eq!(out, "true|hi|-1|cde|a\\nb42|123.5|1.23e+2|true");
 
         let out = run_js(
+            "['e\\u0301'.normalize() === '\\u00e9', '\\u00e9'.normalize('NFD') === 'e\\u0301', '\\ufb01'.normalize('NFKC'), '\\u212b'.normalize('NFKD') === 'A\\u030a'].join(',');",
+        );
+        assert_eq!(out, "true,true,fi,true");
+
+        let out = run_js(
             "const m = Map.groupBy([1, 2, 3, 4], x => x % 2); const v1 = m.getOrInsert(9, 'def'); const v2 = m.getOrInsertComputed(10, k => k * 3); [m.get(0).join(','), v1, v2].join('|');",
         );
         assert_eq!(out, "2,4|def|30");

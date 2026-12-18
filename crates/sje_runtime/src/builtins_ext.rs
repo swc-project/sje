@@ -9,6 +9,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sje_value::{JsValue, ObjId};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     binary::{f16_bits_to_f64, f64_to_f16_bits},
@@ -1265,18 +1266,36 @@ fn install_extended_string(heap: &mut Heap) {
             Ok(JsValue::from_str_id(sid))
         }),
         ("normalize", 1, |h, inv, t, a| {
-            if let Some(&f) = a.first()
-                && !f.is_undefined()
-            {
-                let fs = h.value_to_string(f);
-                if !matches!(fs.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-                    return Err(JsError::range_error(
-                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
-                    ));
-                }
+            if t.is_nullish() {
+                return Err(JsError::type_error(
+                    "String.prototype.normalize called on null or undefined",
+                ));
             }
             let sid = h.to_string_checked(inv, t)?;
-            Ok(JsValue::from_str_id(sid))
+            let form = match a.first().copied() {
+                Some(f) if !f.is_undefined() => {
+                    let fsid = h.to_string_checked(inv, f)?;
+                    h.get_str(fsid).to_owned()
+                }
+                _ => "NFC".to_owned(),
+            };
+            if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                return Err(JsError::range_error(
+                    "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                ));
+            }
+            let s = h.get_str(sid);
+            if s.is_ascii() {
+                return Ok(JsValue::from_str_id(sid));
+            }
+            let normalized: String = match form.as_str() {
+                "NFC" => s.nfc().collect(),
+                "NFD" => s.nfd().collect(),
+                "NFKC" => s.nfkc().collect(),
+                "NFKD" => s.nfkd().collect(),
+                _ => unreachable!(),
+            };
+            Ok(JsValue::from_str_id(h.alloc_string(normalized)))
         }),
         ("localeCompare", 1, |h, inv, t, a| {
             let s1 = h.to_string_checked(inv, t)?;
