@@ -2281,6 +2281,21 @@ mod tests {
             "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-error' }; wr = new WeakRef(o); return o; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.slice(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
         );
         assert_eq!(out, "boom,true");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const ok = Reflect.set(a, '0', 2); const d = Reflect.getOwnPropertyDescriptor(a, '0');\n[ok, a[0], d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "false,1,1,false,true,false");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const ok0 = Reflect.set({}, '0', 2, a); const ok1 = Reflect.set({}, '1', 3, a); const okFoo = Reflect.set({}, 'foo', 4, a);\n[ok0, ok1, okFoo, a[0], a.length, 'foo' in a].join(',');",
+        );
+        assert_eq!(out, "false,false,false,1,1,false");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const r = {}; const ok = Reflect.set(a, '0', 2, r);\n[ok, a[0], '0' in r].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
     }
 
     fn run_js_with_gc(src: &str) -> String {

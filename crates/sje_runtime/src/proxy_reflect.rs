@@ -383,28 +383,32 @@ impl Heap {
             return self.get_own_prop_attrs(oid, key);
         }
         if let Some(aid) = target.as_arr_id() {
+            let arr = self.get_array(aid);
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
                     return Some(PropAttrs {
                         kind: PropKind::Data {
-                            writable: self.get_array(aid).length_writable,
+                            writable: arr.length_writable && !arr.frozen,
                         },
                         enumerable: false,
                         configurable: false,
                     });
                 }
-                if let Some(extra) = self.get_array(aid).extra_props
+                if let Some(extra) = arr.extra_props
                     && let Some(attrs) = self.get_own_prop_attrs(extra, key)
                 {
                     return Some(attrs);
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
-                    return (idx < self.get_array(aid).elements.len())
-                        .then_some(PropAttrs::default());
+                    let mutable = !arr.frozen;
+                    return (idx < arr.elements.len()).then_some(PropAttrs {
+                        kind: PropKind::Data { writable: mutable },
+                        enumerable: true,
+                        configurable: mutable,
+                    });
                 }
             }
-            return self
-                .get_array(aid)
+            return arr
                 .extra_props
                 .and_then(|extra| self.get_own_prop_attrs(extra, key));
         }
@@ -525,10 +529,16 @@ impl Heap {
         if let Some(aid) = receiver.as_arr_id() {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
+                    if !self.get_array(aid).length_writable || self.get_array(aid).frozen {
+                        return Ok(false);
+                    }
                     let new_len = self.validate_array_length(invoker, val)?;
                     return Ok(self.set_array_length(aid, new_len));
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    if self.get_array(aid).frozen {
+                        return Ok(false);
+                    }
                     if idx >= self.get_array(aid).elements.len()
                         && !self.get_array(aid).length_writable
                     {
@@ -567,6 +577,9 @@ impl Heap {
                     }
                     return Ok(true);
                 }
+            }
+            if self.get_array(aid).frozen {
+                return Ok(false);
             }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,
@@ -982,10 +995,12 @@ impl Heap {
                     );
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
-                    let elem = self.get_array(aid).elements.get(idx).copied();
+                    let arr = self.get_array(aid);
+                    let elem = arr.elements.get(idx).copied();
+                    let mutable = !arr.frozen;
                     return Ok(match elem {
                         Some(val) => JsValue::from_obj_id(
-                            self.alloc_data_descriptor_obj(val, true, true, true),
+                            self.alloc_data_descriptor_obj(val, mutable, true, mutable),
                         ),
                         None => JsValue::UNDEFINED,
                     });
