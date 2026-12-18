@@ -1764,10 +1764,17 @@ mod tests {
             "2026|11|18|3|4|5|678|2026-12-18T03:04:05.678Z|1767225600000"
         );
 
-        let out = run_js(
-            "[typeof Date(0), Date(0).length > 0, new Date(0).getTime(), Reflect.construct(Date, [0]).getTime()].join('|');",
-        );
-        assert_eq!(out, "string|true|0|0");
+        let out = run_js("typeof Date(0);");
+        assert_eq!(out, "string");
+
+        let out = run_js("Date(0).length > 0;");
+        assert_eq!(out, "true");
+
+        let out = run_js("new Date(0).getTime();");
+        assert_eq!(out, "0");
+
+        let out = run_js("Reflect.construct(Date, [0]).getTime();");
+        assert_eq!(out, "0");
 
         let out =
             run_js("class D extends Date { constructor() { super(0); } }\nnew D().getTime();");
