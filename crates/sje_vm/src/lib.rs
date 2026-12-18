@@ -212,6 +212,34 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "const o = {}; try { Object.defineProperties(o, { a: { value: 1 }, b: { get: 0 } }); } catch (e) {}\nObject.hasOwn(o, 'a');"
+            ),
+            "false"
+        );
+
+        assert_eq!(
+            run_js(
+                "const o = {}; try { Object.defineProperties(o, { a: { value: 1 }, b: { value: 2, get() { return 3; } } }); } catch (e) {}\nObject.hasOwn(o, 'a');"
+            ),
+            "false"
+        );
+
+        assert_eq!(
+            run_js(
+                "const s = Symbol('s'); const o = {}; try { Object.defineProperties(o, { a: { value: 1 }, [s]: { get: 0 } }); } catch (e) {}\nObject.hasOwn(o, 'a');"
+            ),
+            "false"
+        );
+
+        assert_eq!(
+            run_js(
+                "const s = Symbol('s'); const o = {}; Object.defineProperties(o, { a: { value: 1, enumerable: true }, [s]: { value: 2, enumerable: true } }); [o.a, o[s]].join(',');"
+            ),
+            "1,2"
+        );
+
+        assert_eq!(
+            run_js(
                 "const o = { a: 1 }; Object.seal(o); o.b = 2; o.a = 3; [o.a, o.b, Object.isSealed(o), Object.isFrozen(o), Object.isExtensible(o)].join(',');"
             ),
             "3,,true,false,false"
