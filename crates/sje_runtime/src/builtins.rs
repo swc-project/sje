@@ -3,7 +3,8 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
-use sje_value::{JsValue, simd_str};
+use num_traits::{FromPrimitive, Signed};
+use sje_value::{JsValue, StrId, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
@@ -1044,7 +1045,11 @@ fn builtin_bigint_call(
                 "The number cannot be converted to a BigInt because it is not an integer",
             ));
         }
-        let bi = BigInt::from(n as i128);
+        let bi = BigInt::from_f64(n).ok_or_else(|| {
+            JsError::range_error(
+                "The number cannot be converted to a BigInt because it is not an integer",
+            )
+        })?;
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
     }
     if let Some(b) = val.as_bool() {
@@ -1084,18 +1089,39 @@ fn to_bigint_arg(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> 
     Err(JsError::type_error("Cannot convert value to a BigInt"))
 }
 
+const MAX_SAFE_INTEGER_U64: u64 = (1u64 << 53) - 1;
+const MAX_BIGINT_BITS: u64 = 1 << 24;
+
+/// Evaluates ECMAScript `ToIndex(value)`.
+fn to_index(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<u64> {
+    if val.is_undefined() {
+        return Ok(0);
+    }
+    let num = heap.to_number_checked(invoker, val)?;
+    if num.is_nan() {
+        return Ok(0);
+    }
+    if !num.is_finite() {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    let int = num.trunc();
+    if int < 0.0 || int > MAX_SAFE_INTEGER_U64 as f64 {
+        return Err(JsError::range_error("Invalid index"));
+    }
+    Ok(int as u64)
+}
+
 fn bigint_as_int_n(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bits_num =
-        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
-        return Err(JsError::range_error("Invalid index"));
-    }
-    let bits = bits_num.trunc() as usize;
+    let bits = to_index(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
     let bi = to_bigint_arg(
         heap,
         invoker,
@@ -1104,9 +1130,13 @@ fn bigint_as_int_n(
     if bits == 0 {
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
     }
+    if bits > bi.bits() {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    let bits = bits as usize;
     let modulus = BigInt::from(1u8) << bits;
     let mut r = &bi % &modulus;
-    if r < BigInt::from(0) {
+    if r.is_negative() {
         r += &modulus;
     }
     let half = BigInt::from(1u8) << (bits - 1);
@@ -1122,12 +1152,11 @@ fn bigint_as_uint_n(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bits_num =
-        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if bits_num.is_nan() || bits_num < 0.0 || !bits_num.is_finite() {
-        return Err(JsError::range_error("Invalid index"));
-    }
-    let bits = bits_num.trunc() as usize;
+    let bits = to_index(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
     let bi = to_bigint_arg(
         heap,
         invoker,
@@ -1136,9 +1165,16 @@ fn bigint_as_uint_n(
     if bits == 0 {
         return Ok(JsValue::from_bigint_id(heap.alloc_bigint(BigInt::from(0))));
     }
+    if bits >= bi.bits() && !bi.is_negative() {
+        return Ok(JsValue::from_bigint_id(heap.alloc_bigint(bi)));
+    }
+    if bits > MAX_BIGINT_BITS && bits > bi.bits() {
+        return Err(JsError::range_error("Maximum BigInt size exceeded"));
+    }
+    let bits = bits as usize;
     let modulus = BigInt::from(1u8) << bits;
     let mut r = &bi % &modulus;
-    if r < BigInt::from(0) {
+    if r.is_negative() {
         r += &modulus;
     }
     Ok(JsValue::from_bigint_id(heap.alloc_bigint(r)))
@@ -1650,14 +1686,18 @@ fn format_i64_radix(mut n: i64, radix: u32) -> String {
 
 fn builtin_string_call(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if args.is_empty() {
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
-    let id = heap.to_js_string(args[0]);
+    if args[0].is_symbol() {
+        let id = heap.to_js_string(args[0]);
+        return Ok(JsValue::from_str_id(id));
+    }
+    let id = heap.to_string_checked(invoker, args[0])?;
     Ok(JsValue::from_str_id(id))
 }
 
@@ -2101,12 +2141,20 @@ fn string_split(
     let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !sep_val.is_undefined() && !sep_val.is_null() {
         let sym_split = heap.well_known_symbols.split;
-        let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
-        if heap.is_callable_val(splitter) {
-            return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
+        let needs_symbol_lookup = !sep_val.is_string()
+            || heap.has_object_symbol_prop(heap.protos.string_proto, sym_split);
+        if needs_symbol_lookup {
+            let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
+            if heap.is_callable_val(splitter) {
+                return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
+            }
         }
     }
-    let s = require_string(heap, this_val)?;
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
     let limit = if limit_val.is_undefined() {
         usize::MAX
     } else {
@@ -2116,21 +2164,51 @@ fn string_split(
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
     if sep_val.is_undefined() {
-        let id = heap.alloc_string(s);
+        let id = if let Some(hay_id) = this_val.as_str_id() {
+            hay_id
+        } else {
+            let s = heap.value_to_string(this_val);
+            heap.alloc_string(s)
+        };
         return Ok(JsValue::from_arr_id(
             heap.alloc_array(vec![JsValue::from_str_id(id)]),
         ));
     }
+    if let (Some(hay_id), Some(sep_id)) = (this_val.as_str_id(), sep_val.as_str_id()) {
+        let sep_bytes = heap.get_string(sep_id).data.as_bytes();
+        let parts = if sep_bytes.is_empty() {
+            heap.split_string_chars(hay_id, limit)
+        } else if sep_bytes.len() == 1 && sep_bytes[0] < 0x80 {
+            let delim = sep_bytes[0];
+            heap.split_string_by_ascii_byte(hay_id, delim, limit)
+        } else if hay_id == sep_id {
+            let empty = JsValue::from_str_id(heap.well_known.empty);
+            if limit == 1 {
+                vec![empty]
+            } else {
+                vec![empty, empty]
+            }
+        } else {
+            let sep = heap.get_string(sep_id).data.clone();
+            heap.split_string_by_str(hay_id, &sep, limit)
+        };
+        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+    }
+    let s = heap.value_to_string(this_val);
     let sep = heap.value_to_string(sep_val);
     let parts: Vec<JsValue> = if sep.is_empty() {
+        let mut buf = [0u8; 4];
         s.chars()
             .take(limit)
-            .map(|c| JsValue::from_str_id(heap.alloc_string(c.to_string())))
+            .map(|c| {
+                let ch = c.encode_utf8(&mut buf);
+                JsValue::from_str_id(heap.alloc_str_with_ascii(ch, c.is_ascii()))
+            })
             .collect()
     } else {
         s.split(&sep)
             .take(limit)
-            .map(|part| JsValue::from_str_id(heap.alloc_string(part.to_owned())))
+            .map(|part| JsValue::from_str_id(heap.alloc_str(part)))
             .collect()
     };
     Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
@@ -2704,28 +2782,224 @@ fn array_concat(
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
 }
 
+#[inline]
+fn i32_decimal_len(n: i32) -> usize {
+    let (neg, v) = if n < 0 {
+        (1usize, n.unsigned_abs())
+    } else {
+        (0usize, n as u32)
+    };
+    let digits = if v < 10 {
+        1
+    } else if v < 100 {
+        2
+    } else if v < 1_000 {
+        3
+    } else if v < 10_000 {
+        4
+    } else if v < 100_000 {
+        5
+    } else if v < 1_000_000 {
+        6
+    } else if v < 10_000_000 {
+        7
+    } else if v < 100_000_000 {
+        8
+    } else if v < 1_000_000_000 {
+        9
+    } else {
+        10
+    };
+    neg + digits
+}
+
+#[inline]
+fn fmt_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut idx = buf.len();
+    if v == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while v != 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            idx -= 1;
+            buf[idx] = b'-';
+        }
+    }
+    core::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits")
+}
+
 fn array_join(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    enum JoinSep {
+        Comma,
+        Str(StrId),
+    }
+
+    let len = heap.get_array(aid).elements.len();
     let sep = match args.first().copied() {
-        Some(v) if !v.is_undefined() => heap.value_to_string(v),
-        _ => ",".to_owned(),
-    };
-    let elems = heap.get_array(aid).elements.clone();
-    let mut out = String::new();
-    for (idx, el) in elems.into_iter().enumerate() {
-        if idx > 0 {
-            out.push_str(&sep);
+        None => JoinSep::Comma,
+        Some(v) if v.is_undefined() => JoinSep::Comma,
+        Some(v) => {
+            if let Some(sid) = v.as_str_id() {
+                JoinSep::Str(sid)
+            } else {
+                let root_mark = heap.temp_roots_mark();
+                heap.push_temp_root(this_val);
+                let sid_res = heap.to_string_checked(invoker, v);
+                heap.truncate_temp_roots(root_mark);
+                JoinSep::Str(sid_res?)
+            }
         }
-        if !el.is_nullish() && !el.is_empty() {
-            out.push_str(&heap.value_to_string(el));
+    };
+    if heap.active_array_joins.contains(&aid) {
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
+    }
+    if len == 0 {
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
+    }
+    if len == 1
+        && let Some(el) = heap.get_array(aid).elements.first().copied()
+    {
+        if el.is_nullish() {
+            return Ok(JsValue::from_str_id(heap.well_known.empty));
+        }
+        if let Some(sid) = el.as_str_id() {
+            return Ok(JsValue::from_str_id(sid));
+        }
+        if let Some(b) = el.as_bool() {
+            return Ok(JsValue::from_str_id(if b {
+                heap.well_known.true_str
+            } else {
+                heap.well_known.false_str
+            }));
+        }
+        if let Some(i) = el.as_i32() {
+            let mut buf = [0u8; 12];
+            let s = fmt_i32_buf(i, &mut buf);
+            return Ok(JsValue::from_str_id(heap.alloc_str_with_ascii(s, true)));
+        }
+        if el.as_f64_only().is_some() || el.is_bigint() {
+            let s = heap.value_to_string(el);
+            return Ok(JsValue::from_str_id(heap.alloc_string_with_ascii(s, true)));
         }
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+
+    if len >= 2 {
+        let (sep_str, sep_is_ascii) = match sep {
+            JoinSep::Comma => (",", true),
+            JoinSep::Str(sid) => {
+                let js_str = heap.get_string(sid);
+                (js_str.data.as_str(), js_str.is_ascii)
+            }
+        };
+        let elems = &heap.get_array(aid).elements;
+        if elems.len() >= len {
+            let slice = &elems[..len];
+            let mut total_len = sep_str.len().saturating_mul(len - 1);
+            let mut all_ascii = sep_is_ascii;
+            let mut has_other = false;
+            let mut fast_ok = true;
+            for &el in slice {
+                if let Some(sid) = el.as_str_id() {
+                    let js_str = heap.get_string(sid);
+                    total_len = total_len.saturating_add(js_str.data.len());
+                    all_ascii &= js_str.is_ascii;
+                } else if let Some(i) = el.as_i32() {
+                    total_len = total_len.saturating_add(i32_decimal_len(i));
+                } else if el.is_nullish() {
+                    // Nullish elements contribute an empty string.
+                } else if let Some(b) = el.as_bool() {
+                    total_len = total_len.saturating_add(if b { 4 } else { 5 });
+                } else if el.as_f64_only().is_some() || el.is_bigint() {
+                    has_other = true;
+                    total_len = total_len.saturating_add(16);
+                } else {
+                    fast_ok = false;
+                    break;
+                }
+            }
+            if fast_ok {
+                if !has_other && total_len == 0 {
+                    return Ok(JsValue::from_str_id(heap.well_known.empty));
+                }
+
+                let mut out = String::with_capacity(total_len);
+                let mut i32_buf = [0u8; 12];
+                let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
+                    if let Some(sid) = el.as_str_id() {
+                        out.push_str(&heap.get_string(sid).data);
+                    } else if let Some(i) = el.as_i32() {
+                        out.push_str(fmt_i32_buf(i, i32_buf));
+                    } else if el.is_nullish() {
+                        // Nullish elements contribute an empty string.
+                    } else if let Some(b) = el.as_bool() {
+                        out.push_str(if b { "true" } else { "false" });
+                    } else {
+                        let tmp = heap.value_to_string(el);
+                        out.push_str(&tmp);
+                    }
+                };
+
+                push_elem(&mut out, &mut i32_buf, slice[0]);
+                if sep_str.is_empty() {
+                    for &el in &slice[1..] {
+                        push_elem(&mut out, &mut i32_buf, el);
+                    }
+                } else {
+                    for &el in &slice[1..] {
+                        out.push_str(sep_str);
+                        push_elem(&mut out, &mut i32_buf, el);
+                    }
+                }
+
+                return Ok(JsValue::from_str_id(
+                    heap.alloc_string_with_ascii(out, all_ascii),
+                ));
+            }
+        }
+    }
+
+    let sep_owned = match sep {
+        JoinSep::Comma => ",".to_owned(),
+        JoinSep::Str(sid) => heap.get_str(sid).to_owned(),
+    };
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(this_val);
+    heap.active_array_joins.push(aid);
+    let res = (|| -> JsResult<String> {
+        let mut out = String::new();
+        for idx in 0..len {
+            if idx > 0 {
+                out.push_str(&sep_owned);
+            }
+            let el =
+                heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
+            if !el.is_nullish() && !el.is_empty() {
+                let el_mark = heap.temp_roots_mark();
+                heap.push_temp_root(el);
+                let sid_res = heap.to_string_checked(invoker, el);
+                heap.truncate_temp_roots(el_mark);
+                let sid = sid_res?;
+                out.push_str(heap.get_str(sid));
+            }
+        }
+        Ok(out)
+    })();
+    heap.active_array_joins.pop();
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_str_id(heap.alloc_string(res?)))
 }
 
 fn array_reverse(
@@ -2807,11 +3081,7 @@ fn array_includes(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let elems = &heap.get_array(aid).elements;
     for &el in elems {
-        let eq = match el.same_value_zero_fast(target) {
-            Some(b) => b,
-            None => heap.strings_eq(el.as_str_id().unwrap(), target.as_str_id().unwrap()),
-        };
-        if eq {
+        if heap.same_value_zero(el, target) {
             return Ok(JsValue::TRUE);
         }
     }
@@ -3390,77 +3660,128 @@ fn object_has_own(
     Ok(JsValue::from_bool(has))
 }
 
-fn apply_property_descriptor(
+struct ParsedPropertyDescriptor {
+    value: Option<JsValue>,
+    writable: Option<bool>,
+    get: Option<JsValue>,
+    set: Option<JsValue>,
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+}
+
+fn parse_property_descriptor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    oid: sje_value::ObjId,
-    pkey: PropKey,
     desc: JsValue,
-) -> JsResult<()> {
+) -> JsResult<ParsedPropertyDescriptor> {
     if !desc.is_object_like() {
         return Err(JsError::type_error(
             "Property description must be an object",
         ));
     }
-    let k_value = heap.intern("value");
-    let k_writable = heap.intern("writable");
-    let k_get = heap.intern("get");
-    let k_set = heap.intern("set");
-    let k_enumerable = heap.intern("enumerable");
-    let k_configurable = heap.intern("configurable");
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(desc);
+    let result = (|| {
+        let k_enumerable = heap.intern("enumerable");
+        let k_configurable = heap.intern("configurable");
+        let k_value = heap.intern("value");
+        let k_writable = heap.intern("writable");
+        let k_get = heap.intern("get");
+        let k_set = heap.intern("set");
 
-    let value = if heap.has_property(desc, JsValue::from_str_id(k_value))? {
-        Some(heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_value))?)
-    } else {
-        None
-    };
-    let writable = if heap.has_property(desc, JsValue::from_str_id(k_writable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_writable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
-        let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
-        if !g.is_undefined() && !g.is_callable() {
-            return Err(JsError::type_error("Getter must be a function"));
+        let enumerable = if heap.has_property(desc, JsValue::from_str_id(k_enumerable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_enumerable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let configurable = if heap.has_property(desc, JsValue::from_str_id(k_configurable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_configurable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let value = if heap.has_property(desc, JsValue::from_str_id(k_value))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_value))?;
+            heap.push_temp_root(v);
+            Some(v)
+        } else {
+            None
+        };
+        let writable = if heap.has_property(desc, JsValue::from_str_id(k_writable))? {
+            let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_writable))?;
+            Some(heap.to_boolean(v))
+        } else {
+            None
+        };
+        let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
+            let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
+            if !g.is_undefined() && !g.is_callable() {
+                return Err(JsError::type_error("Getter must be a function"));
+            }
+            heap.push_temp_root(g);
+            Some(g)
+        } else {
+            None
+        };
+        let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
+            let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
+            if !s.is_undefined() && !s.is_callable() {
+                return Err(JsError::type_error("Setter must be a function"));
+            }
+            heap.push_temp_root(s);
+            Some(s)
+        } else {
+            None
+        };
+        if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
+            return Err(JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
         }
-        Some(g)
-    } else {
-        None
-    };
-    let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
-        let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
-        if !s.is_undefined() && !s.is_callable() {
-            return Err(JsError::type_error("Setter must be a function"));
-        }
-        Some(s)
-    } else {
-        None
-    };
-    let enumerable = if heap.has_property(desc, JsValue::from_str_id(k_enumerable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_enumerable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    let configurable = if heap.has_property(desc, JsValue::from_str_id(k_configurable))? {
-        let v = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_configurable))?;
-        Some(heap.to_boolean(v))
-    } else {
-        None
-    };
-    if !heap.object_define_own_property_invoker(
+        Ok(ParsedPropertyDescriptor {
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        })
+    })();
+    heap.truncate_temp_roots(root_mark);
+    result
+}
+
+fn apply_parsed_property_descriptor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    oid: sje_value::ObjId,
+    pkey: PropKey,
+    desc: ParsedPropertyDescriptor,
+) -> JsResult<()> {
+    let root_mark = heap.temp_roots_mark();
+    if let Some(v) = desc.value {
+        heap.push_temp_root(v);
+    }
+    if let Some(g) = desc.get {
+        heap.push_temp_root(g);
+    }
+    if let Some(s) = desc.set {
+        heap.push_temp_root(s);
+    }
+    let defined = heap.object_define_own_property_invoker(
         invoker,
         oid,
         pkey,
-        value,
-        writable,
-        get,
-        set,
-        enumerable,
-        configurable,
-    )? {
+        desc.value,
+        desc.writable,
+        desc.get,
+        desc.set,
+        desc.enumerable,
+        desc.configurable,
+    );
+    heap.truncate_temp_roots(root_mark);
+    if !defined? {
         return Err(JsError::type_error("Cannot define property"));
     }
     Ok(())
@@ -3488,7 +3809,8 @@ fn object_define_property(
         }
         return Ok(target);
     }
-    apply_property_descriptor(heap, invoker, oid, pkey, desc)?;
+    let parsed = parse_property_descriptor(heap, invoker, desc)?;
+    apply_parsed_property_descriptor(heap, invoker, oid, pkey, parsed)?;
     Ok(target)
 }
 
@@ -3505,22 +3827,66 @@ fn object_define_properties(
         ));
     };
     let props = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if props.is_nullish() {
+        return Err(JsError::type_error(
+            "Cannot convert undefined or null to object",
+        ));
+    }
     if let Some(props_oid) = props.as_obj_id() {
-        let keys = heap.object_own_keys(props_oid);
-        for k in keys {
-            let desc = heap.get_prop_key_invoker(invoker, props, PropKey::Str(k))?;
-            apply_property_descriptor(heap, invoker, oid, PropKey::Str(k), desc)?;
-        }
-        let syms = heap.object_own_symbols(props_oid);
-        for s in syms {
-            let is_enum = heap
-                .get_own_prop_attrs(props_oid, PropKey::Sym(s))
-                .is_some_and(|a| a.enumerable);
-            if is_enum {
-                let desc = heap.get_prop_key_invoker(invoker, props, PropKey::Sym(s))?;
-                apply_property_descriptor(heap, invoker, oid, PropKey::Sym(s), desc)?;
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(target);
+        heap.push_temp_root(props);
+        let result = (|| -> JsResult<()> {
+            let keys = heap.object_own_all_keys(props_oid);
+            let syms = heap.object_own_symbols(props_oid);
+            let mut descriptors = Vec::with_capacity(keys.len() + syms.len());
+            for k in keys {
+                let pkey = PropKey::Str(k);
+                if heap
+                    .get_own_prop_attrs(props_oid, pkey)
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
+                    let parsed = parse_property_descriptor(heap, invoker, desc)?;
+                    if let Some(v) = parsed.value {
+                        heap.push_temp_root(v);
+                    }
+                    if let Some(g) = parsed.get {
+                        heap.push_temp_root(g);
+                    }
+                    if let Some(s) = parsed.set {
+                        heap.push_temp_root(s);
+                    }
+                    descriptors.push((pkey, parsed));
+                }
             }
-        }
+            for s in syms {
+                let pkey = PropKey::Sym(s);
+                if heap
+                    .get_own_prop_attrs(props_oid, pkey)
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let desc = heap.get_prop_key_invoker(invoker, props, pkey)?;
+                    let parsed = parse_property_descriptor(heap, invoker, desc)?;
+                    if let Some(v) = parsed.value {
+                        heap.push_temp_root(v);
+                    }
+                    if let Some(g) = parsed.get {
+                        heap.push_temp_root(g);
+                    }
+                    if let Some(s) = parsed.set {
+                        heap.push_temp_root(s);
+                    }
+                    descriptors.push((pkey, parsed));
+                }
+            }
+            for (pkey, parsed) in descriptors {
+                apply_parsed_property_descriptor(heap, invoker, oid, pkey, parsed)?;
+            }
+            Ok(())
+        })();
+        heap.truncate_temp_roots(root_mark);
+        result?;
     }
     Ok(target)
 }
@@ -3747,7 +4113,7 @@ fn object_is_extensible(
         if heap.is_proxy_obj(oid) {
             heap.proxy_is_extensible(invoker, oid)?
         } else {
-            heap.get_object(oid).extensible
+            heap.get_object(oid).is_extensible()
         }
     } else if let Some(aid) = target.as_arr_id() {
         !heap.array_is_frozen(aid)
@@ -3764,44 +4130,78 @@ fn object_group_by(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let items = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if items.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.groupBy requires an iterable object",
+        ));
+    }
     let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Object.groupBy callback must be a function",
         ));
     }
+    let record = heap.get_iterator_record(invoker, items, false)?;
     let result = heap.alloc_object_with_proto(None);
-    let elems: Vec<JsValue> = if let Some(aid) = items.as_arr_id() {
-        heap.get_array(aid).elements.clone()
-    } else if let Some(sid) = items.as_str_id() {
-        let chars: Vec<char> = heap.get_str(sid).chars().collect();
-        chars
-            .into_iter()
-            .map(|c| {
-                let mut buf = [0u8; 4];
-                JsValue::from_str_id(heap.intern(c.encode_utf8(&mut buf)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for (i, item) in elems.into_iter().enumerate() {
-        let key_val = invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[item, JsValue::from_number(i as f64)],
-        )?;
-        let pkey = heap.to_prop_key(key_val);
-        let existing = heap.get_own_raw_value(result, pkey);
-        if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
-            heap.get_array_mut(arr_id).elements.push(item);
-            heap.sync_array_view(arr_id);
-        } else {
-            let arr_id = heap.alloc_array(vec![item]);
-            heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
-        }
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(record.iterator);
+    if let Some(next_fn) = record.next_method {
+        heap.push_temp_root(next_fn);
     }
+    heap.push_temp_root(JsValue::from_obj_id(result));
+    let loop_res = (|| -> JsResult<()> {
+        let mut i: u64 = 0;
+        loop {
+            let (item, done) = heap.iterator_record_step(invoker, record)?;
+            if done {
+                break;
+            }
+            let item_mark = heap.temp_roots_mark();
+            heap.push_temp_root(item);
+            let step_res = (|| -> JsResult<()> {
+                let key_val = match invoker.invoke(
+                    heap,
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[item, JsValue::from_number(i as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        heap.iterator_close_on_error(invoker, record.iterator, &err);
+                        return Err(err);
+                    }
+                };
+                let key_prim = if key_val.is_object_like() {
+                    heap.push_temp_root(key_val);
+                    match heap.to_primitive(invoker, key_val, PrimitiveHint::String) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            heap.iterator_close_on_error(invoker, record.iterator, &err);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    key_val
+                };
+                let pkey = heap.to_prop_key(key_prim);
+                let existing = heap.get_own_raw_value(result, pkey);
+                if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
+                    heap.get_array_mut(arr_id).elements.push(item);
+                    heap.sync_array_view(arr_id);
+                } else {
+                    let arr_id = heap.alloc_array(vec![item]);
+                    heap.force_set_own_raw_value(result, pkey, JsValue::from_arr_id(arr_id));
+                }
+                Ok(())
+            })();
+            heap.truncate_temp_roots(item_mark);
+            step_res?;
+            i += 1;
+        }
+        Ok(())
+    })();
+    heap.truncate_temp_roots(root_mark);
+    loop_res?;
     Ok(JsValue::from_obj_id(result))
 }
 
@@ -3883,7 +4283,7 @@ fn object_set_prototype_of(
             }
             return Ok(target);
         }
-        if !heap.get_object(oid).extensible {
+        if !heap.get_object(oid).is_extensible() {
             return Err(JsError::type_error(
                 "Cannot set prototype of non-extensible object",
             ));
@@ -3966,9 +4366,8 @@ fn object_proto_to_string(
         return Ok(JsValue::from_str_id(heap.intern("[object Null]")));
     }
     let tag_sym = heap.well_known_symbols.to_string_tag;
-    if let Ok(tag_val) = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))
-        && let Some(sid) = tag_val.as_str_id()
-    {
+    let tag_val = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))?;
+    if let Some(sid) = tag_val.as_str_id() {
         let s = format!("[object {}]", heap.get_str(sid));
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }
@@ -3990,7 +4389,11 @@ fn object_proto_to_string(
         "[object Map]"
     } else if this_val.is_set() {
         "[object Set]"
-    } else if this_val.is_error() {
+    } else if this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid))
+    {
         "[object Error]"
     } else {
         "[object Object]"

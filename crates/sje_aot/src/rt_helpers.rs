@@ -75,70 +75,79 @@ impl AotContext {
     }
 }
 
-/// Lists all runtime helper `(symbol_name, fn_ptr)` pairs registered with Cranelift JIT.
-pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
-    vec![
-        ("sje_rt_add", sje_rt_add as *const u8),
-        ("sje_rt_sub", sje_rt_sub as *const u8),
-        ("sje_rt_mul", sje_rt_mul as *const u8),
-        ("sje_rt_div", sje_rt_div as *const u8),
-        ("sje_rt_rem", sje_rt_rem as *const u8),
-        ("sje_rt_pow", sje_rt_pow as *const u8),
-        ("sje_rt_neg", sje_rt_neg as *const u8),
-        ("sje_rt_bit_not", sje_rt_bit_not as *const u8),
-        ("sje_rt_bit_and", sje_rt_bit_and as *const u8),
-        ("sje_rt_bit_or", sje_rt_bit_or as *const u8),
-        ("sje_rt_bit_xor", sje_rt_bit_xor as *const u8),
-        ("sje_rt_shl", sje_rt_shl as *const u8),
-        ("sje_rt_shr", sje_rt_shr as *const u8),
-        ("sje_rt_ushr", sje_rt_ushr as *const u8),
-        ("sje_rt_inc", sje_rt_inc as *const u8),
-        ("sje_rt_dec", sje_rt_dec as *const u8),
-        ("sje_rt_to_number", sje_rt_to_number as *const u8),
-        ("sje_rt_to_string", sje_rt_to_string as *const u8),
-        ("sje_rt_to_boolean", sje_rt_to_boolean as *const u8),
-        ("sje_rt_typeof", sje_rt_typeof as *const u8),
-        ("sje_rt_strict_eq", sje_rt_strict_eq as *const u8),
-        ("sje_rt_eq", sje_rt_eq as *const u8),
-        ("sje_rt_lt", sje_rt_lt as *const u8),
-        ("sje_rt_le", sje_rt_le as *const u8),
-        ("sje_rt_in", sje_rt_in as *const u8),
-        ("sje_rt_instanceof", sje_rt_instanceof as *const u8),
-        ("sje_rt_get_global", sje_rt_get_global as *const u8),
-        ("sje_rt_set_global", sje_rt_set_global as *const u8),
-        ("sje_rt_new_object", sje_rt_new_object as *const u8),
-        ("sje_rt_new_array", sje_rt_new_array as *const u8),
-        ("sje_rt_array_push", sje_rt_array_push as *const u8),
-        ("sje_rt_array_spread", sje_rt_array_spread as *const u8),
-        ("sje_rt_object_spread", sje_rt_object_spread as *const u8),
-        ("sje_rt_get_prop", sje_rt_get_prop as *const u8),
-        ("sje_rt_set_prop", sje_rt_set_prop as *const u8),
-        ("sje_rt_get_elem", sje_rt_get_elem as *const u8),
-        ("sje_rt_set_elem", sje_rt_set_elem as *const u8),
-        (
-            "sje_rt_define_own_prop",
-            sje_rt_define_own_prop as *const u8,
-        ),
-        (
-            "sje_rt_define_data_prop",
-            sje_rt_define_data_prop as *const u8,
-        ),
-        ("sje_rt_delete_elem", sje_rt_delete_elem as *const u8),
-        ("sje_rt_object_keys", sje_rt_object_keys as *const u8),
-        ("sje_rt_set_proto", sje_rt_set_proto as *const u8),
-        (
-            "sje_rt_define_accessor",
-            sje_rt_define_accessor as *const u8,
-        ),
-        ("sje_rt_make_closure", sje_rt_make_closure as *const u8),
-        ("sje_rt_call", sje_rt_call as *const u8),
-        ("sje_rt_call_method", sje_rt_call_method as *const u8),
-        ("sje_rt_call_known", sje_rt_call_known as *const u8),
-        ("sje_rt_call_spread", sje_rt_call_spread as *const u8),
-        ("sje_rt_construct", sje_rt_construct as *const u8),
-        ("sje_rt_throw", sje_rt_throw as *const u8),
-    ]
+macro_rules! define_runtime_symbols {
+    ($($name:ident),* $(,)?) => {
+        const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
+            $((stringify!($name), $name as *const u8),)*
+        ];
+
+        /// Lists all runtime helper `(symbol_name, fn_ptr)` pairs registered with Cranelift JIT.
+        pub fn runtime_symbols() -> &'static [(&'static str, *const u8)] {
+            RUNTIME_SYMBOLS
+        }
+
+        /// Resolves a runtime helper symbol pointer by name without heap allocation.
+        pub(crate) fn lookup_runtime_symbol(name: &str) -> Option<*const u8> {
+            match name {
+                $(stringify!($name) => Some($name as *const u8),)*
+                _ => None,
+            }
+        }
+    };
 }
+
+define_runtime_symbols!(
+    sje_rt_add,
+    sje_rt_sub,
+    sje_rt_mul,
+    sje_rt_div,
+    sje_rt_rem,
+    sje_rt_pow,
+    sje_rt_neg,
+    sje_rt_bit_not,
+    sje_rt_bit_and,
+    sje_rt_bit_or,
+    sje_rt_bit_xor,
+    sje_rt_shl,
+    sje_rt_shr,
+    sje_rt_ushr,
+    sje_rt_inc,
+    sje_rt_dec,
+    sje_rt_to_number,
+    sje_rt_to_string,
+    sje_rt_to_boolean,
+    sje_rt_typeof,
+    sje_rt_strict_eq,
+    sje_rt_eq,
+    sje_rt_lt,
+    sje_rt_le,
+    sje_rt_in,
+    sje_rt_instanceof,
+    sje_rt_get_global,
+    sje_rt_set_global,
+    sje_rt_new_object,
+    sje_rt_new_array,
+    sje_rt_array_push,
+    sje_rt_array_spread,
+    sje_rt_object_spread,
+    sje_rt_get_prop,
+    sje_rt_set_prop,
+    sje_rt_get_elem,
+    sje_rt_set_elem,
+    sje_rt_define_own_prop,
+    sje_rt_define_data_prop,
+    sje_rt_delete_elem,
+    sje_rt_object_keys,
+    sje_rt_set_proto,
+    sje_rt_define_accessor,
+    sje_rt_make_closure,
+    sje_rt_call,
+    sje_rt_call_method,
+    sje_rt_call_known,
+    sje_rt_call_spread,
+    sje_rt_construct,
+    sje_rt_throw,
+);
 
 #[inline(always)]
 fn v(bits: u64) -> JsValue {
@@ -895,43 +904,7 @@ unsafe extern "C" fn sje_rt_construct(
         let vm = (*ctx).vm();
         let args = args_slice(args_ptr, argc);
         let callee_val = v(callee);
-        let res = if let Some(fid) = callee_val.as_func_id() {
-            let proto_obj = heap.closure_prototype(fid);
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
-            let cl_proto = heap.get_closure(fid).proto_id;
-            let has_super = heap.get_closure(fid).super_ctor.is_some();
-            let field_init = heap.get_closure(fid).field_init;
-            let init_res = if !has_super && let Some(fi) = field_init {
-                vm.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            match init_res {
-                Ok(()) => vm.call_proto(
-                    heap,
-                    cl_proto,
-                    Some(fid),
-                    JsValue::from_obj_id(inst),
-                    args,
-                    Some(inst),
-                ),
-                Err(e) => Err(e),
-            }
-        } else if let Some(oid) = callee_val.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            heap.proxy_construct(vm, oid, args, callee_val)
-        } else if let Some(oid) = callee_val.as_obj_id()
-            && {
-                let no_ctor = heap.intern("__no_construct__");
-                heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
-            }
-        {
-            Err(JsError::type_error("Target is not a constructor"))
-        } else {
-            vm.invoke(heap, callee_val, JsValue::UNDEFINED, args)
-        };
+        let res = vm.construct_value(heap, callee_val, args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

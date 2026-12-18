@@ -90,6 +90,27 @@ mod tests {
         assert_eq!(simd_str::find_bytes(ascii_long, b"missing"), None);
         assert_eq!(simd_str::count_byte(ascii_long, b' '), 9);
 
+        let mut space_positions = Vec::new();
+        simd_str::for_each_byte(ascii_long, b' ', |pos| {
+            space_positions.push(pos);
+            true
+        });
+        assert_eq!(space_positions, vec![3, 9, 15, 19, 25, 30, 34, 39, 43]);
+
+        let mut first_three = Vec::new();
+        simd_str::for_each_byte(ascii_long, b' ', |pos| {
+            first_three.push(pos);
+            first_three.len() < 3
+        });
+        assert_eq!(first_three, vec![3, 9, 15]);
+
+        let mut short_positions = Vec::new();
+        simd_str::for_each_byte(b"a,b,c", b',', |pos| {
+            short_positions.push(pos);
+            true
+        });
+        assert_eq!(short_positions, vec![1, 3]);
+
         let lowered = simd_str::to_ascii_lowercase(b"Hello, World! ABCDEFGHIJKLMNOPQRSTUVWXYZ 123");
         assert_eq!(lowered, b"hello, world! abcdefghijklmnopqrstuvwxyz 123");
 
@@ -103,5 +124,419 @@ mod tests {
         assert!(simd_str::needs_json_escape(
             b"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\ntail"
         ));
+    }
+
+    #[test]
+    fn simd_is_ascii_edge_cases() {
+        fn ascii_boundary(len: usize, tail_byte: u8) -> (bool, bool) {
+            let mut buf = vec![0x7fu8; len];
+            let all_ascii = simd_str::is_ascii(&buf);
+            buf[len - 1] = tail_byte;
+            (all_ascii, simd_str::is_ascii(&buf))
+        }
+
+        fn is_ascii_with_byte_at(len: usize, pos: usize, byte: u8) -> bool {
+            let mut buf = vec![0x7fu8; len];
+            buf[pos] = byte;
+            simd_str::is_ascii(&buf)
+        }
+
+        fn first_accepted_non_ascii_pos(len: usize, byte: u8) -> Option<usize> {
+            (0..len).find(|&pos| is_ascii_with_byte_at(len, pos, byte))
+        }
+
+        let res = simd_str::is_ascii(b"");
+        assert!(res);
+
+        let res = ascii_boundary(15, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(32, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(64, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(128, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(256, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(1024, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(1025, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(65_537, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = first_accepted_non_ascii_pos(129, 0x80);
+        assert_eq!(res, None);
+
+        let res = first_accepted_non_ascii_pos(129, 0xff);
+        assert_eq!(res, None);
+
+        let res = is_ascii_with_byte_at(65_537, 1023, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 1024, 0x80);
+        assert!(!res);
+    }
+
+    #[test]
+    fn simd_find_byte_and_find_bytes_edge_cases() {
+        fn find_byte_boundary(len: usize) -> (Option<usize>, Option<usize>) {
+            let mut buf = vec![b'a'; len];
+            let absent = simd_str::find_byte(&buf, b'z');
+            buf[len - 1] = b'z';
+            (absent, simd_str::find_byte(&buf, b'z'))
+        }
+
+        fn first_find_byte_mismatch(len: usize, max_pos: usize) -> Option<(usize, Option<usize>)> {
+            (0..max_pos).find_map(|pos| {
+                let mut buf = vec![b'a'; len];
+                buf[pos] = b'z';
+                buf[len - 1] = b'z';
+                let got = simd_str::find_byte(&buf, b'z');
+                (got != Some(pos)).then_some((pos, got))
+            })
+        }
+
+        fn first_find_bytes_mismatch(
+            needle: &[u8],
+            max_pos: usize,
+        ) -> Option<(usize, Option<usize>)> {
+            (0..max_pos).find_map(|pos| {
+                let mut buf = vec![b'a'; max_pos + needle.len()];
+                buf[pos..pos + needle.len()].copy_from_slice(needle);
+                let got = simd_str::find_bytes(&buf, needle);
+                (got != Some(pos)).then_some((pos, got))
+            })
+        }
+
+        fn find_bytes_in(len: usize, patches: &[(usize, &[u8])], needle: &[u8]) -> Option<usize> {
+            let mut buf = vec![b'a'; len];
+            for &(pos, slice) in patches {
+                buf[pos..pos + slice.len()].copy_from_slice(slice);
+            }
+            simd_str::find_bytes(&buf, needle)
+        }
+
+        let res = simd_str::find_byte(b"", b'x');
+        assert_eq!(res, None);
+
+        let res = simd_str::find_byte(b"short", b't');
+        assert_eq!(res, Some(4));
+
+        let res = simd_str::find_byte(b"short", b'z');
+        assert_eq!(res, None);
+
+        let res = find_byte_boundary(16);
+        assert_eq!(res, (None, Some(15)));
+
+        let res = find_byte_boundary(32);
+        assert_eq!(res, (None, Some(31)));
+
+        let res = find_byte_boundary(64);
+        assert_eq!(res, (None, Some(63)));
+
+        let res = find_byte_boundary(128);
+        assert_eq!(res, (None, Some(127)));
+
+        let res = find_byte_boundary(129);
+        assert_eq!(res, (None, Some(128)));
+
+        let res = find_byte_boundary(65_537);
+        assert_eq!(res, (None, Some(65_536)));
+
+        let res = first_find_byte_mismatch(135, 129);
+        assert_eq!(res, None);
+
+        let res = simd_str::find_bytes(b"", b"");
+        assert_eq!(res, Some(0));
+
+        let res = simd_str::find_bytes(b"abc", b"");
+        assert_eq!(res, Some(0));
+
+        let res = simd_str::find_bytes(b"ab", b"abc");
+        assert_eq!(res, None);
+
+        let res = simd_str::find_bytes(b"short needle", b"n");
+        assert_eq!(res, Some(6));
+
+        let res = simd_str::find_bytes(b"short needle", b"le");
+        assert_eq!(res, Some(10));
+
+        let res = first_find_bytes_mismatch(b"xy", 129);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"xyz", 129);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"wxyz", 129);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"needle-123", 129);
+        assert_eq!(res, None);
+
+        let res = find_bytes_in(
+            200,
+            &[(10, b"n___t"), (70, b"n__xt"), (130, b"n12xt")],
+            b"n12xt",
+        );
+        assert_eq!(res, Some(130));
+
+        let res = find_bytes_in(65_537, &[(65_530, b"endmark")], b"endmark");
+        assert_eq!(res, Some(65_530));
+
+        let res = find_bytes_in(65_537, &[(65_530, b"endmark")], b"absent!");
+        assert_eq!(res, None);
+    }
+
+    #[test]
+    fn simd_count_byte_edge_cases() {
+        fn count_uniform(len: usize) -> (usize, usize) {
+            let buf = vec![b'x'; len];
+            (
+                simd_str::count_byte(&buf, b'x'),
+                simd_str::count_byte(&buf, b'y'),
+            )
+        }
+
+        fn first_single_byte_count_mismatch(len: usize) -> Option<(usize, usize)> {
+            (0..len).find_map(|pos| {
+                let mut buf = vec![b'a'; len];
+                buf[pos] = b'z';
+                let got = simd_str::count_byte(&buf, b'z');
+                (got != 1).then_some((pos, got))
+            })
+        }
+
+        fn count_every_nth(len: usize, step: usize) -> usize {
+            let buf: Vec<u8> = (0..len)
+                .map(|i| if i % step == 0 { b'\n' } else { b'a' })
+                .collect();
+            simd_str::count_byte(&buf, b'\n')
+        }
+
+        let res = simd_str::count_byte(b"", b'a');
+        assert_eq!(res, 0);
+
+        let res = simd_str::count_byte(b"ababa", b'a');
+        assert_eq!(res, 3);
+
+        let res = count_uniform(15);
+        assert_eq!(res, (15, 0));
+
+        let res = count_uniform(16);
+        assert_eq!(res, (16, 0));
+
+        let res = count_uniform(31);
+        assert_eq!(res, (31, 0));
+
+        let res = count_uniform(32);
+        assert_eq!(res, (32, 0));
+
+        let res = count_uniform(48);
+        assert_eq!(res, (48, 0));
+
+        let res = count_uniform(63);
+        assert_eq!(res, (63, 0));
+
+        let res = count_uniform(64);
+        assert_eq!(res, (64, 0));
+
+        let res = count_uniform(127);
+        assert_eq!(res, (127, 0));
+
+        let res = count_uniform(128);
+        assert_eq!(res, (128, 0));
+
+        let res = count_uniform(255);
+        assert_eq!(res, (255, 0));
+
+        let res = count_uniform(256);
+        assert_eq!(res, (256, 0));
+
+        let res = count_uniform(4_032);
+        assert_eq!(res, (4_032, 0));
+
+        let res = count_uniform(4_033);
+        assert_eq!(res, (4_033, 0));
+
+        let res = count_uniform(5_000);
+        assert_eq!(res, (5_000, 0));
+
+        let res = count_uniform(8_064);
+        assert_eq!(res, (8_064, 0));
+
+        let res = count_uniform(16_319);
+        assert_eq!(res, (16_319, 0));
+
+        let res = count_uniform(16_320);
+        assert_eq!(res, (16_320, 0));
+
+        let res = count_uniform(16_321);
+        assert_eq!(res, (16_321, 0));
+
+        let res = count_uniform(32_639);
+        assert_eq!(res, (32_639, 0));
+
+        let res = count_uniform(32_640);
+        assert_eq!(res, (32_640, 0));
+
+        let res = count_uniform(32_641);
+        assert_eq!(res, (32_641, 0));
+
+        let res = count_uniform(65_279);
+        assert_eq!(res, (65_279, 0));
+
+        let res = count_uniform(65_280);
+        assert_eq!(res, (65_280, 0));
+
+        let res = count_uniform(65_281);
+        assert_eq!(res, (65_281, 0));
+
+        let res = count_uniform(65_535);
+        assert_eq!(res, (65_535, 0));
+
+        let res = count_uniform(65_536);
+        assert_eq!(res, (65_536, 0));
+
+        let res = count_uniform(65_537);
+        assert_eq!(res, (65_537, 0));
+
+        let res = first_single_byte_count_mismatch(129);
+        assert_eq!(res, None);
+
+        let res = count_every_nth(70_000, 3);
+        assert_eq!(res, 23_334);
+    }
+
+    #[test]
+    fn simd_ascii_case_conversion_edge_cases() {
+        fn case_conversion_matches_scalar(len: usize) -> (bool, bool) {
+            let input: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let want_lo: Vec<u8> = input.iter().map(u8::to_ascii_lowercase).collect();
+            let want_hi: Vec<u8> = input.iter().map(u8::to_ascii_uppercase).collect();
+            (
+                simd_str::to_ascii_lowercase(&input) == want_lo,
+                simd_str::to_ascii_uppercase(&input) == want_hi,
+            )
+        }
+
+        let res = simd_str::to_ascii_lowercase(b"");
+        assert_eq!(res, b"");
+
+        let res = simd_str::to_ascii_uppercase(b"");
+        assert_eq!(res, b"");
+
+        let res = simd_str::to_ascii_lowercase(b"@AZ[`az{\x1f\x20\x7f\x80\"\\");
+        assert_eq!(res, b"@az[`az{\x1f\x20\x7f\x80\"\\");
+
+        let res = simd_str::to_ascii_uppercase(b"@AZ[`az{\x1f\x20\x7f\x80\"\\");
+        assert_eq!(res, b"@AZ[`AZ{\x1f\x20\x7f\x80\"\\");
+
+        let res = case_conversion_matches_scalar(15);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(16);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(32);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(64);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(128);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(129);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(256);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(65_537);
+        assert_eq!(res, (true, true));
+    }
+
+    #[test]
+    fn simd_needs_json_escape_edge_cases() {
+        fn escape_with_byte_at(len: usize, pos: usize, byte: u8) -> bool {
+            let mut buf = vec![b' '; len];
+            buf[pos] = byte;
+            simd_str::needs_json_escape(&buf)
+        }
+
+        fn escape_boundary(len: usize) -> [bool; 6] {
+            let tail = len - 1;
+            [
+                simd_str::needs_json_escape(&vec![0x20u8; len]),
+                escape_with_byte_at(len, tail, 0x7f),
+                escape_with_byte_at(len, tail, 0x80),
+                escape_with_byte_at(len, tail, 0x1f),
+                escape_with_byte_at(len, tail, b'"'),
+                escape_with_byte_at(len, tail, b'\\'),
+            ]
+        }
+
+        fn first_escape_mismatch(len: usize, byte: u8, expected: bool) -> Option<usize> {
+            (0..len).find(|&pos| escape_with_byte_at(len, pos, byte) != expected)
+        }
+
+        let res = simd_str::needs_json_escape(b"");
+        assert!(!res);
+
+        let res = simd_str::needs_json_escape(b" !#\x7f\x80\xff");
+        assert!(!res);
+
+        let res = simd_str::needs_json_escape(b"short\x1f");
+        assert!(res);
+
+        let res = simd_str::needs_json_escape(b"short\"");
+        assert!(res);
+
+        let res = simd_str::needs_json_escape(b"short\\");
+        assert!(res);
+
+        let res = escape_boundary(16);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(32);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(64);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(128);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(129);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(65_537);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = first_escape_mismatch(129, 0x00, true);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, 0x1f, true);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, b'"', true);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, b'\\', true);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, 0x20, false);
+        assert_eq!(res, None);
     }
 }

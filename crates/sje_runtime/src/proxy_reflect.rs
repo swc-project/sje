@@ -1,7 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
-use sje_value::{JsValue, ObjId};
+use sje_value::{JsValue, ObjId, StrId};
 
 use crate::{
     error::{JsError, JsResult},
@@ -292,7 +292,7 @@ impl Heap {
             if self.is_proxy_obj(toid) {
                 return self.proxy_is_extensible(invoker, toid);
             }
-            return Ok(self.get_object(toid).extensible);
+            return Ok(self.get_object(toid).is_extensible());
         }
         Ok(true)
     }
@@ -409,7 +409,7 @@ impl Heap {
         if obj.prototype == new_proto {
             return Ok(true);
         }
-        if !obj.extensible || obj.sealed || obj.frozen {
+        if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Ok(false);
         }
         // Cycle check
@@ -488,6 +488,71 @@ impl Heap {
         self.set_object_prop(desc, k_enum, JsValue::from_bool(attrs.enumerable));
         self.set_object_prop(desc, k_conf, JsValue::from_bool(attrs.configurable));
         Ok(JsValue::from_obj_id(desc))
+    }
+
+    /// Evaluates `HasOwnProperty(target, key)` per ECMA-262 7.3.12, dispatching
+    /// `[[GetOwnProperty]]` through `Proxy` traps when `target` is a `Proxy`.
+    pub fn has_own_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.is_proxy_obj(oid) {
+                let Some((proxy_target, handler)) = self.proxy_parts(oid)? else {
+                    return Ok(false);
+                };
+                if let Some(trap) =
+                    self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
+                {
+                    let res = invoker.invoke(
+                        self,
+                        trap,
+                        handler,
+                        &[proxy_target, JsValue::from_str_id(key)],
+                    )?;
+                    if res.is_undefined() {
+                        return Ok(false);
+                    }
+                    if !res.is_object_like() {
+                        return Err(JsError::type_error(
+                            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                        ));
+                    }
+                    return Ok(true);
+                }
+                return self.has_own_property_invoker(invoker, proxy_target, key);
+            }
+            return Ok(self.has_own_object_prop(oid, key));
+        }
+        if let Some(fid) = target.as_func_id() {
+            if key == self.well_known.length
+                || key == self.well_known.name
+                || key == self.well_known.prototype
+            {
+                return Ok(true);
+            }
+            return Ok(self
+                .get_closure(fid)
+                .extra_props
+                .is_some_and(|extra| self.has_own_object_prop(extra, key)));
+        }
+        if target.as_native_fn_id().is_some() {
+            return Ok(key == self.well_known.length || key == self.well_known.name);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return Ok(key == self.well_known.length
+                || self
+                    .get_str(key)
+                    .parse::<usize>()
+                    .is_ok_and(|i| i < self.get_array(aid).elements.len())
+                || self
+                    .get_array(aid)
+                    .extra_props
+                    .is_some_and(|extra| self.has_own_object_prop(extra, key)));
+        }
+        Ok(false)
     }
 
     /// Helper: defines an own property from a JS descriptor object (returning bool success).
@@ -793,7 +858,7 @@ fn reflect_set(
     }
     if let Some(oid) = target.as_obj_id() {
         let obj = heap.get_object(oid);
-        if obj.frozen {
+        if obj.is_frozen() {
             return Ok(JsValue::FALSE);
         }
         if let Some(attrs) = heap.get_own_prop_attrs(oid, key) {
@@ -809,7 +874,7 @@ fn reflect_set(
                 }
                 PropKind::Data { writable: true } => {}
             }
-        } else if !obj.extensible || obj.sealed {
+        } else if !obj.is_extensible() || obj.is_sealed() {
             return Ok(JsValue::FALSE);
         }
     }
@@ -905,7 +970,7 @@ fn reflect_is_extensible(
         if heap.is_proxy_obj(oid) {
             heap.proxy_is_extensible(invoker, oid)?
         } else {
-            heap.get_object(oid).extensible
+            heap.get_object(oid).is_extensible()
         }
     } else {
         true

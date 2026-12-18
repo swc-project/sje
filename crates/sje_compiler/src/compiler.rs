@@ -1,5 +1,8 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
+use std::borrow::Cow;
+use std::cell::{RefCell, RefMut};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::Allocator;
 use swc_next_ecma_ast::*;
@@ -41,55 +44,96 @@ pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledMod
     compile_with_source_type(source, filename, SourceType::Module)
 }
 
+/// Maximum retained arena capacity for the thread-local parser allocator.
+/// Arenas larger than this are dropped after compilation so a huge file does
+/// not permanently pin memory on the thread.
+const MAX_RETAINED_ALLOCATOR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum constant pool size searched linearly before spilling into a hash map.
+const CONST_POOL_LINEAR_THRESHOLD: usize = 16;
+
+thread_local! {
+    static PARSER_ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
+}
+
+struct ParserAllocGuard<'a> {
+    alloc: RefMut<'a, Allocator>,
+}
+
+impl Drop for ParserAllocGuard<'_> {
+    fn drop(&mut self) {
+        self.alloc.reset();
+        if self.alloc.allocated_bytes() > MAX_RETAINED_ALLOCATOR_BYTES {
+            *self.alloc = Allocator::default();
+        }
+    }
+}
+
+fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(Some(res)) = PARSER_ALLOC.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|alloc| {
+            let guard = ParserAllocGuard { alloc };
+            (f.take().unwrap())(&guard.alloc)
+        })
+    }) {
+        return res;
+    }
+    // Re-entrant compilation or thread teardown: fall back to a fresh allocator.
+    let alloc = Allocator::default();
+    (f.take().unwrap())(&alloc)
+}
+
 fn compile_with_source_type(
     source: &str,
     _filename: &str,
     source_type: SourceType,
 ) -> Result<CompiledModule, CompileError> {
-    let allocator = Allocator::default();
-    let options = Options {
-        source_type,
-        lang: Lang::Js,
-        preserve_parens: false,
-        comments: CommentMode::None,
-        decode_jsx_html_entities: false,
-    };
+    let mut module = with_parser_allocator(|allocator| {
+        let options = Options {
+            source_type,
+            lang: Lang::Js,
+            preserve_parens: false,
+            comments: CommentMode::None,
+            decode_jsx_html_entities: false,
+        };
 
-    let parsed = Parser::init(&allocator, source, options, NoTokenParserConfig).parse();
-    if !parsed.diagnostics.is_empty() {
-        let msgs: Vec<String> = parsed
-            .diagnostics
-            .iter()
-            .map(|d| d.message.to_string())
-            .collect();
-        return Err(CompileError {
-            message: format!("SyntaxError: {}", msgs.join("; ")),
-        });
-    }
+        let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+        if !parsed.diagnostics.is_empty() {
+            let msgs: Vec<String> = parsed
+                .diagnostics
+                .iter()
+                .map(|d| d.message.to_string())
+                .collect();
+            return Err(CompileError {
+                message: format!("SyntaxError: {}", msgs.join("; ")),
+            });
+        }
 
-    let sem_ret = swc_next_ecma_semantic::analyze(
-        &parsed.ast,
-        AnalyzeOptions {
-            check_syntax: SyntaxChecks::all(),
-        },
-    );
-    if !sem_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = sem_ret
-            .diagnostics
-            .iter()
-            .map(|d| d.message.to_string())
-            .collect();
-        return Err(CompileError {
-            message: format!("SyntaxError: {}", msgs.join("; ")),
-        });
-    }
+        let sem_ret = swc_next_ecma_semantic::analyze(
+            &parsed.ast,
+            AnalyzeOptions {
+                check_syntax: SyntaxChecks::all(),
+            },
+        );
+        if !sem_ret.diagnostics.is_empty() {
+            let msgs: Vec<String> = sem_ret
+                .diagnostics
+                .iter()
+                .map(|d| d.message.to_string())
+                .collect();
+            return Err(CompileError {
+                message: format!("SyntaxError: {}", msgs.join("; ")),
+            });
+        }
 
-    let is_module = source_type == SourceType::Module;
-    let semantic = sem_ret.semantic.semantic();
-    let mut module = parsed.ast.with(|ast| {
-        let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
-        ctx.compile_program(ast.root_program())?;
-        Ok(ctx.finish())
+        let is_module = source_type == SourceType::Module;
+        let semantic = sem_ret.semantic.semantic();
+        parsed.ast.with(|ast| {
+            let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
+            ctx.compile_program(ast.root_program())?;
+            Ok(ctx.finish())
+        })
     })?;
 
     optimize_module(&mut module);
@@ -107,25 +151,25 @@ enum VarStorage {
 }
 
 #[derive(Clone, Debug)]
-struct LocalBinding {
-    name: String,
+struct LocalBinding<'a> {
+    name: Cow<'a, str>,
     storage: VarStorage,
     scope_depth: u32,
     is_const: bool,
 }
 
 #[derive(Clone, Debug)]
-struct LoopContext {
-    label: Option<String>,
+struct LoopContext<'a> {
+    label: Option<&'a str>,
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
     iter_close: Option<u16>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct FinallyEntry<B> {
-    stmts: Vec<Stmt<B>>,
+    stmts: SubRange<Stmt<B>>,
     loop_depth: usize,
     try_depth: usize,
 }
@@ -150,7 +194,7 @@ struct ReturnUnwindEntry {
     exit_jumps: Vec<usize>,
 }
 
-struct FunctionBuilder<B> {
+struct FunctionBuilder<'a, B> {
     name_str: u32,
     arity: u16,
     has_rest: bool,
@@ -168,10 +212,10 @@ struct FunctionBuilder<B> {
     num_local_cells: u16,
     captured_params: Vec<(u16, u16)>,
     upvalues: Vec<UpvalueDesc>,
-    upvalue_map: FxHashMap<String, u16>,
-    locals: Vec<LocalBinding>,
+    upvalue_names: Vec<Cow<'a, str>>,
+    locals: Vec<LocalBinding<'a>>,
     scope_depth: u32,
-    loops: Vec<LoopContext>,
+    loops: Vec<LoopContext<'a>>,
     finally_stack: Vec<FinallyEntry<B>>,
     try_exclusions: Vec<Vec<(u32, u32)>>,
     return_unwind_stack: Vec<ReturnUnwindEntry>,
@@ -181,8 +225,28 @@ struct FunctionBuilder<B> {
     completion_reg: Option<u16>,
 }
 
-impl<B> FunctionBuilder<B> {
+impl<'a, B> FunctionBuilder<'a, B> {
     fn new(name_str: u32, arity: u16, has_rest: bool, is_arrow: bool, is_top_level: bool) -> Self {
+        Self::with_buffers(
+            name_str,
+            arity,
+            has_rest,
+            is_arrow,
+            is_top_level,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn with_buffers(
+        name_str: u32,
+        arity: u16,
+        has_rest: bool,
+        is_arrow: bool,
+        is_top_level: bool,
+        locals: Vec<LocalBinding<'a>>,
+        loops: Vec<LoopContext<'a>>,
+    ) -> Self {
         let param_regs = arity + u16::from(has_rest);
         Self {
             name_str,
@@ -193,7 +257,7 @@ impl<B> FunctionBuilder<B> {
             is_async: false,
             uses_arguments: false,
             is_top_level,
-            code: Vec::with_capacity(64),
+            code: Vec::with_capacity(24),
             handlers: Vec::new(),
             return_handlers: Vec::new(),
             ic_count: 0,
@@ -202,10 +266,10 @@ impl<B> FunctionBuilder<B> {
             num_local_cells: 0,
             captured_params: Vec::new(),
             upvalues: Vec::new(),
-            upvalue_map: FxHashMap::default(),
-            locals: Vec::new(),
+            upvalue_names: Vec::new(),
+            locals,
             scope_depth: 0,
-            loops: Vec::new(),
+            loops,
             finally_stack: Vec::new(),
             try_exclusions: Vec::new(),
             return_unwind_stack: Vec::new(),
@@ -265,6 +329,15 @@ impl<B> FunctionBuilder<B> {
         if start >= end {
             return;
         }
+        if exclusions.is_empty() {
+            self.handlers.push(ExceptionHandler {
+                try_start: start,
+                try_end: end,
+                catch_pc,
+                catch_reg,
+            });
+            return;
+        }
         let mut ranges: Vec<(u32, u32)> = exclusions
             .iter()
             .filter_map(|&(ex_s, ex_e)| {
@@ -321,23 +394,23 @@ impl<B> FunctionBuilder<B> {
         }
     }
 
-    fn declare_local(&mut self, name: String, captured: bool) -> VarStorage {
+    fn declare_local(&mut self, name: Cow<'a, str>, captured: bool) -> VarStorage {
         self.declare_local_with_const(name, captured, false)
     }
 
     fn declare_local_with_const(
         &mut self,
-        name: String,
+        name: Cow<'a, str>,
         captured: bool,
         is_const: bool,
     ) -> VarStorage {
-        if let Some(existing) = self
-            .locals
-            .iter()
-            .rev()
-            .find(|b| b.scope_depth == self.scope_depth && b.name == name)
-        {
-            return existing.storage;
+        for b in self.locals.iter().rev() {
+            if b.scope_depth != self.scope_depth {
+                break;
+            }
+            if b.name == name {
+                return b.storage;
+            }
         }
         let storage = if captured {
             let slot = self.num_local_cells;
@@ -364,6 +437,24 @@ impl<B> FunctionBuilder<B> {
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth));
+            }
+        }
+        None
+    }
+
+    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, bool)> {
+        for b in self.locals.iter().rev() {
+            if b.name == name {
+                return Some((b.storage, b.scope_depth, b.is_const));
+            }
+        }
+        None
+    }
+
+    fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
+        for b in self.locals.iter().rev() {
+            if b.name == name {
+                return Some((b.storage, b.is_const));
             }
         }
         None
@@ -416,33 +507,86 @@ impl<B> FunctionBuilder<B> {
     }
 }
 
+fn placeholder_proto() -> FunctionProto {
+    FunctionProto {
+        name_str: 0,
+        arity: 0,
+        has_rest: false,
+        is_arrow: false,
+        is_generator: false,
+        is_async: false,
+        uses_arguments: false,
+        num_regs: 0,
+        num_local_cells: 0,
+        captured_params: Vec::new(),
+        upvalues: Vec::new(),
+        ic_count: 0,
+        handlers: Vec::new(),
+        return_handlers: Vec::new(),
+        code: Vec::new(),
+    }
+}
+
+/// Bit-exact deduplication key for [`ConstValue`].
+///
+/// Uses `f64::to_bits` for floats so `-0.0` vs `+0.0` and distinct NaN payloads
+/// remain distinct pool entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Int(i32),
+    FloatBits(u64),
+    Str(u32),
+    Bool(bool),
+    Null,
+    Undefined,
+    BigInt(u32),
+}
+
+impl ConstKey {
+    #[inline]
+    fn from_const(val: &ConstValue) -> Self {
+        match *val {
+            ConstValue::Int(v) => Self::Int(v),
+            ConstValue::Float(v) => Self::FloatBits(v.to_bits()),
+            ConstValue::Str(id) => Self::Str(id),
+            ConstValue::Bool(b) => Self::Bool(b),
+            ConstValue::Null => Self::Null,
+            ConstValue::Undefined => Self::Undefined,
+            ConstValue::BigInt(id) => Self::BigInt(id),
+        }
+    }
+}
+
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
     semantic: &'s Semantic<'a>,
     strings: Vec<String>,
-    string_map: FxHashMap<String, u32>,
+    string_map: FxHashMap<Cow<'a, str>, u32>,
     constants: Vec<ConstValue>,
-    functions: Vec<Option<FunctionProto>>,
+    const_map: FxHashMap<ConstKey, u32>,
+    functions: Vec<FunctionProto>,
     template_sites: Vec<(Vec<u32>, Vec<u32>)>,
-    fn_stack: Vec<FunctionBuilder<B>>,
+    fn_stack: Vec<FunctionBuilder<'a, B>>,
+    recycled_locals: Vec<LocalBinding<'a>>,
+    recycled_loops: Vec<LoopContext<'a>>,
     /// Symbols that are captured by an inner function and must live in upvalue cells.
     captured_symbols: FxHashSet<SymbolId>,
     /// Top-level immutable function declarations (`SymbolId -> proto_id`) eligible
     /// for direct `CallKnown` dispatch.
     known_functions: FxHashMap<SymbolId, u32>,
     /// Same map by name for fallback when a call identifier is unresolved or self-recursive.
-    known_functions_by_name: FxHashMap<String, (SymbolId, u32)>,
+    known_functions_by_name: FxHashMap<&'a str, u32>,
     /// Top-level `const` bindings that throw TypeError on reassignment.
-    const_globals: FxHashSet<String>,
+    const_globals: FxHashSet<&'a str>,
     /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
-    private_scopes: Vec<(String, FxHashMap<String, u32>)>,
+    private_scopes: Vec<(String, FxHashMap<&'a str, u32>)>,
     next_private_slot: u32,
     /// Whether this compilation unit is an ES Module.
     is_module: bool,
     /// Map from imported local identifier -> `(namespace_local_name, exported_name)` for live bindings.
-    imported_bindings: FxHashMap<String, (String, String)>,
+    imported_bindings: FxHashMap<&'a str, (String, Cow<'a, str>)>,
     /// Map from module-level exported local identifier -> exported names for live updates.
-    exported_locals: FxHashMap<String, Vec<String>>,
+    exported_locals: FxHashMap<Cow<'a, str>, Vec<Cow<'a, str>>>,
     /// Counter for synthetic module namespace locals.
     next_ns_id: u32,
     /// Counter for synthetic compiler-internal locals (computed class keys, private brands).
@@ -457,12 +601,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Self {
             ast,
             semantic,
-            strings: Vec::with_capacity(64),
-            string_map: FxHashMap::default(),
-            constants: Vec::with_capacity(64),
+            strings: Vec::with_capacity(16),
+            string_map: FxHashMap::with_capacity_and_hasher(16, Default::default()),
+            constants: Vec::new(),
+            const_map: FxHashMap::default(),
             functions: Vec::new(),
             template_sites: Vec::new(),
             fn_stack: Vec::new(),
+            recycled_locals: Vec::new(),
+            recycled_loops: Vec::new(),
             captured_symbols,
             known_functions: FxHashMap::default(),
             known_functions_by_name: FxHashMap::default(),
@@ -476,6 +623,58 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_synth_id: 0,
             module_deps: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn reserve_proto(&mut self) -> u32 {
+        let id = self.functions.len() as u32;
+        self.functions.push(placeholder_proto());
+        id
+    }
+
+    #[inline]
+    fn is_captured(&self, raw_id: NodeId) -> bool {
+        !self.captured_symbols.is_empty()
+            && self
+                .semantic
+                .symbol_of(raw_id)
+                .is_some_and(|s| self.captured_symbols.contains(&s))
+    }
+
+    fn push_builder(
+        &mut self,
+        name_str: u32,
+        arity: u16,
+        has_rest: bool,
+        is_arrow: bool,
+        is_top_level: bool,
+    ) -> &mut FunctionBuilder<'a, B> {
+        let locals = std::mem::take(&mut self.recycled_locals);
+        let loops = std::mem::take(&mut self.recycled_loops);
+        let builder = FunctionBuilder::with_buffers(
+            name_str,
+            arity,
+            has_rest,
+            is_arrow,
+            is_top_level,
+            locals,
+            loops,
+        );
+        self.fn_stack.push(builder);
+        self.fn_stack.last_mut().unwrap()
+    }
+
+    fn pop_builder(&mut self) -> FunctionProto {
+        let mut builder = self.fn_stack.pop().unwrap();
+        if builder.locals.capacity() > self.recycled_locals.capacity() {
+            builder.locals.clear();
+            self.recycled_locals = std::mem::take(&mut builder.locals);
+        }
+        if builder.loops.capacity() > self.recycled_loops.capacity() {
+            builder.loops.clear();
+            self.recycled_loops = std::mem::take(&mut builder.loops);
+        }
+        builder.finish()
     }
 
     fn resolve_private_slot(&self, name: &str) -> Option<(String, u32)> {
@@ -496,11 +695,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             })
     }
 
-    fn alloc_private_slot(&mut self, name: &str) -> u32 {
+    fn alloc_private_slot(&mut self, name: &'a str) -> u32 {
         let id = self.next_private_slot;
         self.next_private_slot += 1;
         if let Some((_, top)) = self.private_scopes.last_mut() {
-            top.insert(name.to_owned(), id);
+            top.insert(name, id);
         }
         id
     }
@@ -571,42 +770,78 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return is_c;
             }
         }
-        self.const_globals.contains(name)
+        !self.const_globals.is_empty() && self.const_globals.contains(name)
     }
 
-    fn intern_str(&mut self, s: &str) -> u32 {
+    fn intern_str(&mut self, s: &'a str) -> u32 {
         if let Some(&id) = self.string_map.get(s) {
             return id;
         }
         let id = self.strings.len() as u32;
         self.strings.push(s.to_owned());
-        self.string_map.insert(s.to_owned(), id);
+        self.string_map.insert(Cow::Borrowed(s), id);
+        id
+    }
+
+    fn intern_cow(&mut self, s: Cow<'a, str>) -> u32 {
+        if let Some(&id) = self.string_map.get(s.as_ref()) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        match s {
+            Cow::Borrowed(b) => {
+                self.strings.push(b.to_owned());
+                self.string_map.insert(Cow::Borrowed(b), id);
+            }
+            Cow::Owned(o) => {
+                self.strings.push(o.clone());
+                self.string_map.insert(Cow::Owned(o), id);
+            }
+        }
         id
     }
 
     fn add_const(&mut self, val: ConstValue) -> u32 {
-        let id = self.constants.len() as u32;
-        self.constants.push(val);
-        id
+        let key = ConstKey::from_const(&val);
+        if self.const_map.is_empty() {
+            for (idx, existing) in self.constants.iter().enumerate() {
+                if ConstKey::from_const(existing) == key {
+                    return idx as u32;
+                }
+            }
+            let id = self.constants.len() as u32;
+            self.constants.push(val);
+            if self.constants.len() > CONST_POOL_LINEAR_THRESHOLD {
+                self.const_map.reserve(self.constants.len());
+                for (idx, c) in self.constants.iter().enumerate() {
+                    self.const_map.insert(ConstKey::from_const(c), idx as u32);
+                }
+            }
+            id
+        } else if let Some(&id) = self.const_map.get(&key) {
+            id
+        } else {
+            let id = self.constants.len() as u32;
+            self.constants.push(val);
+            self.const_map.insert(key, id);
+            id
+        }
     }
 
-    fn cur(&self) -> &FunctionBuilder<B> {
+    fn cur(&self) -> &FunctionBuilder<'a, B> {
         self.fn_stack.last().expect("active function builder")
     }
 
-    fn cur_mut(&mut self) -> &mut FunctionBuilder<B> {
+    fn cur_mut(&mut self) -> &mut FunctionBuilder<'a, B> {
         self.fn_stack.last_mut().expect("active function builder")
     }
 
     fn finish(self) -> CompiledModule {
+        debug_assert!(self.functions.iter().all(|f| !f.code.is_empty()));
         CompiledModule {
             strings: self.strings,
             constants: self.constants,
-            functions: self
-                .functions
-                .into_iter()
-                .map(|f| f.expect("finalized function proto"))
-                .collect(),
+            functions: self.functions,
             template_sites: self.template_sites,
             module_deps: self.module_deps,
         }
@@ -614,31 +849,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn compile_program(&mut self, program: Program<B>) -> Result<(), CompileError> {
         let main_name = self.intern_str("<main>");
-        self.functions.push(None); // reserve proto_id 0
-        let mut builder = FunctionBuilder::new(main_name, 0, false, false, true);
-        if self.is_module {
+        let _ = self.reserve_proto(); // reserve proto_id 0
+        let is_module = self.is_module;
+        let builder = self.push_builder(main_name, 0, false, false, true);
+        if is_module {
             builder.scope_depth = 1;
         }
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
-        self.fn_stack.push(builder);
 
-        let body_stmts: Vec<Stmt<B>> = program
-            .body(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let body_stmts = program.body(self.ast);
 
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
-            self.prescan_module_exports(&body_stmts);
+            self.prescan_module_exports(body_stmts);
         }
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
-        type HoistedFn<B> = (Function<B>, u32, String, Option<SymbolId>, Option<String>);
-        let mut hoisted_fns: Vec<HoistedFn<B>> = Vec::new();
-        for &stmt in &body_stmts {
+        type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
+        let mut hoisted_fns: Vec<HoistedFn<'a, B>> = Vec::new();
+        for id in body_stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             let (func_opt, default_export_name) = match self.ast.stmt_data(stmt) {
                 StmtData::Declaration(decl) => match self.ast.decl_data(decl) {
                     DeclData::Function(f) => (Some(f), None),
@@ -656,9 +888,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         .ast
                         .export_default_declaration_kind_data(exp.declaration(self.ast))
                     {
-                        ExportDefaultDeclarationKindData::Function(f) => {
-                            (Some(f), Some("default".to_owned()))
-                        }
+                        ExportDefaultDeclarationKindData::Function(f) => (Some(f), Some("default")),
                         _ => (None, None),
                     }
                 }
@@ -667,14 +897,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let Some(func) = func_opt
                 && let Some(id) = func.id(self.ast)
             {
-                let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                let proto_id = self.functions.len() as u32;
-                self.functions.push(None);
+                let name = self.ast.get_utf8(id.name(self.ast));
+                let proto_id = self.reserve_proto();
 
                 // Eligible for CallKnown if script top-level & never written to.
                 if !self.is_module
-                    && let Some(sym_id) = sym
+                    && let Some(sym_id) = self.semantic.symbol_of(id.node_id().into_raw())
                 {
                     let never_reassigned = self
                         .semantic
@@ -683,11 +911,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         .all(|&r| !self.semantic.reference(r).flags.is_write());
                     if never_reassigned && !func.generator(self.ast) && !func.r#async(self.ast) {
                         self.known_functions.insert(sym_id, proto_id);
-                        self.known_functions_by_name
-                            .insert(name.clone(), (sym_id, proto_id));
+                        self.known_functions_by_name.insert(name, proto_id);
                     }
                 }
-                hoisted_fns.push((func, proto_id, name, sym, default_export_name));
+                hoisted_fns.push((func, proto_id, name, default_export_name));
             }
         }
 
@@ -695,7 +922,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // re-exports, pre-declares all top-level bindings in upvalue cells, and instantiates +
         // exports hoisted functions before returning a `<module_body>` closure for Phase 2.
         if self.is_module {
-            for &stmt in &body_stmts {
+            for id in body_stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
                 match self.ast.stmt_data(stmt) {
                     StmtData::ImportDeclaration(imp) => {
                         self.compile_import_decl(imp)?;
@@ -709,8 +937,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     _ => {}
                 }
             }
-            self.predeclare_module_bindings(&body_stmts);
-            for &stmt in &body_stmts {
+            self.predeclare_module_bindings(body_stmts);
+            for id in body_stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
                 if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt)
                     && exp.source(self.ast).is_none()
                     && exp.declaration(self.ast).is_none()
@@ -721,24 +950,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Compile hoisted top-level functions and bind them to globals (script) or module locals.
-        for (func, proto_id, name, _sym, default_exp) in hoisted_fns {
+        for (func, proto_id, name, default_exp) in hoisted_fns {
             self.compile_function_into(func, Some(proto_id), false)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
                 .emit(Instr::MakeClosure { dst: tmp, proto_id });
             if self.is_module {
-                let storage = self.cur_mut().declare_local(name.clone(), true);
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(name), true);
                 self.emit_store_storage(storage, tmp);
-                self.emit_live_export_sync(&name, tmp);
+                self.emit_live_export_sync(name, tmp);
                 if let Some(dname) = default_exp {
-                    let did = self.intern_str(&dname);
+                    let did = self.intern_str(dname);
                     self.cur_mut().emit(Instr::ExportBinding {
                         name: did,
                         val: tmp,
                     });
                 }
             } else {
-                let name_str = self.intern_str(&name);
+                let name_str = self.intern_str(name);
                 self.cur_mut().emit(Instr::SetGlobal {
                     name: name_str,
                     src: tmp,
@@ -748,17 +977,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if self.is_module {
-            let eval_proto_id = self.functions.len() as u32;
-            self.functions.push(None);
+            let eval_proto_id = self.reserve_proto();
             let body_name = self.intern_str("<module_body>");
-            let mut body_builder = FunctionBuilder::new(body_name, 0, false, false, true);
+            let body_builder = self.push_builder(body_name, 0, false, false, true);
             body_builder.scope_depth = 1;
             let body_comp = body_builder.alloc_reg();
             body_builder.emit(Instr::LoadUndef { dst: body_comp });
             body_builder.completion_reg = Some(body_comp);
-            self.fn_stack.push(body_builder);
 
-            for &stmt in &body_stmts {
+            for id in body_stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
                 match self.ast.stmt_data(stmt) {
                     StmtData::ImportDeclaration(_) | StmtData::ExportAllDeclaration(_) => continue,
                     StmtData::Declaration(decl)
@@ -791,8 +1019,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
-            let body_proto = self.fn_stack.pop().unwrap().finish();
-            self.functions[eval_proto_id as usize] = Some(body_proto);
+            let body_proto = self.pop_builder();
+            self.functions[eval_proto_id as usize] = body_proto;
 
             let eval_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -800,13 +1028,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 proto_id: eval_proto_id,
             });
             self.cur_mut().emit(Instr::Return { val: eval_reg });
-            let init_proto = self.fn_stack.pop().unwrap().finish();
-            self.functions[0] = Some(init_proto);
+            let init_proto = self.pop_builder();
+            self.functions[0] = init_proto;
             return Ok(());
         }
 
         // Compile remaining top-level statements (scripts).
-        for &stmt in &body_stmts {
+        for id in body_stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             match self.ast.stmt_data(stmt) {
                 StmtData::Declaration(decl)
                     if matches!(self.ast.decl_data(decl), DeclData::Function(_)) =>
@@ -821,30 +1050,58 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.emit_using_scope_exit(0);
         let ret_reg = self.cur().completion_reg.unwrap();
         self.cur_mut().emit(Instr::Return { val: ret_reg });
-        let main_proto = self.fn_stack.pop().unwrap().finish();
-        self.functions[0] = Some(main_proto);
+        let main_proto = self.pop_builder();
+        self.functions[0] = main_proto;
         Ok(())
     }
 
     /// Resolves `name` across the function builder stack, creating upvalue
     /// forwarding links if found in an outer function.
     fn resolve_variable(&mut self, name: &str) -> Option<VarStorage> {
-        let depth = self.fn_stack.len();
-        self.resolve_variable_at(depth - 1, name)
-    }
-
-    fn resolve_variable_at(&mut self, fn_idx: usize, name: &str) -> Option<VarStorage> {
+        let fn_idx = self.fn_stack.len() - 1;
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
         }
         if fn_idx == 0 {
             return None;
         }
-        if let Some(&uv_idx) = self.fn_stack[fn_idx].upvalue_map.get(name) {
-            return Some(VarStorage::Upvalue(uv_idx));
+        self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s)
+    }
+
+    fn resolve_variable_at_with_name(
+        &mut self,
+        fn_idx: usize,
+        name: &str,
+    ) -> Option<(VarStorage, Cow<'a, str>)> {
+        if let Some(binding) = self.fn_stack[fn_idx]
+            .locals
+            .iter()
+            .rev()
+            .find(|b| b.name == name)
+        {
+            return Some((binding.storage, binding.name.clone()));
+        }
+        if fn_idx == 0 {
+            return None;
+        }
+        self.resolve_upvalue_at(fn_idx, name)
+    }
+
+    fn resolve_upvalue_at(
+        &mut self,
+        fn_idx: usize,
+        name: &str,
+    ) -> Option<(VarStorage, Cow<'a, str>)> {
+        if let Some(uv_idx) = self.fn_stack[fn_idx]
+            .upvalue_names
+            .iter()
+            .position(|n| n.as_ref() == name)
+        {
+            let uv_name = self.fn_stack[fn_idx].upvalue_names[uv_idx].clone();
+            return Some((VarStorage::Upvalue(uv_idx as u16), uv_name));
         }
 
-        let outer = self.resolve_variable_at(fn_idx - 1, name)?;
+        let (outer, outer_name) = self.resolve_variable_at_with_name(fn_idx - 1, name)?;
         let desc = match outer {
             VarStorage::LocalCell(slot) => UpvalueDesc {
                 is_local: true,
@@ -879,10 +1136,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let uv_idx = self.fn_stack[fn_idx].upvalues.len() as u16;
         self.fn_stack[fn_idx].upvalues.push(desc);
-        self.fn_stack[fn_idx]
-            .upvalue_map
-            .insert(name.to_owned(), uv_idx);
-        Some(VarStorage::Upvalue(uv_idx))
+        self.fn_stack[fn_idx].upvalue_names.push(outer_name.clone());
+        Some((VarStorage::Upvalue(uv_idx), outer_name))
     }
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
@@ -904,7 +1159,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn emit_load_var(&mut self, dst: u16, name: &str) {
+    fn emit_load_var(&mut self, dst: u16, name: &'a str) {
         let with_limit = self.cur().inner_with_count(name);
         if with_limit > 0 {
             let name_id = self.intern_str(name);
@@ -933,15 +1188,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             return;
         }
-        if name == "arguments"
-            && !self.cur().is_arrow
-            && !self.cur().is_top_level
-            && self.resolve_variable("arguments").is_none()
-        {
-            self.cur_mut().uses_arguments = true;
-            self.cur_mut().emit(Instr::LoadArguments { dst });
-            return;
-        }
         match self.resolve_variable(name) {
             Some(VarStorage::LocalReg(r)) => {
                 if dst != r {
@@ -955,9 +1201,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::GetUpval { dst, idx });
             }
             None => {
-                if let Some((ns_var, exp_name)) = self.imported_bindings.get(name).cloned() {
-                    self.emit_load_var(dst, &ns_var);
-                    let key = self.intern_str(&exp_name);
+                if name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level {
+                    self.cur_mut().uses_arguments = true;
+                    self.cur_mut().emit(Instr::LoadArguments { dst });
+                } else if !self.imported_bindings.is_empty()
+                    && let Some((ns_var, exp_name)) = self.imported_bindings.get(name).cloned()
+                {
+                    self.emit_load_lexical_var(dst, &ns_var);
+                    let key = self.intern_cow(exp_name);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst,
@@ -973,7 +1224,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn emit_store_var(&mut self, name: &str, src: u16) {
+    fn emit_store_var(&mut self, name: &'a str, src: u16) {
         let with_limit = self.cur().inner_with_count(name);
         if with_limit > 0 {
             let name_id = self.intern_str(name);
@@ -1012,47 +1263,68 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         false
     }
 
-    fn emit_store_var_lexical(&mut self, name: &str, src: u16) {
-        if self.is_const_binding(name)
-            || (self.resolve_variable(name).is_none() && self.imported_bindings.contains_key(name))
+    fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) {
+        let fn_idx = self.fn_stack.len() - 1;
+        if let Some((storage, scope_depth, is_const)) =
+            self.fn_stack[fn_idx].lookup_local_full(name)
+        {
+            if is_const {
+                let msg = self.intern_str("Assignment to constant variable.");
+                self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                return;
+            }
+            let sync_export = self.is_module && fn_idx == 0 && scope_depth == 1;
+            self.emit_store_storage(storage, src);
+            if sync_export {
+                self.emit_live_export_sync(name, src);
+            }
+            return;
+        }
+
+        let mut outer_match = None;
+        for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
+            if let Some((_, scope_depth, is_const)) = fb.lookup_local_full(name) {
+                outer_match = Some((idx, scope_depth, is_const));
+                break;
+            }
+        }
+
+        if let Some((idx, scope_depth, is_const)) = outer_match {
+            if is_const {
+                let msg = self.intern_str("Assignment to constant variable.");
+                self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                return;
+            }
+            let sync_export = self.is_module && idx == 0 && scope_depth == 1;
+            let (storage, _) = self
+                .resolve_upvalue_at(fn_idx, name)
+                .expect("outer local must resolve to upvalue");
+            self.emit_store_storage(storage, src);
+            if sync_export {
+                self.emit_live_export_sync(name, src);
+            }
+            return;
+        }
+
+        if (!self.const_globals.is_empty() && self.const_globals.contains(name))
+            || (!self.imported_bindings.is_empty() && self.imported_bindings.contains_key(name))
         {
             let msg = self.intern_str("Assignment to constant variable.");
             self.cur_mut().emit(Instr::ThrowTypeError { msg });
             return;
         }
-        let sync_export = self.resolves_to_module_top_binding(name);
-        match self.resolve_variable(name) {
-            Some(VarStorage::LocalReg(r)) => {
-                if r != src {
-                    self.cur_mut().emit(Instr::Move { dst: r, src });
-                }
-                if sync_export {
-                    self.emit_live_export_sync(name, src);
-                }
-            }
-            Some(VarStorage::LocalCell(slot)) => {
-                self.cur_mut().emit(Instr::SetLocalCell { slot, src });
-                if sync_export {
-                    self.emit_live_export_sync(name, src);
-                }
-            }
-            Some(VarStorage::Upvalue(idx)) => {
-                self.cur_mut().emit(Instr::SetUpval { idx, src });
-                if sync_export {
-                    self.emit_live_export_sync(name, src);
-                }
-            }
-            None => {
-                let name_id = self.intern_str(name);
-                self.cur_mut().emit(Instr::SetGlobal { name: name_id, src });
-            }
-        }
+
+        let name_id = self.intern_str(name);
+        self.cur_mut().emit(Instr::SetGlobal { name: name_id, src });
     }
 
     fn emit_live_export_sync(&mut self, local_name: &str, val_reg: u16) {
+        if self.exported_locals.is_empty() {
+            return;
+        }
         if let Some(exp_names) = self.exported_locals.get(local_name).cloned() {
             for exp_name in exp_names {
-                let id = self.intern_str(&exp_name);
+                let id = self.intern_cow(exp_name);
                 self.cur_mut().emit(Instr::ExportBinding {
                     name: id,
                     val: val_reg,
@@ -1061,16 +1333,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn module_export_name_str(&self, name: ModuleExportName<B>) -> String {
+    fn module_export_name_str(&self, name: ModuleExportName<B>) -> Cow<'a, str> {
         match self.ast.module_export_name_data(name) {
             ModuleExportNameData::IdentifierName(id) => {
-                self.ast.get_utf8(id.name(self.ast)).to_owned()
+                Cow::Borrowed(self.ast.get_utf8(id.name(self.ast)))
             }
-            ModuleExportNameData::StringLiteral(sl) => self
-                .ast
-                .get_wtf8(sl.value(self.ast))
-                .to_string_lossy()
-                .into_owned(),
+            ModuleExportNameData::StringLiteral(sl) => {
+                self.ast.get_wtf8(sl.value(self.ast)).to_string_lossy()
+            }
         }
     }
 
@@ -1089,8 +1359,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         false
     }
 
-    fn predeclare_module_bindings(&mut self, stmts: &[Stmt<B>]) {
-        for &stmt in stmts {
+    fn predeclare_module_bindings(&mut self, stmts: SubRange<Stmt<B>>) {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             let decl_opt = match self.ast.stmt_data(stmt) {
                 StmtData::Declaration(d) => Some(d),
                 StmtData::ExportNamedDeclaration(exp) => exp.declaration(self.ast),
@@ -1101,15 +1372,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     {
                         ExportDefaultDeclarationKindData::Function(f) => {
                             if let Some(id) = f.id(self.ast) {
-                                let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                self.cur_mut().declare_local(name, true);
+                                let name = self.ast.get_utf8(id.name(self.ast));
+                                self.cur_mut().declare_local(Cow::Borrowed(name), true);
                             }
                             None
                         }
                         ExportDefaultDeclarationKindData::Class(c) => {
                             if let Some(id) = c.id(self.ast) {
-                                let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                self.cur_mut().declare_local(name, true);
+                                let name = self.ast.get_utf8(id.name(self.ast));
+                                self.cur_mut().declare_local(Cow::Borrowed(name), true);
                             }
                             None
                         }
@@ -1130,21 +1401,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             let mut names = Vec::new();
                             self.collect_pat_idents(d.id(self.ast), &mut names);
                             for (name, _) in names {
-                                self.cur_mut()
-                                    .declare_local_with_const(name, true, is_const);
+                                self.cur_mut().declare_local_with_const(
+                                    Cow::Borrowed(name),
+                                    true,
+                                    is_const,
+                                );
                             }
                         }
                     }
                     DeclData::Function(f) => {
                         if let Some(id) = f.id(self.ast) {
-                            let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                            self.cur_mut().declare_local(name, true);
+                            let name = self.ast.get_utf8(id.name(self.ast));
+                            self.cur_mut().declare_local(Cow::Borrowed(name), true);
                         }
                     }
                     DeclData::Class(c) => {
                         if let Some(id) = c.id(self.ast) {
-                            let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                            self.cur_mut().declare_local(name, true);
+                            let name = self.ast.get_utf8(id.name(self.ast));
+                            self.cur_mut().declare_local(Cow::Borrowed(name), true);
                         }
                     }
                     _ => {}
@@ -1156,21 +1430,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let save = self.cur().next_reg;
         let mut undef_reg = None;
         for (name, _) in hoisted_vars {
-            self.cur_mut().declare_local(name.clone(), true);
-            if self.exported_locals.contains_key(&name) {
+            self.cur_mut().declare_local(Cow::Borrowed(name), true);
+            if self.exported_locals.contains_key(name) {
                 let reg = *undef_reg.get_or_insert_with(|| {
                     let r = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::LoadUndef { dst: r });
                     r
                 });
-                self.emit_live_export_sync(&name, reg);
+                self.emit_live_export_sync(name, reg);
             }
         }
         self.cur_mut().next_reg = save;
     }
 
-    fn prescan_module_exports(&mut self, stmts: &[Stmt<B>]) {
-        for &stmt in stmts {
+    fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
                     match self.ast.decl_data(decl) {
@@ -1180,20 +1455,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let mut names = Vec::new();
                                 self.collect_pat_idents(d.id(self.ast), &mut names);
                                 for (n, _) in names {
-                                    self.exported_locals.entry(n.clone()).or_default().push(n);
+                                    self.exported_locals
+                                        .entry(Cow::Borrowed(n))
+                                        .or_default()
+                                        .push(Cow::Borrowed(n));
                                 }
                             }
                         }
                         DeclData::Function(f) => {
                             if let Some(id) = f.id(self.ast) {
-                                let n = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                self.exported_locals.entry(n.clone()).or_default().push(n);
+                                let n = self.ast.get_utf8(id.name(self.ast));
+                                self.exported_locals
+                                    .entry(Cow::Borrowed(n))
+                                    .or_default()
+                                    .push(Cow::Borrowed(n));
                             }
                         }
                         DeclData::Class(c) => {
                             if let Some(id) = c.id(self.ast) {
-                                let n = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                self.exported_locals.entry(n.clone()).or_default().push(n);
+                                let n = self.ast.get_utf8(id.name(self.ast));
+                                self.exported_locals
+                                    .entry(Cow::Borrowed(n))
+                                    .or_default()
+                                    .push(Cow::Borrowed(n));
                             }
                         }
                         _ => {}
@@ -1217,10 +1501,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let spec_str = self
             .ast
             .get_wtf8(imp.source(self.ast).value(self.ast))
-            .to_string_lossy()
-            .into_owned();
+            .to_string_lossy();
         let is_json = self.has_json_import_attr(imp.attributes(self.ast));
-        let spec_id = self.intern_str(&spec_str);
+        let spec_id = self.intern_cow(spec_str);
         self.module_deps.push(ModuleDep {
             spec: spec_id,
             is_json,
@@ -1233,11 +1516,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_json,
         });
 
-        let specs: Vec<ImportDeclarationSpecifier<B>> = imp
-            .specifiers(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let specs = imp.specifiers(self.ast);
         if specs.is_empty() {
             self.cur_mut().next_reg = save;
             return Ok(());
@@ -1246,38 +1525,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let ns_local_name = format!("__ns_{}", self.next_ns_id);
         self.next_ns_id += 1;
         // Always box namespace local in a cell so nested functions can capture live imports.
-        let ns_storage = self.cur_mut().declare_local(ns_local_name.clone(), true);
+        let ns_storage = self
+            .cur_mut()
+            .declare_local(Cow::Owned(ns_local_name.clone()), true);
         self.emit_store_storage(ns_storage, ns_reg);
 
-        for sp in specs {
+        for id in specs.iter() {
+            let sp = self.ast.get_node_in_sub_range(id);
             match self.ast.import_declaration_specifier_data(sp) {
                 ImportDeclarationSpecifierData::ImportSpecifier(is) => {
                     let imported = self.module_export_name_str(is.imported(self.ast));
-                    let local = self
-                        .ast
-                        .get_utf8(is.local(self.ast).name(self.ast))
-                        .to_owned();
+                    let local = self.ast.get_utf8(is.local(self.ast).name(self.ast));
                     self.imported_bindings
                         .insert(local, (ns_local_name.clone(), imported));
                 }
                 ImportDeclarationSpecifierData::ImportDefaultSpecifier(ids) => {
-                    let local = self
-                        .ast
-                        .get_utf8(ids.local(self.ast).name(self.ast))
-                        .to_owned();
+                    let local = self.ast.get_utf8(ids.local(self.ast).name(self.ast));
                     self.imported_bindings
-                        .insert(local, (ns_local_name.clone(), "default".to_owned()));
+                        .insert(local, (ns_local_name.clone(), Cow::Borrowed("default")));
                 }
                 ImportDeclarationSpecifierData::ImportNamespaceSpecifier(ins) => {
-                    let local = self
-                        .ast
-                        .get_utf8(ins.local(self.ast).name(self.ast))
-                        .to_owned();
+                    let local = self.ast.get_utf8(ins.local(self.ast).name(self.ast));
                     let storage =
                         self.cur_mut()
-                            .declare_local_with_const(local.clone(), true, true);
+                            .declare_local_with_const(Cow::Borrowed(local), true, true);
                     self.emit_store_storage(storage, ns_reg);
-                    self.emit_live_export_sync(&local, ns_reg);
+                    self.emit_live_export_sync(local, ns_reg);
                 }
             }
         }
@@ -1291,13 +1564,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if let Some(src_lit) = exp.source(self.ast) {
-            let spec_str = self
-                .ast
-                .get_wtf8(src_lit.value(self.ast))
-                .to_string_lossy()
-                .into_owned();
+            let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-            let spec_id = self.intern_str(&spec_str);
+            let spec_id = self.intern_cow(spec_str);
             self.module_deps.push(ModuleDep {
                 spec: spec_id,
                 is_json,
@@ -1309,16 +1578,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 spec: spec_id,
                 is_json,
             });
-            let specs: Vec<ExportSpecifier<B>> = exp
-                .specifiers(self.ast)
-                .iter()
-                .map(|id| self.ast.get_node_in_sub_range(id))
-                .collect();
-            for sp in specs {
+            for id in exp.specifiers(self.ast).iter() {
+                let sp = self.ast.get_node_in_sub_range(id);
                 let local = self.module_export_name_str(sp.local(self.ast));
                 let exported = self.module_export_name_str(sp.exported(self.ast));
-                let src_id = self.intern_str(&local);
-                let exp_id = self.intern_str(&exported);
+                let src_id = self.intern_cow(local);
+                let exp_id = self.intern_cow(exported);
                 self.cur_mut().emit(Instr::ReexportBinding {
                     name: exp_id,
                     ns: ns_reg,
@@ -1333,20 +1598,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Local declarations are synchronized when their declarations initialize
         // via `prescan_module_exports` + `emit_live_export_sync`, so only
         // re-exports of imported bindings emit instructions here.
-        let specs: Vec<ExportSpecifier<B>> = exp
-            .specifiers(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
-        for sp in specs {
+        for id in exp.specifiers(self.ast).iter() {
+            let sp = self.ast.get_node_in_sub_range(id);
             let local = self.module_export_name_str(sp.local(self.ast));
             let exported = self.module_export_name_str(sp.exported(self.ast));
-            if let Some((ns_local, src_name)) = self.imported_bindings.get(&local).cloned() {
+            if let Some((ns_local, src_name)) = self.imported_bindings.get(local.as_ref()).cloned()
+            {
                 let save = self.cur().next_reg;
-                let exp_id = self.intern_str(&exported);
+                let exp_id = self.intern_cow(exported);
                 let ns_reg = self.cur_mut().alloc_reg();
-                self.emit_load_var(ns_reg, &ns_local);
-                let src_id = self.intern_str(&src_name);
+                self.emit_load_lexical_var(ns_reg, &ns_local);
+                let src_id = self.intern_cow(src_name);
                 self.cur_mut().emit(Instr::ReexportBinding {
                     name: exp_id,
                     ns: ns_reg,
@@ -1395,10 +1657,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let spec_str = self
             .ast
             .get_wtf8(exp.source(self.ast).value(self.ast))
-            .to_string_lossy()
-            .into_owned();
+            .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-        let spec_id = self.intern_str(&spec_str);
+        let spec_id = self.intern_cow(spec_str);
         self.module_deps.push(ModuleDep {
             spec: spec_id,
             is_json,
@@ -1412,7 +1673,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
         if let Some(exported) = exp.exported(self.ast) {
             let ename = self.module_export_name_str(exported);
-            let eid = self.intern_str(&ename);
+            let eid = self.intern_cow(ename);
             self.cur_mut().emit(Instr::ExportBinding {
                 name: eid,
                 val: ns_reg,
@@ -1564,6 +1825,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
+        if self.cur().using_scopes.is_empty() {
+            return;
+        }
         let matching_indices: Vec<usize> = self
             .cur()
             .using_scopes
@@ -1644,6 +1908,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_enclosing_finallies(&mut self, min_loop_depth: usize) -> Result<(), CompileError> {
+        if self
+            .cur()
+            .finally_stack
+            .last()
+            .is_none_or(|top| top.loop_depth < min_loop_depth)
+        {
+            return Ok(());
+        }
         let mut popped_finallies: Vec<FinallyEntry<B>> = Vec::new();
         let mut popped_unwinds: Vec<ReturnUnwindEntry> = Vec::new();
         let mut result = Ok(());
@@ -1665,7 +1937,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             let fin_start = self.cur().current_pc();
             self.enter_scope();
-            for &s in &entry.stmts {
+            for id in entry.stmts.iter() {
+                let s = self.ast.get_node_in_sub_range(id);
                 if let Err(e) = self.compile_stmt(s) {
                     result = Err(e);
                     break;
@@ -1718,12 +1991,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
             StmtData::BlockStatement(block) => {
                 self.enter_scope();
-                let stmts: Vec<Stmt<B>> = block
-                    .body(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-                for s in stmts {
+                for id in block.body(self.ast).iter() {
+                    let s = self.ast.get_node_in_sub_range(id);
                     self.compile_stmt(s)?;
                 }
                 self.leave_scope();
@@ -1774,10 +2043,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::ForInStatement(fin) => self.compile_for_in(fin, None),
             StmtData::SwitchStatement(sw) => self.compile_switch(sw, None),
             StmtData::LabeledStatement(labeled) => {
-                let label = self
-                    .ast
-                    .get_utf8(labeled.label(self.ast).name(self.ast))
-                    .to_owned();
+                let label = self.ast.get_utf8(labeled.label(self.ast).name(self.ast));
                 let body = labeled.body(self.ast);
                 match self.ast.stmt_data(body) {
                     StmtData::WhileStatement(w) => self.compile_while(w, Some(label)),
@@ -1807,23 +2073,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::BreakStatement(brk) => {
                 let target_label = brk
                     .label(self.ast)
-                    .map(|l| self.ast.get_utf8(l.name(self.ast)).to_owned());
-                let target_idx = if let Some(lbl) = &target_label {
-                    self.cur()
-                        .loops
-                        .iter()
-                        .rposition(|c| c.label.as_deref() == Some(lbl.as_str()))
+                    .map(|l| self.ast.get_utf8(l.name(self.ast)));
+                let target_idx = if let Some(lbl) = target_label {
+                    self.cur().loops.iter().rposition(|c| c.label == Some(lbl))
                 } else {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
-                    let iters_to_close: Vec<u16> = self.cur().loops[idx..]
-                        .iter()
-                        .rev()
-                        .filter_map(|l| l.iter_close)
-                        .collect();
-                    for ir in iters_to_close {
-                        self.cur_mut().emit(Instr::IterClose { iter: ir });
+                    for i in (idx..self.cur().loops.len()).rev() {
+                        if let Some(ir) = self.cur().loops[i].iter_close {
+                            self.cur_mut().emit(Instr::IterClose { iter: ir });
+                        }
                     }
                     self.emit_enclosing_finallies(idx + 1)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
@@ -1838,12 +2098,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::ContinueStatement(cont) => {
                 let target_label = cont
                     .label(self.ast)
-                    .map(|l| self.ast.get_utf8(l.name(self.ast)).to_owned());
-                let target_idx = if let Some(lbl) = &target_label {
+                    .map(|l| self.ast.get_utf8(l.name(self.ast)));
+                let target_idx = if let Some(lbl) = target_label {
                     self.cur()
                         .loops
                         .iter()
-                        .rposition(|c| !c.is_switch && c.label.as_deref() == Some(lbl.as_str()))
+                        .rposition(|c| !c.is_switch && c.label == Some(lbl))
                 } else {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
@@ -1872,15 +2132,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
                     self.emit_generator_return_exit(dst);
                 } else {
-                    let iters_to_close: Vec<u16> = self
-                        .cur()
-                        .loops
-                        .iter()
-                        .rev()
-                        .filter_map(|l| l.iter_close)
-                        .collect();
-                    for ir in iters_to_close {
-                        self.cur_mut().emit(Instr::IterClose { iter: ir });
+                    for i in (0..self.cur().loops.len()).rev() {
+                        if let Some(ir) = self.cur().loops[i].iter_close {
+                            self.cur_mut().emit(Instr::IterClose { iter: ir });
+                        }
                     }
                     self.emit_active_disposals_above(0);
                     let fin_start = self.cur().current_pc();
@@ -1934,21 +2189,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::Function(func) => {
                 let proto_id = self.compile_function_into(func, None, false)?;
                 if let Some(id) = func.id(self.ast) {
-                    let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                    let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                    let name = self.ast.get_utf8(id.name(self.ast));
                     if self.cur().is_top_level && self.cur().scope_depth == 0 {
                         let tmp = self.cur_mut().alloc_reg();
                         self.cur_mut()
                             .emit(Instr::MakeClosure { dst: tmp, proto_id });
-                        let name_id = self.intern_str(&name);
+                        let name_id = self.intern_str(name);
                         self.cur_mut().emit(Instr::SetGlobal {
                             name: name_id,
                             src: tmp,
                         });
                         self.cur_mut().next_reg = tmp;
                     } else {
-                        let storage = self.cur_mut().declare_local(name, captured);
+                        let captured = self.is_captured(id.node_id().into_raw());
+                        let storage = self.cur_mut().declare_local(Cow::Borrowed(name), captured);
                         let tmp = self.cur_mut().alloc_reg();
                         self.cur_mut()
                             .emit(Instr::MakeClosure { dst: tmp, proto_id });
@@ -1994,21 +2248,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let is_using = matches!(kind, VariableKind::Using | VariableKind::AwaitUsing);
         let is_async_using = kind == VariableKind::AwaitUsing;
         let is_global_top = self.cur().is_top_level && self.cur().scope_depth == 0;
-        let declarators: Vec<VariableDeclarator<B>> = var_decl
-            .declarators(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
 
-        for decl in declarators {
+        for id in var_decl.declarators(self.ast).iter() {
+            let decl = self.ast.get_node_in_sub_range(id);
             let pat = decl.id(self.ast);
             let init = decl.init(self.ast);
 
             // Fast path for simple `let`/`const`/`var`/`using` binding
             if let BindingPatternData::BindingIdentifier(ident) = self.ast.binding_pattern_data(pat)
             {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                let sym = self.semantic.symbol_of(ident.node_id().into_raw());
+                let name = self.ast.get_utf8(ident.name(self.ast));
                 if is_global_top && !is_using {
                     let save = self.cur().next_reg;
                     let tmp = self.cur_mut().alloc_reg();
@@ -2017,7 +2266,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    let name_id = self.intern_str(&name);
+                    let name_id = self.intern_str(name);
                     self.cur_mut().emit(Instr::SetGlobal {
                         name: name_id,
                         src: tmp,
@@ -2031,27 +2280,27 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         && self.cur().is_top_level
                         && (self.cur().scope_depth == 1
                             || (kind == VariableKind::Var
-                                && self.resolves_to_module_top_binding(&name)));
+                                && self.resolves_to_module_top_binding(name)));
                     // Reuse hoisted `var` slot if already declared at current function scope,
                     // or pre-declared module top-level binding cell on `<module_init>`.
                     let reuse_var = kind == VariableKind::Var
-                        && (self.cur().lookup_local(&name).is_some()
+                        && (self.cur().lookup_local(name).is_some()
                             || (self.is_module
                                 && self.cur().is_top_level
-                                && self.resolves_to_module_top_binding(&name)));
+                                && self.resolves_to_module_top_binding(name)));
                     let existing = if sync_export {
-                        self.resolve_variable(&name)
+                        self.resolve_variable(name)
                     } else if kind == VariableKind::Var {
-                        self.cur().lookup_local(&name)
+                        self.cur().lookup_local(name)
                     } else {
                         None
                     };
                     let storage = match existing {
                         Some(s) => s,
                         None => {
-                            let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                            let captured = self.is_captured(ident.node_id().into_raw());
                             self.cur_mut().declare_local_with_const(
-                                name.clone(),
+                                Cow::Borrowed(name),
                                 captured,
                                 is_const,
                             )
@@ -2065,7 +2314,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
                             }
                             if sync_export {
-                                self.emit_live_export_sync(&name, r);
+                                self.emit_live_export_sync(name, r);
                             }
                             if is_using {
                                 self.register_using_resource(r, is_async_using);
@@ -2082,7 +2331,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 }
                                 self.cur_mut().emit(Instr::SetLocalCell { slot, src: tmp });
                                 if sync_export {
-                                    self.emit_live_export_sync(&name, tmp);
+                                    self.emit_live_export_sync(name, tmp);
                                 }
                                 if is_using {
                                     let keep_reg = self.cur_mut().alloc_reg();
@@ -2094,11 +2343,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 } else {
                                     self.cur_mut().next_reg = save;
                                 }
-                            } else if sync_export && self.exported_locals.contains_key(&name) {
+                            } else if sync_export && self.exported_locals.contains_key(name) {
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 self.cur_mut().emit(Instr::GetLocalCell { dst: tmp, slot });
-                                self.emit_live_export_sync(&name, tmp);
+                                self.emit_live_export_sync(name, tmp);
                                 self.cur_mut().next_reg = save;
                             }
                         }
@@ -2113,7 +2362,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 }
                                 self.cur_mut().emit(Instr::SetUpval { idx, src: tmp });
                                 if sync_export {
-                                    self.emit_live_export_sync(&name, tmp);
+                                    self.emit_live_export_sync(name, tmp);
                                 }
                                 if is_using {
                                     let keep_reg = self.cur_mut().alloc_reg();
@@ -2172,10 +2421,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> Result<(), CompileError> {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
+                let name = self.ast.get_utf8(ident.name(self.ast));
                 if declare {
                     if is_global_top {
-                        let name_id = self.intern_str(&name);
+                        let name_id = self.intern_str(name);
                         self.cur_mut().emit(Instr::SetGlobal {
                             name: name_id,
                             src: val_reg,
@@ -2184,30 +2433,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
                             && (self.cur().scope_depth == 1
-                                || (is_var && self.resolves_to_module_top_binding(&name)));
+                                || (is_var && self.resolves_to_module_top_binding(name)));
                         let existing = if sync_export {
-                            self.resolve_variable(&name)
+                            self.resolve_variable(name)
                         } else if is_var {
-                            self.cur().lookup_local(&name)
+                            self.cur().lookup_local(name)
                         } else {
                             None
                         };
                         let storage = match existing {
                             Some(s) => s,
                             None => {
-                                let sym = self.semantic.symbol_of(ident.node_id().into_raw());
-                                let captured =
-                                    sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                                self.cur_mut().declare_local(name.clone(), captured)
+                                let captured = self.is_captured(ident.node_id().into_raw());
+                                self.cur_mut().declare_local(Cow::Borrowed(name), captured)
                             }
                         };
                         self.emit_store_storage(storage, val_reg);
                         if sync_export {
-                            self.emit_live_export_sync(&name, val_reg);
+                            self.emit_live_export_sync(name, val_reg);
                         }
                     }
                 } else {
-                    self.emit_store_var(&name, val_reg);
+                    self.emit_store_var(name, val_reg);
                 }
                 Ok(())
             }
@@ -2244,11 +2491,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             BindingPatternData::ArrayPattern(arr_pat) => {
-                let elements: Vec<Option<BindingPattern<B>>> = arr_pat
-                    .elements(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
                 let save_outer = self.cur().next_reg;
                 let iter_reg = self.cur_mut().alloc_reg();
                 let done_reg = self.cur_mut().alloc_reg();
@@ -2259,7 +2501,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_async: false,
                 });
                 self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
-                for elem in &elements {
+                for id in arr_pat.elements(self.ast).iter() {
+                    let elem = self.ast.get_node_in_sub_range(id);
                     let skip_step = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -2280,7 +2523,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().patch_jump(after_step, bind_pc);
                     if let Some(sub_pat) = elem {
                         self.bind_pattern_with_kind(
-                            *sub_pat,
+                            sub_pat,
                             item_reg,
                             is_global_top,
                             declare,
@@ -2339,12 +2582,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             BindingPatternData::ObjectPattern(obj_pat) => {
-                let props: Vec<BindingProperty<B>> = obj_pat
-                    .properties(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-                for prop in props {
+                for id in obj_pat.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
                     let item_reg = self.cur_mut().alloc_reg();
                     if prop.computed(self.ast) {
@@ -2357,7 +2596,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         });
                     } else if let Some(key_str) = self.static_property_key_name(prop.key(self.ast))
                     {
-                        let key_id = self.intern_str(&key_str);
+                        let key_id = self.intern_cow(key_str);
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: item_reg,
@@ -2395,7 +2634,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_while(
         &mut self,
         w: WhileStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
@@ -2433,7 +2672,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_do_while(
         &mut self,
         dw: DoWhileStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
@@ -2469,7 +2708,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_for(
         &mut self,
         f: ForStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         self.enter_scope();
         let mut rebox_cells: Vec<u16> = Vec::new();
@@ -2551,7 +2790,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_for_of(
         &mut self,
         fof: ForOfStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         let is_await = fof.r#await(self.ast);
         let outer_scope_depth = self.cur().scope_depth;
@@ -2701,7 +2940,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_for_in(
         &mut self,
         fin: ForInStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         self.enter_scope();
         let obj_reg = self.cur_mut().alloc_reg();
@@ -2796,22 +3035,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_switch(
         &mut self,
         sw: SwitchStatement<B>,
-        label: Option<String>,
+        label: Option<&'a str>,
     ) -> Result<(), CompileError> {
         let save = self.cur().next_reg;
         let disc_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(sw.discriminant(self.ast), disc_reg)?;
 
-        let cases: Vec<SwitchCase<B>> = sw
-            .cases(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let cases = sw.cases(self.ast);
 
         let mut case_jumps: Vec<(usize, usize)> = Vec::new();
         let mut default_idx: Option<usize> = None;
 
-        for (i, &case) in cases.iter().enumerate() {
+        for (i, id) in cases.iter().enumerate() {
+            let case = self.ast.get_node_in_sub_range(id);
             if let Some(test) = case.test(self.ast) {
                 let test_reg = self.cur_mut().alloc_reg();
                 let eq_reg = self.cur_mut().alloc_reg();
@@ -2842,14 +3078,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
 
         let mut case_pcs = vec![0u32; cases.len()];
-        for (i, &case) in cases.iter().enumerate() {
+        for (i, id) in cases.iter().enumerate() {
+            let case = self.ast.get_node_in_sub_range(id);
             case_pcs[i] = self.cur().current_pc();
-            let stmts: Vec<Stmt<B>> = case
-                .consequent(self.ast)
-                .iter()
-                .map(|id| self.ast.get_node_in_sub_range(id))
-                .collect();
-            for s in stmts {
+            for cid in case.consequent(self.ast).iter() {
+                let s = self.ast.get_node_in_sub_range(cid);
                 self.compile_stmt(s)?;
             }
         }
@@ -2875,20 +3108,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_try(&mut self, try_stmt: TryStatement<B>) -> Result<(), CompileError> {
         let handler = try_stmt.handler(self.ast);
         let finalizer = try_stmt.finalizer(self.ast);
-        let fin_stmts: Option<Vec<Stmt<B>>> = finalizer.map(|fin| {
-            fin.body(self.ast)
-                .iter()
-                .map(|id| self.ast.get_node_in_sub_range(id))
-                .collect()
-        });
+        let fin_stmts: Option<SubRange<Stmt<B>>> = finalizer.map(|fin| fin.body(self.ast));
 
         let try_depth = self.cur().try_exclusions.len();
         self.cur_mut().try_exclusions.push(Vec::new());
 
-        if let Some(ref stmts) = fin_stmts {
+        if let Some(stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
             self.cur_mut().finally_stack.push(FinallyEntry {
-                stmts: stmts.clone(),
+                stmts,
                 loop_depth,
                 try_depth,
             });
@@ -2907,13 +3135,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let outer_try_start = self.cur().current_pc();
         let try_start = outer_try_start;
         self.enter_scope();
-        let block_stmts: Vec<Stmt<B>> = try_stmt
-            .block(self.ast)
-            .body(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
-        for s in block_stmts {
+        for id in try_stmt.block(self.ast).body(self.ast).iter() {
+            let s = self.ast.get_node_in_sub_range(id);
             self.compile_stmt(s)?;
         }
         self.leave_scope();
@@ -2937,13 +3160,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let Some(param) = catch.param(self.ast) {
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
-            let catch_stmts: Vec<Stmt<B>> = catch
-                .body(self.ast)
-                .body(self.ast)
-                .iter()
-                .map(|id| self.ast.get_node_in_sub_range(id))
-                .collect();
-            for s in catch_stmts {
+            for id in catch.body(self.ast).body(self.ast).iter() {
+                let s = self.ast.get_node_in_sub_range(id);
                 self.compile_stmt(s)?;
             }
             self.leave_scope();
@@ -2965,7 +3183,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
             // Normal completion path: execute finally, then jump past exception-rethrow finally.
             self.enter_scope();
-            for &s in &stmts {
+            for id in stmts.iter() {
+                let s = self.ast.get_node_in_sub_range(id);
                 self.compile_stmt(s)?;
             }
             self.leave_scope();
@@ -2982,7 +3201,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 &exclusions,
             );
             self.enter_scope();
-            for &s in &stmts {
+            for id in stmts.iter() {
+                let s = self.ast.get_node_in_sub_range(id);
                 self.compile_stmt(s)?;
             }
             self.leave_scope();
@@ -3000,7 +3220,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     ret_reg: unwind.ret_reg,
                 });
                 self.enter_scope();
-                for &s in &stmts {
+                for id in stmts.iter() {
+                    let s = self.ast.get_node_in_sub_range(id);
                     self.compile_stmt(s)?;
                 }
                 self.leave_scope();
@@ -3021,18 +3242,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> Result<u32, CompileError> {
         let proto_id = match reserved_proto_id {
             Some(id) => id,
-            None => {
-                let id = self.functions.len() as u32;
-                self.functions.push(None);
-                id
-            }
+            None => self.reserve_proto(),
         };
 
         let name = func
             .id(self.ast)
-            .map(|id| self.ast.get_utf8(id.name(self.ast)).to_owned())
-            .unwrap_or_else(|| "<anonymous>".to_owned());
-        let name_str = self.intern_str(&name);
+            .map(|id| self.ast.get_utf8(id.name(self.ast)))
+            .unwrap_or("<anonymous>");
+        let name_str = self.intern_str(name);
 
         let params = func.params(self.ast);
         let is_generator = func.generator(self.ast);
@@ -3054,8 +3271,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         arrow: ArrowFunctionExpression<B>,
     ) -> Result<u32, CompileError> {
-        let proto_id = self.functions.len() as u32;
-        self.functions.push(None);
+        let proto_id = self.reserve_proto();
         let name_str = self.intern_str("<arrow>");
         let params = arrow.params(self.ast);
         let is_async = arrow.r#async(self.ast);
@@ -3084,36 +3300,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_generator: bool,
         is_async: bool,
     ) -> Result<(), CompileError> {
-        let items: Vec<FormalParameterItem<B>> = params
-            .items(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let items = params.items(self.ast);
         let rest = params.rest(self.ast);
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
-        let mut builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_generator = is_generator;
         builder.is_async = is_async;
-        self.fn_stack.push(builder);
 
-        self.bind_formal_params(&items, rest)?;
+        self.bind_formal_params(items, rest)?;
 
         // Hoist inner function declarations
-        let stmts: Vec<Stmt<B>> = body
-            .body(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let stmts = body.body(self.ast);
 
         // Hoist inner `var` declarations (shallow/nested in blocks/ifs/loops) initialized to undefined
-        let mut hoisted_vars: Vec<(String, Option<SymbolId>)> = Vec::new();
-        self.collect_hoisted_vars(&stmts, &mut hoisted_vars);
-        for (vname, sym) in hoisted_vars {
-            if self.cur().lookup_local(&vname).is_none() {
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                let storage = self.cur_mut().declare_local(vname, captured);
+        let mut hoisted_vars: Vec<(&'a str, bool)> = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for (vname, captured) in hoisted_vars {
+            if self.cur().lookup_local(vname).is_none() {
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
                 if let VarStorage::LocalReg(r) = storage {
                     self.cur_mut().emit(Instr::LoadUndef { dst: r });
                 }
@@ -3121,17 +3327,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let mut hoisted = Vec::new();
-        for &stmt in &stmts {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
                 && let DeclData::Function(f) = self.ast.decl_data(decl)
                 && let Some(id) = f.id(self.ast)
             {
-                let fname = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                let storage = self.cur_mut().declare_local(fname, captured);
-                let inner_id = self.functions.len() as u32;
-                self.functions.push(None);
+                let fname = self.ast.get_utf8(id.name(self.ast));
+                let captured = self.is_captured(id.node_id().into_raw());
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(fname), captured);
+                let inner_id = self.reserve_proto();
                 hoisted.push((f, inner_id, storage));
             }
         }
@@ -3146,7 +3351,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = tmp;
         }
 
-        for &stmt in &stmts {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
             if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
                 && matches!(self.ast.decl_data(decl), DeclData::Function(_))
             {
@@ -3160,98 +3366,77 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
 
-        let proto = self.fn_stack.pop().unwrap().finish();
-        self.functions[proto_id as usize] = Some(proto);
+        let proto = self.pop_builder();
+        self.functions[proto_id as usize] = proto;
         Ok(())
     }
 
-    fn collect_hoisted_vars(&self, stmts: &[Stmt<B>], out: &mut Vec<(String, Option<SymbolId>)>) {
-        for &stmt in stmts {
-            match self.ast.stmt_data(stmt) {
-                StmtData::Declaration(decl) => {
-                    if let DeclData::VariableDeclaration(vd) = self.ast.decl_data(decl)
-                        && vd.kind(self.ast) == VariableKind::Var
-                    {
-                        for id in vd.declarators(self.ast).iter() {
-                            let d = self.ast.get_node_in_sub_range(id);
-                            self.collect_pat_idents(d.id(self.ast), out);
-                        }
-                    }
-                }
-                StmtData::BlockStatement(b) => {
-                    let sub: Vec<Stmt<B>> = b
-                        .body(self.ast)
-                        .iter()
-                        .map(|id| self.ast.get_node_in_sub_range(id))
-                        .collect();
-                    self.collect_hoisted_vars(&sub, out);
-                }
-                StmtData::IfStatement(ifs) => {
-                    self.collect_hoisted_vars(&[ifs.consequent(self.ast)], out);
-                    if let Some(alt) = ifs.alternate(self.ast) {
-                        self.collect_hoisted_vars(&[alt], out);
-                    }
-                }
-                StmtData::WhileStatement(w) => {
-                    self.collect_hoisted_vars(&[w.body(self.ast)], out);
-                }
-                StmtData::DoWhileStatement(dw) => {
-                    self.collect_hoisted_vars(&[dw.body(self.ast)], out);
-                }
-                StmtData::ForStatement(f) => {
-                    if let Some(init) = f.init(self.ast)
-                        && let ForStatementInitData::VariableDeclaration(vd) =
-                            self.ast.for_statement_init_data(init)
-                        && vd.kind(self.ast) == VariableKind::Var
-                    {
-                        for id in vd.declarators(self.ast).iter() {
-                            let d = self.ast.get_node_in_sub_range(id);
-                            self.collect_pat_idents(d.id(self.ast), out);
-                        }
-                    }
-                    self.collect_hoisted_vars(&[f.body(self.ast)], out);
-                }
-                StmtData::TryStatement(t) => {
-                    let b: Vec<Stmt<B>> = t
-                        .block(self.ast)
-                        .body(self.ast)
-                        .iter()
-                        .map(|id| self.ast.get_node_in_sub_range(id))
-                        .collect();
-                    self.collect_hoisted_vars(&b, out);
-                    if let Some(h) = t.handler(self.ast) {
-                        let cb: Vec<Stmt<B>> = h
-                            .body(self.ast)
-                            .body(self.ast)
-                            .iter()
-                            .map(|id| self.ast.get_node_in_sub_range(id))
-                            .collect();
-                        self.collect_hoisted_vars(&cb, out);
-                    }
-                    if let Some(fin) = t.finalizer(self.ast) {
-                        let fb: Vec<Stmt<B>> = fin
-                            .body(self.ast)
-                            .iter()
-                            .map(|id| self.ast.get_node_in_sub_range(id))
-                            .collect();
-                        self.collect_hoisted_vars(&fb, out);
-                    }
-                }
-                _ => {}
-            }
+    fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<(&'a str, bool)>) {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            self.collect_hoisted_vars_stmt(stmt, out);
         }
     }
 
-    fn collect_pat_idents(
-        &self,
-        pat: BindingPattern<B>,
-        out: &mut Vec<(String, Option<SymbolId>)>,
-    ) {
+    fn collect_hoisted_vars_stmt(&self, stmt: Stmt<B>, out: &mut Vec<(&'a str, bool)>) {
+        match self.ast.stmt_data(stmt) {
+            StmtData::Declaration(decl) => {
+                if let DeclData::VariableDeclaration(vd) = self.ast.decl_data(decl)
+                    && vd.kind(self.ast) == VariableKind::Var
+                {
+                    for id in vd.declarators(self.ast).iter() {
+                        let d = self.ast.get_node_in_sub_range(id);
+                        self.collect_pat_idents(d.id(self.ast), out);
+                    }
+                }
+            }
+            StmtData::BlockStatement(b) => {
+                self.collect_hoisted_vars(b.body(self.ast), out);
+            }
+            StmtData::IfStatement(ifs) => {
+                self.collect_hoisted_vars_stmt(ifs.consequent(self.ast), out);
+                if let Some(alt) = ifs.alternate(self.ast) {
+                    self.collect_hoisted_vars_stmt(alt, out);
+                }
+            }
+            StmtData::WhileStatement(w) => {
+                self.collect_hoisted_vars_stmt(w.body(self.ast), out);
+            }
+            StmtData::DoWhileStatement(dw) => {
+                self.collect_hoisted_vars_stmt(dw.body(self.ast), out);
+            }
+            StmtData::ForStatement(f) => {
+                if let Some(init) = f.init(self.ast)
+                    && let ForStatementInitData::VariableDeclaration(vd) =
+                        self.ast.for_statement_init_data(init)
+                    && vd.kind(self.ast) == VariableKind::Var
+                {
+                    for id in vd.declarators(self.ast).iter() {
+                        let d = self.ast.get_node_in_sub_range(id);
+                        self.collect_pat_idents(d.id(self.ast), out);
+                    }
+                }
+                self.collect_hoisted_vars_stmt(f.body(self.ast), out);
+            }
+            StmtData::TryStatement(t) => {
+                self.collect_hoisted_vars(t.block(self.ast).body(self.ast), out);
+                if let Some(h) = t.handler(self.ast) {
+                    self.collect_hoisted_vars(h.body(self.ast).body(self.ast), out);
+                }
+                if let Some(fin) = t.finalizer(self.ast) {
+                    self.collect_hoisted_vars(fin.body(self.ast), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_pat_idents(&self, pat: BindingPattern<B>, out: &mut Vec<(&'a str, bool)>) {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                let sym = self.semantic.symbol_of(ident.node_id().into_raw());
-                out.push((name, sym));
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                let captured = self.is_captured(ident.node_id().into_raw());
+                out.push((name, captured));
             }
             BindingPatternData::AssignmentPattern(ap) => {
                 self.collect_pat_idents(ap.left(self.ast), out);
@@ -3288,36 +3473,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_arrow: bool,
         is_async: bool,
     ) -> Result<(), CompileError> {
-        let items: Vec<FormalParameterItem<B>> = params
-            .items(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let items = params.items(self.ast);
         let rest = params.rest(self.ast);
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
-        let mut builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_async = is_async;
-        self.fn_stack.push(builder);
 
-        self.bind_formal_params(&items, rest)?;
+        self.bind_formal_params(items, rest)?;
 
         let dst = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, dst)?;
         self.cur_mut().emit(Instr::Return { val: dst });
 
-        let proto = self.fn_stack.pop().unwrap().finish();
-        self.functions[proto_id as usize] = Some(proto);
+        let proto = self.pop_builder();
+        self.functions[proto_id as usize] = proto;
         Ok(())
     }
 
     fn bind_formal_params(
         &mut self,
-        items: &[FormalParameterItem<B>],
+        items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
     ) -> Result<(), CompileError> {
-        for (i, &item) in items.iter().enumerate() {
+        for (i, id) in items.iter().enumerate() {
+            let item = self.ast.get_node_in_sub_range(id);
             let param_reg = i as u16;
             let FormalParameterItemData::FormalParameter(fp) =
                 self.ast.formal_parameter_item_data(item)
@@ -3362,22 +3543,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> Result<(), CompileError> {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                let sym = self.semantic.symbol_of(ident.node_id().into_raw());
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                let captured = self.is_captured(ident.node_id().into_raw());
                 if captured {
                     let slot = self.cur().num_local_cells;
                     self.cur_mut().num_local_cells += 1;
                     self.cur_mut().captured_params.push((param_reg, slot));
                     self.cur_mut().locals.push(LocalBinding {
-                        name,
+                        name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
                         is_const: false,
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
-                        name,
+                        name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
                         is_const: false,
@@ -3401,18 +3581,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         cls: Class<B>,
         dst: u16,
         bind_decl: bool,
-    ) -> Result<Option<String>, CompileError> {
+    ) -> Result<Option<&'a str>, CompileError> {
         let name = cls
             .id(self.ast)
-            .map(|id| self.ast.get_utf8(id.name(self.ast)).to_owned());
+            .map(|id| self.ast.get_utf8(id.name(self.ast)));
         let has_super = cls.super_class(self.ast).is_some();
 
-        let elements: Vec<ClassElement<B>> = cls
-            .body(self.ast)
-            .body(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let elements = cls.body(self.ast).body(self.ast);
 
         // Capture outer declaration scope before entering any synthetic class scope so the
         // class binding remains visible after the synthetic scope is left.
@@ -3421,51 +3596,48 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.is_module && self.cur().is_top_level && self.cur().scope_depth == 1;
         let decl_storage = if bind_decl
             && !outer_is_global
-            && let Some(ref cname) = name
+            && let Some(cname) = name
         {
             let storage = if is_module_top {
                 self.resolve_variable(cname).unwrap_or_else(|| {
-                    let sym = cls
+                    let captured = cls
                         .id(self.ast)
-                        .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                    self.cur_mut().declare_local(cname.clone(), captured)
+                        .is_some_and(|id| self.is_captured(id.node_id().into_raw()));
+                    self.cur_mut().declare_local(Cow::Borrowed(cname), captured)
                 })
             } else {
-                let sym = cls
+                let captured = cls
                     .id(self.ast)
-                    .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                self.cur_mut().declare_local(cname.clone(), captured)
+                    .is_some_and(|id| self.is_captured(id.node_id().into_raw()));
+                self.cur_mut().declare_local(Cow::Borrowed(cname), captured)
             };
             Some(storage)
         } else {
             None
         };
 
-        let has_computed_keys =
-            elements
-                .iter()
-                .any(|&elem| match self.ast.class_element_data(elem) {
-                    ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
-                    ClassElementData::MethodDefinition(md) => {
-                        md.kind(self.ast) != MethodDefinitionKind::Constructor
-                            && md.computed(self.ast)
-                    }
-                    _ => false,
-                });
-        let has_private_members =
-            elements
-                .iter()
-                .any(|&elem| match self.ast.class_element_data(elem) {
-                    ClassElementData::MethodDefinition(md) => {
-                        !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
-                    }
-                    ClassElementData::PropertyDefinition(pd) => {
-                        !pd.computed(self.ast) && self.private_key_name(pd.key(self.ast)).is_some()
-                    }
-                    _ => false,
-                });
+        let has_computed_keys = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            match self.ast.class_element_data(elem) {
+                ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
+                ClassElementData::MethodDefinition(md) => {
+                    md.kind(self.ast) != MethodDefinitionKind::Constructor && md.computed(self.ast)
+                }
+                _ => false,
+            }
+        });
+        let has_private_members = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            match self.ast.class_element_data(elem) {
+                ClassElementData::MethodDefinition(md) => {
+                    !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
+                }
+                ClassElementData::PropertyDefinition(pd) => {
+                    !pd.computed(self.ast) && self.private_key_name(pd.key(self.ast)).is_some()
+                }
+                _ => false,
+            }
+        });
         let entered_class_scope = has_computed_keys || has_private_members;
         if entered_class_scope {
             self.enter_scope();
@@ -3478,9 +3650,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let synth_id = self.next_synth_id;
             self.next_synth_id += 1;
             let brand_var = format!("<priv_brand:{synth_id}>");
-            let storage = self
-                .cur_mut()
-                .declare_local_with_const(brand_var.clone(), true, true);
+            let storage =
+                self.cur_mut()
+                    .declare_local_with_const(Cow::Owned(brand_var.clone()), true, true);
             let VarStorage::LocalCell(slot) = storage else {
                 unreachable!()
             };
@@ -3496,22 +3668,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = brand_save;
 
             self.private_scopes.push((brand_var, FxHashMap::default()));
-            for &elem in &elements {
+            for id in elements.iter() {
+                let elem = self.ast.get_node_in_sub_range(id);
                 match self.ast.class_element_data(elem) {
                     ClassElementData::MethodDefinition(md) => {
                         if !md.computed(self.ast)
                             && let Some(pname) = self.private_key_name(md.key(self.ast))
-                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                            && !self.private_scopes.last().unwrap().1.contains_key(pname)
                         {
-                            self.alloc_private_slot(&pname);
+                            self.alloc_private_slot(pname);
                         }
                     }
                     ClassElementData::PropertyDefinition(pd) => {
                         if !pd.computed(self.ast)
                             && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                            && !self.private_scopes.last().unwrap().1.contains_key(pname)
                         {
-                            self.alloc_private_slot(&pname);
+                            self.alloc_private_slot(pname);
                         }
                     }
                     _ => {}
@@ -3541,7 +3714,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Evaluate all computed element property keys once in source order at class definition time.
         let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
         let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
-        for (elem_idx, &elem) in elements.iter().enumerate() {
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) if pd.computed(self.ast) => {
                     let key_save = self.cur().next_reg;
@@ -3554,9 +3728,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let synth_id = self.next_synth_id;
                     self.next_synth_id += 1;
                     let synth_name = format!("<cls_key:{synth_id}>");
-                    let storage =
-                        self.cur_mut()
-                            .declare_local_with_const(synth_name.clone(), true, true);
+                    let storage = self.cur_mut().declare_local_with_const(
+                        Cow::Owned(synth_name.clone()),
+                        true,
+                        true,
+                    );
                     let VarStorage::LocalCell(slot) = storage else {
                         unreachable!()
                     };
@@ -3590,7 +3766,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut static_methods = Vec::new();
         let mut static_inits = Vec::new();
 
-        for (elem_idx, &elem) in elements.iter().enumerate() {
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
             match self.ast.class_element_data(elem) {
                 ClassElementData::MethodDefinition(md) => {
                     if md.kind(self.ast) == MethodDefinitionKind::Constructor {
@@ -3624,8 +3801,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_function_into(cf, None, false)?
         } else {
             let id = self.functions.len() as u32;
-            let cname = self.intern_str(name.as_deref().unwrap_or("<class>"));
-            let mut fb: FunctionBuilder<B> =
+            let cname = self.intern_str(name.unwrap_or("<class>"));
+            let mut fb: FunctionBuilder<'a, B> =
                 FunctionBuilder::new(cname, 0, has_super, false, false);
             if has_super {
                 // Default derived constructor forwards arguments via `super(...args)`.
@@ -3641,18 +3818,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 fb.emit(Instr::LoadUndef { dst: r });
                 fb.emit(Instr::Return { val: r });
             }
-            self.functions.push(Some(fb.finish()));
+            self.functions.push(fb.finish());
             id
         };
 
         // Compile instance field + private method initializer function if needed.
         let field_init_proto_id =
             if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
-                let init_id = self.functions.len() as u32;
-                self.functions.push(None);
+                let init_id = self.reserve_proto();
                 let init_name = self.intern_str("<field_init>");
-                let fb = FunctionBuilder::new(init_name, 0, false, false, false);
-                self.fn_stack.push(fb);
+                self.push_builder(init_name, 0, false, false, false);
 
                 let this_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
@@ -3671,7 +3846,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         MethodDefinitionKind::Set => 3u8,
                         _ => 1u8,
                     };
-                    self.emit_define_private(this_reg, &pname, mreg, kind);
+                    self.emit_define_private(this_reg, pname, mreg, kind);
                 }
 
                 // Initialize instance fields (public and private).
@@ -3685,7 +3860,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        self.emit_define_private(this_reg, &pname, val_reg, 0);
+                        self.emit_define_private(this_reg, pname, val_reg, 0);
                     } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.emit_load_lexical_var(key_reg, key_var);
@@ -3695,7 +3870,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
-                        let key_id = self.intern_str(&fname);
+                        let key_id = self.intern_cow(fname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: this_reg,
                             key: key_id,
@@ -3707,8 +3882,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let undef = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::LoadUndef { dst: undef });
                 self.cur_mut().emit(Instr::Return { val: undef });
-                let proto = self.fn_stack.pop().unwrap().finish();
-                self.functions[init_id as usize] = Some(proto);
+                let proto = self.pop_builder();
+                self.functions[init_id as usize] = proto;
                 Some(init_id)
             } else {
                 None
@@ -3801,7 +3976,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     MethodDefinitionKind::Set => 3u8,
                     _ => 1u8,
                 };
-                self.emit_define_private(dst, &pname, fn_reg, kind);
+                self.emit_define_private(dst, pname, fn_reg, kind);
             } else {
                 self.emit_install_class_method(
                     dst,
@@ -3814,7 +3989,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Bind class declaration name before static fields/blocks run (ECMA-262).
-        if bind_decl && let Some(ref cname) = name {
+        if bind_decl && let Some(cname) = name {
             if outer_is_global {
                 let name_id = self.intern_str(cname);
                 self.cur_mut().emit(Instr::SetGlobal {
@@ -3836,16 +4011,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(init_expr) = pd.value(self.ast) {
                         // Evaluate initializer with `this = dst` via helper closure.
-                        let sinit_id = self.functions.len() as u32;
-                        self.functions.push(None);
+                        let sinit_id = self.reserve_proto();
                         let sname = self.intern_str("<static_field>");
-                        let fb = FunctionBuilder::new(sname, 0, false, false, false);
-                        self.fn_stack.push(fb);
+                        self.push_builder(sname, 0, false, false, false);
                         let r = self.cur_mut().alloc_reg();
                         self.compile_expr_into(init_expr, r)?;
                         self.cur_mut().emit(Instr::Return { val: r });
-                        let proto = self.fn_stack.pop().unwrap().finish();
-                        self.functions[sinit_id as usize] = Some(proto);
+                        let proto = self.pop_builder();
+                        self.functions[sinit_id as usize] = proto;
                         let fn_reg = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::MakeClosure {
                             dst: fn_reg,
@@ -3868,7 +4041,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        self.emit_define_private(dst, &pname, val_reg, 0);
+                        self.emit_define_private(dst, pname, val_reg, 0);
                     } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.emit_load_lexical_var(key_reg, key_var);
@@ -3878,7 +4051,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
-                        let key_id = self.intern_str(&fname);
+                        let key_id = self.intern_cow(fname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
@@ -3887,24 +4060,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
                 ClassElementData::StaticBlock(sb) => {
-                    let sb_id = self.functions.len() as u32;
-                    self.functions.push(None);
+                    let sb_id = self.reserve_proto();
                     let sb_name = self.intern_str("<static_block>");
-                    let fb = FunctionBuilder::new(sb_name, 0, false, false, false);
-                    self.fn_stack.push(fb);
-                    let stmts: Vec<Stmt<B>> = sb
-                        .body(self.ast)
-                        .iter()
-                        .map(|id| self.ast.get_node_in_sub_range(id))
-                        .collect();
-                    for s in stmts {
+                    self.push_builder(sb_name, 0, false, false, false);
+                    for id in sb.body(self.ast).iter() {
+                        let s = self.ast.get_node_in_sub_range(id);
                         self.compile_stmt(s)?;
                     }
                     let undef = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::LoadUndef { dst: undef });
                     self.cur_mut().emit(Instr::Return { val: undef });
-                    let proto = self.fn_stack.pop().unwrap().finish();
-                    self.functions[sb_id as usize] = Some(proto);
+                    let proto = self.pop_builder();
+                    self.functions[sb_id as usize] = proto;
                     let fn_reg = self.cur_mut().alloc_reg();
                     let ignored = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::MakeClosure {
@@ -3954,7 +4121,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if md.computed(self.ast) {
                     self.compile_property_key_expr(md.key(self.ast), key_reg)?;
                 } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-                    let sid = self.intern_str(&mname);
+                    let sid = self.intern_cow(mname);
                     let cid = self.add_const(ConstValue::Str(sid));
                     self.cur_mut().emit(Instr::LoadConst {
                         dst: key_reg,
@@ -3988,7 +4155,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 val: fn_reg,
             });
         } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-            let key_id = self.intern_str(&mname);
+            let key_id = self.intern_cow(mname);
             self.cur_mut().emit(Instr::DefineOwnProp {
                 obj: target_obj,
                 key: key_id,
@@ -3998,11 +4165,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn private_key_name(&self, key: PropertyKey<B>) -> Option<String> {
+    fn private_key_name(&self, key: PropertyKey<B>) -> Option<&'a str> {
         if let PropertyKeyData::Expr(e) = self.ast.property_key_data(key)
             && let ExprData::PrivateIdentifier(pi) = self.ast.expr_data(e)
         {
-            return Some(self.ast.get_utf8(pi.name(self.ast)).to_owned());
+            return Some(self.ast.get_utf8(pi.name(self.ast)));
         }
         None
     }
@@ -4030,14 +4197,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         message: "SyntaxError: Invalid BigInt literal".to_owned(),
                     })?
                     .to_string();
-                let str_id = self.intern_str(&val);
+                let str_id = self.intern_cow(Cow::Owned(val));
                 let idx = self.add_const(ConstValue::BigInt(str_id));
                 self.cur_mut().emit(Instr::LoadConst { dst, idx });
                 Ok(())
             }
             ExprData::StringLiteral(s) => {
                 let text = self.ast.get_wtf8(s.value(self.ast)).to_string_lossy();
-                let str_id = self.intern_str(&text);
+                let str_id = self.intern_cow(text);
                 let idx = self.add_const(ConstValue::Str(str_id));
                 self.cur_mut().emit(Instr::LoadConst { dst, idx });
                 Ok(())
@@ -4059,32 +4226,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::IdentifierReference(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
+                let name = self.ast.get_utf8(ident.name(self.ast));
                 if name == "undefined" && self.resolve_variable("undefined").is_none() {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
-                    self.emit_load_var(dst, &name);
+                    self.emit_load_var(dst, name);
                 }
                 Ok(())
             }
             ExprData::TemplateLiteral(tpl) => {
-                let quasis: Vec<TemplateElement<B>> = tpl
-                    .quasis(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-                let exprs: Vec<Expr<B>> = tpl
-                    .expressions(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-
+                let mut quasis_iter = tpl.quasis(self.ast).iter();
+                let first_quasi = self
+                    .ast
+                    .get_node_in_sub_range(quasis_iter.next().expect("template quasi"));
                 let first_text = self
                     .ast
-                    .get_wtf8(quasis[0].cooked(self.ast))
-                    .to_string_lossy()
-                    .into_owned();
-                let first_sid = self.intern_str(&first_text);
+                    .get_wtf8(first_quasi.cooked(self.ast))
+                    .to_string_lossy();
+                let first_sid = self.intern_cow(first_text);
                 let first_cid = self.add_const(ConstValue::Str(first_sid));
                 self.cur_mut().emit(Instr::LoadConst {
                     dst,
@@ -4093,7 +4252,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
                 let save = self.cur().next_reg;
                 let tmp = self.cur_mut().alloc_reg();
-                for (i, &e) in exprs.iter().enumerate() {
+                for eid in tpl.expressions(self.ast).iter() {
+                    let e = self.ast.get_node_in_sub_range(eid);
                     self.compile_expr_into(e, tmp)?;
                     self.cur_mut().emit(Instr::ToString { dst: tmp, src: tmp });
                     self.cur_mut().emit(Instr::Add {
@@ -4101,13 +4261,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         lhs: dst,
                         rhs: tmp,
                     });
+                    let next_quasi = self
+                        .ast
+                        .get_node_in_sub_range(quasis_iter.next().expect("template quasi"));
                     let qtext = self
                         .ast
-                        .get_wtf8(quasis[i + 1].cooked(self.ast))
-                        .to_string_lossy()
-                        .into_owned();
+                        .get_wtf8(next_quasi.cooked(self.ast))
+                        .to_string_lossy();
                     if !qtext.is_empty() {
-                        let qsid = self.intern_str(&qtext);
+                        let qsid = self.intern_cow(qtext);
                         let qcid = self.add_const(ConstValue::Str(qsid));
                         self.cur_mut().emit(Instr::LoadConst {
                             dst: tmp,
@@ -4146,7 +4308,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             } else if let Some(name) =
                                 self.static_property_key_name(mem.property(self.ast))
                             {
-                                let sid = self.intern_str(&name);
+                                let sid = self.intern_cow(name);
                                 let cid = self.add_const(ConstValue::Str(sid));
                                 self.cur_mut().emit(Instr::LoadConst {
                                     dst: key_reg,
@@ -4169,13 +4331,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if self.cur().with_scopes.is_empty()
                             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
-                            let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                            if self.resolve_variable(&name).is_none()
+                            let name = self.ast.get_utf8(ident.name(self.ast));
+                            if self.resolve_variable(name).is_none()
                                 && !(name == "arguments"
                                     && !self.cur().is_arrow
                                     && !self.cur().is_top_level)
                             {
-                                let name_id = self.intern_str(&name);
+                                let name_id = self.intern_str(name);
                                 self.cur_mut()
                                     .emit(Instr::GetGlobalOrUndef { dst, name: name_id });
                                 self.cur_mut().emit(Instr::TypeOf { dst, src: dst });
@@ -4258,13 +4420,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::SequenceExpression(seq) => {
-                let exprs: Vec<Expr<B>> = seq
-                    .expressions(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-                for (i, &e) in exprs.iter().enumerate() {
-                    if i + 1 == exprs.len() {
+                let exprs = seq.expressions(self.ast);
+                let len = exprs.len();
+                for (i, id) in exprs.iter().enumerate() {
+                    let e = self.ast.get_node_in_sub_range(id);
+                    if i + 1 == len {
                         self.compile_expr_into(e, dst)?;
                     } else {
                         let save = self.cur().next_reg;
@@ -4429,10 +4589,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::RegExpLiteral(re) => {
-                let pat = self.ast.get_utf8(re.pattern(self.ast)).to_owned();
-                let flg = self.ast.get_utf8(re.flags(self.ast)).to_owned();
-                let pattern = self.intern_str(&pat);
-                let flags = self.intern_str(&flg);
+                let pat = self.ast.get_utf8(re.pattern(self.ast));
+                let flg = self.ast.get_utf8(re.flags(self.ast));
+                let pattern = self.intern_str(pat);
+                let flags = self.intern_str(flg);
                 self.cur_mut().emit(Instr::NewRegExp {
                     dst,
                     pattern,
@@ -4455,10 +4615,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if op == BinaryOperator::In
             && let ExprData::PrivateIdentifier(pi) = self.ast.expr_data(left_expr)
         {
-            let pname = self.ast.get_utf8(pi.name(self.ast)).to_owned();
+            let pname = self.ast.get_utf8(pi.name(self.ast));
             let save = self.cur().next_reg;
             let rhs = self.compile_operand(right_expr)?;
-            self.emit_has_private(dst, rhs, &pname)?;
+            self.emit_has_private(dst, rhs, pname)?;
             self.cur_mut().next_reg = save;
             return Ok(());
         }
@@ -4528,8 +4688,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// directly with zero copy when `expr` is a non-captured local identifier!
     fn compile_operand(&mut self, expr: Expr<B>) -> Result<u16, CompileError> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
-            let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-            if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name) {
+            let name = self.ast.get_utf8(ident.name(self.ast));
+            if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name) {
                 return Ok(r);
             }
         }
@@ -4545,41 +4705,47 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         match self.ast.simple_assignment_target_data(arg) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                let no_inner_with = self.cur().inner_with_count(&name) == 0;
-                if no_inner_with && self.is_const_binding(&name) {
-                    let msg = self.intern_str("Assignment to constant variable.");
-                    self.cur_mut().emit(Instr::ThrowTypeError { msg });
-                    return Ok(());
-                }
-                if no_inner_with
-                    && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
-                {
-                    if prefix {
-                        self.cur_mut().emit(if is_inc {
-                            Instr::Inc { reg: r }
-                        } else {
-                            Instr::Dec { reg: r }
-                        });
-                        if dst != r {
-                            self.cur_mut().emit(Instr::Move { dst, src: r });
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                let no_inner_with = self.cur().inner_with_count(name) == 0;
+                if no_inner_with {
+                    if let Some((storage, is_const)) = self.cur().lookup_local_with_const(name) {
+                        if is_const {
+                            let msg = self.intern_str("Assignment to constant variable.");
+                            self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                            return Ok(());
                         }
-                    } else {
-                        if dst != r {
-                            self.cur_mut().emit(Instr::Move { dst, src: r });
+                        if let VarStorage::LocalReg(r) = storage {
+                            if prefix {
+                                self.cur_mut().emit(if is_inc {
+                                    Instr::Inc { reg: r }
+                                } else {
+                                    Instr::Dec { reg: r }
+                                });
+                                if dst != r {
+                                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                                }
+                            } else {
+                                if dst != r {
+                                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                                }
+                                self.cur_mut().emit(if is_inc {
+                                    Instr::Inc { reg: r }
+                                } else {
+                                    Instr::Dec { reg: r }
+                                });
+                            }
+                            return Ok(());
                         }
-                        self.cur_mut().emit(if is_inc {
-                            Instr::Inc { reg: r }
-                        } else {
-                            Instr::Dec { reg: r }
-                        });
+                    } else if self.is_const_binding(name) {
+                        let msg = self.intern_str("Assignment to constant variable.");
+                        self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                        return Ok(());
                     }
-                    return Ok(());
                 }
 
                 let save = self.cur().next_reg;
                 let cur_val = self.cur_mut().alloc_reg();
-                self.emit_load_var(cur_val, &name);
+                self.emit_load_var(cur_val, name);
                 if !prefix {
                     self.cur_mut().emit(Instr::Move { dst, src: cur_val });
                 }
@@ -4588,7 +4754,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     Instr::Dec { reg: cur_val }
                 });
-                self.emit_store_var(&name, cur_val);
+                self.emit_store_var(name, cur_val);
                 if prefix {
                     self.cur_mut().emit(Instr::Move { dst, src: cur_val });
                 }
@@ -4603,7 +4769,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    self.emit_get_private(val_reg, obj_reg, &pname)?;
+                    self.emit_get_private(val_reg, obj_reg, pname)?;
                     if !prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
@@ -4612,14 +4778,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         Instr::Dec { reg: val_reg }
                     });
-                    self.emit_set_private(obj_reg, &pname, val_reg)?;
+                    self.emit_set_private(obj_reg, pname, val_reg)?;
                     if prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&key_name);
+                    let key_id = self.intern_cow(key_name);
                     let ic1 = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst: val_reg,
@@ -4705,25 +4871,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         match self.ast.simple_assignment_target_data(simple) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
+                let name = self.ast.get_utf8(ident.name(self.ast));
                 let save = self.cur().next_reg;
-                let lhs = if self.cur().inner_with_count(&name) == 0
-                    && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
+                let lhs = if self.cur().inner_with_count(name) == 0
+                    && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
                 {
                     r
                 } else {
                     let r = self.cur_mut().alloc_reg();
-                    self.emit_load_var(r, &name);
+                    self.emit_load_var(r, name);
                     r
                 };
                 if let Some(skip) = self.emit_logical_assign_guard(op, dst, lhs) {
                     self.compile_expr_into(right, dst)?;
-                    self.emit_store_var(&name, dst);
+                    self.emit_store_var(name, dst);
                     let after = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip, after);
                 } else {
                     self.emit_compound_op(op, dst, lhs, right)?;
-                    self.emit_store_var(&name, dst);
+                    self.emit_store_var(name, dst);
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -4736,20 +4902,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    self.emit_get_private(cur_reg, obj_reg, &pname)?;
+                    self.emit_get_private(cur_reg, obj_reg, pname)?;
                     if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
                         self.compile_expr_into(right, dst)?;
-                        self.emit_set_private(obj_reg, &pname, dst)?;
+                        self.emit_set_private(obj_reg, pname, dst)?;
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
                         self.emit_compound_op(op, dst, cur_reg, right)?;
-                        self.emit_set_private(obj_reg, &pname, dst)?;
+                        self.emit_set_private(obj_reg, pname, dst)?;
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&key_name);
+                    let key_id = self.intern_cow(key_name);
                     let ic1 = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst: cur_reg,
@@ -4943,8 +5109,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> Result<(), CompileError> {
         match self.ast.simple_assignment_target_data(target) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                self.emit_store_var(&name, val_reg);
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_store_var(name, val_reg);
                 Ok(())
             }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
@@ -4953,11 +5119,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    self.emit_set_private(obj_reg, &pname, val_reg)?;
+                    self.emit_set_private(obj_reg, pname, val_reg)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&key_name);
+                    let key_id = self.intern_cow(key_name);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::SetProp {
                         obj: obj_reg,
@@ -4993,7 +5159,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !mem.computed(self.ast)
                 && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
             {
-                let key_id = self.intern_str(&key_name);
+                let key_id = self.intern_cow(key_name);
                 self.cur_mut()
                     .emit(Instr::GetSuperProp { dst, key: key_id });
             } else {
@@ -5020,11 +5186,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !mem.computed(self.ast)
             && let Some(pname) = self.private_key_name(mem.property(self.ast))
         {
-            self.emit_get_private(dst, obj_reg, &pname)?;
+            self.emit_get_private(dst, obj_reg, pname)?;
         } else if !mem.computed(self.ast)
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
-            let key_id = self.intern_str(&key_name);
+            let key_id = self.intern_cow(key_name);
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst,
@@ -5090,11 +5256,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    self.emit_get_private(dst, obj_reg, &pname)?;
+                    self.emit_get_private(dst, obj_reg, pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&key_name);
+                    let key_id = self.intern_cow(key_name);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst,
@@ -5131,12 +5297,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !mem.computed(self.ast)
                         && let Some(pname) = self.private_key_name(mem.property(self.ast))
                     {
-                        self.emit_get_private(callee_reg, this_reg, &pname)?;
+                        self.emit_get_private(callee_reg, this_reg, pname)?;
                     } else if !mem.computed(self.ast)
                         && let Some(key_name) =
                             self.static_property_key_name(mem.property(self.ast))
                     {
-                        let key_id = self.intern_str(&key_name);
+                        let key_id = self.intern_cow(key_name);
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: callee_reg,
@@ -5166,14 +5332,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     short_jumps.push(jp);
                 }
 
-                let args: Vec<Argument<B>> = call
-                    .arguments(self.ast)
-                    .iter()
-                    .map(|id| self.ast.get_node_in_sub_range(id))
-                    .collect();
-                let has_spread = args
-                    .iter()
-                    .any(|&a| matches!(self.ast.argument_data(a), ArgumentData::SpreadElement(_)));
+                let args = call.arguments(self.ast);
+                let has_spread = args.iter().any(|id| {
+                    matches!(
+                        self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                        ArgumentData::SpreadElement(_)
+                    )
+                });
                 if has_spread {
                     let arr_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::NewArray {
@@ -5182,7 +5347,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         count: 0,
                     });
                     let tmp = self.cur_mut().alloc_reg();
-                    for arg in args {
+                    for id in args.iter() {
+                        let arg = self.ast.get_node_in_sub_range(id);
                         match self.ast.argument_data(arg) {
                             ArgumentData::Expr(e) => {
                                 self.compile_expr_into(e, tmp)?;
@@ -5209,7 +5375,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let argc = args.len() as u16;
                     let args_start = self.cur_mut().alloc_regs(argc);
-                    for (i, arg) in args.into_iter().enumerate() {
+                    for (i, id) in args.iter().enumerate() {
+                        let arg = self.ast.get_node_in_sub_range(id);
                         if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                             self.compile_expr_into(e, args_start + i as u16)?;
                         }
@@ -5244,7 +5411,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !mem.computed(self.ast)
                 && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
             {
-                let key_id = self.intern_str(&kname);
+                let key_id = self.intern_cow(kname);
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(Instr::GetProp {
                     dst: callee_reg,
@@ -5267,28 +5434,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let tpl = tagged.quasi(self.ast);
-        let quasis: Vec<TemplateElement<B>> = tpl
-            .quasis(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
-        let exprs: Vec<Expr<B>> = tpl
-            .expressions(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let quasis = tpl.quasis(self.ast);
+        let exprs = tpl.expressions(self.ast);
 
         let mut cooked_ids = Vec::with_capacity(quasis.len());
         let mut raw_ids = Vec::with_capacity(quasis.len());
-        for &q in &quasis {
-            let cooked = self
-                .ast
-                .get_wtf8(q.cooked(self.ast))
-                .to_string_lossy()
-                .into_owned();
-            cooked_ids.push(self.intern_str(&cooked));
-            let raw = self.ast.get_utf8(q.raw(self.ast)).to_owned();
-            raw_ids.push(self.intern_str(&raw));
+        for id in quasis.iter() {
+            let q = self.ast.get_node_in_sub_range(id);
+            let cooked = self.ast.get_wtf8(q.cooked(self.ast)).to_string_lossy();
+            cooked_ids.push(self.intern_cow(cooked));
+            let raw = self.ast.get_utf8(q.raw(self.ast));
+            raw_ids.push(self.intern_str(raw));
         }
         let site_id = self.template_sites.len() as u32;
         self.template_sites.push((cooked_ids, raw_ids));
@@ -5299,7 +5455,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst: args_start,
             site_id,
         });
-        for (i, e) in exprs.into_iter().enumerate() {
+        for (i, id) in exprs.iter().enumerate() {
+            let e = self.ast.get_node_in_sub_range(id);
             self.compile_expr_into(e, args_start + 1 + i as u16)?;
         }
         self.cur_mut().emit(Instr::CallWithThis {
@@ -5314,14 +5471,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_call(&mut self, call: CallExpression<B>, dst: u16) -> Result<(), CompileError> {
-        let args: Vec<Argument<B>> = call
-            .arguments(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
-        let has_spread = args
-            .iter()
-            .any(|&a| matches!(self.ast.argument_data(a), ArgumentData::SpreadElement(_)));
+        let args = call.arguments(self.ast);
+        let has_spread = args.iter().any(|id| {
+            matches!(
+                self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                ArgumentData::SpreadElement(_)
+            )
+        });
         let callee = call.callee(self.ast);
 
         // `super(...)` constructor call
@@ -5335,7 +5491,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     count: 0,
                 });
                 let tmp = self.cur_mut().alloc_reg();
-                for arg in args {
+                for id in args.iter() {
+                    let arg = self.ast.get_node_in_sub_range(id);
                     match self.ast.argument_data(arg) {
                         ArgumentData::Expr(e) => {
                             self.compile_expr_into(e, tmp)?;
@@ -5361,7 +5518,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             } else {
                 let argc = args.len() as u16;
                 let args_start = self.cur_mut().alloc_regs(argc);
-                for (i, arg) in args.into_iter().enumerate() {
+                for (i, id) in args.iter().enumerate() {
+                    let arg = self.ast.get_node_in_sub_range(id);
                     if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                         self.compile_expr_into(e, args_start + i as u16)?;
                     }
@@ -5386,7 +5544,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&kname);
+                    let key_id = self.intern_cow(kname);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst: callee_reg,
@@ -5415,7 +5573,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 count: 0,
             });
             let tmp = self.cur_mut().alloc_reg();
-            for arg in args {
+            for id in args.iter() {
+                let arg = self.ast.get_node_in_sub_range(id);
                 match self.ast.argument_data(arg) {
                     ArgumentData::Expr(e) => {
                         self.compile_expr_into(e, tmp)?;
@@ -5444,11 +5603,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Fast path 1: Direct call to known immutable top-level function (`CallKnown`).
-        if !call.optional(self.ast)
+        if !self.known_functions.is_empty()
+            && !call.optional(self.ast)
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
         {
-            let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-            if self.resolve_variable(&name).is_none() {
+            let name = self.ast.get_utf8(ident.name(self.ast));
+            if self.resolve_variable(name).is_none() {
                 let known_proto = self
                     .semantic
                     .reference_of(ident.node_id().into_raw())
@@ -5457,12 +5617,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             .reference_candidates(rid)
                             .find_map(|sid| self.known_functions.get(&sid).copied())
                     })
-                    .or_else(|| self.known_functions_by_name.get(&name).map(|&(_, pid)| pid));
+                    .or_else(|| self.known_functions_by_name.get(name).copied());
                 if let Some(proto_id) = known_proto {
                     let save = self.cur().next_reg;
                     let argc = args.len() as u16;
                     let args_start = self.cur_mut().alloc_regs(argc);
-                    for (i, arg) in args.into_iter().enumerate() {
+                    for (i, id) in args.iter().enumerate() {
+                        let arg = self.ast.get_node_in_sub_range(id);
                         if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                             self.compile_expr_into(e, args_start + i as u16)?;
                         }
@@ -5491,12 +5652,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let obj_reg = self.compile_operand(mem.object(self.ast))?;
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
-            for (i, arg) in args.into_iter().enumerate() {
+            for (i, id) in args.iter().enumerate() {
+                let arg = self.ast.get_node_in_sub_range(id);
                 if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                     self.compile_expr_into(e, args_start + i as u16)?;
                 }
             }
-            let key_id = self.intern_str(&key_name);
+            let key_id = self.intern_cow(key_name);
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::CallMethod {
                 dst,
@@ -5520,7 +5682,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&kname);
+                    let key_id = self.intern_cow(kname);
                     self.cur_mut().emit(Instr::GetSuperProp {
                         dst: callee_reg,
                         key: key_id,
@@ -5538,11 +5700,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    self.emit_get_private(callee_reg, this_reg, &pname)?;
+                    self.emit_get_private(callee_reg, this_reg, pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
                 {
-                    let key_id = self.intern_str(&kname);
+                    let key_id = self.intern_cow(kname);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(Instr::GetProp {
                         dst: callee_reg,
@@ -5562,7 +5724,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
-            for (i, arg) in args.into_iter().enumerate() {
+            for (i, id) in args.iter().enumerate() {
+                let arg = self.ast.get_node_in_sub_range(id);
                 if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                     self.compile_expr_into(e, args_start + i as u16)?;
                 }
@@ -5594,7 +5757,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let argc = args.len() as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
-        for (i, arg) in args.into_iter().enumerate() {
+        for (i, id) in args.iter().enumerate() {
+            let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
             }
@@ -5618,14 +5782,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let callee_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(new_expr.callee(self.ast), callee_reg)?;
 
-        let args: Vec<Argument<B>> = new_expr
-            .arguments(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let args = new_expr.arguments(self.ast);
         let argc = args.len() as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
-        for (i, arg) in args.into_iter().enumerate() {
+        for (i, id) in args.iter().enumerate() {
+            let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
             }
@@ -5645,20 +5806,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         arr: ArrayExpression<B>,
         dst: u16,
     ) -> Result<(), CompileError> {
-        let elements: Vec<Option<Argument<B>>> = arr
-            .elements(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
-        let has_spread = elements.iter().any(|e| {
-            e.is_some_and(|a| matches!(self.ast.argument_data(a), ArgumentData::SpreadElement(_)))
+        let elements = arr.elements(self.ast);
+        let has_spread = elements.iter().any(|id| {
+            self.ast.get_node_in_sub_range(id).is_some_and(|a| {
+                matches!(self.ast.argument_data(a), ArgumentData::SpreadElement(_))
+            })
         });
 
         let save = self.cur().next_reg;
         if !has_spread && elements.len() <= 32 {
             let count = elements.len() as u16;
             let start = self.cur_mut().alloc_regs(count);
-            for (i, el) in elements.into_iter().enumerate() {
+            for (i, id) in elements.iter().enumerate() {
+                let el = self.ast.get_node_in_sub_range(id);
                 match el {
                     Some(arg) => {
                         if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
@@ -5680,7 +5840,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 count: 0,
             });
             let tmp = self.cur_mut().alloc_reg();
-            for el in elements {
+            for id in elements.iter() {
+                let el = self.ast.get_node_in_sub_range(id);
                 match el {
                     Some(arg) => match self.ast.argument_data(arg) {
                         ArgumentData::Expr(e) => {
@@ -5709,11 +5870,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         obj: ObjectExpression<B>,
         dst: u16,
     ) -> Result<(), CompileError> {
-        let props: Vec<ObjectPropertyKind<B>> = obj
-            .properties(self.ast)
-            .iter()
-            .map(|id| self.ast.get_node_in_sub_range(id))
-            .collect();
+        let props = obj.properties(self.ast);
 
         self.cur_mut().emit(Instr::NewObject {
             dst,
@@ -5722,7 +5879,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let save = self.cur().next_reg;
         let val_reg = self.cur_mut().alloc_reg();
-        for prop in props {
+        for id in props.iter() {
+            let prop = self.ast.get_node_in_sub_range(id);
             match self.ast.object_property_kind_data(prop) {
                 ObjectPropertyKindData::SpreadElement(sp) => {
                     self.compile_expr_into(sp.argument(self.ast), val_reg)?;
@@ -5739,7 +5897,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if p.computed(self.ast) {
                             self.compile_property_key_expr(p.key(self.ast), key_reg)?;
                         } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
-                            let sid = self.intern_str(&kname);
+                            let sid = self.intern_cow(kname);
                             let cid = self.add_const(ConstValue::Str(sid));
                             self.cur_mut().emit(Instr::LoadConst {
                                 dst: key_reg,
@@ -5765,7 +5923,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         });
                         self.cur_mut().next_reg = val_reg + 1;
                     } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
-                        let key_id = self.intern_str(&kname);
+                        let key_id = self.intern_cow(kname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
@@ -5788,19 +5946,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn static_property_key_name(&self, key: PropertyKey<B>) -> Option<String> {
+    fn static_property_key_name(&self, key: PropertyKey<B>) -> Option<Cow<'a, str>> {
         match self.ast.property_key_data(key) {
             PropertyKeyData::IdentifierName(id) => {
-                Some(self.ast.get_utf8(id.name(self.ast)).to_owned())
+                Some(Cow::Borrowed(self.ast.get_utf8(id.name(self.ast))))
             }
             PropertyKeyData::Expr(e) => match self.ast.expr_data(e) {
-                ExprData::StringLiteral(s) => Some(
-                    self.ast
-                        .get_wtf8(s.value(self.ast))
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                ExprData::NumericLiteral(n) => Some(sje_value::format_js_number(n.value(self.ast))),
+                ExprData::StringLiteral(s) => {
+                    Some(self.ast.get_wtf8(s.value(self.ast)).to_string_lossy())
+                }
+                ExprData::NumericLiteral(n) => {
+                    Some(Cow::Owned(sje_value::format_js_number(n.value(self.ast))))
+                }
                 _ => None,
             },
         }
@@ -5813,8 +5970,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> Result<(), CompileError> {
         match self.ast.property_key_data(key) {
             PropertyKeyData::IdentifierName(id) => {
-                let s = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                let sid = self.intern_str(&s);
+                let s = self.ast.get_utf8(id.name(self.ast));
+                let sid = self.intern_str(s);
                 let cid = self.add_const(ConstValue::Str(sid));
                 self.cur_mut().emit(Instr::LoadConst { dst, idx: cid });
                 Ok(())
@@ -5830,12 +5987,21 @@ fn compute_captured_symbols(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
     let mut captured = FxHashSet::default();
     for entry in semantic.iter_symbols() {
         let sym_id = entry.id;
+        let uses = semantic.uses(sym_id);
+        if uses.is_empty() {
+            continue;
+        }
         let decl_scope = semantic.scope_of_symbol(sym_id);
-        let decl_fn = enclosing_function_scope(semantic, decl_scope);
-        for &ref_id in semantic.uses(sym_id) {
+        let mut decl_fn = None;
+        for &ref_id in uses {
             let ref_scope = semantic.reference(ref_id).scope;
+            if ref_scope == decl_scope {
+                continue;
+            }
+            let dfn =
+                *decl_fn.get_or_insert_with(|| enclosing_function_scope(semantic, decl_scope));
             let ref_fn = enclosing_function_scope(semantic, ref_scope);
-            if ref_fn != decl_fn {
+            if ref_fn != dfn {
                 captured.insert(sym_id);
                 break;
             }
@@ -5856,5 +6022,32 @@ fn enclosing_function_scope(semantic: &Semantic<'_>, mut scope_id: ScopeId) -> S
             Some(parent) => scope_id = parent,
             None => return scope_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_key_preserves_float_bit_patterns() {
+        let pos_zero = ConstKey::from_const(&ConstValue::Float(0.0));
+        let neg_zero = ConstKey::from_const(&ConstValue::Float(-0.0));
+        assert_ne!(pos_zero, neg_zero);
+
+        let nan_a = ConstKey::from_const(&ConstValue::Float(f64::from_bits(0x7ff8_0000_0000_0001)));
+        let nan_b = ConstKey::from_const(&ConstValue::Float(f64::from_bits(0x7ff8_0000_0000_0002)));
+        assert_ne!(nan_a, nan_b);
+
+        assert_eq!(
+            ConstKey::from_const(&ConstValue::Float(-0.0)),
+            ConstKey::from_const(&ConstValue::Float(-0.0))
+        );
+    }
+
+    #[test]
+    fn parser_allocator_handles_reentrant_compilation() {
+        let outer = with_parser_allocator(|_| compile_source("1 + 2;", "nested.js").unwrap());
+        assert_eq!(outer.functions.len(), 1);
     }
 }

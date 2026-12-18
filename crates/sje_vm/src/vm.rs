@@ -8,13 +8,37 @@ use std::{
 
 use sje_compiler::{CompiledModule, ConstValue, Instr, compile_module_source, compile_source};
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap,
-    JsClosure, JsError, JsInvoker, JsResult, PrivateSlot, PromiseReaction, PromiseStatus, PropKey,
-    ShapeIc, UpvalueId,
+    AsyncGenRequest, ExoticObject, FastObjectView, GeneratorResumeKind, GeneratorState,
+    GeneratorStatus, Heap, JsClosure, JsError, JsInvoker, JsResult, PrivateSlot, PromiseReaction,
+    PromiseStatus, PropKey, ShapeIc, UpvalueId,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use smallvec::SmallVec;
+
+/// Extended VM-only inline cache state stored parallel to [`ShapeIc`] so
+/// `#[repr(C)] ShapeIc` stays unchanged for `sje_aot`.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum VmIcExt {
+    #[default]
+    None,
+    /// 1-hop prototype-chain data property read cache.
+    ProtoRead {
+        gc_epoch: usize,
+        recv_shape: u32,
+        proto_oid: ObjId,
+        proto_shape: u32,
+        proto_slot: u32,
+    },
+    /// Monomorphic fast-shape transition store cache (adding a new own data property).
+    TransitionStore {
+        gc_epoch: usize,
+        from_shape: u32,
+        to_shape: u32,
+        proto1: Option<(ObjId, u32)>,
+        proto2: Option<(ObjId, u32)>,
+    },
+}
 
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, and per-function inline cache tables.
@@ -23,8 +47,11 @@ pub struct PreparedModule {
     pub str_ids: Vec<StrId>,
     pub consts: Vec<JsValue>,
     pub ics: Vec<Vec<ShapeIc>>,
+    pub ic_ext: Vec<Vec<VmIcExt>>,
+    pub global_cache: Vec<(u64, JsValue)>,
     pub template_cache: Vec<JsValue>,
     pub call_key: StrId,
+    pub construct_key: StrId,
 }
 
 impl PreparedModule {
@@ -53,15 +80,25 @@ impl PreparedModule {
             .iter()
             .map(|f| vec![ShapeIc::new(); f.ic_count as usize])
             .collect();
+        let ic_ext: Vec<Vec<VmIcExt>> = module
+            .functions
+            .iter()
+            .map(|f| vec![VmIcExt::None; f.ic_count as usize])
+            .collect();
+        let global_cache = vec![(0, JsValue::UNDEFINED); str_ids.len()];
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         let call_key = heap.intern("__call__");
+        let construct_key = heap.intern("__construct__");
         Self {
             module,
             str_ids,
             consts,
             ics,
+            ic_ext,
+            global_cache,
             template_cache,
             call_key,
+            construct_key,
         }
     }
 }
@@ -125,6 +162,73 @@ enum FrameOutcome {
     Returned(JsValue),
     Yielded(JsValue),
     Awaited(JsValue),
+}
+
+enum InnerExit {
+    CallKnown {
+        dst: u16,
+        proto_id: u32,
+        args_start: u16,
+        argc: u16,
+    },
+    Call {
+        dst: u16,
+        callee: u16,
+        args_start: u16,
+        argc: u16,
+    },
+    CallMethod {
+        dst: u16,
+        obj: u16,
+        key: u32,
+        args_start: u16,
+        argc: u16,
+        ic: u32,
+    },
+    Construct {
+        dst: u16,
+        callee: u16,
+        args_start: u16,
+        argc: u16,
+    },
+    Return(JsValue),
+    Slow(Instr),
+    Cold(Instr),
+    GcSafepoint,
+}
+
+#[inline(always)]
+fn fast_less_than(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+    if a.is_i32() && b.is_i32() {
+        a.as_i32_unchecked() < b.as_i32_unchecked()
+    } else if a.is_number() && b.is_number() {
+        a.as_number().unwrap() < b.as_number().unwrap()
+    } else {
+        less_than_slow(heap, a, b)
+    }
+}
+
+#[inline(always)]
+fn fast_less_eq(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+    if a.is_i32() && b.is_i32() {
+        a.as_i32_unchecked() <= b.as_i32_unchecked()
+    } else if a.is_number() && b.is_number() {
+        a.as_number().unwrap() <= b.as_number().unwrap()
+    } else {
+        less_eq_slow(heap, a, b)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn less_than_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+    heap.less_than(a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+    heap.less_eq(a, b)
 }
 
 struct LinkedModule {
@@ -545,6 +649,9 @@ impl Vm {
             self.prepared
                 .ics
                 .push(vec![ShapeIc::new(); func.ic_count as usize]);
+            self.prepared
+                .ic_ext
+                .push(vec![VmIcExt::None; func.ic_count as usize]);
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -556,6 +663,9 @@ impl Vm {
         }
 
         self.prepared.str_ids.extend(new_str_ids);
+        self.prepared
+            .global_cache
+            .resize(self.prepared.str_ids.len(), (0, JsValue::UNDEFINED));
         self.prepared.consts.extend(new_consts);
         self.prepared.module.strings.extend(module.strings);
         self.prepared.module.constants.extend(module.constants);
@@ -1231,6 +1341,59 @@ impl Vm {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_frame_rare_data(
+        &self,
+        heap: &mut Heap,
+        proto_id: u32,
+        closure_id: Option<FuncId>,
+        base: usize,
+        caller_args_start: usize,
+        argc: usize,
+        construct_obj: Option<ObjId>,
+        module_exports: Option<ObjId>,
+    ) -> Box<FrameRareData> {
+        let proto = &self.prepared.module.functions[proto_id as usize];
+        let mut local_cells = SmallVec::new();
+        if proto.num_local_cells > 0 {
+            for _ in 0..proto.num_local_cells {
+                local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
+            }
+            for &(param_reg, cell_slot) in &proto.captured_params {
+                let val = self.regs[base + param_reg as usize];
+                heap.set_upvalue(local_cells[cell_slot as usize], val);
+            }
+        }
+        let arguments_obj = if proto.uses_arguments {
+            let arg_slice: SmallVec<[JsValue; 8]> = self.regs
+                [caller_args_start..caller_args_start + argc]
+                .iter()
+                .copied()
+                .collect();
+            Some(alloc_arguments_obj(heap, &arg_slice))
+        } else {
+            None
+        };
+        let new_target = if construct_obj.is_some() {
+            closure_id
+                .map(JsValue::from_func_id)
+                .unwrap_or(JsValue::UNDEFINED)
+        } else {
+            JsValue::UNDEFINED
+        };
+        Box::new(FrameRareData {
+            local_cells,
+            construct_obj,
+            new_target,
+            arguments_obj,
+            with_stack: Vec::new(),
+            active_gen: None,
+            module_exports,
+        })
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn push_frame_from_regs(
@@ -1251,14 +1414,20 @@ impl Vm {
         let proto = &self.prepared.module.functions[proto_id as usize];
         let base = self.regs.len();
         let num_regs = proto.num_regs as usize;
+        let arity = proto.arity as usize;
+        let has_rest = proto.has_rest;
+        let num_local_cells = proto.num_local_cells;
+        let uses_arguments = proto.uses_arguments;
+
         self.regs.resize(base + num_regs, JsValue::UNDEFINED);
 
-        let arity = proto.arity as usize;
         let copy_n = argc.min(arity);
-        for i in 0..copy_n {
-            self.regs[base + i] = self.regs[caller_args_start + i];
+        if copy_n > 0 {
+            self.regs
+                .copy_within(caller_args_start..caller_args_start + copy_n, base);
         }
-        if proto.has_rest {
+        if has_rest {
+            cold_path();
             let rest = if argc > arity {
                 self.regs[caller_args_start + arity..caller_args_start + argc].to_vec()
             } else {
@@ -1269,47 +1438,21 @@ impl Vm {
         }
 
         let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
-        let rare = if proto.num_local_cells > 0
-            || proto.uses_arguments
+        let rare = if num_local_cells > 0
+            || uses_arguments
             || construct_obj.is_some()
             || module_exports.is_some()
         {
-            let mut local_cells = SmallVec::new();
-            if proto.num_local_cells > 0 {
-                for _ in 0..proto.num_local_cells {
-                    local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
-                }
-                for &(param_reg, cell_slot) in &proto.captured_params {
-                    let val = self.regs[base + param_reg as usize];
-                    heap.set_upvalue(local_cells[cell_slot as usize], val);
-                }
-            }
-            let arguments_obj = if proto.uses_arguments {
-                let arg_slice: SmallVec<[JsValue; 8]> = self.regs
-                    [caller_args_start..caller_args_start + argc]
-                    .iter()
-                    .copied()
-                    .collect();
-                Some(alloc_arguments_obj(heap, &arg_slice))
-            } else {
-                None
-            };
-            let new_target = if construct_obj.is_some() {
-                closure_id
-                    .map(JsValue::from_func_id)
-                    .unwrap_or(JsValue::UNDEFINED)
-            } else {
-                JsValue::UNDEFINED
-            };
-            Some(Box::new(FrameRareData {
-                local_cells,
+            Some(self.alloc_frame_rare_data(
+                heap,
+                proto_id,
+                closure_id,
+                base,
+                caller_args_start,
+                argc,
                 construct_obj,
-                new_target,
-                arguments_obj,
-                with_stack: Vec::new(),
-                active_gen: None,
                 module_exports,
-            }))
+            ))
         } else {
             None
         };
@@ -1327,1286 +1470,619 @@ impl Vm {
     }
 
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
-        loop {
+        'frame: loop {
             let frame_idx = self.frames.len() - 1;
-            let proto_id = self.frames[frame_idx].proto_id as usize;
-            let base = self.frames[frame_idx].base;
-            let pc = self.frames[frame_idx].pc;
-            let instr = self.prepared.module.functions[proto_id].code[pc];
-            self.frames[frame_idx].pc = pc + 1;
+            let (proto_id, base, mut pc) = {
+                let f = &self.frames[frame_idx];
+                (f.proto_id as usize, f.base, f.pc)
+            };
 
-            let step_res: JsResult<Option<FrameOutcome>> = match instr {
-                Instr::LoadConst { dst, idx } => {
-                    self.regs[base + dst as usize] = self.prepared.consts[idx as usize];
-                    Ok(None)
-                }
-                Instr::LoadInt { dst, imm } => {
-                    self.regs[base + dst as usize] = JsValue::from_i32(imm);
-                    Ok(None)
-                }
-                Instr::LoadUndef { dst } => {
-                    self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                    Ok(None)
-                }
-                Instr::LoadNull { dst } => {
-                    self.regs[base + dst as usize] = JsValue::NULL;
-                    Ok(None)
-                }
-                Instr::LoadTrue { dst } => {
-                    self.regs[base + dst as usize] = JsValue::TRUE;
-                    Ok(None)
-                }
-                Instr::LoadFalse { dst } => {
-                    self.regs[base + dst as usize] = JsValue::FALSE;
-                    Ok(None)
-                }
-                Instr::LoadThis { dst } => {
-                    self.regs[base + dst as usize] = self.frames[frame_idx].this_val;
-                    Ok(None)
-                }
-                Instr::Move { dst, src } => {
-                    self.regs[base + dst as usize] = self.regs[base + src as usize];
-                    Ok(None)
-                }
-                Instr::GetGlobal { dst, name } => {
-                    let key = self.prepared.str_ids[name as usize];
-                    match heap.get_global(key) {
-                        Some(v) => {
-                            self.regs[base + dst as usize] = v;
-                            Ok(None)
+            let exit = {
+                let prepared = &self.prepared;
+                let frame = &self.frames[frame_idx];
+                let code = prepared.module.functions[proto_id].code.as_slice();
+                let regs = &mut self.regs[base..];
+
+                loop {
+                    let instr = code[pc];
+                    pc += 1;
+
+                    match instr {
+                        Instr::LoadConst { dst, idx } => {
+                            regs[dst as usize] = prepared.consts[idx as usize];
                         }
-                        None => {
-                            cold_path();
-                            Err(JsError::reference_error(format!(
-                                "{} is not defined",
-                                heap.get_str(key)
-                            )))
+                        Instr::LoadInt { dst, imm } => {
+                            regs[dst as usize] = JsValue::from_i32(imm);
                         }
-                    }
-                }
-                Instr::GetGlobalOrUndef { dst, name } => {
-                    let key = self.prepared.str_ids[name as usize];
-                    self.regs[base + dst as usize] =
-                        heap.get_global(key).unwrap_or(JsValue::UNDEFINED);
-                    Ok(None)
-                }
-                Instr::ReboxLocalCell { slot } => {
-                    let cells = &mut self.frames[frame_idx].rare_mut().local_cells;
-                    let old_uid = cells[slot as usize];
-                    let val = heap.get_upvalue(old_uid);
-                    let new_uid = heap.alloc_upvalue(val);
-                    cells[slot as usize] = new_uid;
-                    Ok(None)
-                }
-                Instr::LoadNewTarget { dst } => {
-                    self.regs[base + dst as usize] = self.frames[frame_idx].new_target();
-                    Ok(None)
-                }
-                Instr::LoadArguments { dst } => {
-                    let obj = match self.frames[frame_idx]
-                        .rare
-                        .as_ref()
-                        .and_then(|r| r.arguments_obj)
-                    {
-                        Some(id) => id,
-                        None => {
-                            let id = alloc_arguments_obj(heap, &[]);
-                            self.frames[frame_idx].rare_mut().arguments_obj = Some(id);
-                            id
+                        Instr::LoadUndef { dst } => {
+                            regs[dst as usize] = JsValue::UNDEFINED;
                         }
-                    };
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(obj);
-                    Ok(None)
-                }
-                Instr::SetGlobal { name, src } => {
-                    let key = self.prepared.str_ids[name as usize];
-                    let val = self.regs[base + src as usize];
-                    heap.set_global_by_id(key, val);
-                    Ok(None)
-                }
-                Instr::GetLocalCell { dst, slot } => {
-                    let uid = self.frames[frame_idx]
-                        .rare
-                        .as_ref()
-                        .expect("local cell without FrameRareData")
-                        .local_cells[slot as usize];
-                    self.regs[base + dst as usize] = heap.get_upvalue(uid);
-                    Ok(None)
-                }
-                Instr::SetLocalCell { slot, src } => {
-                    let uid = self.frames[frame_idx]
-                        .rare
-                        .as_ref()
-                        .expect("local cell without FrameRareData")
-                        .local_cells[slot as usize];
-                    let val = self.regs[base + src as usize];
-                    heap.set_upvalue(uid, val);
-                    Ok(None)
-                }
-                Instr::GetUpval { dst, idx } => {
-                    let cid = self.frames[frame_idx]
-                        .closure_id
-                        .expect("upvalue access inside closure");
-                    let uid = heap.get_closure(cid).upvalues[idx as usize];
-                    self.regs[base + dst as usize] = heap.get_upvalue(uid);
-                    Ok(None)
-                }
-                Instr::SetUpval { idx, src } => {
-                    let cid = self.frames[frame_idx]
-                        .closure_id
-                        .expect("upvalue write inside closure");
-                    let uid = heap.get_closure(cid).upvalues[idx as usize];
-                    let val = self.regs[base + src as usize];
-                    heap.set_upvalue(uid, val);
-                    Ok(None)
-                }
-                Instr::Add { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if a.is_i32() && b.is_i32() {
-                        self.regs[base + dst as usize] =
-                            match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
-                                Some(s) => JsValue::from_i32(s),
-                                None => JsValue::from_f64(
-                                    (a.as_i32_unchecked() as f64) + (b.as_i32_unchecked() as f64),
-                                ),
-                            };
-                        Ok(None)
-                    } else if a.is_number() && b.is_number() {
-                        self.regs[base + dst as usize] = a.add_numbers(b);
-                        Ok(None)
-                    } else {
-                        heap.add_checked(self, a, b).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::AddIntImm { dst, lhs, imm } => {
-                    let a = self.regs[base + lhs as usize];
-                    if a.is_i32() {
-                        self.regs[base + dst as usize] = match a
-                            .as_i32_unchecked()
-                            .checked_add(imm as i32)
-                        {
-                            Some(s) => JsValue::from_i32(s),
-                            None => JsValue::from_f64((a.as_i32_unchecked() as f64) + (imm as f64)),
-                        };
-                        Ok(None)
-                    } else {
-                        heap.add_checked(self, a, JsValue::from_i32(imm as i32))
-                            .map(|v| {
-                                self.regs[base + dst as usize] = v;
-                                None
-                            })
-                    }
-                }
-                Instr::Sub { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if a.is_i32() && b.is_i32() {
-                        self.regs[base + dst as usize] =
-                            match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                                Some(d) => JsValue::from_i32(d),
-                                None => JsValue::from_f64(
-                                    (a.as_i32_unchecked() as f64) - (b.as_i32_unchecked() as f64),
-                                ),
-                            };
-                        Ok(None)
-                    } else if a.is_number() && b.is_number() {
-                        self.regs[base + dst as usize] = a.sub_numbers(b);
-                        Ok(None)
-                    } else {
-                        heap.sub_checked(self, a, b).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::SubIntImm { dst, lhs, imm } => {
-                    let a = self.regs[base + lhs as usize];
-                    if a.is_i32() {
-                        self.regs[base + dst as usize] = match a
-                            .as_i32_unchecked()
-                            .checked_sub(imm as i32)
-                        {
-                            Some(d) => JsValue::from_i32(d),
-                            None => JsValue::from_f64((a.as_i32_unchecked() as f64) - (imm as f64)),
-                        };
-                        Ok(None)
-                    } else {
-                        heap.sub_checked(self, a, JsValue::from_i32(imm as i32))
-                            .map(|v| {
-                                self.regs[base + dst as usize] = v;
-                                None
-                            })
-                    }
-                }
-                Instr::Mul { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if a.is_number() && b.is_number() {
-                        self.regs[base + dst as usize] = a.mul_numbers(b);
-                        Ok(None)
-                    } else {
-                        heap.mul_checked(self, a, b).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::Div { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if a.is_number() && b.is_number() {
-                        self.regs[base + dst as usize] = a.div_numbers(b);
-                        Ok(None)
-                    } else {
-                        heap.div_checked(self, a, b).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::Rem { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if a.is_number() && b.is_number() {
-                        self.regs[base + dst as usize] = a.rem_numbers(b);
-                        Ok(None)
-                    } else {
-                        heap.rem_checked(self, a, b).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::Pow { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    heap.pow_checked(self, a, b).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
-                }
-                Instr::Neg { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    heap.neg_checked(self, v).map(|res| {
-                        self.regs[base + dst as usize] = res;
-                        None
-                    })
-                }
-                Instr::BitNot { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    if let Some(i) = v.as_i32() {
-                        self.regs[base + dst as usize] = JsValue::from_i32(!i);
-                        Ok(None)
-                    } else {
-                        heap.bit_not_checked(self, v).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::BitAnd { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
-                        self.regs[base + dst as usize] = JsValue::from_i32(ia & ib);
-                        Ok(None)
-                    } else {
-                        heap.bit_op_checked(self, 0, a, b).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::BitOr { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
-                        self.regs[base + dst as usize] = JsValue::from_i32(ia | ib);
-                        Ok(None)
-                    } else {
-                        heap.bit_op_checked(self, 1, a, b).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::BitXor { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
-                        self.regs[base + dst as usize] = JsValue::from_i32(ia ^ ib);
-                        Ok(None)
-                    } else {
-                        heap.bit_op_checked(self, 2, a, b).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::Shl { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
-                        self.regs[base + dst as usize] =
-                            JsValue::from_i32(ia.wrapping_shl((ib as u32) & 0x1f));
-                        Ok(None)
-                    } else {
-                        heap.bit_op_checked(self, 3, a, b).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::Shr { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
-                        self.regs[base + dst as usize] =
-                            JsValue::from_i32(ia.wrapping_shr((ib as u32) & 0x1f));
-                        Ok(None)
-                    } else {
-                        heap.bit_op_checked(self, 4, a, b).map(|res| {
-                            self.regs[base + dst as usize] = res;
-                            None
-                        })
-                    }
-                }
-                Instr::Ushr { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    heap.bit_op_checked(self, 5, a, b).map(|res| {
-                        self.regs[base + dst as usize] = res;
-                        None
-                    })
-                }
-                Instr::Inc { reg } => {
-                    let v = self.regs[base + reg as usize];
-                    if v.is_i32() {
-                        self.regs[base + reg as usize] = match v.as_i32_unchecked().checked_add(1) {
-                            Some(n) => JsValue::from_i32(n),
-                            None => JsValue::from_f64((v.as_i32_unchecked() as f64) + 1.0),
-                        };
-                        Ok(None)
-                    } else if let Some(bid) = v.as_bigint_id() {
-                        let next = heap.get_bigint(bid) + 1;
-                        self.regs[base + reg as usize] =
-                            JsValue::from_bigint_id(heap.alloc_bigint(next));
-                        Ok(None)
-                    } else {
-                        heap.to_number_checked(self, v).map(|n| {
-                            self.regs[base + reg as usize] = JsValue::from_f64(n + 1.0);
-                            None
-                        })
-                    }
-                }
-                Instr::Dec { reg } => {
-                    let v = self.regs[base + reg as usize];
-                    if v.is_i32() {
-                        self.regs[base + reg as usize] = match v.as_i32_unchecked().checked_sub(1) {
-                            Some(n) => JsValue::from_i32(n),
-                            None => JsValue::from_f64((v.as_i32_unchecked() as f64) - 1.0),
-                        };
-                        Ok(None)
-                    } else if let Some(bid) = v.as_bigint_id() {
-                        let next = heap.get_bigint(bid) - 1;
-                        self.regs[base + reg as usize] =
-                            JsValue::from_bigint_id(heap.alloc_bigint(next));
-                        Ok(None)
-                    } else {
-                        heap.to_number_checked(self, v).map(|n| {
-                            self.regs[base + reg as usize] = JsValue::from_f64(n - 1.0);
-                            None
-                        })
-                    }
-                }
-                Instr::ToNumber { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    heap.to_number_checked(self, v).map(|n| {
-                        self.regs[base + dst as usize] = JsValue::from_number(n);
-                        None
-                    })
-                }
-                Instr::ToString { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    heap.to_string_checked(self, v).map(|sid| {
-                        self.regs[base + dst as usize] = JsValue::from_str_id(sid);
-                        None
-                    })
-                }
-                Instr::Not { dst, src } => {
-                    let b = !heap.to_boolean(self.regs[base + src as usize]);
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::TypeOf { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    let tag = if heap.is_callable_val(v) {
-                        "function"
-                    } else {
-                        v.typeof_str()
-                    };
-                    let sid = heap.intern(tag);
-                    self.regs[base + dst as usize] = JsValue::from_str_id(sid);
-                    Ok(None)
-                }
-                Instr::StrictEq { dst, lhs, rhs } => {
-                    let b = heap.strict_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::StrictNe { dst, lhs, rhs } => {
-                    let b = !heap.strict_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Eq { dst, lhs, rhs } => {
-                    let b = heap.abstract_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Ne { dst, lhs, rhs } => {
-                    let b = !heap.abstract_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Lt { dst, lhs, rhs } => {
-                    let b = heap.less_than(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Le { dst, lhs, rhs } => {
-                    let b = heap.less_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Gt { dst, lhs, rhs } => {
-                    let b = heap.greater_than(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::Ge { dst, lhs, rhs } => {
-                    let b = heap.greater_eq(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    self.regs[base + dst as usize] = JsValue::from_bool(b);
-                    Ok(None)
-                }
-                Instr::In { dst, lhs, rhs } => {
-                    let target = self.regs[base + rhs as usize];
-                    let key = self.regs[base + lhs as usize];
-                    let b = heap.has_property_invoker(self, target, key);
-                    b.map(|res| {
-                        self.regs[base + dst as usize] = JsValue::from_bool(res);
-                        None
-                    })
-                }
-                Instr::InstanceOf { dst, lhs, rhs } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    heap.instance_of_invoker(self, a, b).map(|res| {
-                        self.regs[base + dst as usize] = JsValue::from_bool(res);
-                        None
-                    })
-                }
-                Instr::Jump { target } => {
-                    self.frames[frame_idx].pc = target as usize;
-                    Ok(None)
-                }
-                Instr::JumpIfFalse { cond, target } => {
-                    if !heap.to_boolean(self.regs[base + cond as usize]) {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::JumpIfTrue { cond, target } => {
-                    if heap.to_boolean(self.regs[base + cond as usize]) {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::JumpIfNullish { val, target } => {
-                    if self.regs[base + val as usize].is_nullish() {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::JumpIfNotNullish { val, target } => {
-                    if !self.regs[base + val as usize].is_nullish() {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::LtJumpFalse { lhs, rhs, target } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    let cond = if a.is_i32() && b.is_i32() {
-                        a.as_i32_unchecked() < b.as_i32_unchecked()
-                    } else {
-                        heap.less_than(a, b)
-                    };
-                    if !cond {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::LeJumpFalse { lhs, rhs, target } => {
-                    let a = self.regs[base + lhs as usize];
-                    let b = self.regs[base + rhs as usize];
-                    let cond = if a.is_i32() && b.is_i32() {
-                        a.as_i32_unchecked() <= b.as_i32_unchecked()
-                    } else {
-                        heap.less_eq(a, b)
-                    };
-                    if !cond {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::LtIntImmJumpFalse { lhs, imm, target } => {
-                    let a = self.regs[base + lhs as usize];
-                    let cond = if a.is_i32() {
-                        a.as_i32_unchecked() < imm as i32
-                    } else {
-                        heap.less_than(a, JsValue::from_i32(imm as i32))
-                    };
-                    if !cond {
-                        self.frames[frame_idx].pc = target as usize;
-                    }
-                    Ok(None)
-                }
-                Instr::NewObject { dst, cap } => {
-                    let oid = heap.alloc_object_with_capacity(cap as usize);
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
-                    Ok(None)
-                }
-                Instr::NewArray { dst, start, count } => {
-                    let s = base + start as usize;
-                    let elems = if count == 0 {
-                        Vec::new()
-                    } else {
-                        self.regs[s..s + count as usize].to_vec()
-                    };
-                    let aid = heap.alloc_array(elems);
-                    self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
-                    Ok(None)
-                }
-                Instr::ArrayPush { arr, val } => {
-                    if let Some(aid) = self.regs[base + arr as usize].as_arr_id() {
-                        let v = self.regs[base + val as usize];
-                        heap.get_array_mut(aid).elements.push(v);
-                        heap.sync_array_view(aid);
-                    }
-                    Ok(None)
-                }
-                Instr::ArraySpread { arr, src } => {
-                    let src_val = self.regs[base + src as usize];
-                    if let Some(dst_aid) = self.regs[base + arr as usize].as_arr_id() {
-                        match heap.collect_iterable(self, src_val) {
-                            Ok(items) => {
-                                heap.get_array_mut(dst_aid)
-                                    .elements
-                                    .extend_from_slice(&items);
-                                heap.sync_array_view(dst_aid);
-                                Ok(None)
-                            }
-                            Err(e) => Err(e),
+                        Instr::LoadNull { dst } => {
+                            regs[dst as usize] = JsValue::NULL;
                         }
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Instr::ObjectSpread { obj, src } => {
-                    if let Some(dst_oid) = self.regs[base + obj as usize].as_obj_id() {
-                        let src_val = self.regs[base + src as usize];
-                        heap.copy_data_properties(self, dst_oid, src_val)
-                            .map(|()| None)
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Instr::GetProp { dst, obj, key, ic } => {
-                    let target = self.regs[base + obj as usize];
-                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
-                    if let Some(oid) = target.as_obj_id()
-                        && let Some(val) = heap.get_object_prop_ic_fast(oid, &ic_val)
-                    {
-                        self.regs[base + dst as usize] = val;
-                        Ok(None)
-                    } else {
-                        let key_id = self.prepared.str_ids[key as usize];
-                        let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
-                        self.prepared.ics[proto_id][ic as usize] = ic_val;
-                        res.map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    }
-                }
-                Instr::SetProp { obj, key, val, ic } => {
-                    let target = self.regs[base + obj as usize];
-                    let v = self.regs[base + val as usize];
-                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
-                    if let Some(oid) = target.as_obj_id()
-                        && heap.set_object_prop_ic_fast(oid, v, &ic_val)
-                    {
-                        Ok(None)
-                    } else {
-                        let key_id = self.prepared.str_ids[key as usize];
-                        let res =
-                            heap.set_property_ic_invoker(self, target, key_id, v, &mut ic_val);
-                        self.prepared.ics[proto_id][ic as usize] = ic_val;
-                        res.map(|()| None)
-                    }
-                }
-                Instr::GetElem { dst, obj, key } => {
-                    let target = self.regs[base + obj as usize];
-                    let k = self.regs[base + key as usize];
-                    heap.get_element_invoker(self, target, k).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
-                }
-                Instr::SetElem { obj, key, val } => {
-                    let target = self.regs[base + obj as usize];
-                    let k = self.regs[base + key as usize];
-                    let v = self.regs[base + val as usize];
-                    heap.set_element_invoker(self, target, k, v).map(|()| None)
-                }
-                Instr::DefineOwnProp { obj, key, val } => {
-                    let target = self.regs[base + obj as usize];
-                    let v = self.regs[base + val as usize];
-                    let key_id = self.prepared.str_ids[key as usize];
-                    heap.create_data_property_str(self, target, key_id, v)
-                        .map(|()| None)
-                }
-                Instr::DefineDataProp { obj, key, val } => {
-                    let target = self.regs[base + obj as usize];
-                    let k = self.regs[base + key as usize];
-                    let v = self.regs[base + val as usize];
-                    heap.to_prop_key_invoker(self, k)
-                        .and_then(|pkey| heap.create_data_property(self, target, pkey, v))
-                        .map(|()| None)
-                }
-                Instr::ToPropKey { dst, src } => {
-                    let v = self.regs[base + src as usize];
-                    heap.to_prop_key_invoker(self, v).map(|pkey| {
-                        let out = match pkey {
-                            sje_runtime::PropKey::Str(s) => JsValue::from_str_id(s),
-                            sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
-                        };
-                        self.regs[base + dst as usize] = out;
-                        None
-                    })
-                }
-                Instr::DeleteElem { dst, obj, key } => {
-                    let target = self.regs[base + obj as usize];
-                    let k = self.regs[base + key as usize];
-                    heap.delete_element_invoker(self, target, k).map(|ok| {
-                        self.regs[base + dst as usize] = JsValue::from_bool(ok);
-                        None
-                    })
-                }
-                Instr::ObjectKeys { dst, obj } => {
-                    let target = self.regs[base + obj as usize];
-                    let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-                        heap.object_own_keys_mut(oid)
-                            .into_iter()
-                            .map(JsValue::from_str_id)
-                            .collect()
-                    } else if let Some(aid) = target.as_arr_id() {
-                        let len = heap.get_array(aid).elements.len();
-                        (0..len)
-                            .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let aid = heap.alloc_array(keys);
-                    self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
-                    Ok(None)
-                }
-                Instr::SetProto { obj, proto } => {
-                    if let (Some(oid), Some(pid)) = (
-                        self.regs[base + obj as usize].as_obj_id(),
-                        self.regs[base + proto as usize].as_obj_id(),
-                    ) {
-                        heap.get_object_mut(oid).prototype = Some(pid);
-                    }
-                    Ok(None)
-                }
-                Instr::DefineAccessor {
-                    obj,
-                    key,
-                    func,
-                    is_setter,
-                } => {
-                    if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
-                        let k_val = self.regs[base + key as usize];
-                        let fn_val = self.regs[base + func as usize];
-                        let pkey = heap.to_prop_key(k_val);
-                        heap.object_define_accessor(oid, pkey, fn_val, is_setter);
-                    }
-                    Ok(None)
-                }
-                Instr::FreezeObject { obj } => {
-                    let v = self.regs[base + obj as usize];
-                    if let Some(oid) = v.as_obj_id() {
-                        heap.object_freeze(oid);
-                    } else if let Some(aid) = v.as_arr_id() {
-                        heap.array_freeze(aid);
-                    }
-                    Ok(None)
-                }
-                Instr::GetTemplateObject { dst, site_id } => {
-                    let cached = self.prepared.template_cache[site_id as usize];
-                    if cached != JsValue::EMPTY {
-                        self.regs[base + dst as usize] = cached;
-                        Ok(None)
-                    } else {
-                        let (cooked_ids, raw_ids) =
-                            &self.prepared.module.template_sites[site_id as usize];
-                        let cooked_elems: Vec<JsValue> = cooked_ids
-                            .iter()
-                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
-                            .collect();
-                        let raw_elems: Vec<JsValue> = raw_ids
-                            .iter()
-                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
-                            .collect();
-                        let raw_aid = heap.alloc_array(raw_elems);
-                        let raw_val = JsValue::from_arr_id(raw_aid);
-                        let cooked_aid = heap.alloc_array(cooked_elems);
-                        let cooked_val = JsValue::from_arr_id(cooked_aid);
-                        let raw_key = heap.intern("raw");
-                        let extra = heap.alloc_object();
-                        heap.get_array_mut(cooked_aid).extra_props = Some(extra);
-                        heap.object_define_own_property(
-                            extra,
-                            PropKey::Str(raw_key),
-                            Some(raw_val),
-                            Some(false),
-                            None,
-                            None,
-                            Some(false),
-                            Some(false),
-                        )?;
-                        heap.array_freeze(raw_aid);
-                        heap.array_freeze(cooked_aid);
-                        self.prepared.template_cache[site_id as usize] = cooked_val;
-                        self.regs[base + dst as usize] = cooked_val;
-                        Ok(None)
-                    }
-                }
-                Instr::SetHomeObject { func, home } => {
-                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
-                        heap.get_closure_mut(fid).home_object =
-                            Some(self.regs[base + home as usize]);
-                    }
-                    Ok(None)
-                }
-                Instr::SetSuperCtor { func, super_ctor } => {
-                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
-                        let sc = self.regs[base + super_ctor as usize];
-                        heap.get_closure_mut(fid).super_ctor = Some(sc);
-                    }
-                    Ok(None)
-                }
-                Instr::SetFieldInit { func, init_fn } => {
-                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
-                        let fi = self.regs[base + init_fn as usize];
-                        heap.get_closure_mut(fid).field_init = Some(fi);
-                    }
-                    Ok(None)
-                }
-                Instr::SuperCall {
-                    dst,
-                    args_start,
-                    argc,
-                } => self
-                    .eval_super_call(heap, frame_idx, base, args_start, argc)
-                    .map(|val| {
-                        self.regs[base + dst as usize] = val;
-                        None
-                    }),
-                Instr::GetSuperProp { dst, key } => {
-                    let key_id = self.prepared.str_ids[key as usize];
-                    self.eval_super_get(heap, frame_idx, PropKey::Str(key_id))
-                        .map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                }
-                Instr::GetSuperElem { dst, key } => {
-                    let k_val = self.regs[base + key as usize];
-                    let pkey = heap.to_prop_key(k_val);
-                    self.eval_super_get(heap, frame_idx, pkey).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
-                }
-                Instr::AllocPrivateBrand { dst } => {
-                    let brand = heap.alloc_private_brand();
-                    self.regs[base + dst as usize] = JsValue::from_i32(brand as i32);
-                    Ok(None)
-                }
-                Instr::DefinePrivate {
-                    obj,
-                    brand,
-                    slot_id,
-                    val,
-                    kind,
-                } => {
-                    let target = self.regs[base + obj as usize];
-                    let v = self.regs[base + val as usize];
-                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
-                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
-                    let res = match kind {
-                        0 => heap.define_private_slot(target, key, PrivateSlot::Data(v)),
-                        1 => heap.define_private_slot(target, key, PrivateSlot::Method(v)),
-                        2 => heap.define_private_accessor(target, key, v, false),
-                        _ => heap.define_private_accessor(target, key, v, true),
-                    };
-                    res.map(|()| None)
-                }
-                Instr::GetPrivate {
-                    dst,
-                    obj,
-                    brand,
-                    slot_id,
-                } => {
-                    let target = self.regs[base + obj as usize];
-                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
-                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
-                    heap.get_private_slot(self, target, key).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
-                }
-                Instr::SetPrivate {
-                    obj,
-                    brand,
-                    slot_id,
-                    val,
-                } => {
-                    let target = self.regs[base + obj as usize];
-                    let v = self.regs[base + val as usize];
-                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
-                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
-                    heap.set_private_slot(self, target, key, v).map(|()| None)
-                }
-                Instr::HasPrivate {
-                    dst,
-                    obj,
-                    brand,
-                    slot_id,
-                } => {
-                    let target = self.regs[base + obj as usize];
-                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
-                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
-                    heap.has_private_slot(target, key).map(|b| {
-                        self.regs[base + dst as usize] = JsValue::from_bool(b);
-                        None
-                    })
-                }
-                Instr::PushWith { obj } => {
-                    let v = self.regs[base + obj as usize];
-                    if v.is_nullish() {
-                        Err(JsError::type_error(
-                            "Cannot convert undefined or null to object",
-                        ))
-                    } else if let Some(oid) = v.as_obj_id() {
-                        self.frames[frame_idx].rare_mut().with_stack.push(oid);
-                        Ok(None)
-                    } else {
-                        let empty = heap.alloc_object();
-                        self.frames[frame_idx].rare_mut().with_stack.push(empty);
-                        Ok(None)
-                    }
-                }
-                Instr::PopWith => {
-                    if let Some(rare) = &mut self.frames[frame_idx].rare {
-                        rare.with_stack.pop();
-                    }
-                    Ok(None)
-                }
-                Instr::GetWithVar {
-                    dst,
-                    name,
-                    limit,
-                    has_lexical,
-                } => {
-                    let key_id = self.prepared.str_ids[name as usize];
-                    let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
-                        .rare
-                        .as_ref()
-                        .map(|r| {
-                            r.with_stack
-                                .iter()
-                                .rev()
-                                .take(limit as usize)
-                                .copied()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut found_oid = None;
-                    let unscopables_sym = heap.well_known_symbols.unscopables;
-                    for oid in with_objs {
-                        if heap.has_object_prop(oid, key_id) {
-                            let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
-                            let blocked = if unscopables.is_object_like() {
-                                heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
-                                    .is_ok_and(|u| heap.to_boolean(u))
+                        Instr::LoadTrue { dst } => {
+                            regs[dst as usize] = JsValue::TRUE;
+                        }
+                        Instr::LoadFalse { dst } => {
+                            regs[dst as usize] = JsValue::FALSE;
+                        }
+                        Instr::LoadThis { dst } => {
+                            regs[dst as usize] = frame.this_val;
+                        }
+                        Instr::Move { dst, src } => {
+                            regs[dst as usize] = regs[src as usize];
+                        }
+                        Instr::GetGlobal { dst, name } => {
+                            let entry = prepared.global_cache[name as usize];
+                            if entry.0 == heap.globals_version {
+                                regs[dst as usize] = entry.1;
                             } else {
-                                false
-                            };
-                            if !blocked {
-                                found_oid = Some(oid);
-                                break;
+                                break InnerExit::Slow(instr);
                             }
                         }
-                    }
-                    if let Some(oid) = found_oid {
-                        heap.get_prop_key_invoker(
-                            self,
-                            JsValue::from_obj_id(oid),
-                            PropKey::Str(key_id),
-                        )
-                        .map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    } else if has_lexical {
-                        Ok(None)
-                    } else {
-                        match heap.get_global(key_id) {
-                            Some(v) => {
-                                self.regs[base + dst as usize] = v;
-                                Ok(None)
-                            }
-                            None => Err(JsError::reference_error(format!(
-                                "{} is not defined",
-                                heap.get_str(key_id)
-                            ))),
-                        }
-                    }
-                }
-                Instr::SetWithVar {
-                    handled,
-                    name,
-                    src,
-                    limit,
-                } => {
-                    let key_id = self.prepared.str_ids[name as usize];
-                    let val = self.regs[base + src as usize];
-                    let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
-                        .rare
-                        .as_ref()
-                        .map(|r| {
-                            r.with_stack
-                                .iter()
-                                .rev()
-                                .take(limit as usize)
-                                .copied()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut found_oid = None;
-                    let unscopables_sym = heap.well_known_symbols.unscopables;
-                    for oid in with_objs {
-                        if heap.has_object_prop(oid, key_id) {
-                            let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
-                            let blocked = if unscopables.is_object_like() {
-                                heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
-                                    .is_ok_and(|u| heap.to_boolean(u))
+                        Instr::GetGlobalOrUndef { dst, name } => {
+                            let entry = prepared.global_cache[name as usize];
+                            if entry.0 == heap.globals_version {
+                                regs[dst as usize] = entry.1;
                             } else {
-                                false
-                            };
-                            if !blocked {
-                                found_oid = Some(oid);
-                                break;
+                                break InnerExit::Slow(instr);
                             }
                         }
-                    }
-                    if let Some(oid) = found_oid {
-                        heap.set_prop_key_invoker(
-                            self,
-                            JsValue::from_obj_id(oid),
-                            PropKey::Str(key_id),
-                            val,
-                        )
-                        .map(|()| {
-                            self.regs[base + handled as usize] = JsValue::TRUE;
-                            None
-                        })
-                    } else {
-                        self.regs[base + handled as usize] = JsValue::FALSE;
-                        Ok(None)
-                    }
-                }
-                Instr::Dispose { reg, is_async } => {
-                    let res_val = self.regs[base + reg as usize];
-                    heap.dispose_resource(self, res_val, is_async)
-                        .map(|()| None)
-                }
-                Instr::MakeSuppressedError {
-                    dst,
-                    error,
-                    suppressed,
-                } => {
-                    let err_val = self.regs[base + error as usize];
-                    let sup_val = self.regs[base + suppressed as usize];
-                    self.regs[base + dst as usize] =
-                        heap.alloc_suppressed_error(err_val, sup_val, None);
-                    Ok(None)
-                }
-                Instr::ThrowTypeError { msg } => {
-                    let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
-                    Err(JsError::type_error(text))
-                }
-                Instr::MakeClosure {
-                    dst,
-                    proto_id: child_id,
-                } => {
-                    let child = &self.prepared.module.functions[child_id as usize];
-                    let mut upvalues = SmallVec::with_capacity(child.upvalues.len());
-                    for uv in &child.upvalues {
-                        let uid = if uv.is_local {
-                            self.frames[frame_idx]
+                        Instr::SetGlobal { name, src } => {
+                            let key = prepared.str_ids[name as usize];
+                            let val = regs[src as usize];
+                            heap.set_global_by_id(key, val);
+                        }
+                        Instr::GetLocalCell { dst, slot } => {
+                            let uid = frame
                                 .rare
                                 .as_ref()
                                 .expect("local cell without FrameRareData")
-                                .local_cells[uv.index as usize]
-                        } else {
-                            let cur_cl = self.frames[frame_idx]
-                                .closure_id
-                                .expect("forwarding upvalue inside closure");
-                            heap.get_closure(cur_cl).upvalues[uv.index as usize]
-                        };
-                        upvalues.push(uid);
-                    }
-                    let bound_this = if child.is_arrow {
-                        Some(self.frames[frame_idx].this_val)
-                    } else {
-                        None
-                    };
-                    let module_exports = self.frames[frame_idx].module_exports();
-                    let fid = heap.alloc_closure(JsClosure {
-                        proto_id: child_id,
-                        upvalues,
-                        name: self.prepared.str_ids[child.name_str as usize],
-                        arity: child.arity,
-                        prototype: None,
-                        bound_this,
-                        is_arrow: child.is_arrow,
-                        extra_props: None,
-                        home_object: None,
-                        super_ctor: None,
-                        field_init: None,
-                        module_exports,
-                    });
-                    self.regs[base + dst as usize] = JsValue::from_func_id(fid);
-                    Ok(None)
-                }
-                Instr::CallKnown {
-                    dst,
-                    proto_id: target_proto,
-                    args_start,
-                    argc,
-                } => self
-                    .push_frame_from_regs(
-                        heap,
-                        target_proto,
-                        None,
-                        JsValue::UNDEFINED,
-                        base + args_start as usize,
-                        argc as usize,
-                        Some(base + dst as usize),
-                        None,
-                    )
-                    .map(|()| None),
-                Instr::Call {
-                    dst,
-                    callee,
-                    args_start,
-                    argc,
-                } => {
-                    let callee_val = self.regs[base + callee as usize];
-                    self.dispatch_call_from_regs(
-                        heap,
-                        callee_val,
-                        JsValue::UNDEFINED,
-                        base + args_start as usize,
-                        argc as usize,
-                        base + dst as usize,
-                        None,
-                    )
-                    .map(|()| None)
-                }
-                Instr::CallWithThis {
-                    dst,
-                    callee,
-                    this_reg,
-                    args_start,
-                    argc,
-                } => {
-                    let callee_val = self.regs[base + callee as usize];
-                    let recv = self.regs[base + this_reg as usize];
-                    self.dispatch_call_from_regs(
-                        heap,
-                        callee_val,
-                        recv,
-                        base + args_start as usize,
-                        argc as usize,
-                        base + dst as usize,
-                        None,
-                    )
-                    .map(|()| None)
-                }
-                Instr::CallMethod {
-                    dst,
-                    obj,
-                    key,
-                    args_start,
-                    argc,
-                    ic,
-                } => {
-                    let recv = self.regs[base + obj as usize];
-                    let mut ic_val = self.prepared.ics[proto_id][ic as usize];
-                    let method_res = if let Some(oid) = recv.as_obj_id()
-                        && let Some(val) = heap.get_object_prop_ic_fast(oid, &ic_val)
-                    {
-                        Ok(val)
-                    } else {
-                        let key_id = self.prepared.str_ids[key as usize];
-                        let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
-                        self.prepared.ics[proto_id][ic as usize] = ic_val;
-                        r
-                    };
-                    match method_res {
-                        Ok(method_val) => self
-                            .dispatch_call_from_regs(
-                                heap,
-                                method_val,
-                                recv,
-                                base + args_start as usize,
-                                argc as usize,
-                                base + dst as usize,
-                                None,
-                            )
-                            .map(|()| None),
-                        Err(e) => Err(e),
-                    }
-                }
-                Instr::CallSpread {
-                    dst,
-                    callee,
-                    this_reg,
-                    args_arr,
-                } => {
-                    let callee_val = self.regs[base + callee as usize];
-                    let recv = self.regs[base + this_reg as usize];
-                    let args = match self.regs[base + args_arr as usize].as_arr_id() {
-                        Some(aid) => heap.get_array(aid).elements.clone(),
-                        None => Vec::new(),
-                    };
-                    self.invoke(heap, callee_val, recv, &args).map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
-                }
-                Instr::Construct {
-                    dst,
-                    callee,
-                    args_start,
-                    argc,
-                } => {
-                    let callee_val = self.regs[base + callee as usize];
-                    if let Some(fid) = callee_val.as_func_id() {
-                        let proto_obj = heap.closure_prototype(fid);
-                        let inst = heap.alloc_object_with_proto(Some(proto_obj));
-                        let has_super = heap.get_closure(fid).super_ctor.is_some();
-                        let field_init = heap.get_closure(fid).field_init;
-                        let init_res = if !has_super && let Some(fi) = field_init {
-                            self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
-                                .map(|_| ())
-                        } else {
-                            Ok(())
-                        };
-                        match init_res {
-                            Ok(()) => self
-                                .dispatch_call_from_regs(
+                                .local_cells[slot as usize];
+                            regs[dst as usize] = heap.get_upvalue(uid);
+                        }
+                        Instr::SetLocalCell { slot, src } => {
+                            let uid = frame
+                                .rare
+                                .as_ref()
+                                .expect("local cell without FrameRareData")
+                                .local_cells[slot as usize];
+                            let val = regs[src as usize];
+                            heap.set_upvalue(uid, val);
+                        }
+                        Instr::GetUpval { dst, idx } => {
+                            let cid = frame.closure_id.expect("upvalue access inside closure");
+                            let uid = heap.get_closure(cid).upvalues[idx as usize];
+                            regs[dst as usize] = heap.get_upvalue(uid);
+                        }
+                        Instr::SetUpval { idx, src } => {
+                            let cid = frame.closure_id.expect("upvalue write inside closure");
+                            let uid = heap.get_closure(cid).upvalues[idx as usize];
+                            let val = regs[src as usize];
+                            heap.set_upvalue(uid, val);
+                        }
+                        Instr::Add { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if a.is_i32() && b.is_i32() {
+                                regs[dst as usize] =
+                                    match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
+                                        Some(s) => JsValue::from_i32(s),
+                                        None => JsValue::from_f64(
+                                            (a.as_i32_unchecked() as f64)
+                                                + (b.as_i32_unchecked() as f64),
+                                        ),
+                                    };
+                            } else if a.is_number() && b.is_number() {
+                                regs[dst as usize] = a.add_numbers(b);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::AddIntImm { dst, lhs, imm } => {
+                            let a = regs[lhs as usize];
+                            if a.is_i32() {
+                                regs[dst as usize] =
+                                    match a.as_i32_unchecked().checked_add(imm as i32) {
+                                        Some(s) => JsValue::from_i32(s),
+                                        None => JsValue::from_f64(
+                                            (a.as_i32_unchecked() as f64) + (imm as f64),
+                                        ),
+                                    };
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Sub { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if a.is_i32() && b.is_i32() {
+                                regs[dst as usize] =
+                                    match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
+                                        Some(d) => JsValue::from_i32(d),
+                                        None => JsValue::from_f64(
+                                            (a.as_i32_unchecked() as f64)
+                                                - (b.as_i32_unchecked() as f64),
+                                        ),
+                                    };
+                            } else if a.is_number() && b.is_number() {
+                                regs[dst as usize] = a.sub_numbers(b);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::SubIntImm { dst, lhs, imm } => {
+                            let a = regs[lhs as usize];
+                            if a.is_i32() {
+                                regs[dst as usize] =
+                                    match a.as_i32_unchecked().checked_sub(imm as i32) {
+                                        Some(d) => JsValue::from_i32(d),
+                                        None => JsValue::from_f64(
+                                            (a.as_i32_unchecked() as f64) - (imm as f64),
+                                        ),
+                                    };
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Mul { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if a.is_number() && b.is_number() {
+                                regs[dst as usize] = a.mul_numbers(b);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Div { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if a.is_number() && b.is_number() {
+                                regs[dst as usize] = a.div_numbers(b);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Rem { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if a.is_number() && b.is_number() {
+                                regs[dst as usize] = a.rem_numbers(b);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Neg { dst, src } => {
+                            let v = regs[src as usize];
+                            if let Some(i) = v.as_i32() {
+                                regs[dst as usize] = if i == 0 {
+                                    JsValue::from_f64(-0.0)
+                                } else if let Some(neg) = i.checked_neg() {
+                                    JsValue::from_i32(neg)
+                                } else {
+                                    JsValue::from_f64(-(i as f64))
+                                };
+                            } else if let Some(n) = v.as_number() {
+                                regs[dst as usize] = JsValue::from_f64(-n);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::BitNot { dst, src } => {
+                            let v = regs[src as usize];
+                            if let Some(i) = v.as_i32() {
+                                regs[dst as usize] = JsValue::from_i32(!i);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::BitAnd { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                regs[dst as usize] = JsValue::from_i32(ia & ib);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::BitOr { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                regs[dst as usize] = JsValue::from_i32(ia | ib);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::BitXor { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                regs[dst as usize] = JsValue::from_i32(ia ^ ib);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Shl { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                regs[dst as usize] =
+                                    JsValue::from_i32(ia.wrapping_shl((ib as u32) & 0x1f));
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Shr { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                regs[dst as usize] =
+                                    JsValue::from_i32(ia.wrapping_shr((ib as u32) & 0x1f));
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Ushr { dst, lhs, rhs } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if let (Some(ia), Some(ib)) = (a.as_i32(), b.as_i32()) {
+                                let r = (ia as u32).wrapping_shr((ib as u32) & 0x1f);
+                                regs[dst as usize] = if r <= i32::MAX as u32 {
+                                    JsValue::from_i32(r as i32)
+                                } else {
+                                    JsValue::from_f64(r as f64)
+                                };
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Inc { reg } => {
+                            let v = regs[reg as usize];
+                            if v.is_i32() {
+                                regs[reg as usize] = match v.as_i32_unchecked().checked_add(1) {
+                                    Some(n) => JsValue::from_i32(n),
+                                    None => JsValue::from_f64((v.as_i32_unchecked() as f64) + 1.0),
+                                };
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Dec { reg } => {
+                            let v = regs[reg as usize];
+                            if v.is_i32() {
+                                regs[reg as usize] = match v.as_i32_unchecked().checked_sub(1) {
+                                    Some(n) => JsValue::from_i32(n),
+                                    None => JsValue::from_f64((v.as_i32_unchecked() as f64) - 1.0),
+                                };
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::Not { dst, src } => {
+                            let b = !heap.to_boolean(regs[src as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::StrictEq { dst, lhs, rhs } => {
+                            let b = heap.strict_eq(regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::StrictNe { dst, lhs, rhs } => {
+                            let b = !heap.strict_eq(regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Eq { dst, lhs, rhs } => {
+                            let b = heap.abstract_eq(regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Ne { dst, lhs, rhs } => {
+                            let b = !heap.abstract_eq(regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Lt { dst, lhs, rhs } => {
+                            let b = fast_less_than(heap, regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Le { dst, lhs, rhs } => {
+                            let b = fast_less_eq(heap, regs[lhs as usize], regs[rhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Gt { dst, lhs, rhs } => {
+                            let b = fast_less_than(heap, regs[rhs as usize], regs[lhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Ge { dst, lhs, rhs } => {
+                            let b = fast_less_eq(heap, regs[rhs as usize], regs[lhs as usize]);
+                            regs[dst as usize] = JsValue::from_bool(b);
+                        }
+                        Instr::Jump { target } => {
+                            let target = target as usize;
+                            let is_back = target < pc;
+                            pc = target;
+                            if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                cold_path();
+                                break InnerExit::GcSafepoint;
+                            }
+                        }
+                        Instr::JumpIfFalse { cond, target } => {
+                            if !heap.to_boolean(regs[cond as usize]) {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::JumpIfTrue { cond, target } => {
+                            if heap.to_boolean(regs[cond as usize]) {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::JumpIfNullish { val, target } => {
+                            if regs[val as usize].is_nullish() {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::JumpIfNotNullish { val, target } => {
+                            if !regs[val as usize].is_nullish() {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::LtJumpFalse { lhs, rhs, target } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if !fast_less_than(heap, a, b) {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::LeJumpFalse { lhs, rhs, target } => {
+                            let a = regs[lhs as usize];
+                            let b = regs[rhs as usize];
+                            if !fast_less_eq(heap, a, b) {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                            let a = regs[lhs as usize];
+                            let cond = if a.is_i32() {
+                                a.as_i32_unchecked() < imm as i32
+                            } else {
+                                less_than_slow(heap, a, JsValue::from_i32(imm as i32))
+                            };
+                            if !cond {
+                                let target = target as usize;
+                                let is_back = target < pc;
+                                pc = target;
+                                if is_back && heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
+                            }
+                        }
+                        Instr::NewObject { dst, cap } => {
+                            let oid = heap.alloc_object_with_capacity(cap as usize);
+                            regs[dst as usize] = JsValue::from_obj_id(oid);
+                            if heap.alloc_since_gc >= heap.gc_threshold {
+                                cold_path();
+                                break InnerExit::GcSafepoint;
+                            }
+                        }
+                        Instr::NewArray { dst, start, count } => {
+                            let s = start as usize;
+                            let elems = if count == 0 {
+                                Vec::new()
+                            } else {
+                                regs[s..s + count as usize].to_vec()
+                            };
+                            let aid = heap.alloc_array(elems);
+                            regs[dst as usize] = JsValue::from_arr_id(aid);
+                            if heap.alloc_since_gc >= heap.gc_threshold {
+                                cold_path();
+                                break InnerExit::GcSafepoint;
+                            }
+                        }
+                        Instr::ArrayPush { arr, val } => {
+                            if let Some(aid) = regs[arr as usize].as_arr_id() {
+                                let v = regs[val as usize];
+                                heap.get_array_mut(aid).elements.push(v);
+                                heap.sync_array_view(aid);
+                            }
+                        }
+                        Instr::GetProp { dst, obj, key, ic } => {
+                            let target = regs[obj as usize];
+                            let ic_idx = ic as usize;
+                            if let Some(oid) = target.as_obj_id()
+                                && let Some(val) = heap
+                                    .get_object_prop_ic_fast(oid, &prepared.ics[proto_id][ic_idx])
+                                    .or_else(|| {
+                                        get_object_prop_proto_ic_fast(
+                                            heap,
+                                            oid,
+                                            &prepared.ic_ext[proto_id][ic_idx],
+                                        )
+                                    })
+                            {
+                                regs[dst as usize] = val;
+                            } else if let Some(aid) = target.as_arr_id()
+                                && prepared.str_ids[key as usize] == heap.well_known.length
+                            {
+                                regs[dst as usize] =
+                                    JsValue::from_number(heap.get_array(aid).elements.len() as f64);
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::SetProp {
+                            obj,
+                            key: _,
+                            val,
+                            ic,
+                        } => {
+                            let target = regs[obj as usize];
+                            let v = regs[val as usize];
+                            let ic_idx = ic as usize;
+                            if let Some(oid) = target.as_obj_id()
+                                && (heap.set_object_prop_ic_fast(
+                                    oid,
+                                    v,
+                                    &prepared.ics[proto_id][ic_idx],
+                                ) || set_object_prop_transition_ic_fast(
                                     heap,
-                                    callee_val,
-                                    JsValue::from_obj_id(inst),
-                                    base + args_start as usize,
-                                    argc as usize,
-                                    base + dst as usize,
-                                    Some(inst),
-                                )
-                                .map(|()| None),
-                            Err(e) => Err(e),
+                                    oid,
+                                    v,
+                                    &prepared.ic_ext[proto_id][ic_idx],
+                                ))
+                            {
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
                         }
-                    } else if let Some(oid) = callee_val.as_obj_id()
-                        && heap.is_proxy_obj(oid)
-                    {
-                        let args: SmallVec<[JsValue; 8]> = self.regs[base + args_start as usize
-                            ..base + args_start as usize + argc as usize]
-                            .iter()
-                            .copied()
-                            .collect();
-                        heap.proxy_construct(self, oid, &args, callee_val).map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                    } else if let Some(oid) = callee_val.as_obj_id()
-                        && {
-                            let no_ctor = heap.intern("__no_construct__");
-                            heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+                        Instr::GetElem { dst, obj, key } => {
+                            let target = regs[obj as usize];
+                            let k = regs[key as usize];
+                            if let Some(aid) = target.as_arr_id()
+                                && let Some(idx) = k.as_i32()
+                                && idx >= 0
+                                && let Some(&v) = heap.get_array(aid).elements.get(idx as usize)
+                                && !v.is_empty()
+                            {
+                                regs[dst as usize] = v;
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
                         }
-                    {
-                        Err(JsError::type_error("Target is not a constructor"))
-                    } else {
-                        // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
-                        self.dispatch_call_from_regs(
-                            heap,
-                            callee_val,
-                            JsValue::UNDEFINED,
-                            base + args_start as usize,
-                            argc as usize,
-                            base + dst as usize,
-                            None,
-                        )
-                        .map(|()| None)
+                        Instr::SetElem { obj, key, val } => {
+                            let target = regs[obj as usize];
+                            let k = regs[key as usize];
+                            let v = regs[val as usize];
+                            if let Some(aid) = target.as_arr_id()
+                                && let Some(idx) = k.as_i32()
+                                && idx >= 0
+                            {
+                                let i = idx as usize;
+                                let arr = heap.get_array_mut(aid);
+                                if !arr.frozen {
+                                    if i < arr.elements.len() {
+                                        arr.elements[i] = v;
+                                    } else {
+                                        arr.elements.resize(i + 1, JsValue::UNDEFINED);
+                                        arr.elements[i] = v;
+                                        heap.sync_array_view(aid);
+                                    }
+                                }
+                            } else {
+                                break InnerExit::Slow(instr);
+                            }
+                        }
+                        Instr::CallKnown {
+                            dst,
+                            proto_id: target_proto,
+                            args_start,
+                            argc,
+                        } => {
+                            break InnerExit::CallKnown {
+                                dst,
+                                proto_id: target_proto,
+                                args_start,
+                                argc,
+                            };
+                        }
+                        Instr::Call {
+                            dst,
+                            callee,
+                            args_start,
+                            argc,
+                        } => {
+                            break InnerExit::Call {
+                                dst,
+                                callee,
+                                args_start,
+                                argc,
+                            };
+                        }
+                        Instr::CallMethod {
+                            dst,
+                            obj,
+                            key,
+                            args_start,
+                            argc,
+                            ic,
+                        } => {
+                            break InnerExit::CallMethod {
+                                dst,
+                                obj,
+                                key,
+                                args_start,
+                                argc,
+                                ic,
+                            };
+                        }
+                        Instr::Construct {
+                            dst,
+                            callee,
+                            args_start,
+                            argc,
+                        } => {
+                            break InnerExit::Construct {
+                                dst,
+                                callee,
+                                args_start,
+                                argc,
+                            };
+                        }
+                        Instr::Return { val } => {
+                            break InnerExit::Return(regs[val as usize]);
+                        }
+                        Instr::DefineOwnProp { .. }
+                        | Instr::MakeClosure { .. }
+                        | Instr::CallWithThis { .. }
+                        | Instr::ToNumber { .. }
+                        | Instr::ToString { .. } => {
+                            break InnerExit::Slow(instr);
+                        }
+                        Instr::Nop => {}
+                        _ => {
+                            cold_path();
+                            break InnerExit::Cold(instr);
+                        }
                     }
                 }
-                Instr::Return { val } => {
-                    let mut ret_val = self.regs[base + val as usize];
+            };
+
+            match exit {
+                InnerExit::Return(mut ret_val) => {
                     let finished = self.frames.pop().unwrap();
                     self.regs.truncate(finished.base);
                     if let Some(inst) = finished.construct_obj()
@@ -2615,40 +2091,1138 @@ impl Vm {
                         ret_val = JsValue::from_obj_id(inst);
                     }
                     if self.frames.len() <= min_depth {
-                        Ok(Some(FrameOutcome::Returned(ret_val)))
-                    } else {
-                        if let Some(dst_idx) = finished.ret_dst {
-                            self.regs[dst_idx] = ret_val;
-                        }
-                        Ok(None)
+                        return Ok(FrameOutcome::Returned(ret_val));
+                    }
+                    if let Some(dst_idx) = finished.ret_dst {
+                        self.regs[dst_idx] = ret_val;
                     }
                 }
-                Instr::Throw { val } => Err(JsError::Thrown(self.regs[base + val as usize])),
-                Instr::GetIterator { dst, src, is_async } => {
-                    let v = self.regs[base + src as usize];
-                    heap.get_iterator(self, v, is_async).map(|it| {
-                        self.regs[base + dst as usize] = it;
-                        None
-                    })
-                }
-                Instr::IterStep {
-                    dst_val,
-                    dst_done,
-                    iter,
+                InnerExit::CallKnown {
+                    dst,
+                    proto_id: target_proto,
+                    args_start,
+                    argc,
                 } => {
-                    let it = self.regs[base + iter as usize];
-                    heap.iterator_step(self, it).map(|(v, done)| {
-                        self.regs[base + dst_val as usize] = v;
-                        self.regs[base + dst_done as usize] = JsValue::from_bool(done);
+                    self.frames[frame_idx].pc = pc;
+                    if let Err(err) = self.push_frame_from_regs(
+                        heap,
+                        target_proto,
+                        None,
+                        JsValue::UNDEFINED,
+                        base + args_start as usize,
+                        argc as usize,
+                        Some(base + dst as usize),
+                        None,
+                    ) {
+                        cold_path();
+                        if !self.handle_exception(heap, &err, min_depth) {
+                            return Err(err);
+                        }
+                    } else if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                }
+                InnerExit::Call {
+                    dst,
+                    callee,
+                    args_start,
+                    argc,
+                } => {
+                    self.frames[frame_idx].pc = pc;
+                    let callee_val = self.regs[base + callee as usize];
+                    if let Err(err) = self.dispatch_call_from_regs(
+                        heap,
+                        callee_val,
+                        JsValue::UNDEFINED,
+                        base + args_start as usize,
+                        argc as usize,
+                        base + dst as usize,
+                        None,
+                    ) {
+                        cold_path();
+                        if !self.handle_exception(heap, &err, min_depth) {
+                            return Err(err);
+                        }
+                    } else if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                }
+                InnerExit::CallMethod {
+                    dst,
+                    obj,
+                    key,
+                    args_start,
+                    argc,
+                    ic,
+                } => {
+                    self.frames[frame_idx].pc = pc;
+                    let recv = self.regs[base + obj as usize];
+                    let ic_idx = ic as usize;
+                    let mut ic_val = self.prepared.ics[proto_id][ic_idx];
+                    let method_res = if let Some(oid) = recv.as_obj_id()
+                        && let Some(val) =
+                            heap.get_object_prop_ic_fast(oid, &ic_val).or_else(|| {
+                                get_object_prop_proto_ic_fast(
+                                    heap,
+                                    oid,
+                                    &self.prepared.ic_ext[proto_id][ic_idx],
+                                )
+                            }) {
+                        Ok(val)
+                    } else {
+                        let key_id = self.prepared.str_ids[key as usize];
+                        let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
+                        self.prepared.ics[proto_id][ic_idx] = ic_val;
+                        if r.is_ok()
+                            && let Some(oid) = recv.as_obj_id()
+                        {
+                            try_populate_proto_read(
+                                heap,
+                                oid,
+                                key_id,
+                                &ic_val,
+                                &mut self.prepared.ic_ext[proto_id][ic_idx],
+                            );
+                        }
+                        r
+                    };
+                    let res = match method_res {
+                        Ok(method_val) => self.dispatch_call_from_regs(
+                            heap,
+                            method_val,
+                            recv,
+                            base + args_start as usize,
+                            argc as usize,
+                            base + dst as usize,
+                            None,
+                        ),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(err) = res {
+                        cold_path();
+                        if !self.handle_exception(heap, &err, min_depth) {
+                            return Err(err);
+                        }
+                    } else if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                }
+                InnerExit::Construct {
+                    dst,
+                    callee,
+                    args_start,
+                    argc,
+                } => {
+                    self.frames[frame_idx].pc = pc;
+                    let callee_val = self.regs[base + callee as usize];
+                    let res = if let Some(fid) = callee_val.as_func_id() {
+                        let proto_obj = heap.closure_prototype(fid);
+                        let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                        let (has_super, field_init) = {
+                            let cl = heap.get_closure(fid);
+                            (cl.super_ctor.is_some(), cl.field_init)
+                        };
+                        let init_res = if !has_super && let Some(fi) = field_init {
+                            self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        match init_res {
+                            Ok(()) => self.dispatch_call_from_regs(
+                                heap,
+                                callee_val,
+                                JsValue::from_obj_id(inst),
+                                base + args_start as usize,
+                                argc as usize,
+                                base + dst as usize,
+                                Some(inst),
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        self.exec_construct_slow(heap, base, dst, callee_val, args_start, argc)
+                    };
+                    if let Err(err) = res {
+                        cold_path();
+                        if !self.handle_exception(heap, &err, min_depth) {
+                            return Err(err);
+                        }
+                    } else if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                }
+                InnerExit::GcSafepoint => {
+                    self.frames[frame_idx].pc = pc;
+                    self.maybe_gc(heap);
+                }
+                InnerExit::Slow(instr) => {
+                    self.frames[frame_idx].pc = pc;
+                    if let Err(err) = self.exec_slow_instr(heap, frame_idx, proto_id, base, instr) {
+                        cold_path();
+                        if !self.handle_exception(heap, &err, min_depth) {
+                            return Err(err);
+                        }
+                    } else if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                }
+                InnerExit::Cold(instr) => {
+                    cold_path();
+                    self.frames[frame_idx].pc = pc;
+                    match self.exec_cold_instr(heap, frame_idx, proto_id, base, instr) {
+                        Ok(Some(ret)) => return Ok(ret),
+                        Ok(None) => {
+                            if heap.alloc_since_gc >= heap.gc_threshold {
+                                cold_path();
+                                self.maybe_gc(heap);
+                            }
+                        }
+                        Err(err) => {
+                            cold_path();
+                            if !self.handle_exception(heap, &err, min_depth) {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            continue 'frame;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_construct_slow(
+        &mut self,
+        heap: &mut Heap,
+        base: usize,
+        dst: u16,
+        callee_val: JsValue,
+        args_start: u16,
+        argc: u16,
+    ) -> JsResult<()> {
+        if let Some(oid) = callee_val.as_obj_id()
+            && heap.is_proxy_obj(oid)
+        {
+            let args: SmallVec<[JsValue; 8]> = self.regs
+                [base + args_start as usize..base + args_start as usize + argc as usize]
+                .iter()
+                .copied()
+                .collect();
+            heap.proxy_construct(self, oid, &args, callee_val).map(|v| {
+                self.regs[base + dst as usize] = v;
+            })
+        } else if let Some(oid) = callee_val.as_obj_id()
+            && matches!(
+                heap.get_object(oid).exotic(),
+                Some(ExoticObject::BoundFunction(_))
+            )
+        {
+            let call_args: SmallVec<[JsValue; 8]> = self.regs
+                [base + args_start as usize..base + args_start as usize + argc as usize]
+                .iter()
+                .copied()
+                .collect();
+            self.construct_value(heap, callee_val, &call_args).map(|v| {
+                self.regs[base + dst as usize] = v;
+            })
+        } else if let Some(oid) = callee_val.as_obj_id()
+            && {
+                let no_ctor = heap.intern("__no_construct__");
+                heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+            }
+        {
+            Err(JsError::type_error("Target is not a constructor"))
+        } else if let Some(oid) = callee_val.as_obj_id()
+            && let Some(nid) = heap
+                .get_object_prop(oid, self.prepared.construct_key)
+                .as_native_fn_id()
+        {
+            self.dispatch_call_from_regs(
+                heap,
+                JsValue::from_native_fn_id(nid),
+                JsValue::UNDEFINED,
+                base + args_start as usize,
+                argc as usize,
+                base + dst as usize,
+                None,
+            )
+        } else {
+            // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
+            self.dispatch_call_from_regs(
+                heap,
+                callee_val,
+                JsValue::UNDEFINED,
+                base + args_start as usize,
+                argc as usize,
+                base + dst as usize,
+                None,
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn exec_slow_instr(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        proto_id: usize,
+        base: usize,
+        instr: Instr,
+    ) -> JsResult<()> {
+        match instr {
+            Instr::GetGlobal { dst, name } => {
+                let idx = name as usize;
+                let ver = heap.globals_version;
+                let key = self.prepared.str_ids[idx];
+                match heap.get_global(key) {
+                    Some(v) => {
+                        self.prepared.global_cache[idx] = (ver, v);
+                        self.regs[base + dst as usize] = v;
+                        Ok(())
+                    }
+                    None => {
+                        cold_path();
+                        Err(JsError::reference_error(format!(
+                            "{} is not defined",
+                            heap.get_str(key)
+                        )))
+                    }
+                }
+            }
+            Instr::GetGlobalOrUndef { dst, name } => {
+                let idx = name as usize;
+                let ver = heap.globals_version;
+                let key = self.prepared.str_ids[idx];
+                let val = match heap.get_global(key) {
+                    Some(v) => {
+                        self.prepared.global_cache[idx] = (ver, v);
+                        v
+                    }
+                    None => JsValue::UNDEFINED,
+                };
+                self.regs[base + dst as usize] = val;
+                Ok(())
+            }
+            Instr::Add { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let v = heap.add_checked(self, a, b)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::AddIntImm { dst, lhs, imm } => {
+                let a = self.regs[base + lhs as usize];
+                let v = heap.add_checked(self, a, JsValue::from_i32(imm as i32))?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::Sub { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let v = heap.sub_checked(self, a, b)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::SubIntImm { dst, lhs, imm } => {
+                let a = self.regs[base + lhs as usize];
+                let v = heap.sub_checked(self, a, JsValue::from_i32(imm as i32))?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::Mul { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let v = heap.mul_checked(self, a, b)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::Div { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let v = heap.div_checked(self, a, b)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::Rem { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let v = heap.rem_checked(self, a, b)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::Neg { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let res = heap.neg_checked(self, v)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::BitNot { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let res = heap.bit_not_checked(self, v)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::BitAnd { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 0, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::BitOr { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 1, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::BitXor { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 2, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::Shl { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 3, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::Shr { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 4, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::Ushr { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                let res = heap.bit_op_checked(self, 5, a, b)?;
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Instr::Inc { reg } => {
+                let v = self.regs[base + reg as usize];
+                if let Some(bid) = v.as_bigint_id() {
+                    let next = heap.get_bigint(bid) + 1;
+                    self.regs[base + reg as usize] =
+                        JsValue::from_bigint_id(heap.alloc_bigint(next));
+                    Ok(())
+                } else {
+                    let n = heap.to_number_checked(self, v)?;
+                    self.regs[base + reg as usize] = JsValue::from_f64(n + 1.0);
+                    Ok(())
+                }
+            }
+            Instr::Dec { reg } => {
+                let v = self.regs[base + reg as usize];
+                if let Some(bid) = v.as_bigint_id() {
+                    let next = heap.get_bigint(bid) - 1;
+                    self.regs[base + reg as usize] =
+                        JsValue::from_bigint_id(heap.alloc_bigint(next));
+                    Ok(())
+                } else {
+                    let n = heap.to_number_checked(self, v)?;
+                    self.regs[base + reg as usize] = JsValue::from_f64(n - 1.0);
+                    Ok(())
+                }
+            }
+            Instr::ToNumber { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let n = heap.to_number_checked(self, v)?;
+                self.regs[base + dst as usize] = JsValue::from_number(n);
+                Ok(())
+            }
+            Instr::ToString { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let sid = heap.to_string_checked(self, v)?;
+                self.regs[base + dst as usize] = JsValue::from_str_id(sid);
+                Ok(())
+            }
+            Instr::GetProp { dst, obj, key, ic } => {
+                let target = self.regs[base + obj as usize];
+                let ic_idx = ic as usize;
+                let mut ic_val = self.prepared.ics[proto_id][ic_idx];
+                let key_id = self.prepared.str_ids[key as usize];
+                let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
+                self.prepared.ics[proto_id][ic_idx] = ic_val;
+                if res.is_ok()
+                    && let Some(oid) = target.as_obj_id()
+                {
+                    try_populate_proto_read(
+                        heap,
+                        oid,
+                        key_id,
+                        &ic_val,
+                        &mut self.prepared.ic_ext[proto_id][ic_idx],
+                    );
+                }
+                let v = res?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::SetProp { obj, key, val, ic } => {
+                let target = self.regs[base + obj as usize];
+                let v = self.regs[base + val as usize];
+                let ic_idx = ic as usize;
+                let mut ic_val = self.prepared.ics[proto_id][ic_idx];
+                let key_id = self.prepared.str_ids[key as usize];
+                let pre_state = target.as_obj_id().and_then(|oid| {
+                    let obj = heap.get_object(oid);
+                    obj.is_fast_shape().then_some((oid, obj.shape_id))
+                });
+                let res = heap.set_property_ic_invoker(self, target, key_id, v, &mut ic_val);
+                self.prepared.ics[proto_id][ic_idx] = ic_val;
+                if res.is_ok()
+                    && let Some((oid, from_shape)) = pre_state
+                {
+                    try_populate_transition_store(
+                        heap,
+                        oid,
+                        from_shape,
+                        key_id,
+                        &mut self.prepared.ic_ext[proto_id][ic_idx],
+                    );
+                }
+                res
+            }
+            Instr::GetElem { dst, obj, key } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                let v = heap.get_element_invoker(self, target, k)?;
+                self.regs[base + dst as usize] = v;
+                Ok(())
+            }
+            Instr::SetElem { obj, key, val } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                let v = self.regs[base + val as usize];
+                heap.set_element_invoker(self, target, k, v)
+            }
+            Instr::DefineOwnProp { obj, key, val } => {
+                let target = self.regs[base + obj as usize];
+                let v = self.regs[base + val as usize];
+                let key_id = self.prepared.str_ids[key as usize];
+                heap.create_data_property_str(self, target, key_id, v)
+            }
+            Instr::MakeClosure {
+                dst,
+                proto_id: child_id,
+            } => {
+                let child = &self.prepared.module.functions[child_id as usize];
+                let mut upvalues = SmallVec::with_capacity(child.upvalues.len());
+                for uv in &child.upvalues {
+                    let uid = if uv.is_local {
+                        self.frames[frame_idx]
+                            .rare
+                            .as_ref()
+                            .expect("local cell without FrameRareData")
+                            .local_cells[uv.index as usize]
+                    } else {
+                        let cur_cl = self.frames[frame_idx]
+                            .closure_id
+                            .expect("forwarding upvalue inside closure");
+                        heap.get_closure(cur_cl).upvalues[uv.index as usize]
+                    };
+                    upvalues.push(uid);
+                }
+                let bound_this = if child.is_arrow {
+                    Some(self.frames[frame_idx].this_val)
+                } else {
+                    None
+                };
+                let module_exports = self.frames[frame_idx].module_exports();
+                let fid = heap.alloc_closure(JsClosure {
+                    proto_id: child_id,
+                    upvalues,
+                    name: self.prepared.str_ids[child.name_str as usize],
+                    arity: child.arity,
+                    prototype: None,
+                    bound_this,
+                    is_arrow: child.is_arrow,
+                    extra_props: None,
+                    home_object: None,
+                    super_ctor: None,
+                    field_init: None,
+                    module_exports,
+                });
+                self.regs[base + dst as usize] = JsValue::from_func_id(fid);
+                Ok(())
+            }
+            Instr::CallWithThis {
+                dst,
+                callee,
+                this_reg,
+                args_start,
+                argc,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                let recv = self.regs[base + this_reg as usize];
+                self.dispatch_call_from_regs(
+                    heap,
+                    callee_val,
+                    recv,
+                    base + args_start as usize,
+                    argc as usize,
+                    base + dst as usize,
+                    None,
+                )
+            }
+            _ => unreachable!("unexpected instruction routed to exec_slow_instr: {instr:?}"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_cold_instr(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        _proto_id: usize,
+        base: usize,
+        instr: Instr,
+    ) -> JsResult<Option<FrameOutcome>> {
+        match instr {
+            Instr::ReboxLocalCell { slot } => {
+                let cells = &mut self.frames[frame_idx].rare_mut().local_cells;
+                let old_uid = cells[slot as usize];
+                let val = heap.get_upvalue(old_uid);
+                let new_uid = heap.alloc_upvalue(val);
+                cells[slot as usize] = new_uid;
+                Ok(None)
+            }
+            Instr::LoadNewTarget { dst } => {
+                self.regs[base + dst as usize] = self.frames[frame_idx].new_target();
+                Ok(None)
+            }
+            Instr::LoadArguments { dst } => {
+                let obj = match self.frames[frame_idx]
+                    .rare
+                    .as_ref()
+                    .and_then(|r| r.arguments_obj)
+                {
+                    Some(id) => id,
+                    None => {
+                        let id = alloc_arguments_obj(heap, &[]);
+                        self.frames[frame_idx].rare_mut().arguments_obj = Some(id);
+                        id
+                    }
+                };
+                self.regs[base + dst as usize] = JsValue::from_obj_id(obj);
+                Ok(None)
+            }
+            Instr::Pow { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                heap.pow_checked(self, a, b).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::TypeOf { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let tag = if heap.is_callable_val(v) {
+                    "function"
+                } else {
+                    v.typeof_str()
+                };
+                let sid = heap.intern(tag);
+                self.regs[base + dst as usize] = JsValue::from_str_id(sid);
+                Ok(None)
+            }
+            Instr::In { dst, lhs, rhs } => {
+                let target = self.regs[base + rhs as usize];
+                let key = self.regs[base + lhs as usize];
+                heap.has_property_invoker(self, target, key).map(|res| {
+                    self.regs[base + dst as usize] = JsValue::from_bool(res);
+                    None
+                })
+            }
+            Instr::InstanceOf { dst, lhs, rhs } => {
+                let a = self.regs[base + lhs as usize];
+                let b = self.regs[base + rhs as usize];
+                heap.instance_of_invoker(self, a, b).map(|res| {
+                    self.regs[base + dst as usize] = JsValue::from_bool(res);
+                    None
+                })
+            }
+            Instr::ArraySpread { arr, src } => {
+                let src_val = self.regs[base + src as usize];
+                if let Some(dst_aid) = self.regs[base + arr as usize].as_arr_id() {
+                    match heap.collect_iterable(self, src_val) {
+                        Ok(items) => {
+                            heap.get_array_mut(dst_aid)
+                                .elements
+                                .extend_from_slice(&items);
+                            heap.sync_array_view(dst_aid);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            Instr::ObjectSpread { obj, src } => {
+                if let Some(dst_oid) = self.regs[base + obj as usize].as_obj_id() {
+                    let src_val = self.regs[base + src as usize];
+                    heap.copy_data_properties(self, dst_oid, src_val)
+                        .map(|()| None)
+                } else {
+                    Ok(None)
+                }
+            }
+            Instr::DefineDataProp { obj, key, val } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                let v = self.regs[base + val as usize];
+                heap.to_prop_key_invoker(self, k)
+                    .and_then(|pkey| heap.create_data_property(self, target, pkey, v))
+                    .map(|()| None)
+            }
+            Instr::ToPropKey { dst, src } => {
+                let v = self.regs[base + src as usize];
+                heap.to_prop_key_invoker(self, v).map(|pkey| {
+                    let out = match pkey {
+                        sje_runtime::PropKey::Str(s) => JsValue::from_str_id(s),
+                        sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
+                    };
+                    self.regs[base + dst as usize] = out;
+                    None
+                })
+            }
+            Instr::DeleteElem { dst, obj, key } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                heap.delete_element_invoker(self, target, k).map(|ok| {
+                    self.regs[base + dst as usize] = JsValue::from_bool(ok);
+                    None
+                })
+            }
+            Instr::ObjectKeys { dst, obj } => {
+                let target = self.regs[base + obj as usize];
+                let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+                    heap.object_own_keys_mut(oid)
+                        .into_iter()
+                        .map(JsValue::from_str_id)
+                        .collect()
+                } else if let Some(aid) = target.as_arr_id() {
+                    let len = heap.get_array(aid).elements.len();
+                    (0..len)
+                        .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let aid = heap.alloc_array(keys);
+                self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
+                Ok(None)
+            }
+            Instr::SetProto { obj, proto } => {
+                if let (Some(oid), Some(pid)) = (
+                    self.regs[base + obj as usize].as_obj_id(),
+                    self.regs[base + proto as usize].as_obj_id(),
+                ) {
+                    heap.get_object_mut(oid).prototype = Some(pid);
+                }
+                Ok(None)
+            }
+            Instr::DefineAccessor {
+                obj,
+                key,
+                func,
+                is_setter,
+            } => {
+                if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
+                    let k_val = self.regs[base + key as usize];
+                    let fn_val = self.regs[base + func as usize];
+                    let pkey = heap.to_prop_key(k_val);
+                    heap.object_define_accessor(oid, pkey, fn_val, is_setter);
+                }
+                Ok(None)
+            }
+            Instr::FreezeObject { obj } => {
+                let v = self.regs[base + obj as usize];
+                if let Some(oid) = v.as_obj_id() {
+                    heap.object_freeze(oid);
+                } else if let Some(aid) = v.as_arr_id() {
+                    heap.array_freeze(aid);
+                }
+                Ok(None)
+            }
+            Instr::GetTemplateObject { dst, site_id } => {
+                let cached = self.prepared.template_cache[site_id as usize];
+                if cached != JsValue::EMPTY {
+                    self.regs[base + dst as usize] = cached;
+                    Ok(None)
+                } else {
+                    let (cooked_ids, raw_ids) =
+                        &self.prepared.module.template_sites[site_id as usize];
+                    let cooked_elems: Vec<JsValue> = cooked_ids
+                        .iter()
+                        .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                        .collect();
+                    let raw_elems: Vec<JsValue> = raw_ids
+                        .iter()
+                        .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                        .collect();
+                    let raw_aid = heap.alloc_array(raw_elems);
+                    let raw_val = JsValue::from_arr_id(raw_aid);
+                    let cooked_aid = heap.alloc_array(cooked_elems);
+                    let cooked_val = JsValue::from_arr_id(cooked_aid);
+                    let raw_key = heap.intern("raw");
+                    let extra = heap.alloc_object();
+                    heap.get_array_mut(cooked_aid).extra_props = Some(extra);
+                    heap.object_define_own_property(
+                        extra,
+                        PropKey::Str(raw_key),
+                        Some(raw_val),
+                        Some(false),
+                        None,
+                        None,
+                        Some(false),
+                        Some(false),
+                    )?;
+                    heap.array_freeze(raw_aid);
+                    heap.array_freeze(cooked_aid);
+                    self.prepared.template_cache[site_id as usize] = cooked_val;
+                    self.regs[base + dst as usize] = cooked_val;
+                    Ok(None)
+                }
+            }
+            Instr::SetHomeObject { func, home } => {
+                if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                    heap.get_closure_mut(fid).home_object = Some(self.regs[base + home as usize]);
+                }
+                Ok(None)
+            }
+            Instr::SetSuperCtor { func, super_ctor } => {
+                if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                    let sc = self.regs[base + super_ctor as usize];
+                    heap.get_closure_mut(fid).super_ctor = Some(sc);
+                }
+                Ok(None)
+            }
+            Instr::SetFieldInit { func, init_fn } => {
+                if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                    let fi = self.regs[base + init_fn as usize];
+                    heap.get_closure_mut(fid).field_init = Some(fi);
+                }
+                Ok(None)
+            }
+            Instr::SuperCall {
+                dst,
+                args_start,
+                argc,
+            } => self
+                .eval_super_call(heap, frame_idx, base, args_start, argc)
+                .map(|val| {
+                    self.regs[base + dst as usize] = val;
+                    None
+                }),
+            Instr::GetSuperProp { dst, key } => {
+                let key_id = self.prepared.str_ids[key as usize];
+                self.eval_super_get(heap, frame_idx, PropKey::Str(key_id))
+                    .map(|v| {
+                        self.regs[base + dst as usize] = v;
                         None
                     })
+            }
+            Instr::GetSuperElem { dst, key } => {
+                let k_val = self.regs[base + key as usize];
+                let pkey = heap.to_prop_key(k_val);
+                self.eval_super_get(heap, frame_idx, pkey).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::AllocPrivateBrand { dst } => {
+                let brand = heap.alloc_private_brand();
+                self.regs[base + dst as usize] = JsValue::from_i32(brand as i32);
+                Ok(None)
+            }
+            Instr::DefinePrivate {
+                obj,
+                brand,
+                slot_id,
+                val,
+                kind,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let v = self.regs[base + val as usize];
+                let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                let res = match kind {
+                    0 => heap.define_private_slot(target, key, PrivateSlot::Data(v)),
+                    1 => heap.define_private_slot(target, key, PrivateSlot::Method(v)),
+                    2 => heap.define_private_accessor(target, key, v, false),
+                    _ => heap.define_private_accessor(target, key, v, true),
+                };
+                res.map(|()| None)
+            }
+            Instr::GetPrivate {
+                dst,
+                obj,
+                brand,
+                slot_id,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                heap.get_private_slot(self, target, key).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::SetPrivate {
+                obj,
+                brand,
+                slot_id,
+                val,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let v = self.regs[base + val as usize];
+                let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                heap.set_private_slot(self, target, key, v).map(|()| None)
+            }
+            Instr::HasPrivate {
+                dst,
+                obj,
+                brand,
+                slot_id,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                heap.has_private_slot(target, key).map(|b| {
+                    self.regs[base + dst as usize] = JsValue::from_bool(b);
+                    None
+                })
+            }
+            Instr::PushWith { obj } => {
+                let v = self.regs[base + obj as usize];
+                if v.is_nullish() {
+                    Err(JsError::type_error(
+                        "Cannot convert undefined or null to object",
+                    ))
+                } else if let Some(oid) = v.as_obj_id() {
+                    self.frames[frame_idx].rare_mut().with_stack.push(oid);
+                    Ok(None)
+                } else {
+                    let empty = heap.alloc_object();
+                    self.frames[frame_idx].rare_mut().with_stack.push(empty);
+                    Ok(None)
                 }
-                Instr::IterClose { iter } => {
-                    let it = self.regs[base + iter as usize];
-                    heap.iterator_close(self, it).map(|()| None)
+            }
+            Instr::PopWith => {
+                if let Some(rare) = &mut self.frames[frame_idx].rare {
+                    rare.with_stack.pop();
                 }
-                Instr::Yield { dst, val } => {
-                    let yielded = self.regs[base + val as usize];
+                Ok(None)
+            }
+            Instr::GetWithVar {
+                dst,
+                name,
+                limit,
+                has_lexical,
+            } => {
+                let key_id = self.prepared.str_ids[name as usize];
+                let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
+                    .rare
+                    .as_ref()
+                    .map(|r| {
+                        r.with_stack
+                            .iter()
+                            .rev()
+                            .take(limit as usize)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut found_oid = None;
+                let unscopables_sym = heap.well_known_symbols.unscopables;
+                for oid in with_objs {
+                    if heap.has_object_prop(oid, key_id) {
+                        let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
+                        let blocked = if unscopables.is_object_like() {
+                            heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
+                                .is_ok_and(|u| heap.to_boolean(u))
+                        } else {
+                            false
+                        };
+                        if !blocked {
+                            found_oid = Some(oid);
+                            break;
+                        }
+                    }
+                }
+                if let Some(oid) = found_oid {
+                    heap.get_prop_key_invoker(self, JsValue::from_obj_id(oid), PropKey::Str(key_id))
+                        .map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                } else if has_lexical {
+                    Ok(None)
+                } else {
+                    match heap.get_global(key_id) {
+                        Some(v) => {
+                            self.regs[base + dst as usize] = v;
+                            Ok(None)
+                        }
+                        None => Err(JsError::reference_error(format!(
+                            "{} is not defined",
+                            heap.get_str(key_id)
+                        ))),
+                    }
+                }
+            }
+            Instr::SetWithVar {
+                handled,
+                name,
+                src,
+                limit,
+            } => {
+                let key_id = self.prepared.str_ids[name as usize];
+                let val = self.regs[base + src as usize];
+                let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
+                    .rare
+                    .as_ref()
+                    .map(|r| {
+                        r.with_stack
+                            .iter()
+                            .rev()
+                            .take(limit as usize)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut found_oid = None;
+                let unscopables_sym = heap.well_known_symbols.unscopables;
+                for oid in with_objs {
+                    if heap.has_object_prop(oid, key_id) {
+                        let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
+                        let blocked = if unscopables.is_object_like() {
+                            heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
+                                .is_ok_and(|u| heap.to_boolean(u))
+                        } else {
+                            false
+                        };
+                        if !blocked {
+                            found_oid = Some(oid);
+                            break;
+                        }
+                    }
+                }
+                if let Some(oid) = found_oid {
+                    heap.set_prop_key_invoker(
+                        self,
+                        JsValue::from_obj_id(oid),
+                        PropKey::Str(key_id),
+                        val,
+                    )
+                    .map(|()| {
+                        self.regs[base + handled as usize] = JsValue::TRUE;
+                        None
+                    })
+                } else {
+                    self.regs[base + handled as usize] = JsValue::FALSE;
+                    Ok(None)
+                }
+            }
+            Instr::Dispose { reg, is_async } => {
+                let res_val = self.regs[base + reg as usize];
+                heap.dispose_resource(self, res_val, is_async)
+                    .map(|()| None)
+            }
+            Instr::MakeSuppressedError {
+                dst,
+                error,
+                suppressed,
+            } => {
+                let err_val = self.regs[base + error as usize];
+                let sup_val = self.regs[base + suppressed as usize];
+                self.regs[base + dst as usize] =
+                    heap.alloc_suppressed_error(err_val, sup_val, None);
+                Ok(None)
+            }
+            Instr::ThrowTypeError { msg } => {
+                let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
+                Err(JsError::type_error(text))
+            }
+            Instr::CallSpread {
+                dst,
+                callee,
+                this_reg,
+                args_arr,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                let recv = self.regs[base + this_reg as usize];
+                let args = match self.regs[base + args_arr as usize].as_arr_id() {
+                    Some(aid) => heap.get_array(aid).elements.clone(),
+                    None => Vec::new(),
+                };
+                self.invoke(heap, callee_val, recv, &args).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::Throw { val } => Err(JsError::Thrown(self.regs[base + val as usize])),
+            Instr::GetIterator { dst, src, is_async } => {
+                let v = self.regs[base + src as usize];
+                heap.get_iterator(self, v, is_async).map(|it| {
+                    self.regs[base + dst as usize] = it;
+                    None
+                })
+            }
+            Instr::IterStep {
+                dst_val,
+                dst_done,
+                iter,
+            } => {
+                let it = self.regs[base + iter as usize];
+                heap.iterator_step(self, it).map(|(v, done)| {
+                    self.regs[base + dst_val as usize] = v;
+                    self.regs[base + dst_done as usize] = JsValue::from_bool(done);
+                    None
+                })
+            }
+            Instr::IterClose { iter } => {
+                let it = self.regs[base + iter as usize];
+                heap.iterator_close(self, it).map(|()| None)
+            }
+            Instr::Yield { dst, val } => {
+                let yielded = self.regs[base + val as usize];
+                let finished = self.frames.pop().unwrap();
+                let saved_regs = self.regs.split_off(finished.base);
+                if let Some(rare) = finished.rare
+                    && let Some(gen_obj) = rare.active_gen
+                    && let Some(ExoticObject::Generator(g)) =
+                        heap.get_object_mut(gen_obj).exotic_mut()
+                {
+                    g.regs = saved_regs;
+                    g.pc = finished.pc;
+                    g.local_cells = rare.local_cells;
+                    g.arguments_obj = rare.arguments_obj;
+                    g.yield_dst = dst;
+                    g.status = GeneratorStatus::SuspendedYield;
+                }
+                Ok(Some(FrameOutcome::Yielded(yielded)))
+            }
+            Instr::Await { dst, val } => {
+                let awaited = self.regs[base + val as usize];
+                if self.frames[frame_idx].active_gen().is_some() {
                     let finished = self.frames.pop().unwrap();
                     let saved_regs = self.regs.split_off(finished.base);
                     if let Some(rare) = finished.rare
@@ -2661,194 +3235,158 @@ impl Vm {
                         g.local_cells = rare.local_cells;
                         g.arguments_obj = rare.arguments_obj;
                         g.yield_dst = dst;
-                        g.status = GeneratorStatus::SuspendedYield;
+                        g.status = GeneratorStatus::SuspendedAwait;
                     }
-                    Ok(Some(FrameOutcome::Yielded(yielded)))
-                }
-                Instr::Await { dst, val } => {
-                    let awaited = self.regs[base + val as usize];
-                    if self.frames[frame_idx].active_gen().is_some() {
-                        let finished = self.frames.pop().unwrap();
-                        let saved_regs = self.regs.split_off(finished.base);
-                        if let Some(rare) = finished.rare
-                            && let Some(gen_obj) = rare.active_gen
-                            && let Some(ExoticObject::Generator(g)) =
-                                heap.get_object_mut(gen_obj).exotic_mut()
-                        {
-                            g.regs = saved_regs;
-                            g.pc = finished.pc;
-                            g.local_cells = rare.local_cells;
-                            g.arguments_obj = rare.arguments_obj;
-                            g.yield_dst = dst;
-                            g.status = GeneratorStatus::SuspendedAwait;
-                        }
-                        Ok(Some(FrameOutcome::Awaited(awaited)))
-                    } else {
-                        // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
-                        match heap.promise_resolve_value(self, awaited) {
-                            Ok(pid) => {
-                                if let Err(e) = heap.drain_microtasks(self) {
-                                    Err(e)
-                                } else {
-                                    match heap.get_object(pid).exotic() {
-                                        Some(ExoticObject::Promise(p)) => match p.status {
-                                            PromiseStatus::Fulfilled(v) => {
-                                                self.regs[base + dst as usize] = v;
-                                                Ok(None)
-                                            }
-                                            PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
-                                            PromiseStatus::Pending => {
-                                                self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                                                Ok(None)
-                                            }
-                                        },
-                                        _ => {
-                                            self.regs[base + dst as usize] = awaited;
+                    Ok(Some(FrameOutcome::Awaited(awaited)))
+                } else {
+                    // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
+                    match heap.promise_resolve_value(self, awaited) {
+                        Ok(pid) => {
+                            if let Err(e) = heap.drain_microtasks(self) {
+                                Err(e)
+                            } else {
+                                match heap.get_object(pid).exotic() {
+                                    Some(ExoticObject::Promise(p)) => match p.status {
+                                        PromiseStatus::Fulfilled(v) => {
+                                            self.regs[base + dst as usize] = v;
                                             Ok(None)
                                         }
+                                        PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
+                                        PromiseStatus::Pending => {
+                                            self.regs[base + dst as usize] = JsValue::UNDEFINED;
+                                            Ok(None)
+                                        }
+                                    },
+                                    _ => {
+                                        self.regs[base + dst as usize] = awaited;
+                                        Ok(None)
                                     }
                                 }
                             }
-                            Err(e) => Err(e),
                         }
+                        Err(e) => Err(e),
                     }
                 }
-                Instr::NewRegExp {
-                    dst,
-                    pattern,
-                    flags,
-                } => {
-                    let pat = self.prepared.module.strings[pattern as usize].clone();
-                    let flg = self.prepared.module.strings[flags as usize].clone();
-                    heap.alloc_regexp(&pat, &flg).map(|oid| {
-                        self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+            }
+            Instr::NewRegExp {
+                dst,
+                pattern,
+                flags,
+            } => {
+                let pat = self.prepared.module.strings[pattern as usize].clone();
+                let flg = self.prepared.module.strings[flags as usize].clone();
+                heap.alloc_regexp(&pat, &flg).map(|oid| {
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+                    None
+                })
+            }
+            Instr::ImportModule { dst, spec, is_json } => {
+                let spec_str = self.prepared.module.strings[spec as usize].clone();
+                let key = self.resolve_module_key(&spec_str);
+                if let Some(&ns) = self.module_cache.get(&key) {
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
+                    Ok(None)
+                } else {
+                    self.load_module(heap, &spec_str, is_json).map(|ns| {
+                        self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
                         None
                     })
                 }
-                Instr::ImportModule { dst, spec, is_json } => {
-                    let spec_str = self.prepared.module.strings[spec as usize].clone();
-                    let key = self.resolve_module_key(&spec_str);
-                    if let Some(&ns) = self.module_cache.get(&key) {
-                        self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
-                        Ok(None)
-                    } else {
-                        self.load_module(heap, &spec_str, is_json).map(|ns| {
-                            self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
-                            None
-                        })
-                    }
-                }
-                Instr::DynamicImport { dst, spec, opts } => {
-                    let spec_val = self.regs[base + spec as usize];
-                    let is_json = if opts != u16::MAX {
-                        let opts_val = self.regs[base + opts as usize];
-                        if let Some(opts_oid) = opts_val.as_obj_id() {
-                            let with_key = heap.intern("with");
-                            let with_val = heap.get_object_prop(opts_oid, with_key);
-                            if let Some(w_oid) = with_val.as_obj_id() {
-                                let type_key = heap.intern("type");
-                                let t_val = heap.get_object_prop(w_oid, type_key);
-                                t_val
-                                    .as_str_id()
-                                    .is_some_and(|sid| heap.get_str(sid) == "json")
-                            } else {
-                                false
-                            }
+            }
+            Instr::DynamicImport { dst, spec, opts } => {
+                let spec_val = self.regs[base + spec as usize];
+                let is_json = if opts != u16::MAX {
+                    let opts_val = self.regs[base + opts as usize];
+                    if let Some(opts_oid) = opts_val.as_obj_id() {
+                        let with_key = heap.intern("with");
+                        let with_val = heap.get_object_prop(opts_oid, with_key);
+                        if let Some(w_oid) = with_val.as_obj_id() {
+                            let type_key = heap.intern("type");
+                            let t_val = heap.get_object_prop(w_oid, type_key);
+                            t_val
+                                .as_str_id()
+                                .is_some_and(|sid| heap.get_str(sid) == "json")
                         } else {
                             false
                         }
                     } else {
                         false
-                    };
-                    let spec_res = heap
-                        .to_string_checked(self, spec_val)
-                        .map(|spec_sid| heap.get_str(spec_sid).to_owned());
-                    let pid = heap.alloc_promise();
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
-                    match spec_res {
-                        Ok(spec_str) => match self.load_module(heap, &spec_str, is_json) {
-                            Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
-                            Err(e) => {
-                                let ev = error_to_js_value(heap, e);
-                                heap.reject_promise(pid, ev);
-                            }
-                        },
+                    }
+                } else {
+                    false
+                };
+                let spec_res = heap
+                    .to_string_checked(self, spec_val)
+                    .map(|spec_sid| heap.get_str(spec_sid).to_owned());
+                let pid = heap.alloc_promise();
+                self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                match spec_res {
+                    Ok(spec_str) => match self.load_module(heap, &spec_str, is_json) {
+                        Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
                         Err(e) => {
                             let ev = error_to_js_value(heap, e);
                             heap.reject_promise(pid, ev);
                         }
-                    }
-                    Ok(None)
-                }
-                Instr::LoadImportMeta { dst } => {
-                    let key = self
-                        .current_module_key()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "<module>".to_owned());
-                    let meta_oid = if let Some(&oid) = self.module_meta.get(&key) {
-                        oid
-                    } else {
-                        let oid = heap.alloc_object_with_proto(None);
-                        let url_key = heap.intern("url");
-                        let url_str = if key.starts_with('/') {
-                            format!("file://{key}")
-                        } else {
-                            key.clone()
-                        };
-                        let url_val = JsValue::from_str_id(heap.alloc_string(url_str));
-                        heap.set_object_prop(oid, url_key, url_val);
-                        self.module_meta.insert(key, oid);
-                        oid
-                    };
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(meta_oid);
-                    Ok(None)
-                }
-                Instr::ExportBinding { name, val } => {
-                    let key = self.prepared.str_ids[name as usize];
-                    let v = self.regs[base + val as usize];
-                    if let Some(ns) = self.frames[frame_idx].module_exports() {
-                        heap.set_object_prop(ns, key, v);
-                    }
-                    Ok(None)
-                }
-                Instr::ReexportBinding { name, ns, src_name } => {
-                    let key = self.prepared.str_ids[name as usize];
-                    let src_key = self.prepared.str_ids[src_name as usize];
-                    let src_val = self.regs[base + ns as usize];
-                    if let Some(src_oid) = src_val.as_obj_id()
-                        && let Some(dst_oid) = self.frames[frame_idx].module_exports()
-                    {
-                        heap.add_module_reexport(dst_oid, key, src_oid, src_key);
-                    }
-                    Ok(None)
-                }
-                Instr::ExportStar { ns } => {
-                    let src_val = self.regs[base + ns as usize];
-                    if let Some(src_oid) = src_val.as_obj_id()
-                        && let Some(dst_oid) = self.frames[frame_idx].module_exports()
-                    {
-                        heap.add_module_export_star(dst_oid, src_oid);
-                    }
-                    Ok(None)
-                }
-                Instr::Nop => Ok(None),
-            };
-
-            match step_res {
-                Ok(Some(ret)) => return Ok(ret),
-                Ok(None) => {
-                    if heap.alloc_since_gc >= heap.gc_threshold {
-                        cold_path();
-                        self.maybe_gc(heap);
+                    },
+                    Err(e) => {
+                        let ev = error_to_js_value(heap, e);
+                        heap.reject_promise(pid, ev);
                     }
                 }
-                Err(err) => {
-                    cold_path();
-                    if !self.handle_exception(heap, &err, min_depth) {
-                        return Err(err);
-                    }
-                }
+                Ok(None)
             }
+            Instr::LoadImportMeta { dst } => {
+                let key = self
+                    .current_module_key()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "<module>".to_owned());
+                let meta_oid = if let Some(&oid) = self.module_meta.get(&key) {
+                    oid
+                } else {
+                    let oid = heap.alloc_object_with_proto(None);
+                    let url_key = heap.intern("url");
+                    let url_str = if key.starts_with('/') {
+                        format!("file://{key}")
+                    } else {
+                        key.clone()
+                    };
+                    let url_val = JsValue::from_str_id(heap.alloc_string(url_str));
+                    heap.set_object_prop(oid, url_key, url_val);
+                    self.module_meta.insert(key, oid);
+                    oid
+                };
+                self.regs[base + dst as usize] = JsValue::from_obj_id(meta_oid);
+                Ok(None)
+            }
+            Instr::ExportBinding { name, val } => {
+                let key = self.prepared.str_ids[name as usize];
+                let v = self.regs[base + val as usize];
+                if let Some(ns) = self.frames[frame_idx].module_exports() {
+                    heap.set_object_prop(ns, key, v);
+                }
+                Ok(None)
+            }
+            Instr::ReexportBinding { name, ns, src_name } => {
+                let key = self.prepared.str_ids[name as usize];
+                let src_key = self.prepared.str_ids[src_name as usize];
+                let src_val = self.regs[base + ns as usize];
+                if let Some(src_oid) = src_val.as_obj_id()
+                    && let Some(dst_oid) = self.frames[frame_idx].module_exports()
+                {
+                    heap.add_module_reexport(dst_oid, key, src_oid, src_key);
+                }
+                Ok(None)
+            }
+            Instr::ExportStar { ns } => {
+                let src_val = self.regs[base + ns as usize];
+                if let Some(src_oid) = src_val.as_obj_id()
+                    && let Some(dst_oid) = self.frames[frame_idx].module_exports()
+                {
+                    heap.add_module_export_star(dst_oid, src_oid);
+                }
+                Ok(None)
+            }
+            _ => unreachable!("unexpected instruction routed to exec_cold_instr: {instr:?}"),
         }
     }
 
@@ -2925,7 +3463,20 @@ impl Vm {
                         .iter()
                         .copied()
                         .collect();
-                    let res = func(heap, self, JsValue::from_obj_id(state), &args)?;
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), &args);
+                    heap.truncate_gc_roots(root_mark);
+                    self.regs[dst_idx] = res?;
+                    return Ok(());
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + argc);
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(&self.regs[args_start..args_start + argc]);
+                    let res = self.invoke(heap, target, bound_this, &final_args)?;
                     self.regs[dst_idx] = res;
                     return Ok(());
                 }
@@ -3089,7 +3640,7 @@ impl Vm {
             }
             self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
         } else {
-            self.invoke(heap, sc, cur_this, &args)?
+            self.construct_value(heap, sc, &args)?
         };
         let effective_this = if res_val.is_object_like() {
             self.frames[frame_idx].this_val = res_val;
@@ -3445,7 +3996,19 @@ impl JsInvoker for Vm {
                 }
                 Some(ExoticObject::BoundNative { func, state }) => {
                     let (func, state) = (*func, *state);
-                    return func(heap, self, JsValue::from_obj_id(state), args);
+                    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    let res = func(heap, self, JsValue::from_obj_id(state), args);
+                    heap.truncate_gc_roots(root_mark);
+                    return res;
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    let target = bf.target;
+                    let bound_this = bf.bound_this;
+                    let mut final_args: SmallVec<[JsValue; 8]> =
+                        SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                    final_args.extend_from_slice(&bf.bound_args);
+                    final_args.extend_from_slice(args);
+                    return self.invoke(heap, target, bound_this, &final_args);
                 }
                 Some(ExoticObject::Proxy(_)) => {
                     return heap.proxy_apply(self, oid, this_val, args);
@@ -3488,11 +4051,193 @@ impl JsInvoker for Vm {
                 Some(inst),
             );
         }
-        if let Some(oid) = target.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            return heap.proxy_construct(self, oid, args, target);
+        if let Some(oid) = target.as_obj_id() {
+            if let Some(ExoticObject::BoundFunction(bf)) = heap.get_object(oid).exotic() {
+                let inner_target = bf.target;
+                let mut final_args: SmallVec<[JsValue; 8]> =
+                    SmallVec::with_capacity(bf.bound_args.len() + args.len());
+                final_args.extend_from_slice(&bf.bound_args);
+                final_args.extend_from_slice(args);
+                return self.construct_value(heap, inner_target, &final_args);
+            }
+            if heap.is_proxy_obj(oid) {
+                return heap.proxy_construct(self, oid, args, target);
+            }
+            let no_ctor = heap.intern("__no_construct__");
+            if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
+            if let Some(nid) = heap
+                .get_object_prop(oid, self.prepared.construct_key)
+                .as_native_fn_id()
+            {
+                let func = heap.native_fn(nid).func;
+                return func(heap, self, JsValue::UNDEFINED, args);
+            }
         }
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }
+}
+
+#[inline(always)]
+fn get_object_prop_proto_ic_fast(heap: &Heap, oid: ObjId, ic_ext: &VmIcExt) -> Option<JsValue> {
+    if let VmIcExt::ProtoRead {
+        gc_epoch,
+        recv_shape,
+        proto_oid,
+        proto_shape,
+        proto_slot,
+    } = *ic_ext
+        && gc_epoch == heap.gc_collections
+    {
+        let obj = heap.get_object(oid);
+        if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape() {
+            let proto = heap.get_object(proto_oid);
+            if proto.shape_id == proto_shape && proto.is_fast_shape() {
+                return Some(proto.slots[proto_slot as usize]);
+            }
+        }
+    }
+    None
+}
+
+#[cold]
+fn try_populate_proto_read(
+    heap: &Heap,
+    oid: ObjId,
+    key_id: StrId,
+    ic: &ShapeIc,
+    ic_ext: &mut VmIcExt,
+) {
+    let obj = heap.get_object(oid);
+    if obj.shape_id == ic.shape_id || !obj.is_fast_shape() {
+        return;
+    }
+    if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
+        return;
+    }
+    if let Some(proto_oid) = obj.prototype {
+        let proto = heap.get_object(proto_oid);
+        if proto.is_fast_shape()
+            && let Some(proto_slot) = heap.shapes.lookup_slot(proto.shape_id, key_id)
+        {
+            *ic_ext = VmIcExt::ProtoRead {
+                gc_epoch: heap.gc_collections,
+                recv_shape: obj.shape_id,
+                proto_oid,
+                proto_shape: proto.shape_id,
+                proto_slot,
+            };
+        }
+    }
+}
+
+#[inline(always)]
+fn set_object_prop_transition_ic_fast(
+    heap: &mut Heap,
+    oid: ObjId,
+    value: JsValue,
+    ic_ext: &VmIcExt,
+) -> bool {
+    if let VmIcExt::TransitionStore {
+        gc_epoch,
+        from_shape,
+        to_shape,
+        proto1,
+        proto2,
+    } = *ic_ext
+        && gc_epoch == heap.gc_collections
+    {
+        let obj = heap.get_object(oid);
+        if obj.shape_id == from_shape && obj.is_fast_shape() {
+            let chain_ok = match proto1 {
+                None => obj.prototype.is_none(),
+                Some((p1_oid, p1_shape)) => {
+                    if obj.prototype == Some(p1_oid) {
+                        let p1 = heap.get_object(p1_oid);
+                        if p1.shape_id == p1_shape && p1.is_fast_shape() {
+                            match proto2 {
+                                None => p1.prototype.is_none(),
+                                Some((p2_oid, p2_shape)) => {
+                                    if p1.prototype == Some(p2_oid) {
+                                        let p2 = heap.get_object(p2_oid);
+                                        p2.shape_id == p2_shape
+                                            && p2.is_fast_shape()
+                                            && p2.prototype.is_none()
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if chain_ok {
+                let obj = heap.get_object_mut(oid);
+                obj.shape_id = to_shape;
+                obj.slots.push(value);
+                let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+                heap.fast_objects[oid.index()] = FastObjectView {
+                    slots: slots_ptr,
+                    shape_id: to_shape,
+                    flags: 0,
+                };
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+fn try_populate_transition_store(
+    heap: &Heap,
+    oid: ObjId,
+    from_shape: u32,
+    key_id: StrId,
+    ic_ext: &mut VmIcExt,
+) {
+    let obj = heap.get_object(oid);
+    let to_shape = obj.shape_id;
+    if to_shape == from_shape
+        || !obj.is_fast_shape()
+        || heap.shapes.lookup_transition(from_shape, key_id) != Some(to_shape)
+    {
+        return;
+    }
+    let (proto1, proto2) = match obj.prototype {
+        None => (None, None),
+        Some(p1_oid) => {
+            let p1 = heap.get_object(p1_oid);
+            if !p1.is_fast_shape() || heap.shapes.lookup_slot(p1.shape_id, key_id).is_some() {
+                return;
+            }
+            let p2_entry = match p1.prototype {
+                None => None,
+                Some(p2_oid) => {
+                    let p2 = heap.get_object(p2_oid);
+                    if !p2.is_fast_shape()
+                        || p2.prototype.is_some()
+                        || heap.shapes.lookup_slot(p2.shape_id, key_id).is_some()
+                    {
+                        return;
+                    }
+                    Some((p2_oid, p2.shape_id))
+                }
+            };
+            (Some((p1_oid, p1.shape_id)), p2_entry)
+        }
+    };
+    *ic_ext = VmIcExt::TransitionStore {
+        gc_epoch: heap.gc_collections,
+        from_shape,
+        to_shape,
+        proto1,
+        proto2,
+    };
 }
