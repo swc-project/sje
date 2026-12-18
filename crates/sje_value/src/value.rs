@@ -828,7 +828,9 @@ pub fn format_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {
         buf[pos] = b'-';
     }
 
-    core::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits")
+    // SAFETY: Every byte written to `buf[pos..]` is an ASCII decimal digit
+    // (`b'0'..=b'9'`) or `b'-'`, which is always valid UTF-8.
+    unsafe { core::str::from_utf8_unchecked(&buf[pos..]) }
 }
 
 /// Formats an `i32` directly into a string without float conversion.

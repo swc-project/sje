@@ -137,9 +137,13 @@ mod tests {
         assert_eq!(format_i32_buf(-1, &mut buf), "-1");
 
         assert_eq!(format_i32_buf(9, &mut buf), "9");
+        assert_eq!(format_i32_buf(-9, &mut buf), "-9");
         assert_eq!(format_i32_buf(10, &mut buf), "10");
+        assert_eq!(format_i32_buf(-10, &mut buf), "-10");
         assert_eq!(format_i32_buf(99, &mut buf), "99");
+        assert_eq!(format_i32_buf(-99, &mut buf), "-99");
         assert_eq!(format_i32_buf(100, &mut buf), "100");
+        assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
@@ -147,6 +151,7 @@ mod tests {
         assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
         assert_eq!(format_js_i32(i32::MAX), "2147483647");
 
+        assert_eq!(format_i32_buf(i32::MIN + 1, &mut buf), "-2147483647");
         assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
     }
