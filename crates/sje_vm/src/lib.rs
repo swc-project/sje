@@ -184,6 +184,27 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "Object.defineProperty(Array.prototype, 'first', { get() { return this[0]; } }); [7].first;"
+            ),
+            "7"
+        );
+
+        assert_eq!(
+            run_js(
+                "Object.defineProperty(String.prototype, 'firstChar', { get() { return this[0]; } }); 'hi'.firstChar;"
+            ),
+            "h"
+        );
+
+        assert_eq!(
+            run_js(
+                "const k = Symbol('k'); Object.defineProperty(Array.prototype, k, { get() { return this.length; } }); [1, 2, 3][k];"
+            ),
+            "3"
+        );
+
+        assert_eq!(
+            run_js(
                 "const o = {}; Object.defineProperty(o, 'a', { value: 7, writable: false, enumerable: false, configurable: false }); o.a = 99; [o.a, Object.keys(o).length, Object.getOwnPropertyNames(o).join(','), Object.getOwnPropertyDescriptor(o, 'a').writable].join(',');"
             ),
             "7,0,a,false"
