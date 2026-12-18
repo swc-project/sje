@@ -762,6 +762,16 @@ mod tests {
         let out = run_js("[{ toString() { throw new Error('boom'); } }].toSorted().length;");
         assert_eq!(out, "1");
 
+        let out = run_js_with_gc(
+            "let arr; function mk() { arr = [{ toString() { arr.length = 0; for (let i = 0; i < 64; i++) { const junk = { i }; } return 'b'; } }, { tag: 'keep', toString() { return 'a'; } }]; } mk(); arr.toSorted().map(x => x.tag || 'first').join(',');",
+        );
+        assert_eq!(out, "keep,first");
+
+        let out = run_js_with_gc(
+            "let arr; function mk() { arr = [{ toString() { arr.length = 0; for (let i = 0; i < 64; i++) { const junk = { i }; } throw new Error('stop'); } }, { toString() { return 'a'; } }]; } mk(); let err = ''; try { arr.toSorted(); } catch (e) { err = e.name; } err;",
+        );
+        assert_eq!(out, "Error");
+
         let out = run_js(
             "Array.fromAsync([Promise.resolve(1), Promise.resolve(2)], x => x * 10).then(r => console.log(r.join(',')));",
         );

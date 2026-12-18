@@ -1171,34 +1171,43 @@ fn array_to_sorted(
     let aid = require_arr(t)?;
     let cmp = a.first().copied().filter(|v| !v.is_undefined());
     let mut elems = h.get_array(aid).elements.clone();
+    let root_mark = h.push_gc_roots(&elems);
     if let Some(cb) = cmp {
-        for i in 1..elems.len() {
-            let mut j = i;
-            while j > 0 {
-                let r = inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])?;
-                let d = h.to_number(r);
-                if d > 0.0 {
-                    elems.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
+        h.push_gc_root(cb);
+    }
+    let sort_res: JsResult<()> = (|| {
+        if let Some(cb) = cmp {
+            for i in 1..elems.len() {
+                let mut j = i;
+                while j > 0 {
+                    let r = inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])?;
+                    let d = h.to_number(r);
+                    if d > 0.0 {
+                        elems.swap(j - 1, j);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
                 }
             }
-        }
-    } else {
-        let mut defined: Vec<JsValue> = Vec::with_capacity(elems.len());
-        let mut undef_count = 0usize;
-        for v in elems {
-            if v.is_undefined() || v.is_empty() {
-                undef_count += 1;
-            } else {
-                defined.push(v);
+        } else {
+            let mut defined: Vec<JsValue> = Vec::with_capacity(elems.len());
+            let mut undef_count = 0usize;
+            for &v in &elems {
+                if v.is_undefined() || v.is_empty() {
+                    undef_count += 1;
+                } else {
+                    defined.push(v);
+                }
             }
+            merge_sort_default(&mut defined, h, inv)?;
+            defined.resize(defined.len() + undef_count, JsValue::UNDEFINED);
+            elems = defined;
         }
-        merge_sort_default(&mut defined, h, inv)?;
-        defined.resize(defined.len() + undef_count, JsValue::UNDEFINED);
-        elems = defined;
-    }
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    sort_res?;
     Ok(JsValue::from_arr_id(h.alloc_array(elems)))
 }
 
