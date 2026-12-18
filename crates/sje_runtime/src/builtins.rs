@@ -2543,6 +2543,11 @@ fn array_push(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
     let len = elems.len();
@@ -2557,6 +2562,11 @@ fn array_pop(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let popped = heap
         .get_array_mut(aid)
         .elements
@@ -2573,6 +2583,11 @@ fn array_shift(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let elems = &mut heap.get_array_mut(aid).elements;
     let res = if elems.is_empty() {
         JsValue::UNDEFINED
@@ -2590,6 +2605,11 @@ fn array_unshift(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
     let len = elems.len();
@@ -2654,6 +2674,11 @@ fn array_splice(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
+    if !heap.get_array(aid).length_writable {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'length' of array",
+        ));
+    }
     let len = heap.get_array(aid).elements.len() as i32;
     let start = args
         .first()

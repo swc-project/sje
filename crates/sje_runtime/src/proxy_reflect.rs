@@ -196,10 +196,22 @@ impl Heap {
             }
             return self.validate_ordinary_get_invariant(toid, key, trap_result);
         }
-        if let Some(aid) = target.as_arr_id()
-            && let Some(extra) = self.get_array(aid).extra_props
-        {
-            return self.validate_ordinary_get_invariant(extra, key, trap_result);
+        if let Some(aid) = target.as_arr_id() {
+            if let PropKey::Str(s) = key
+                && s == self.well_known.length
+                && !self.get_array(aid).length_writable
+            {
+                let len = JsValue::from_number(self.get_array(aid).elements.len() as f64);
+                if !self.same_value(trap_result, len) {
+                    return Err(JsError::type_error(
+                        "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(extra) = self.get_array(aid).extra_props {
+                return self.validate_ordinary_get_invariant(extra, key, trap_result);
+            }
         }
         if let Some(fid) = target.as_func_id()
             && let Some(extra) = self.get_closure(fid).extra_props
@@ -347,7 +359,9 @@ impl Heap {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
                     return Some(PropAttrs {
-                        kind: PropKind::Data { writable: true },
+                        kind: PropKind::Data {
+                            writable: self.get_array(aid).length_writable,
+                        },
                         enumerable: false,
                         configurable: false,
                     });
@@ -486,6 +500,11 @@ impl Heap {
                     return Ok(self.set_array_length(aid, new_len));
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    if idx >= self.get_array(aid).elements.len()
+                        && !self.get_array(aid).length_writable
+                    {
+                        return Ok(false);
+                    }
                     if let Some(extra) = self.get_array(aid).extra_props
                         && let Some(existing) = self.get_own_prop_attrs(extra, key)
                     {
@@ -911,10 +930,12 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
-                    let len = self.get_array(aid).elements.len();
+                    let arr = self.get_array(aid);
+                    let len = arr.elements.len();
+                    let writable = arr.length_writable;
                     return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
                         JsValue::from_number(len as f64),
-                        true,
+                        writable,
                         false,
                         false,
                     )));
@@ -1165,16 +1186,36 @@ impl Heap {
                     if is_accessor || enumerable == Some(true) || configurable == Some(true) {
                         return Ok(false);
                     }
-                    if let Some(v) = value {
-                        let requested_len = self.to_uint32_val(v) as usize;
-                        if !self.set_array_length(aid, requested_len) {
+                    let old_len = self.get_array(aid).elements.len();
+                    let old_writable = self.get_array(aid).length_writable;
+                    if !old_writable {
+                        if writable == Some(true) {
                             return Ok(false);
                         }
+                        if let Some(v) = value
+                            && self.to_uint32_val(v) as usize != old_len
+                        {
+                            return Ok(false);
+                        }
+                        return Ok(true);
                     }
-                    return Ok(true);
+                    let new_writable = writable.unwrap_or(true);
+                    let mut ok = true;
+                    if let Some(v) = value {
+                        let requested_len = self.to_uint32_val(v) as usize;
+                        ok = self.set_array_length(aid, requested_len);
+                    }
+                    if !new_writable {
+                        self.get_array_mut(aid).length_writable = false;
+                    }
+                    return Ok(ok);
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
-                    let exists = idx < self.get_array(aid).elements.len();
+                    let arr = self.get_array(aid);
+                    let exists = idx < arr.elements.len();
+                    if !exists && !arr.length_writable {
+                        return Ok(false);
+                    }
                     let has_extra_desc = self
                         .get_array(aid)
                         .extra_props
@@ -1314,6 +1355,9 @@ impl Heap {
     /// descending index order and stops before any non-configurable element,
     /// returning `false` if truncation stopped early.
     pub(crate) fn set_array_length(&mut self, aid: ArrId, requested_len: usize) -> bool {
+        if !self.get_array(aid).length_writable {
+            return false;
+        }
         let mut final_len = requested_len;
         let mut truncated_all = true;
         if let Some(extra) = self.get_array(aid).extra_props {

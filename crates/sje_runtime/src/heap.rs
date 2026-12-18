@@ -345,6 +345,7 @@ impl JsObject {
 pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub extra_props: Option<ObjId>,
+    pub length_writable: bool,
 }
 
 impl JsArray {
@@ -353,6 +354,7 @@ impl JsArray {
         Self {
             elements,
             extra_props: None,
+            length_writable: true,
         }
     }
 }

@@ -1580,6 +1580,9 @@ impl Heap {
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
+                        if !arr.length_writable {
+                            return Ok(());
+                        }
                         arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                     }
                     arr.elements[idx] = value;
@@ -1685,7 +1688,7 @@ impl Heap {
             let arr = self.get_array_mut(aid);
             if i < arr.elements.len() {
                 arr.elements[i] = value;
-            } else {
+            } else if arr.length_writable {
                 arr.elements.resize(i + 1, JsValue::UNDEFINED);
                 arr.elements[i] = value;
                 self.sync_array_view(aid);

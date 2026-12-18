@@ -1308,6 +1308,16 @@ mod tests {
             "function F(a, b) {} Reflect.defineProperty(F, 'tag', { value: 1, writable: true, enumerable: false, configurable: false }); const p = new Proxy(F, {}); const ok = Reflect.set(p, 'tag', 2); const d = Reflect.getOwnPropertyDescriptor(F, 'tag');\n[ok, F.tag, d.enumerable, d.configurable, Reflect.getOwnPropertyDescriptor(F, 'name').value, Reflect.getOwnPropertyDescriptor(F, 'length').value].join(',');",
         );
         assert_eq!(out, "true,2,false,false,F,2");
+
+        let out = run_js(
+            "const a = [1]; const defOk = Reflect.defineProperty(a, 'length', { writable: false }); const d = Reflect.getOwnPropertyDescriptor(a, 'length'); a.length = 0; a[1] = 2;\n[defOk, d.writable, Reflect.set(a, 'length', 0), Reflect.defineProperty(a, 'length', { writable: true }), Reflect.defineProperty(a, 'length', { value: 1 }), Reflect.defineProperty(a, '1', { value: 2 }), Reflect.set(a, '1', 2), a.length].join(',');",
+        );
+        assert_eq!(out, "true,false,false,false,true,false,false,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 1, configurable: false }); const ok = Reflect.defineProperty(a, 'length', { value: 0, writable: false });\n[ok, a.length, Reflect.getOwnPropertyDescriptor(a, 'length').writable].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
     }
 
     fn run_js_with_gc(src: &str) -> String {
