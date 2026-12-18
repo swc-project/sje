@@ -2418,39 +2418,54 @@ fn error_ctor_with_cause(
     state_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let name_val = state_val
-        .as_obj_id()
-        .map(|oid| {
-            let k = heap.intern("__err_name__");
-            heap.get_object_prop(oid, k)
-        })
-        .unwrap_or_else(|| JsValue::from_str_id(heap.well_known.error));
-    let msg = match args.first().copied() {
-        Some(v) if !v.is_undefined() => {
-            let sid = heap.to_string_checked(invoker, v)?;
-            heap.get_str(sid).to_owned()
-        }
-        _ => String::new(),
-    };
-    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
-    heap.get_object_mut(obj).is_error = true;
-    let k_name = heap.well_known.name;
-    let k_msg = heap.well_known.message;
-    let k_is_err = heap.intern("__is_error__");
-    let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
-    heap.set_object_prop(obj, k_name, name_val);
-    heap.set_object_prop(obj, k_msg, msg_val);
-    heap.set_object_prop(obj, k_is_err, JsValue::TRUE);
-    if let Some(&opts) = args.get(1)
-        && opts.is_object_like()
-    {
-        let k_cause = heap.intern("cause");
-        if heap.has_property_invoker(invoker, opts, JsValue::from_str_id(k_cause))? {
-            let cause = heap.get_property_invoker(invoker, opts, k_cause)?;
-            heap.set_object_prop(obj, k_cause, cause);
-        }
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(state_val);
+    let msg_arg = args.first().copied();
+    let opts_arg = args.get(1).copied();
+    if let Some(v) = msg_arg {
+        heap.push_temp_root(v);
     }
-    Ok(JsValue::from_obj_id(obj))
+    if let Some(opts) = opts_arg {
+        heap.push_temp_root(opts);
+    }
+    let res = (|| -> JsResult<JsValue> {
+        let name_val = state_val
+            .as_obj_id()
+            .map(|oid| {
+                let k = heap.intern("__err_name__");
+                heap.get_object_prop(oid, k)
+            })
+            .unwrap_or_else(|| JsValue::from_str_id(heap.well_known.error));
+        let msg = match msg_arg {
+            Some(v) if !v.is_undefined() => {
+                let sid = heap.to_string_checked(invoker, v)?;
+                heap.get_str(sid).to_owned()
+            }
+            _ => String::new(),
+        };
+        let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+        heap.push_temp_root(JsValue::from_obj_id(obj));
+        heap.get_object_mut(obj).is_error = true;
+        let k_name = heap.well_known.name;
+        let k_msg = heap.well_known.message;
+        let k_is_err = heap.intern("__is_error__");
+        let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
+        heap.set_object_prop(obj, k_name, name_val);
+        heap.set_object_prop(obj, k_msg, msg_val);
+        heap.set_object_prop(obj, k_is_err, JsValue::TRUE);
+        if let Some(opts) = opts_arg
+            && opts.is_object_like()
+        {
+            let k_cause = heap.intern("cause");
+            if heap.has_property_invoker(invoker, opts, JsValue::from_str_id(k_cause))? {
+                let cause = heap.get_property_invoker(invoker, opts, k_cause)?;
+                heap.set_object_prop(obj, k_cause, cause);
+            }
+        }
+        Ok(JsValue::from_obj_id(obj))
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res
 }
 
 fn error_is_error(

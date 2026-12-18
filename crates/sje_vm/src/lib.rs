@@ -2049,6 +2049,27 @@ mod tests {
         let out = run_js("Object.prototype.toString.call(new SuppressedError(1, 2));");
         assert_eq!(out, "[object Error]");
 
+        let run_err_gc = |to_str: &str| {
+            run_js_with_gc(&format!(
+                "function mk() {{ const a = [{{ toString() {{ a.length = 0; for (let i = 0; i < 64; i++) {{ const j = {{ i }}; }} {to_str} }} }}, {{ cause: 42 }}]; return a; }}\ntry {{ const e = Reflect.apply(Error, undefined, mk()); e.message + ':' + e.cause; }} catch (e) {{ e.name; }}"
+            ))
+        };
+
+        let out = run_err_gc("return 'boom';");
+        assert_eq!(out, "boom:42");
+
+        let out = run_err_gc("throw new TypeError('bad');");
+        assert_eq!(out, "TypeError");
+
+        let run_err_cause_gc = |ret: &str| {
+            run_js_with_gc(&format!(
+                "const e = new Error('boom', {{ get cause() {{ for (let i = 0; i < 64; i++) {{ const j = {{ i }}; }} {ret} }} }}); e.message + ':' + e.cause;"
+            ))
+        };
+
+        let out = run_err_cause_gc("return 99;");
+        assert_eq!(out, "boom:99");
+
         let run_cyclic_err = |body: &str| run_js(&format!("const e = new Error(); {body}"));
 
         let out = run_cyclic_err("e.message = e; e.toString = () => 'safe'; [e].join();");
