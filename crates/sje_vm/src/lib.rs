@@ -3271,6 +3271,26 @@ mod tests {
             "const a = [0, 0]; const r = a.toSpliced({ valueOf() { Reflect.defineProperty(a, '0', { get() { return { x: 'kept-spliced-0' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return 1; } }, 0, { x: 'kept-spliced-ins' });\n[r[0].x, r[1].x, r[2]].join(',');",
         );
         assert_eq!(out, "kept-spliced-0,kept-spliced-ins,2");
+
+        let out = run_js(
+            "const v = Array.prototype.values.call({ length: -1, 0: 7 }).next(); const k = Array.prototype.keys.call({ length: -1, 0: 7 }).next(); const e = Array.prototype.entries.call({ length: -1, 0: 7 }).next();\n[v.done, k.done, e.done].join(',');",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const v = Array.prototype.values.call({ length: 4294967296, 0: 7 }).next(); const k = Array.prototype.keys.call({ length: 4294967296, 0: 7 }).next(); const e = Array.prototype.entries.call({ length: 4294967296, 0: 7 }).next();\n[v.value, v.done, k.value, k.done, e.value.join(':'), e.done].join(',');",
+        );
+        assert_eq!(out, "7,false,0,false,0:7,false");
+
+        let out = run_js(
+            "const a = Array.prototype.values.call({ length: NaN, 0: 7 }).next(); const b = Array.prototype.values.call({ length: -Infinity, 0: 7 }).next(); const c = Array.prototype.values.call({ length: Infinity, 0: 7 }).next(); const d = Array.prototype.values.call({ length: { valueOf() { return 1; } }, 0: 42 }).next();\n[a.done, b.done, c.value, c.done, d.value, d.done].join(',');",
+        );
+        assert_eq!(out, "true,true,7,false,42,false");
+
+        let out = run_js(
+            "let e1 = '', e2 = ''; try { Array.prototype.values.call({ length: { valueOf() { throw new RangeError('boom'); } }, 0: 7 }).next(); } catch (e) { e1 = e.name + ':' + e.message; } try { Array.prototype.values.call({ length: Symbol('s'), 0: 7 }).next(); } catch (e) { e2 = e.name; }\n[e1, e2].join('|');",
+        );
+        assert_eq!(out, "RangeError:boom|TypeError");
     }
 
     fn run_js_with_gc(src: &str) -> String {

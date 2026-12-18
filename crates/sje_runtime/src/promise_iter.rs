@@ -21,6 +21,17 @@ pub struct IteratorRecord {
 }
 
 /// Creates an `{ value, done }` IteratorResult object.
+fn to_length_f64(n: f64) -> u64 {
+    const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= MAX_SAFE_INTEGER as f64 {
+        MAX_SAFE_INTEGER
+    } else {
+        n.trunc() as u64
+    }
+}
+
 pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue {
     let obj = heap.alloc_object_with_capacity(2);
     let k_val = heap.intern("value");
@@ -1125,17 +1136,23 @@ impl Heap {
             };
             return Ok((val, false));
         }
-        let len = if let Some(aid) = target.as_arr_id() {
-            self.get_array(aid).elements.len()
-        } else if let Some(toid) = target.as_obj_id() {
+        let len: u64 = if let Some(aid) = target.as_arr_id() {
+            self.get_array(aid).elements.len() as u64
+        } else if target.as_obj_id().is_some() {
             let k_len = self.well_known.length;
-            let len_val = self.get_property_invoker(invoker, target, k_len)?;
-            let _ = toid;
-            self.to_uint32_val(len_val) as usize
+            let root_mark = self.push_gc_root(target);
+            let len_res = (|| -> JsResult<u64> {
+                let len_val = self.get_property_invoker(invoker, target, k_len)?;
+                self.push_gc_root(len_val);
+                let n = self.to_number_checked(invoker, len_val)?;
+                Ok(to_length_f64(n))
+            })();
+            self.truncate_gc_roots(root_mark);
+            len_res?
         } else {
             0
         };
-        if idx >= len {
+        if (idx as u64) >= len {
             if let Some(ExoticObject::ArrayIterator { target, .. }) =
                 self.get_object_mut(oid).exotic_mut()
             {
@@ -1154,7 +1171,7 @@ impl Heap {
                 let elem = if let Some(aid) = target.as_arr_id() {
                     self.array_read_index(invoker, aid, idx)?
                 } else if target.as_obj_id().is_some() {
-                    let k = self.alloc_string(idx.to_string());
+                    let k = self.intern(&idx.to_string());
                     self.get_property_invoker(invoker, target, k)?
                 } else {
                     JsValue::UNDEFINED
