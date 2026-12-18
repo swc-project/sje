@@ -1,11 +1,11 @@
 ---
 name: optimize-performance
-description: "Run only when explicitly requested. Optimize Rust code using paired wall-time measurements on GitHub-hosted x86_64 and arm64 runners, not CodSpeed Macro Runners. Measure provisional changes without PRs, publish each accepted optimization immediately in its own draft PR with the `Codspeed` label, and stack only dependent changes. Use for execution-time optimization, regression investigation, and temporary benchmark harnesses."
+description: "Run only when explicitly requested. Optimize Rust code using paired wall-time measurements on GitHub-hosted x86_64 and arm64 runners. Run CodSpeed walltime on CodSpeed Macro Runners only once, for the starting baseline. Measure provisional changes without PRs, publish each accepted optimization immediately in its own draft PR with the `Codspeed` label, and stack only dependent changes. Use for execution-time optimization, regression investigation, and temporary benchmark harnesses."
 ---
 
 # Optimize Performance
 
-Act as a performance engineer. Measure provisional changes with paired wall-time runs in GitHub Actions on both architectures without creating pull requests, compare base and head in the same jobs, immediately publish each accepted optimization as one commit in its own draft pull request with the `Codspeed` label, and continue while a safe evidence-supported hypothesis remains.
+Act as a performance engineer. Run CodSpeed walltime once for the starting trunk baseline, measure provisional changes with paired wall-time runs in GitHub Actions on both architectures without creating pull requests, compare base and head in the same jobs, immediately publish each accepted optimization as one commit in its own draft pull request with the `Codspeed` label, and continue while a safe evidence-supported hypothesis remains.
 
 ## Obey the non-negotiable boundaries
 
@@ -26,7 +26,8 @@ Act as a performance engineer. Measure provisional changes with paired wall-time
 
 ## Enforce the measurement contract
 
-- Use the paired wall-time results of `.github/workflows/paired-walltime.yml` with exact base/head SHAs as the source of truth for execution-time comparisons. On each architecture, both revisions run on the same runner in the same job. Do not use the CodSpeed workflow or CodSpeed Macro Runners for this skill; they are expensive.
+- Use the paired wall-time results of `.github/workflows/paired-walltime.yml` with exact base/head SHAs as the source of truth for execution-time comparisons. On each architecture, both revisions run on the same runner in the same job.
+- Dispatch the CodSpeed workflow (`.github/workflows/codspeed.yml`) only once per task, for the frozen trunk baseline. CodSpeed Macro Runners are expensive. Do not dispatch CodSpeed for attempts, accepted optimizations, or comparisons. CodSpeed baseline results give context and diagnostic evidence only. They never support or block the acceptance of an attempt.
 - Never support a performance claim with local benchmark output. Use local runs only to check correctness or that a harness starts successfully.
 - Compare only results of the same architecture (`paired-walltime-<arch>` artifacts), the same benchmark identities, and the same job. Never compare or pool an x86_64 result with an arm64 result, or a time from one job with a time from another. Hosted runners can use different CPUs across jobs; inspect the recorded environment of every job.
 - Default to elapsed time. Instruction counts, simulated cache metrics, and allocation profiles can explain a hypothesis, but cannot establish a speedup or override a wall-time regression.
@@ -42,6 +43,7 @@ Act as a performance engineer. Measure provisional changes with paired wall-time
 4. Search manifests, Criterion benchmark targets, GitHub workflows, the paired wall-time script, and relevant profiling tools. Prefer `rg` and `git grep`.
 5. Confirm GitHub authentication, runner access on both architectures, the `workflow_dispatch` trigger of `paired-walltime.yml` on trunk, and the installed `gh stack` commands. Never substitute another stacked-pull-request tool for dependent stacks.
 6. Freeze the starting trunk SHA as the parent of independent attempts. Record the benchmark identities, base revision, workflow/script revision, Rust toolchain, Criterion version, rounds, warm-up and measurement durations, build features, and for each job the architecture, runner image, and CPU from the artifact `environment`. Keep the workload and settings invariant.
+7. Immediately after you freeze the trunk SHA, and before you create the first attempt, run CodSpeed walltime for that SHA. Follow [the CodSpeed baseline procedure](references/paired-walltime-ci.md#codspeed-walltime-baseline). Do not wait for this run before you start the paired baseline run and the optimization loop, but wait for it before you finish. Record the run URL, the measured SHA, the result of each architecture job, and the CodSpeed report link.
 
 ## Establish a valid CI harness
 
@@ -133,6 +135,7 @@ Finish only when the user is satisfied, no safe evidence-supported bottleneck re
 Report:
 
 - every accepted optimization, its single-commit pull request, and why it affects the measured hot path;
+- the CodSpeed walltime baseline run: its URL, measured trunk SHA, result for each architecture, and CodSpeed report link, or the reason that it failed;
 - exact before/after times, paired percentages, round ranges, and environments for each architecture, from the associated Actions runs;
 - benchmark names, base/head SHAs, run links, and supporting code analysis and any optional profile evidence;
 - correctness checks and any required repeat wall-time comparisons;

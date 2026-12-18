@@ -47,6 +47,29 @@ gh run download <run-id> --name paired-walltime-arm64 --dir <arm64-artifact-dire
 - Retain both architectures' `results.json` and `summary.md`, run URL, workflow/script revision, build settings, and any measured-to-published SHA mapping. Missing or failed baselines are measurement failures, not regressions.
 - Pull requests and pushes never start this workflow. A CodSpeed run on `main` does not substitute for an attempt's exact-SHA comparison.
 
+## CodSpeed walltime baseline
+
+Run `.github/workflows/codspeed.yml` once per task, for the frozen trunk SHA only. A manual dispatch measures all four targets in walltime mode on the CodSpeed Macro Runners of x86_64 and arm64, and uploads the results to CodSpeed. Macro Runners are expensive. Do not dispatch this workflow for any other revision.
+
+- Before you dispatch, find a run of this workflow whose `headSha` is the frozen SHA. If its `Measure walltime (x86_64)` and `Measure walltime (arm64)` jobs both succeeded, or if it is still running, use that run as the baseline and do not dispatch. A scheduled run on trunk can already measure the frozen SHA:
+
+```bash
+gh run list --workflow codspeed.yml --branch <trunk> \
+  --json databaseId,event,headSha,createdAt,status,conclusion,url
+```
+
+- Otherwise, dispatch the workflow on trunk immediately after you freeze its SHA. The dispatch has no inputs and measures the current revision of the ref:
+
+```bash
+gh workflow run codspeed.yml --ref <trunk>
+```
+
+- Identify the dispatched run by event, `headSha`, time, and run ID. Do not select the latest run by list order. The workflow queues a dispatch on trunk behind a running scheduled run; it does not cancel it.
+- Make sure that the run's `headSha` is the frozen SHA. If trunk moved before the dispatch, the run measured another revision. Because no attempt exists yet, freeze trunk again at the measured SHA, and use that SHA as the base of the paired baseline run and of all attempts. Do not dispatch CodSpeed again.
+- Do not block the paired measurements and the optimization loop on this run. Wait for it with the environment's supported run-wait mechanism before you finish. If a job fails for a clearly transient cause, rerun only the failed jobs once with `gh run rerun <run-id> --failed`. Report a repeated failure. A CodSpeed failure does not block the paired measurements.
+- Record the run URL, the measured SHA, the conclusion of each architecture job, and the CodSpeed report link from the job log or summary.
+- CodSpeed builds the benchmarks with `cargo codspeed` and runs them on other machines than the paired workflow. Never compare or pool its times with paired wall-time times, and never use it to accept or reject an attempt. Use it only as baseline context, for example to rank cases or to read the profiles that CodSpeed shows.
+
 ## Read results and account for noise
 
 For `schema_version: 1`, `results.json` contains:
