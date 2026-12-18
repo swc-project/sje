@@ -463,6 +463,14 @@ mod tests {
             "let n = 0; const b = new ArrayBuffer(8); const d = new DataView(b); d.setUint8({ valueOf() { n = 9; return 0; } }, { valueOf() { return n; } }); const u8 = d.getUint8(0); let m = 0n; d.setBigInt64({ valueOf() { m = 42n; return 0; } }, { valueOf() { return m; } }, true); const bi = d.getBigInt64(0, true); let detErr = ''; try { d.setUint8(0, { valueOf() { b.transfer(); return 1; } }); } catch (e) { detErr = e.name; } [u8, bi, detErr].join(',');",
         );
         assert_eq!(out, "9,42,TypeError");
+
+        let out = run_js(
+            "const b1 = new ArrayBuffer(4); const a1 = new Uint8Array(b1, 2); b1.transfer(); const errs = []; for (const fn of [() => a1.slice(), () => a1.toHex(), () => a1.toBase64(), () => a1.setFromHex('aa'), () => a1.setFromBase64('AA=='), () => new Uint8Array(a1), () => new Uint8Array(2).set(a1)]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } } const b2 = new ArrayBuffer(4, { maxByteLength: 4 }); const a2 = new Uint8Array(b2, 2, 2); b2.resize(3); let oobErr = ''; try { a2.slice(); } catch (e) { oobErr = e.name; } [errs.join(':'), oobErr, a1.subarray(0).length, new Uint8Array(0).slice().length, new Uint8Array(0).toHex()].join('|');",
+        );
+        assert_eq!(
+            out,
+            "TypeError:TypeError:TypeError:TypeError:TypeError:TypeError:TypeError|TypeError|0|0|"
+        );
     }
 
     #[test]

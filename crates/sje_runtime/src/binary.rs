@@ -250,28 +250,31 @@ impl Heap {
         self.protos.typed_array_protos[idx]
     }
 
-    /// Returns effective element length of a `TypedArray` (0 if underlying buffer detached or OOB).
-    pub fn typed_array_len(&self, ta_oid: ObjId) -> usize {
+    /// Returns effective element length of a `TypedArray`, or `None` if the
+    /// underlying buffer is detached or the view is out of bounds.
+    pub fn typed_array_len_checked(&self, ta_oid: ObjId) -> Option<usize> {
         let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
-            return 0;
+            return None;
         };
         let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object(ta.buffer).exotic() else {
-            return 0;
+            return None;
         };
         if ab.detached || ta.byte_offset > ab.data.len() {
-            return 0;
+            return None;
         }
         let avail_bytes = ab.data.len() - ta.byte_offset;
         match ta.length {
             Some(len) => {
-                if len * ta.kind.elem_size() <= avail_bytes {
-                    len
-                } else {
-                    0
-                }
+                let byte_len = len.checked_mul(ta.kind.elem_size())?;
+                (byte_len <= avail_bytes).then_some(len)
             }
-            None => avail_bytes / ta.kind.elem_size(),
+            None => Some(avail_bytes / ta.kind.elem_size()),
         }
+    }
+
+    /// Returns effective element length of a `TypedArray` (0 if underlying buffer detached or OOB).
+    pub fn typed_array_len(&self, ta_oid: ObjId) -> usize {
+        self.typed_array_len_checked(ta_oid).unwrap_or(0)
     }
 
     /// Returns effective byte length of a `DataView`.
@@ -1624,7 +1627,11 @@ fn ta_ctor_dispatch(
             Some(ExoticObject::TypedArray(_))
         )
     {
-        let len = heap.typed_array_len(src_oid);
+        let Some(len) = heap.typed_array_len_checked(src_oid) else {
+            return Err(JsError::type_error(
+                "TypedArray buffer is detached or out of bounds",
+            ));
+        };
         let buf = heap.alloc_array_buffer(len * elem_sz, None, false)?;
         let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
         for i in 0..len {
@@ -1726,7 +1733,11 @@ fn require_ta(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, TypedArrayKind
         ));
     };
     let kind = ta.kind;
-    let len = heap.typed_array_len(oid);
+    let Some(len) = heap.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
     Ok((oid, kind, len))
 }
 
@@ -1752,7 +1763,11 @@ fn ta_set(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> J
             h.get_object(soid).exotic(),
             Some(ExoticObject::TypedArray(_))
         ) {
-        let slen = h.typed_array_len(soid);
+        let Some(slen) = h.typed_array_len_checked(soid) else {
+            return Err(JsError::type_error(
+                "Source TypedArray buffer is detached or out of bounds",
+            ));
+        };
         (0..slen).map(|i| h.typed_array_get_elem(soid, i)).collect()
     } else {
         let k_len = h.well_known.length;
@@ -1779,11 +1794,20 @@ fn ta_subarray(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, len) = require_ta(h, t)?;
-    let (buf, base_off) = match h.get_object(oid).exotic() {
-        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
-        _ => unreachable!(),
+    let Some(oid) = t.as_obj_id() else {
+        return Err(JsError::type_error(
+            "TypedArray method requires a TypedArray receiver",
+        ));
     };
+    let (kind, buf, base_off) = match h.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.kind, ta.buffer, ta.byte_offset),
+        _ => {
+            return Err(JsError::type_error(
+                "TypedArray method requires a TypedArray receiver",
+            ));
+        }
+    };
+    let len = h.typed_array_len(oid);
     let start = a
         .first()
         .copied()
