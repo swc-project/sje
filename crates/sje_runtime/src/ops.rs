@@ -1175,7 +1175,7 @@ impl Heap {
                 if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey).copied())
                     && let PropKind::Accessor { get, .. } = attrs.kind
                 {
-                    if get.is_callable() {
+                    if self.is_callable_val(get) {
                         return invoker.invoke(self, get, receiver, &[]);
                     }
                     return Ok(JsValue::UNDEFINED);
@@ -1265,8 +1265,19 @@ impl Heap {
         target: JsValue,
         pkey: PropKey,
     ) -> JsResult<JsValue> {
+        self.get_prop_key_with_receiver_invoker(invoker, target, pkey, target)
+    }
+
+    /// Unified property read for string or symbol keys with an explicit getter `receiver`.
+    pub fn get_prop_key_with_receiver_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        pkey: PropKey,
+        receiver: JsValue,
+    ) -> JsResult<JsValue> {
         if let Some(oid) = target.as_obj_id() {
-            return self.get_object_prop_invoker(invoker, oid, target, pkey, None);
+            return self.get_object_prop_invoker(invoker, oid, receiver, pkey, None);
         }
         if target.is_nullish() {
             let key_desc = match pkey {
@@ -1296,12 +1307,12 @@ impl Heap {
                 if let Some(extra) = self.get_array(aid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.array_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1310,12 +1321,12 @@ impl Heap {
                 if let Some(extra) = self.get_closure(fid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.function_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1324,12 +1335,12 @@ impl Heap {
                 if let Some(extra) = self.get_map(mid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.map_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1338,12 +1349,12 @@ impl Heap {
                 if let Some(extra) = self.get_set(sid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.set_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1352,12 +1363,12 @@ impl Heap {
                 if let Some(extra) = self.get_error(eid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.error_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1366,12 +1377,12 @@ impl Heap {
                 if let Some(extra) = self.native_fn(nid).extra_props
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
-                    return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                    return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.function_proto,
-                    target,
+                    receiver,
                     pkey,
                     None,
                 );
@@ -1397,7 +1408,7 @@ impl Heap {
             } else {
                 self.protos.object_proto
             };
-            return self.get_object_prop_invoker(invoker, proto, target, pkey, None);
+            return self.get_object_prop_invoker(invoker, proto, receiver, pkey, None);
         }
 
         let PropKey::Str(key) = pkey else {
@@ -1415,7 +1426,7 @@ impl Heap {
             if let Some(extra) = self.get_array(aid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let elems = &self.get_array(aid).elements;
@@ -1428,7 +1439,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.array_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1448,7 +1459,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.string_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1461,7 +1472,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.number_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1474,7 +1485,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.boolean_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1487,7 +1498,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.bigint_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1507,7 +1518,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.symbol_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1527,7 +1538,7 @@ impl Heap {
             if let Some(extra) = self.get_closure(fid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1535,7 +1546,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.function_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1545,7 +1556,7 @@ impl Heap {
             if let Some(extra) = self.native_fn(nid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if key == self.well_known.name {
                 return Ok(JsValue::from_str_id(self.native_fn(nid).name));
@@ -1559,7 +1570,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.function_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1569,7 +1580,7 @@ impl Heap {
             if let Some(extra) = self.get_map(mid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if key == self.well_known.size {
                 return Ok(from_usize_len(self.get_map(mid).len));
@@ -1580,7 +1591,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.map_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1590,7 +1601,7 @@ impl Heap {
             if let Some(extra) = self.get_set(sid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if key == self.well_known.size {
                 return Ok(from_usize_len(self.get_set(sid).len));
@@ -1601,7 +1612,7 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.set_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
@@ -1611,7 +1622,7 @@ impl Heap {
             if let Some(extra) = self.get_error(eid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
-                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+                return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             let err = self.get_error(eid);
             if key == self.well_known.name {
@@ -1627,13 +1638,13 @@ impl Heap {
             return self.get_object_prop_invoker(
                 invoker,
                 self.protos.error_proto,
-                target,
+                receiver,
                 pkey,
                 None,
             );
         }
 
-        self.get_object_prop_invoker(invoker, self.protos.object_proto, target, pkey, None)
+        self.get_object_prop_invoker(invoker, self.protos.object_proto, receiver, pkey, None)
     }
 
     /// Named property write with monomorphic inline cache and accessor setter invocation.
@@ -1650,7 +1661,14 @@ impl Heap {
             if self.set_object_prop_ic_fast(oid, value, ic) {
                 return Ok(());
             }
-            return self.set_object_prop_invoker(invoker, oid, PropKey::Str(key), value, Some(ic));
+            return self.set_object_prop_invoker(
+                invoker,
+                oid,
+                target,
+                PropKey::Str(key),
+                value,
+                Some(ic),
+            );
         }
         self.set_prop_key_invoker(invoker, target, PropKey::Str(key), value)
     }
@@ -1677,6 +1695,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         obj_id: ObjId,
+        receiver: JsValue,
         pkey: PropKey,
         value: JsValue,
         ic: Option<&mut ShapeIc>,
@@ -1710,13 +1729,8 @@ impl Heap {
                 {
                     match attrs.kind {
                         PropKind::Accessor { set, .. } => {
-                            if set.is_callable() {
-                                invoker.invoke(
-                                    self,
-                                    set,
-                                    JsValue::from_obj_id(obj_id),
-                                    &[value],
-                                )?;
+                            if self.is_callable_val(set) {
+                                invoker.invoke(self, set, receiver, &[value])?;
                             }
                             return Ok(());
                         }
@@ -1730,7 +1744,6 @@ impl Heap {
                 return Ok(());
             }
         }
-        let receiver = JsValue::from_obj_id(obj_id);
         if self.is_proxy_obj(obj_id) {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
             return Ok(());
@@ -1748,7 +1761,7 @@ impl Heap {
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
                 PropKind::Accessor { set, .. } => {
-                    if set.is_callable() {
+                    if self.is_callable_val(set) {
                         invoker.invoke(self, set, receiver, &[value])?;
                     }
                     return Ok(());
@@ -1784,7 +1797,7 @@ impl Heap {
         value: JsValue,
     ) -> JsResult<()> {
         if let Some(oid) = target.as_obj_id() {
-            return self.set_object_prop_invoker(invoker, oid, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, oid, target, pkey, value, None);
         }
         if target.is_nullish() {
             let key_desc = match pkey {
@@ -1810,22 +1823,44 @@ impl Heap {
         }
 
         if let Some(aid) = target.as_arr_id() {
-            if self.get_array(aid).frozen {
-                return Ok(());
-            }
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
-                    let new_len = self.to_uint32_val(value) as usize;
-                    self.get_array_mut(aid)
-                        .elements
-                        .resize(new_len, JsValue::UNDEFINED);
-                    self.sync_array_view(aid);
+                    let arr = self.get_array(aid);
+                    if !arr.length_writable || arr.frozen {
+                        return Ok(());
+                    }
+                    let new_len = self.validate_array_length(invoker, value)?;
+                    let _ = self.set_array_length(aid, new_len);
                     return Ok(());
                 }
                 if let Ok(idx) = self.get_str(key).parse::<usize>() {
+                    if let Some(extra) = self.get_array(aid).extra_props
+                        && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
+                    {
+                        match attrs.kind {
+                            PropKind::Accessor { set, .. } => {
+                                if self.is_callable_val(set) {
+                                    invoker.invoke(self, set, target, &[value])?;
+                                }
+                                return Ok(());
+                            }
+                            PropKind::Data { writable: false } => return Ok(()),
+                            PropKind::Data { writable: true } => {
+                                if self.get_array(aid).frozen {
+                                    return Ok(());
+                                }
+                                self.force_set_own_raw_value(extra, pkey, value);
+                            }
+                        }
+                    } else if self.get_array(aid).frozen {
+                        return Ok(());
+                    }
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
+                        if !arr.length_writable {
+                            return Ok(());
+                        }
                         arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                     }
                     arr.elements[idx] = value;
@@ -1835,6 +1870,18 @@ impl Heap {
                     return Ok(());
                 }
             }
+            if let Some(extra) = self.get_array(aid).extra_props
+                && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
+                && let PropKind::Accessor { set, .. } = attrs.kind
+            {
+                if self.is_callable_val(set) {
+                    invoker.invoke(self, set, target, &[value])?;
+                }
+                return Ok(());
+            }
+            if self.get_array(aid).frozen {
+                return Ok(());
+            }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,
                 None => {
@@ -1843,15 +1890,19 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(key) = pkey
                 && key == self.well_known.prototype
-                && let Some(proto_id) = value.as_obj_id()
             {
-                self.get_closure_mut(fid).prototype = Some(proto_id);
+                if !self.get_closure(fid).prototype_writable {
+                    return Ok(());
+                }
+                if let Some(proto_id) = value.as_obj_id() {
+                    self.get_closure_mut(fid).prototype = Some(proto_id);
+                }
                 return Ok(());
             }
             let extra = match self.get_closure(fid).extra_props {
@@ -1862,7 +1913,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(mid) = target.as_map_id() {
@@ -1874,7 +1925,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(sid) = target.as_set_id() {
@@ -1886,7 +1937,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(eid) = target.as_err_id() {
@@ -1898,7 +1949,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(nid) = target.as_native_fn_id() {
@@ -1910,7 +1961,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         Ok(())
@@ -1927,6 +1978,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
         {
             let elems = &self.get_array(aid).elements;
             if let Some(&v) = elems.get(idx as usize)
@@ -1987,6 +2039,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
         {
             let i = idx as usize;
             let arr = self.get_array_mut(aid);
@@ -1995,7 +2048,7 @@ impl Heap {
             }
             if i < arr.elements.len() {
                 arr.elements[i] = value;
-            } else {
+            } else if arr.length_writable {
                 arr.elements.resize(i + 1, JsValue::UNDEFINED);
                 arr.elements[i] = value;
                 self.sync_array_view(aid);
@@ -2260,33 +2313,39 @@ impl Heap {
             }
             return true;
         }
-        if let Some(aid) = target.as_arr_id() {
+        if let Some(aid) = target.as_arr_id()
+            && let Some(idx) = key.as_i32()
+            && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
+        {
             if self.get_array(aid).frozen {
                 return false;
             }
-            if let Some(idx) = key.as_i32()
-                && idx >= 0
-            {
-                let arr = self.get_array_mut(aid);
-                if (idx as usize) < arr.elements.len() {
-                    arr.elements[idx as usize] = JsValue::UNDEFINED;
-                }
-                return true;
+            let arr = self.get_array_mut(aid);
+            if (idx as usize) < arr.elements.len() {
+                arr.elements[idx as usize] = JsValue::UNDEFINED;
             }
-            let key_id = self.to_property_key(key);
+            return true;
+        }
+        let key_id = self.to_property_key(key);
+        if let Some(aid) = target.as_arr_id() {
+            if self.get_array(aid).frozen || key_id == self.well_known.length {
+                return false;
+            }
+            if let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, key_id)
+                && !self.delete_object_prop(extra, key_id)
+            {
+                return false;
+            }
             if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
                     arr.elements[idx] = JsValue::UNDEFINED;
                 }
-                return true;
-            }
-            if let Some(extra) = self.get_array(aid).extra_props {
-                return self.delete_object_prop(extra, key_id);
             }
             return true;
         }
-        let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
             if matches!(
                 self.get_object(oid).exotic(),

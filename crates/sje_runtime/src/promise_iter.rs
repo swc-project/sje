@@ -21,6 +21,17 @@ pub struct IteratorRecord {
 }
 
 /// Creates an `{ value, done }` IteratorResult object.
+fn to_length_f64(n: f64) -> u64 {
+    const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= MAX_SAFE_INTEGER as f64 {
+        MAX_SAFE_INTEGER
+    } else {
+        n.trunc() as u64
+    }
+}
+
 pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue {
     let obj = heap.alloc_object_with_capacity(2);
     let k_val = heap.intern("value");
@@ -874,7 +885,9 @@ impl Heap {
         preserve_done_value: bool,
     ) -> Option<JsResult<(JsValue, bool)>> {
         match self.get_object(oid).exotic() {
-            Some(ExoticObject::ArrayIterator { .. }) => Some(self.step_array_iterator(oid)),
+            Some(ExoticObject::ArrayIterator { .. }) => {
+                Some(self.step_array_iterator(invoker, oid))
+            }
             Some(ExoticObject::StringIterator { .. }) => Some(Ok(self.step_string_iterator(oid))),
             Some(ExoticObject::MapIterator { .. }) => Some(Ok(self.step_map_iterator(oid))),
             Some(ExoticObject::SetIterator { .. }) => Some(Ok(self.step_set_iterator(oid))),
@@ -1037,27 +1050,22 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         iterable: JsValue,
     ) -> JsResult<Vec<JsValue>> {
-        // Fast path for plain arrays without custom @@iterator or Iterator.prototype.next.
-        if let Some(aid) = iterable.as_arr_id() {
-            let sym_iter = self.well_known_symbols.iterator;
-            let has_custom = self
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| self.has_own_object_symbol_prop(e, sym_iter));
-            if !has_custom
-                && self.is_builtin_proto_symbol_fn(
-                    self.protos.array_proto,
-                    sym_iter,
-                    self.builtin_iter_fns.arr_values,
-                )
-                && self.is_builtin_proto_str_fn(
-                    self.protos.iterator_proto,
-                    self.builtin_iter_fns.next_key,
-                    self.builtin_iter_fns.builtin_iter_next,
-                )
-            {
-                return Ok(self.get_array(aid).elements.clone());
-            }
+        // Fast path for plain arrays without auxiliary descriptors, custom @@iterator,
+        // or overridden Iterator.prototype.next.
+        if let Some(aid) = iterable.as_arr_id()
+            && self.get_array(aid).extra_props.is_none()
+            && self.is_builtin_proto_symbol_fn(
+                self.protos.array_proto,
+                self.well_known_symbols.iterator,
+                self.builtin_iter_fns.arr_values,
+            )
+            && self.is_builtin_proto_str_fn(
+                self.protos.iterator_proto,
+                self.builtin_iter_fns.next_key,
+                self.builtin_iter_fns.builtin_iter_next,
+            )
+        {
+            return Ok(self.get_array(aid).elements.clone());
         }
         let iter = self.get_iterator(invoker, iterable, false)?;
         let root_mark = self.push_gc_root(iter);
@@ -1077,7 +1085,11 @@ impl Heap {
         res
     }
 
-    fn step_array_iterator(&mut self, oid: ObjId) -> JsResult<(JsValue, bool)> {
+    fn step_array_iterator(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+    ) -> JsResult<(JsValue, bool)> {
         let (target, idx, kind) = match self.get_object(oid).exotic() {
             Some(ExoticObject::ArrayIterator {
                 target,
@@ -1124,26 +1136,23 @@ impl Heap {
             };
             return Ok((val, false));
         }
-        let (len, elem) = if let Some(aid) = target.as_arr_id() {
-            let elems = &self.get_array(aid).elements;
-            if idx < elems.len() {
-                (elems.len(), elems[idx])
-            } else {
-                (elems.len(), JsValue::UNDEFINED)
-            }
-        } else if let Some(toid) = target.as_obj_id() {
+        let len: u64 = if let Some(aid) = target.as_arr_id() {
+            self.get_array(aid).elements.len() as u64
+        } else if target.as_obj_id().is_some() {
             let k_len = self.well_known.length;
-            let len = self.to_number(self.get_object_prop(toid, k_len)) as usize;
-            if idx < len {
-                let k = self.intern(&idx.to_string());
-                (len, self.get_object_prop(toid, k))
-            } else {
-                (len, JsValue::UNDEFINED)
-            }
+            let root_mark = self.push_gc_root(target);
+            let len_res = (|| -> JsResult<u64> {
+                let len_val = self.get_property_invoker(invoker, target, k_len)?;
+                self.push_gc_root(len_val);
+                let n = self.to_number_checked(invoker, len_val)?;
+                Ok(to_length_f64(n))
+            })();
+            self.truncate_gc_roots(root_mark);
+            len_res?
         } else {
-            (0, JsValue::UNDEFINED)
+            0
         };
-        if idx >= len {
+        if (idx as u64) >= len {
             if let Some(ExoticObject::ArrayIterator { target, .. }) =
                 self.get_object_mut(oid).exotic_mut()
             {
@@ -1157,11 +1166,22 @@ impl Heap {
             *index = idx + 1;
         }
         let val = match kind {
-            IterKind::Values => elem,
             IterKind::Keys => JsValue::from_number(idx as f64),
-            IterKind::Entries => {
-                let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
-                JsValue::from_arr_id(pair)
+            IterKind::Values | IterKind::Entries => {
+                let elem = if let Some(aid) = target.as_arr_id() {
+                    self.array_read_index(invoker, aid, idx)?
+                } else if target.as_obj_id().is_some() {
+                    let k = self.intern(&idx.to_string());
+                    self.get_property_invoker(invoker, target, k)?
+                } else {
+                    JsValue::UNDEFINED
+                };
+                if matches!(kind, IterKind::Entries) {
+                    let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+                    JsValue::from_arr_id(pair)
+                } else {
+                    elem
+                }
             }
         };
         Ok((val, false))
@@ -1644,7 +1664,7 @@ fn builtin_iter_next(
         ));
     };
     let (val, done) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid)?,
+        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(invoker, oid)?,
         Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
         Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
         Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),
@@ -2322,6 +2342,7 @@ fn promise_proto_finally(
             ExoticObject::BoundNative {
                 func: promise_finally_wrapper,
                 state,
+                is_constructor: false,
             },
         );
         JsValue::from_obj_id(bound)
@@ -2371,6 +2392,7 @@ fn promise_finally_wrapper(
         ExoticObject::BoundNative {
             func: promise_finally_passthrough,
             state: pass_state,
+            is_constructor: false,
         },
     );
     heap.attach_promise_reaction(
@@ -2518,6 +2540,7 @@ fn promise_static_all(
                 ExoticObject::BoundNative {
                     func: promise_all_step,
                     state: h_state,
+                    is_constructor: false,
                 },
             );
             let dummy = heap.alloc_promise();
@@ -2622,6 +2645,7 @@ fn promise_static_all_settled(
                     ExoticObject::BoundNative {
                         func: promise_all_settled_step,
                         state: h_state,
+                        is_constructor: false,
                     },
                 );
                 JsValue::from_obj_id(bound)
@@ -2793,6 +2817,7 @@ fn promise_static_any(
                 ExoticObject::BoundNative {
                     func: promise_any_reject_step,
                     state: h_state,
+                    is_constructor: false,
                 },
             );
             let dummy = heap.alloc_promise();
