@@ -639,5 +639,26 @@ mod tests {
             ],
         );
         assert_eq!(out, "0,0,0,0,true,false|1,1,1,1,inc+n+renamed+viaImport");
+
+        let out = run_esm(
+            "import { x, a, b, C, v, w, u, leaf } from './decl_after.mjs'; export default [x, a, b, C.id, v, w, String(u), leaf.val].join(',');",
+            &[
+                ("leaf.mjs", "export const val = 8;"),
+                (
+                    "decl_after.mjs",
+                    "export { x, a, b, C, v, w, u, leaf }; import * as leaf from './leaf.mjs'; const x = 1; const { a, b } = { a: 2, b: 3 }; class C { static id = 4; } { var v = 5; } var w = 7; var w; var u;",
+                ),
+            ],
+        );
+        assert_eq!(out, "1,2,3,4,5,7,undefined,8");
+
+        let out = run_esm(
+            "import { x, C } from './shadow.mjs'; export default x + ':' + C.id;",
+            &[(
+                "shadow.mjs",
+                "export { x, C }; let x = 1; class C { static id = 10; } { let x = 2; x = 3; (() => { x = 4; })(); class C { static id = 99; } }",
+            )],
+        );
+        assert_eq!(out, "1:10");
     }
 }
