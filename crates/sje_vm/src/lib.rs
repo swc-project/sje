@@ -497,6 +497,13 @@ mod tests {
         );
         assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");
 
+        let out = run_js("[decodeURI('%C3%A9%2F'), decodeURIComponent('%C3%A9%2F')].join('|');");
+        assert_eq!(out, "é%2F|é/");
+
+        let out =
+            run_js("let err = ''; try { decodeURI('%C0%AF'); } catch (e) { err = e.name; } err;");
+        assert_eq!(out, "URIError");
+
         let out = run_js(
             "function add(a, b) { return this.base + a + b; }\nconst bound = add.bind({ base: 100 }, 20); bound(5);",
         );

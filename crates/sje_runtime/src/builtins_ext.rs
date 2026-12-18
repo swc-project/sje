@@ -2010,6 +2010,15 @@ fn encode_uri_impl(s: &str, preserve_reserved: bool) -> String {
     out
 }
 
+fn decode_pct_byte(bytes: &[u8], i: usize) -> JsResult<u8> {
+    if i + 2 >= bytes.len() || bytes[i] != b'%' {
+        return Err(JsError::runtime("URIError", "URI malformed"));
+    }
+    let hi = hex_val(bytes[i + 1]).ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
+    let lo = hex_val(bytes[i + 2]).ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
+    Ok((hi << 4) | lo)
+}
+
 fn decode_uri_impl(s: &str, preserve_reserved: bool) -> JsResult<String> {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -2021,39 +2030,40 @@ fn decode_uri_impl(s: &str, preserve_reserved: bool) -> JsResult<String> {
             i += ch.len_utf8();
             continue;
         }
-        let mut raw_bytes = Vec::new();
-        while i < bytes.len() && bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(JsError::runtime("URIError", "URI malformed"));
-            }
-            let hi = hex_val(bytes[i + 1])
-                .ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
-            let lo = hex_val(bytes[i + 2])
-                .ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
-            let b = (hi << 4) | lo;
+        let start = i;
+        let b0 = decode_pct_byte(bytes, i)?;
+        i += 3;
+        if b0 < 0x80 {
             if preserve_reserved
-                && raw_bytes.is_empty()
                 && matches!(
-                    b,
+                    b0,
                     b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
                 )
             {
-                out.push_str(&s[i..i + 3]);
-                i += 3;
-                break;
+                out.push_str(&s[start..start + 3]);
+            } else {
+                out.push(b0 as char);
             }
-            raw_bytes.push(b);
+            continue;
+        }
+        let n = if b0 & 0xE0 == 0xC0 {
+            2
+        } else if b0 & 0xF0 == 0xE0 {
+            3
+        } else if b0 & 0xF8 == 0xF0 {
+            4
+        } else {
+            return Err(JsError::runtime("URIError", "URI malformed"));
+        };
+        let mut buf = [0u8; 4];
+        buf[0] = b0;
+        for slot in &mut buf[1..n] {
+            *slot = decode_pct_byte(bytes, i)?;
             i += 3;
-            // Stop once we have a valid UTF-8 sequence for single-byte ASCII
-            if raw_bytes.len() == 1 && b < 0x80 {
-                break;
-            }
         }
-        if !raw_bytes.is_empty() {
-            let decoded = std::str::from_utf8(&raw_bytes)
-                .map_err(|_| JsError::runtime("URIError", "URI malformed"))?;
-            out.push_str(decoded);
-        }
+        let decoded = std::str::from_utf8(&buf[..n])
+            .map_err(|_| JsError::runtime("URIError", "URI malformed"))?;
+        out.push_str(decoded);
     }
     Ok(out)
 }
