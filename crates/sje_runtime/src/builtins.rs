@@ -2799,11 +2799,7 @@ fn array_includes(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let elems = &heap.get_array(aid).elements;
     for &el in elems {
-        let eq = match el.same_value_zero_fast(target) {
-            Some(b) => b,
-            None => heap.strings_eq(el.as_str_id().unwrap(), target.as_str_id().unwrap()),
-        };
-        if eq {
+        if heap.same_value_zero(el, target) {
             return Ok(JsValue::TRUE);
         }
     }

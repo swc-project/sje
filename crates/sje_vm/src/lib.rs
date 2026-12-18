@@ -121,6 +121,10 @@ mod tests {
 
         assert_eq!(run_js("let x = 10n; x++; x += 5n; (x << 2n) | 1n;"), "65");
 
+        assert_eq!(run_js("[1n].includes(1n + 0n);"), "true");
+
+        assert_eq!(run_js("[1n].includes(2n + 0n);"), "false");
+
         assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
             "TypeError"
