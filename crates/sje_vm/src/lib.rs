@@ -2019,13 +2019,20 @@ mod tests {
         );
         assert_eq!(out, "URIError,bad,root,true,false");
 
-        let out = run_js(
-            "[String(new Error('boom')), new Error('boom').toString(), new TypeError().toString(), Object.prototype.toString.call(new Error('boom')), String(Symbol('x'))].join('|');",
-        );
-        assert_eq!(
-            out,
-            "Error: boom|Error: boom|TypeError|[object Error]|Symbol(x)"
-        );
+        let out = run_js("String(new Error('boom'));");
+        assert_eq!(out, "Error: boom");
+
+        let out = run_js("new Error('boom').toString();");
+        assert_eq!(out, "Error: boom");
+
+        let out = run_js("new TypeError().toString();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Object.prototype.toString.call(new Error('boom'));");
+        assert_eq!(out, "[object Error]");
+
+        let out = run_js("String(Symbol('x'));");
+        assert_eq!(out, "Symbol(x)");
 
         let out = run_js("Object.prototype.toString.call(Object.create(Error.prototype));");
         assert_eq!(out, "[object Object]");
@@ -2036,10 +2043,11 @@ mod tests {
         let out = run_js("Object.prototype.toString.call({ __is_error__: true });");
         assert_eq!(out, "[object Object]");
 
-        let out = run_js(
-            "[Object.prototype.toString.call(new AggregateError([], 'x')), Object.prototype.toString.call(new SuppressedError(1, 2))].join('|');",
-        );
-        assert_eq!(out, "[object Error]|[object Error]");
+        let out = run_js("Object.prototype.toString.call(new AggregateError([], 'x'));");
+        assert_eq!(out, "[object Error]");
+
+        let out = run_js("Object.prototype.toString.call(new SuppressedError(1, 2));");
+        assert_eq!(out, "[object Error]");
 
         let run_cyclic_err = |body: &str| run_js(&format!("const e = new Error(); {body}"));
 
