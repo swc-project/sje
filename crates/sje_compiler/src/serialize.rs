@@ -239,6 +239,7 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
     })
 }
 
+#[inline(always)]
 fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
     match instr {
         Instr::LoadConst { dst, idx } => {
