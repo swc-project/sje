@@ -512,6 +512,23 @@ mod tests {
             ]
         }
 
+        fn escape_at_pos(len: usize, pos: usize) -> [bool; 7] {
+            [
+                escape_with_byte_at(len, pos, 0x00),
+                escape_with_byte_at(len, pos, 0x1f),
+                escape_with_byte_at(len, pos, 0x20),
+                escape_with_byte_at(len, pos, b'"'),
+                escape_with_byte_at(len, pos, b'\\'),
+                escape_with_byte_at(len, pos, 0x80),
+                escape_with_byte_at(len, pos, 0xff),
+            ]
+        }
+
+        fn escape_non_ascii_span(len: usize) -> bool {
+            let buf: Vec<u8> = (0..len).map(|i| 0x80u8 + (i % 128) as u8).collect();
+            simd_str::needs_json_escape(&buf)
+        }
+
         fn first_escape_mismatch(len: usize, byte: u8, expected: bool) -> Option<usize> {
             (0..len).find(|&pos| escape_with_byte_at(len, pos, byte) != expected)
         }
@@ -546,8 +563,53 @@ mod tests {
         let res = escape_boundary(129);
         assert_eq!(res, [false, false, false, true, true, true]);
 
+        let res = escape_boundary(1_024);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(1_025);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(2_048);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(2_049);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(4_096);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(4_097);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
         let res = escape_boundary(65_537);
         assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_at_pos(4_200, 0);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 1_023);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 1_024);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 2_047);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 2_048);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 4_095);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 4_096);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_at_pos(4_200, 4_199);
+        assert_eq!(res, [true, true, false, true, true, false, false]);
+
+        let res = escape_non_ascii_span(4_200);
+        assert!(!res);
 
         let res = first_escape_mismatch(129, 0x00, true);
         assert_eq!(res, None);
@@ -562,6 +624,12 @@ mod tests {
         assert_eq!(res, None);
 
         let res = first_escape_mismatch(129, 0x20, false);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, 0x80, false);
+        assert_eq!(res, None);
+
+        let res = first_escape_mismatch(129, 0xff, false);
         assert_eq!(res, None);
     }
 }
