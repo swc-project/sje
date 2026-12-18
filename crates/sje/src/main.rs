@@ -3,7 +3,9 @@
 use std::{env, fs, path::Path, process::ExitCode, time::Instant};
 
 use sje_aot::{AotEngine, emit_object_bytes};
-use sje_compiler::{CompiledModule, compile_source, decode_module, encode_module};
+use sje_compiler::{
+    CompiledModule, compile_module_source, compile_source, decode_module, encode_module,
+};
 use sje_malloc as _;
 use sje_runtime::Heap;
 use sje_vm::Vm;
@@ -23,6 +25,7 @@ fn main() -> ExitCode {
     }
 
     let mut profile = false;
+    let mut is_module = false;
     let mut engine_mode = EngineMode::Auto;
     let mut positional: Vec<&str> = Vec::new();
     let mut eval_code: Option<String> = None;
@@ -41,6 +44,9 @@ fn main() -> ExitCode {
             }
             "--profile" => {
                 profile = true;
+            }
+            "--module" => {
+                is_module = true;
             }
             "--engine=aot" | "--aot" => engine_mode = EngineMode::Aot,
             "--engine=vm" | "--vm" => engine_mode = EngineMode::Vm,
@@ -67,12 +73,12 @@ fn main() -> ExitCode {
     }
 
     if let Some(code) = eval_code {
-        return run_source(&code, "<eval>", engine_mode, profile, true);
+        return run_source(&code, "<eval>", engine_mode, profile, true, is_module);
     }
 
     match positional.first().copied() {
         Some("run") => match positional.get(1).copied() {
-            Some(path) => run_file(path, engine_mode, profile),
+            Some(path) => run_file(path, engine_mode, profile, is_module),
             None => {
                 eprintln!("error: missing file path for `sje run`");
                 ExitCode::FAILURE
@@ -103,7 +109,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(path) => run_file(path, engine_mode, profile),
+        Some(path) => run_file(path, engine_mode, profile, is_module),
         None => {
             print_usage();
             ExitCode::SUCCESS
@@ -192,8 +198,39 @@ fn run_source(
     engine_mode: EngineMode,
     profile: bool,
     print_eval: bool,
+    is_module: bool,
 ) -> ExitCode {
     let t0 = Instant::now();
+    if is_module {
+        let module = match compile_module_source(source, filename) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut heap = Heap::new();
+        let t_exec = Instant::now();
+        let mut vm = Vm::new(module, &mut heap);
+        return match vm.run_module(&mut heap, filename) {
+            Ok(_) => {
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                if profile {
+                    eprintln!(
+                        "[sje profile/esm] compile: {frontend_ms:.3}ms | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        heap.gc_collections
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let module = match compile_source(source, filename) {
         Ok(m) => m,
         Err(e) => {
@@ -213,9 +250,10 @@ fn run_source(
     )
 }
 
-fn run_file(path: &str, engine_mode: EngineMode, profile: bool) -> ExitCode {
+fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bool) -> ExitCode {
     let t0 = Instant::now();
-    if Path::new(path).extension().and_then(|e| e.to_str()) == Some("sjec") {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    if ext == Some("sjec") {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -241,7 +279,8 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    run_source(&source, path, engine_mode, profile, false)
+    let is_module = force_module || ext == Some("mjs");
+    run_source(&source, path, engine_mode, profile, false, is_module)
 }
 
 fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
@@ -320,9 +359,11 @@ fn print_usage() {
     println!("sje {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage:");
-    println!("  sje run <file.js|file.sjec> [--engine=auto|aot|vm] [--profile]");
-    println!("  sje eval <code> [--engine=auto|aot|vm] [--profile]");
-    println!("  sje -e <code> [--engine=auto|aot|vm] [--profile]");
+    println!(
+        "  sje run <file.js|file.mjs|file.sjec> [--module] [--engine=auto|aot|vm] [--profile]"
+    );
+    println!("  sje eval <code> [--module] [--engine=auto|aot|vm] [--profile]");
+    println!("  sje -e <code> [--module] [--engine=auto|aot|vm] [--profile]");
     println!("  sje compile <file.js> -o <out.sjec> [--profile]");
     println!("  sje build <file.js> -o <out.o> [--profile]");
 }

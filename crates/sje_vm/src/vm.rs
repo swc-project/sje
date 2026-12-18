@@ -1,8 +1,8 @@
 //! Register-based bytecode VM with flat register stack and monomorphic inline caches.
 
-use std::hint::cold_path;
+use std::{collections::HashMap, hint::cold_path, path::Path};
 
-use sje_compiler::{CompiledModule, ConstValue, Instr, compile_source};
+use sje_compiler::{CompiledModule, ConstValue, Instr, compile_module_source, compile_source};
 use sje_runtime::{
     ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap, JsClosure, JsError,
     JsInvoker, JsResult, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId,
@@ -58,6 +58,17 @@ impl PreparedModule {
     }
 }
 
+#[derive(Default)]
+struct FrameRareData {
+    local_cells: SmallVec<[UpvalueId; 4]>,
+    construct_obj: Option<ObjId>,
+    new_target: JsValue,
+    arguments_obj: Option<ObjId>,
+    with_stack: Vec<ObjId>,
+    active_gen: Option<ObjId>,
+    module_exports: Option<ObjId>,
+}
+
 struct CallFrame {
     proto_id: u32,
     closure_id: Option<FuncId>,
@@ -65,14 +76,41 @@ struct CallFrame {
     pc: usize,
     this_val: JsValue,
     ret_dst: Option<usize>,
-    local_cells: SmallVec<[UpvalueId; 4]>,
-    construct_obj: Option<ObjId>,
-    new_target: JsValue,
-    arguments_obj: Option<ObjId>,
-    #[allow(clippy::box_collection)]
-    with_stack: Option<Box<Vec<ObjId>>>,
-    /// Active generator / async frame object owning this frame when executing.
-    active_gen: Option<ObjId>,
+    rare: Option<Box<FrameRareData>>,
+}
+
+impl CallFrame {
+    #[inline]
+    fn rare_mut(&mut self) -> &mut FrameRareData {
+        self.rare.get_or_insert_with(|| {
+            Box::new(FrameRareData {
+                new_target: JsValue::UNDEFINED,
+                ..Default::default()
+            })
+        })
+    }
+
+    #[inline]
+    fn construct_obj(&self) -> Option<ObjId> {
+        self.rare.as_ref().and_then(|r| r.construct_obj)
+    }
+
+    #[inline]
+    fn new_target(&self) -> JsValue {
+        self.rare
+            .as_ref()
+            .map_or(JsValue::UNDEFINED, |r| r.new_target)
+    }
+
+    #[inline]
+    fn active_gen(&self) -> Option<ObjId> {
+        self.rare.as_ref().and_then(|r| r.active_gen)
+    }
+
+    #[inline]
+    fn module_exports(&self) -> Option<ObjId> {
+        self.rare.as_ref().and_then(|r| r.module_exports)
+    }
 }
 
 enum FrameOutcome {
@@ -86,6 +124,10 @@ pub struct Vm {
     pub prepared: PreparedModule,
     regs: Vec<JsValue>,
     frames: Vec<CallFrame>,
+    module_cache: HashMap<String, ObjId>,
+    module_meta: HashMap<String, ObjId>,
+    virtual_modules: HashMap<String, String>,
+    module_stack: Vec<String>,
 }
 
 impl Vm {
@@ -96,6 +138,171 @@ impl Vm {
             prepared,
             regs: Vec::with_capacity(4096),
             frames: Vec::with_capacity(128),
+            module_cache: HashMap::new(),
+            module_meta: HashMap::new(),
+            virtual_modules: HashMap::new(),
+            module_stack: Vec::new(),
+        }
+    }
+
+    /// Registers an in-memory ES module source under `specifier` (used by tests and embedders).
+    pub fn register_virtual_module(
+        &mut self,
+        specifier: impl Into<String>,
+        source: impl Into<String>,
+    ) {
+        self.virtual_modules.insert(specifier.into(), source.into());
+    }
+
+    /// Executes the prepared module as an ES Module with `entry_path` as its referrer key,
+    /// returning its module namespace object.
+    pub fn run_module(&mut self, heap: &mut Heap, entry_path: &str) -> JsResult<ObjId> {
+        let key = self.canonical_entry_key(entry_path);
+        let ns = self.alloc_module_namespace(heap);
+        self.module_cache.insert(key.clone(), ns);
+        self.module_stack.push(key.clone());
+        let res = self.call_module_proto(heap, 0, ns);
+        self.module_stack.pop();
+        if let Err(err) = res {
+            self.module_cache.remove(&key);
+            return Err(err);
+        }
+        if !heap.microtasks.is_empty() {
+            heap.drain_microtasks(self)?;
+        }
+        Ok(ns)
+    }
+
+    fn alloc_module_namespace(&self, heap: &mut Heap) -> ObjId {
+        let ns = heap.alloc_object_with_proto(None);
+        let tag_sym = heap.well_known_symbols.to_string_tag;
+        let mod_str = heap.intern("Module");
+        heap.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
+        ns
+    }
+
+    fn canonical_entry_key(&self, entry_path: &str) -> String {
+        if self.virtual_modules.contains_key(entry_path)
+            || entry_path.starts_with('<')
+            || !Path::new(entry_path).exists()
+        {
+            return entry_path.to_owned();
+        }
+        std::fs::canonicalize(entry_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| entry_path.to_owned())
+    }
+
+    fn resolve_module_key(&self, spec: &str) -> String {
+        if self.virtual_modules.contains_key(spec) || self.module_cache.contains_key(spec) {
+            return spec.to_owned();
+        }
+        if let Some(referrer) = self.module_stack.last()
+            && (spec.starts_with("./") || spec.starts_with("../"))
+        {
+            let joined = normalize_relative_spec(referrer, spec);
+            if self.virtual_modules.contains_key(&joined) || self.module_cache.contains_key(&joined)
+            {
+                return joined;
+            }
+            for ext in [".js", ".mjs", ".json"] {
+                let candidate = format!("{joined}{ext}");
+                if self.virtual_modules.contains_key(&candidate)
+                    || self.module_cache.contains_key(&candidate)
+                {
+                    return candidate;
+                }
+            }
+            let fs_path = Path::new(&joined);
+            if fs_path.exists() {
+                return std::fs::canonicalize(fs_path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(joined);
+            }
+            for ext in [".js", ".mjs", ".json"] {
+                let candidate = format!("{joined}{ext}");
+                if Path::new(&candidate).exists() {
+                    return std::fs::canonicalize(&candidate)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(candidate);
+                }
+            }
+            return joined;
+        }
+        let fs_path = Path::new(spec);
+        if fs_path.exists() {
+            return std::fs::canonicalize(fs_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| spec.to_owned());
+        }
+        spec.to_owned()
+    }
+
+    fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
+        let key = self.resolve_module_key(spec);
+        if let Some(&ns) = self.module_cache.get(&key) {
+            return Ok(ns);
+        }
+        let source = if let Some(src) = self.virtual_modules.get(&key) {
+            src.clone()
+        } else {
+            std::fs::read_to_string(&key)
+                .map_err(|e| JsError::error(format!("Cannot load module '{spec}': {e}")))?
+        };
+        let ns = self.alloc_module_namespace(heap);
+        self.module_cache.insert(key.clone(), ns);
+        if is_json || key.ends_with(".json") {
+            let parsed = match sje_runtime::json::json_parse(heap, &source) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.module_cache.remove(&key);
+                    return Err(e);
+                }
+            };
+            let def_key = heap.intern("default");
+            heap.set_object_prop(ns, def_key, parsed);
+            return Ok(ns);
+        }
+        let compiled = match compile_module_source(&source, &key) {
+            Ok(m) => m,
+            Err(e) => {
+                self.module_cache.remove(&key);
+                return Err(JsError::syntax_error(e.message));
+            }
+        };
+        let entry_proto = self.append_module(compiled, heap);
+        self.module_stack.push(key.clone());
+        let res = self.call_module_proto(heap, entry_proto, ns);
+        self.module_stack.pop();
+        if let Err(err) = res {
+            self.module_cache.remove(&key);
+            return Err(err);
+        }
+        Ok(ns)
+    }
+
+    fn call_module_proto(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        ns: ObjId,
+    ) -> JsResult<JsValue> {
+        let entry_depth = self.frames.len();
+        self.push_frame(heap, proto_id, None, JsValue::UNDEFINED, &[], None, None)?;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.rare_mut().module_exports = Some(ns);
+        }
+        let result = self.run_loop_outcome(heap, entry_depth);
+        if result.is_err() {
+            while self.frames.len() > entry_depth {
+                let frame = self.frames.pop().unwrap();
+                self.regs.truncate(frame.base);
+            }
+        }
+        match result? {
+            FrameOutcome::Returned(v) | FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => {
+                Ok(v)
+            }
         }
     }
 
@@ -327,6 +534,7 @@ impl Vm {
         }
         let base = self.regs.len();
         self.regs.extend_from_slice(&regs);
+        let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
         self.frames.push(CallFrame {
             proto_id,
             closure_id,
@@ -334,12 +542,15 @@ impl Vm {
             pc,
             this_val,
             ret_dst: None,
-            local_cells,
-            construct_obj: None,
-            new_target: JsValue::UNDEFINED,
-            arguments_obj,
-            with_stack: None,
-            active_gen: Some(gen_obj),
+            rare: Some(Box::new(FrameRareData {
+                local_cells,
+                construct_obj: None,
+                new_target: JsValue::UNDEFINED,
+                arguments_obj,
+                with_stack: Vec::new(),
+                active_gen: Some(gen_obj),
+                module_exports,
+            })),
         });
         Ok(injected_err)
     }
@@ -443,28 +654,45 @@ impl Vm {
             self.regs[base + arity] = JsValue::from_arr_id(arr_id);
         }
 
-        let mut local_cells = SmallVec::new();
-        if proto.num_local_cells > 0 {
-            for _ in 0..proto.num_local_cells {
-                local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
+        let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
+        let rare = if proto.num_local_cells > 0
+            || proto.uses_arguments
+            || construct_obj.is_some()
+            || module_exports.is_some()
+        {
+            let mut local_cells = SmallVec::new();
+            if proto.num_local_cells > 0 {
+                for _ in 0..proto.num_local_cells {
+                    local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
+                }
+                for &(param_reg, cell_slot) in &proto.captured_params {
+                    let val = self.regs[base + param_reg as usize];
+                    heap.set_upvalue(local_cells[cell_slot as usize], val);
+                }
             }
-            for &(param_reg, cell_slot) in &proto.captured_params {
-                let val = self.regs[base + param_reg as usize];
-                heap.set_upvalue(local_cells[cell_slot as usize], val);
-            }
-        }
-
-        let arguments_obj = if proto.uses_arguments {
-            Some(alloc_arguments_obj(heap, args))
+            let arguments_obj = if proto.uses_arguments {
+                Some(alloc_arguments_obj(heap, args))
+            } else {
+                None
+            };
+            let new_target = if construct_obj.is_some() {
+                closure_id
+                    .map(JsValue::from_func_id)
+                    .unwrap_or(JsValue::UNDEFINED)
+            } else {
+                JsValue::UNDEFINED
+            };
+            Some(Box::new(FrameRareData {
+                local_cells,
+                construct_obj,
+                new_target,
+                arguments_obj,
+                with_stack: Vec::new(),
+                active_gen: None,
+                module_exports,
+            }))
         } else {
             None
-        };
-        let new_target = if construct_obj.is_some() {
-            closure_id
-                .map(JsValue::from_func_id)
-                .unwrap_or(JsValue::UNDEFINED)
-        } else {
-            JsValue::UNDEFINED
         };
 
         self.frames.push(CallFrame {
@@ -474,12 +702,7 @@ impl Vm {
             pc: 0,
             this_val,
             ret_dst,
-            local_cells,
-            construct_obj,
-            new_target,
-            arguments_obj,
-            with_stack: None,
-            active_gen: None,
+            rare,
         });
         Ok(())
     }
@@ -521,33 +744,50 @@ impl Vm {
             self.regs[base + arity] = JsValue::from_arr_id(arr_id);
         }
 
-        let mut local_cells = SmallVec::new();
-        if proto.num_local_cells > 0 {
-            for _ in 0..proto.num_local_cells {
-                local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
+        let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
+        let rare = if proto.num_local_cells > 0
+            || proto.uses_arguments
+            || construct_obj.is_some()
+            || module_exports.is_some()
+        {
+            let mut local_cells = SmallVec::new();
+            if proto.num_local_cells > 0 {
+                for _ in 0..proto.num_local_cells {
+                    local_cells.push(heap.alloc_upvalue(JsValue::UNDEFINED));
+                }
+                for &(param_reg, cell_slot) in &proto.captured_params {
+                    let val = self.regs[base + param_reg as usize];
+                    heap.set_upvalue(local_cells[cell_slot as usize], val);
+                }
             }
-            for &(param_reg, cell_slot) in &proto.captured_params {
-                let val = self.regs[base + param_reg as usize];
-                heap.set_upvalue(local_cells[cell_slot as usize], val);
-            }
-        }
-
-        let arguments_obj = if proto.uses_arguments {
-            let arg_slice: SmallVec<[JsValue; 8]> = self.regs
-                [caller_args_start..caller_args_start + argc]
-                .iter()
-                .copied()
-                .collect();
-            Some(alloc_arguments_obj(heap, &arg_slice))
+            let arguments_obj = if proto.uses_arguments {
+                let arg_slice: SmallVec<[JsValue; 8]> = self.regs
+                    [caller_args_start..caller_args_start + argc]
+                    .iter()
+                    .copied()
+                    .collect();
+                Some(alloc_arguments_obj(heap, &arg_slice))
+            } else {
+                None
+            };
+            let new_target = if construct_obj.is_some() {
+                closure_id
+                    .map(JsValue::from_func_id)
+                    .unwrap_or(JsValue::UNDEFINED)
+            } else {
+                JsValue::UNDEFINED
+            };
+            Some(Box::new(FrameRareData {
+                local_cells,
+                construct_obj,
+                new_target,
+                arguments_obj,
+                with_stack: Vec::new(),
+                active_gen: None,
+                module_exports,
+            }))
         } else {
             None
-        };
-        let new_target = if construct_obj.is_some() {
-            closure_id
-                .map(JsValue::from_func_id)
-                .unwrap_or(JsValue::UNDEFINED)
-        } else {
-            JsValue::UNDEFINED
         };
 
         self.frames.push(CallFrame {
@@ -557,12 +797,7 @@ impl Vm {
             pc: 0,
             this_val,
             ret_dst,
-            local_cells,
-            construct_obj,
-            new_target,
-            arguments_obj,
-            with_stack: None,
-            active_gen: None,
+            rare,
         });
         Ok(())
     }
@@ -632,22 +867,27 @@ impl Vm {
                     Ok(None)
                 }
                 Instr::ReboxLocalCell { slot } => {
-                    let old_uid = self.frames[frame_idx].local_cells[slot as usize];
+                    let cells = &mut self.frames[frame_idx].rare_mut().local_cells;
+                    let old_uid = cells[slot as usize];
                     let val = heap.get_upvalue(old_uid);
                     let new_uid = heap.alloc_upvalue(val);
-                    self.frames[frame_idx].local_cells[slot as usize] = new_uid;
+                    cells[slot as usize] = new_uid;
                     Ok(None)
                 }
                 Instr::LoadNewTarget { dst } => {
-                    self.regs[base + dst as usize] = self.frames[frame_idx].new_target;
+                    self.regs[base + dst as usize] = self.frames[frame_idx].new_target();
                     Ok(None)
                 }
                 Instr::LoadArguments { dst } => {
-                    let obj = match self.frames[frame_idx].arguments_obj {
+                    let obj = match self.frames[frame_idx]
+                        .rare
+                        .as_ref()
+                        .and_then(|r| r.arguments_obj)
+                    {
                         Some(id) => id,
                         None => {
                             let id = alloc_arguments_obj(heap, &[]);
-                            self.frames[frame_idx].arguments_obj = Some(id);
+                            self.frames[frame_idx].rare_mut().arguments_obj = Some(id);
                             id
                         }
                     };
@@ -661,12 +901,20 @@ impl Vm {
                     Ok(None)
                 }
                 Instr::GetLocalCell { dst, slot } => {
-                    let uid = self.frames[frame_idx].local_cells[slot as usize];
+                    let uid = self.frames[frame_idx]
+                        .rare
+                        .as_ref()
+                        .expect("local cell without FrameRareData")
+                        .local_cells[slot as usize];
                     self.regs[base + dst as usize] = heap.get_upvalue(uid);
                     Ok(None)
                 }
                 Instr::SetLocalCell { slot, src } => {
-                    let uid = self.frames[frame_idx].local_cells[slot as usize];
+                    let uid = self.frames[frame_idx]
+                        .rare
+                        .as_ref()
+                        .expect("local cell without FrameRareData")
+                        .local_cells[slot as usize];
                     let val = self.regs[base + src as usize];
                     heap.set_upvalue(uid, val);
                     Ok(None)
@@ -1381,23 +1629,17 @@ impl Vm {
                             "Cannot convert undefined or null to object",
                         ))
                     } else if let Some(oid) = v.as_obj_id() {
-                        self.frames[frame_idx]
-                            .with_stack
-                            .get_or_insert_with(|| Box::new(Vec::new()))
-                            .push(oid);
+                        self.frames[frame_idx].rare_mut().with_stack.push(oid);
                         Ok(None)
                     } else {
                         let empty = heap.alloc_object();
-                        self.frames[frame_idx]
-                            .with_stack
-                            .get_or_insert_with(|| Box::new(Vec::new()))
-                            .push(empty);
+                        self.frames[frame_idx].rare_mut().with_stack.push(empty);
                         Ok(None)
                     }
                 }
                 Instr::PopWith => {
-                    if let Some(ws) = &mut self.frames[frame_idx].with_stack {
-                        ws.pop();
+                    if let Some(rare) = &mut self.frames[frame_idx].rare {
+                        rare.with_stack.pop();
                     }
                     Ok(None)
                 }
@@ -1408,9 +1650,9 @@ impl Vm {
                 } => {
                     let key_id = self.prepared.str_ids[name as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
-                        .with_stack
-                        .as_deref()
-                        .map(|v| v.iter().rev().copied().collect())
+                        .rare
+                        .as_ref()
+                        .map(|r| r.with_stack.iter().rev().copied().collect())
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;
@@ -1458,9 +1700,9 @@ impl Vm {
                     let key_id = self.prepared.str_ids[name as usize];
                     let val = self.regs[base + src as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
-                        .with_stack
-                        .as_deref()
-                        .map(|v| v.iter().rev().copied().collect())
+                        .rare
+                        .as_ref()
+                        .map(|r| r.with_stack.iter().rev().copied().collect())
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;
@@ -1512,7 +1754,11 @@ impl Vm {
                     let mut upvalues = SmallVec::with_capacity(child.upvalues.len());
                     for uv in &child.upvalues {
                         let uid = if uv.is_local {
-                            self.frames[frame_idx].local_cells[uv.index as usize]
+                            self.frames[frame_idx]
+                                .rare
+                                .as_ref()
+                                .expect("local cell without FrameRareData")
+                                .local_cells[uv.index as usize]
                         } else {
                             let cur_cl = self.frames[frame_idx]
                                 .closure_id
@@ -1526,6 +1772,7 @@ impl Vm {
                     } else {
                         None
                     };
+                    let module_exports = self.frames[frame_idx].module_exports();
                     let fid = heap.alloc_closure(JsClosure {
                         proto_id: child_id,
                         upvalues,
@@ -1538,6 +1785,7 @@ impl Vm {
                         home_object: None,
                         super_ctor: None,
                         field_init: None,
+                        module_exports,
                     });
                     self.regs[base + dst as usize] = JsValue::from_func_id(fid);
                     Ok(None)
@@ -1718,7 +1966,7 @@ impl Vm {
                     let mut ret_val = self.regs[base + val as usize];
                     let finished = self.frames.pop().unwrap();
                     self.regs.truncate(finished.base);
-                    if let Some(inst) = finished.construct_obj
+                    if let Some(inst) = finished.construct_obj()
                         && !ret_val.is_object_like()
                     {
                         ret_val = JsValue::from_obj_id(inst);
@@ -1760,14 +2008,15 @@ impl Vm {
                     let yielded = self.regs[base + val as usize];
                     let finished = self.frames.pop().unwrap();
                     let saved_regs = self.regs.split_off(finished.base);
-                    if let Some(gen_obj) = finished.active_gen
+                    if let Some(rare) = finished.rare
+                        && let Some(gen_obj) = rare.active_gen
                         && let Some(ExoticObject::Generator(g)) =
                             heap.get_object_mut(gen_obj).exotic_mut()
                     {
                         g.regs = saved_regs;
                         g.pc = finished.pc;
-                        g.local_cells = finished.local_cells;
-                        g.arguments_obj = finished.arguments_obj;
+                        g.local_cells = rare.local_cells;
+                        g.arguments_obj = rare.arguments_obj;
                         g.yield_dst = dst;
                         g.status = GeneratorStatus::SuspendedYield;
                     }
@@ -1775,17 +2024,18 @@ impl Vm {
                 }
                 Instr::Await { dst, val } => {
                     let awaited = self.regs[base + val as usize];
-                    if self.frames[frame_idx].active_gen.is_some() {
+                    if self.frames[frame_idx].active_gen().is_some() {
                         let finished = self.frames.pop().unwrap();
                         let saved_regs = self.regs.split_off(finished.base);
-                        if let Some(gen_obj) = finished.active_gen
+                        if let Some(rare) = finished.rare
+                            && let Some(gen_obj) = rare.active_gen
                             && let Some(ExoticObject::Generator(g)) =
                                 heap.get_object_mut(gen_obj).exotic_mut()
                         {
                             g.regs = saved_regs;
                             g.pc = finished.pc;
-                            g.local_cells = finished.local_cells;
-                            g.arguments_obj = finished.arguments_obj;
+                            g.local_cells = rare.local_cells;
+                            g.arguments_obj = rare.arguments_obj;
                             g.yield_dst = dst;
                             g.status = GeneratorStatus::SuspendedYield;
                         }
@@ -1831,6 +2081,105 @@ impl Vm {
                         self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
                         None
                     })
+                }
+                Instr::ImportModule { dst, spec, is_json } => {
+                    let spec_str = self.prepared.module.strings[spec as usize].clone();
+                    self.load_module(heap, &spec_str, is_json).map(|ns| {
+                        self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
+                        None
+                    })
+                }
+                Instr::DynamicImport { dst, spec, opts } => {
+                    let spec_val = self.regs[base + spec as usize];
+                    let is_json = if opts != u16::MAX {
+                        let opts_val = self.regs[base + opts as usize];
+                        if let Some(opts_oid) = opts_val.as_obj_id() {
+                            let with_key = heap.intern("with");
+                            let with_val = heap.get_object_prop(opts_oid, with_key);
+                            if let Some(w_oid) = with_val.as_obj_id() {
+                                let type_key = heap.intern("type");
+                                let t_val = heap.get_object_prop(w_oid, type_key);
+                                t_val
+                                    .as_str_id()
+                                    .is_some_and(|sid| heap.get_str(sid) == "json")
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let pid = heap.alloc_promise();
+                    match heap.to_string_checked(self, spec_val) {
+                        Ok(spec_sid) => {
+                            let spec_str = heap.get_str(spec_sid).to_owned();
+                            match self.load_module(heap, &spec_str, is_json) {
+                                Ok(ns) => {
+                                    heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns))
+                                }
+                                Err(e) => {
+                                    let ev = error_to_js_value(heap, e);
+                                    heap.reject_promise(pid, ev);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let ev = error_to_js_value(heap, e);
+                            heap.reject_promise(pid, ev);
+                        }
+                    }
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                    Ok(None)
+                }
+                Instr::LoadImportMeta { dst } => {
+                    let key = self
+                        .module_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "<module>".to_owned());
+                    let meta_oid = if let Some(&oid) = self.module_meta.get(&key) {
+                        oid
+                    } else {
+                        let oid = heap.alloc_object_with_proto(None);
+                        let url_key = heap.intern("url");
+                        let url_str = if key.starts_with('/') {
+                            format!("file://{key}")
+                        } else {
+                            key.clone()
+                        };
+                        let url_val = JsValue::from_str_id(heap.alloc_string(url_str));
+                        heap.set_object_prop(oid, url_key, url_val);
+                        self.module_meta.insert(key, oid);
+                        oid
+                    };
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(meta_oid);
+                    Ok(None)
+                }
+                Instr::ExportBinding { name, val } => {
+                    let key = self.prepared.str_ids[name as usize];
+                    let v = self.regs[base + val as usize];
+                    if let Some(ns) = self.frames[frame_idx].module_exports() {
+                        heap.set_object_prop(ns, key, v);
+                    }
+                    Ok(None)
+                }
+                Instr::ExportStar { ns } => {
+                    let src_val = self.regs[base + ns as usize];
+                    if let Some(src_oid) = src_val.as_obj_id()
+                        && let Some(dst_oid) = self.frames[frame_idx].module_exports()
+                    {
+                        let keys = heap.object_own_keys(src_oid);
+                        let default_key = heap.intern("default");
+                        for k in keys {
+                            if k != default_key && !heap.has_own_object_prop(dst_oid, k) {
+                                let v = heap.get_object_prop(src_oid, k);
+                                heap.set_object_prop(dst_oid, k, v);
+                            }
+                        }
+                    }
+                    Ok(None)
                 }
                 Instr::Nop => Ok(None),
             };
@@ -1990,28 +2339,45 @@ impl Vm {
     }
 
     fn maybe_gc(&self, heap: &mut Heap) {
-        let mut roots = Vec::with_capacity(self.regs.len() + self.frames.len() * 4);
+        let mut roots = Vec::with_capacity(
+            self.regs.len()
+                + self.frames.len() * 4
+                + self.module_cache.len()
+                + self.module_meta.len(),
+        );
         roots.extend_from_slice(&self.regs);
         roots.extend_from_slice(&self.prepared.consts);
+        for &oid in self.module_cache.values() {
+            roots.push(JsValue::from_obj_id(oid));
+        }
+        for &oid in self.module_meta.values() {
+            roots.push(JsValue::from_obj_id(oid));
+        }
         for f in &self.frames {
             roots.push(f.this_val);
-            roots.push(f.new_target);
             if let Some(cid) = f.closure_id {
                 roots.push(JsValue::from_func_id(cid));
             }
-            if let Some(oid) = f.construct_obj {
-                roots.push(JsValue::from_obj_id(oid));
-            }
-            if let Some(arg_oid) = f.arguments_obj {
-                roots.push(JsValue::from_obj_id(arg_oid));
-            }
-            if let Some(ws) = &f.with_stack {
-                for &oid in ws.iter() {
+            if let Some(rare) = &f.rare {
+                roots.push(rare.new_target);
+                if let Some(oid) = rare.construct_obj {
                     roots.push(JsValue::from_obj_id(oid));
                 }
-            }
-            for &uid in &f.local_cells {
-                roots.push(heap.get_upvalue(uid));
+                if let Some(arg_oid) = rare.arguments_obj {
+                    roots.push(JsValue::from_obj_id(arg_oid));
+                }
+                if let Some(gen_oid) = rare.active_gen {
+                    roots.push(JsValue::from_obj_id(gen_oid));
+                }
+                if let Some(ns_oid) = rare.module_exports {
+                    roots.push(JsValue::from_obj_id(ns_oid));
+                }
+                for &oid in &rare.with_stack {
+                    roots.push(JsValue::from_obj_id(oid));
+                }
+                for &uid in &rare.local_cells {
+                    roots.push(heap.get_upvalue(uid));
+                }
             }
         }
         heap.collect_garbage(&roots);
@@ -2043,7 +2409,7 @@ impl Vm {
                 .to_vec()
         };
         let cur_this = self.frames[frame_idx].this_val;
-        let cur_construct = self.frames[frame_idx].construct_obj;
+        let cur_construct = self.frames[frame_idx].construct_obj();
         let res_val = if let Some(sfid) = sc.as_func_id() {
             let s_proto_id = heap.get_closure(sfid).proto_id;
             let s_super = heap.get_closure(sfid).super_ctor;
@@ -2060,7 +2426,7 @@ impl Vm {
         let effective_this = if res_val.is_object_like() {
             self.frames[frame_idx].this_val = res_val;
             if let Some(oid) = res_val.as_obj_id() {
-                self.frames[frame_idx].construct_obj = Some(oid);
+                self.frames[frame_idx].rare_mut().construct_obj = Some(oid);
             }
             res_val
         } else {
@@ -2153,7 +2519,32 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
             *pattern += str_off;
             *flags += str_off;
         }
+        Instr::ImportModule { spec, .. } => *spec += str_off,
+        Instr::ExportBinding { name, .. } => *name += str_off,
         _ => {}
+    }
+}
+
+fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
+    let base_dir = match referrer.rfind('/') {
+        Some(idx) => &referrer[..idx],
+        None => "",
+    };
+    let is_abs = base_dir.starts_with('/');
+    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
     }
 }
 

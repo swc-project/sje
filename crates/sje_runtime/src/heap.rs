@@ -348,6 +348,7 @@ pub struct JsClosure {
     pub home_object: Option<JsValue>,
     pub super_ctor: Option<JsValue>,
     pub field_init: Option<JsValue>,
+    pub module_exports: Option<ObjId>,
 }
 
 /// Hashable key implementing ECMAScript `SameValueZero` for `Map` and `Set`.
@@ -2590,6 +2591,9 @@ impl Heap {
                     }
                     if let Some(fi) = cl.field_init {
                         worklist.push(fi);
+                    }
+                    if let Some(me) = cl.module_exports {
+                        worklist.push(JsValue::from_obj_id(me));
                     }
                     for &uid in &cl.upvalues {
                         if marked_upvals.insert(uid.0)
