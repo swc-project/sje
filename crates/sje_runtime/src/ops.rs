@@ -1362,9 +1362,9 @@ impl Heap {
                 self.get_object(obj_id).exotic(),
                 Some(crate::exotic::ExoticObject::TypedArray(_))
             )
-            && let Ok(idx) = self.get_str(key).parse::<usize>()
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
         {
-            return self.typed_array_set_elem(invoker, obj_id, idx, value);
+            return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
@@ -1631,9 +1631,13 @@ impl Heap {
             if matches!(
                 self.get_object(oid).exotic(),
                 Some(crate::exotic::ExoticObject::TypedArray(_))
-            ) && let Ok(idx) = self.get_str(key_id).parse::<usize>()
+            ) && let Some(num) =
+                crate::binary::canonical_numeric_index_string(self.get_str(key_id))
             {
-                return Ok(idx < self.typed_array_len(oid));
+                let Some(len) = self.typed_array_len_checked(oid) else {
+                    return Ok(false);
+                };
+                return Ok(crate::binary::valid_integer_index(num, len).is_some());
             }
             return Ok(self.has_object_prop(oid, key_id));
         }
@@ -1685,6 +1689,17 @@ impl Heap {
         }
         let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let Some(num) =
+                crate::binary::canonical_numeric_index_string(self.get_str(key_id))
+            {
+                let Some(len) = self.typed_array_len_checked(oid) else {
+                    return true;
+                };
+                return crate::binary::valid_integer_index(num, len).is_none();
+            }
             return self.delete_object_prop(oid, key_id);
         }
         true

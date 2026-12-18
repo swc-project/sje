@@ -504,6 +504,11 @@ mod tests {
             out,
             "SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError|0|4|3|72,101,108"
         );
+
+        let out = run_js(
+            "const a = new Uint8Array([1]); a['01'] = 7; a['+0'] = 8; let side = 0; a['-1'] = { valueOf() { side++; return 9; } }; a['1.5'] = 2; a['-0'] = 3; a['NaN'] = 4; ['0' in a, '01' in a, '+0' in a, '-1' in a, '1.5' in a, '-0' in a, 'NaN' in a, a[0], a['01'], a['+0'], a['-1'], a['1.5'], side].join(',');",
+        );
+        assert_eq!(out, "true,true,true,false,false,false,false,1,7,8,,,1");
     }
 
     #[test]

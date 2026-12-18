@@ -406,6 +406,40 @@ impl Heap {
         Ok(())
     }
 
+    /// Writes a canonical numeric index on a `TypedArray` per ECMA-262
+    /// `TypedArraySetElement`: converts `val` unconditionally, then writes
+    /// only when `num` is a valid integer index within the current view bounds.
+    pub fn typed_array_set_canonical_index(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        ta_oid: ObjId,
+        num: f64,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let (kind, buf_oid, byte_offset) = {
+            let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
+                return Ok(());
+            };
+            (ta.kind, ta.buffer, ta.byte_offset)
+        };
+        let bytes_to_write = encode_ta_elem(self, invoker, kind, val)?;
+        let Some(len) = self.typed_array_len_checked(ta_oid) else {
+            return Ok(());
+        };
+        let Some(idx) = valid_integer_index(num, len) else {
+            return Ok(());
+        };
+        let sz = kind.elem_size();
+        let off = byte_offset + idx * sz;
+        if let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object_mut(buf_oid).exotic_mut()
+            && !ab.detached
+            && off + sz <= ab.data.len()
+        {
+            ab.data[off..off + sz].copy_from_slice(&bytes_to_write[..sz]);
+        }
+        Ok(())
+    }
+
     /// Reads dynamic exotic properties (`byteLength`, `length`, `buffer`, `byteOffset`, etc.)
     /// on `ArrayBuffer`, `DataView`, and `TypedArray` objects.
     pub fn binary_get_prop(&mut self, oid: ObjId, key_str: &str) -> Option<JsValue> {
@@ -448,8 +482,12 @@ impl Heap {
                     )),
                     "BYTES_PER_ELEMENT" => Some(JsValue::from_i32(kind.elem_size() as i32)),
                     _ => {
-                        if let Ok(idx) = key_str.parse::<usize>() {
-                            return Some(self.typed_array_get_elem(oid, idx));
+                        if let Some(num) = canonical_numeric_index_string(key_str) {
+                            let len = self.typed_array_len(oid);
+                            return Some(match valid_integer_index(num, len) {
+                                Some(idx) => self.typed_array_get_elem(oid, idx),
+                                None => JsValue::UNDEFINED,
+                            });
                         }
                         None
                     }
@@ -458,6 +496,57 @@ impl Heap {
             _ => None,
         }
     }
+}
+
+/// ECMA-262 7.1.21 `CanonicalNumericIndexString(argument)`.
+#[inline]
+pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+    if s == "-0" {
+        return Some(-0.0);
+    }
+    if s == "NaN" {
+        return Some(f64::NAN);
+    }
+    if s == "Infinity" {
+        return Some(f64::INFINITY);
+    }
+    if s == "-Infinity" {
+        return Some(f64::NEG_INFINITY);
+    }
+    let first = *s.as_bytes().first()?;
+    if first != b'-' && !first.is_ascii_digit() {
+        return None;
+    }
+    if first.is_ascii_digit() && s.bytes().all(|b| b.is_ascii_digit()) {
+        if s.len() > 1 && first == b'0' {
+            return None;
+        }
+        if let Ok(u) = s.parse::<u64>()
+            && u <= 9_007_199_254_740_991
+        {
+            return Some(u as f64);
+        }
+    }
+    let n = s.parse::<f64>().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    (sje_value::format_js_number(n) == s).then_some(n)
+}
+
+/// ECMA-262 10.4.5.9 `IsValidIntegerIndex(O, index)` given current TypedArray length.
+#[inline]
+pub fn valid_integer_index(n: f64, len: usize) -> Option<usize> {
+    if !n.is_finite() || n.fract() != 0.0 {
+        return None;
+    }
+    if n == 0.0 && n.is_sign_negative() {
+        return None;
+    }
+    if n < 0.0 || n >= len as f64 {
+        return None;
+    }
+    Some(n as usize)
 }
 
 fn encode_ta_elem(
