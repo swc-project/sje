@@ -500,31 +500,77 @@ fn needs_json_escape_simd<S: Simd>(simd: S, input: &[u8]) -> bool {
     let ctrl = S::u8s::splat(simd, 0x20);
     let quote = S::u8s::splat(simd, b'"');
     let slash = S::u8s::splat(simd, b'\\');
-    let mut quad_chunks = input.chunks_exact(quad);
-    for chunk in &mut quad_chunks {
-        let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
-        let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-        let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-        let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
-        let has_ctrl = v0.min(v1).min(v2.min(v3)).simd_lt(ctrl);
-        let eq_q =
-            (v0.simd_eq(quote) | v1.simd_eq(quote)) | (v2.simd_eq(quote) | v3.simd_eq(quote));
-        let eq_s =
-            (v0.simd_eq(slash) | v1.simd_eq(slash)) | (v2.simd_eq(slash) | v3.simd_eq(slash));
-        if (has_ctrl | eq_q | eq_s).any_true() {
+    let false_mask = S::mask8s::splat(simd, false);
+
+    let mut blocks = input.chunks_exact(quad * 16);
+    for block in &mut blocks {
+        let mut min0 = ctrl;
+        let mut min1 = ctrl;
+        let mut min2 = ctrl;
+        let mut min3 = ctrl;
+        let mut hit0 = false_mask;
+        let mut hit1 = false_mask;
+        for chunk in block.chunks_exact(quad) {
+            let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
+            min0 = min0.min(v0);
+            let h0 = v0.simd_eq(quote) | v0.simd_eq(slash);
+
+            let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            min1 = min1.min(v1);
+            hit0 |= h0 | (v1.simd_eq(quote) | v1.simd_eq(slash));
+
+            let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            min2 = min2.min(v2);
+            let h2 = v2.simd_eq(quote) | v2.simd_eq(slash);
+
+            let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+            min3 = min3.min(v3);
+            hit1 |= h2 | (v3.simd_eq(quote) | v3.simd_eq(slash));
+        }
+        if (min0.min(min1).min(min2.min(min3)).simd_lt(ctrl) | hit0 | hit1).any_true() {
             return true;
         }
     }
-    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
-    for chunk in &mut chunks {
-        let v = S::u8s::from_slice(simd, chunk);
-        let hit = v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(slash);
-        if hit.any_true() {
+
+    let rem = blocks.remainder();
+    let tail = if rem.len() >= lanes {
+        let mut min0 = ctrl;
+        let mut min1 = ctrl;
+        let mut min2 = ctrl;
+        let mut min3 = ctrl;
+        let mut hit0 = false_mask;
+        let mut hit1 = false_mask;
+        let mut quad_chunks = rem.chunks_exact(quad);
+        for chunk in &mut quad_chunks {
+            let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
+            min0 = min0.min(v0);
+            let h0 = v0.simd_eq(quote) | v0.simd_eq(slash);
+
+            let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            min1 = min1.min(v1);
+            hit0 |= h0 | (v1.simd_eq(quote) | v1.simd_eq(slash));
+
+            let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            min2 = min2.min(v2);
+            let h2 = v2.simd_eq(quote) | v2.simd_eq(slash);
+
+            let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+            min3 = min3.min(v3);
+            hit1 |= h2 | (v3.simd_eq(quote) | v3.simd_eq(slash));
+        }
+        let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
+        for chunk in &mut chunks {
+            let v = S::u8s::from_slice(simd, chunk);
+            min0 = min0.min(v);
+            hit0 |= v.simd_eq(quote) | v.simd_eq(slash);
+        }
+        if (min0.min(min1).min(min2.min(min3)).simd_lt(ctrl) | hit0 | hit1).any_true() {
             return true;
         }
-    }
-    chunks
-        .remainder()
-        .iter()
-        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        chunks.remainder()
+    } else {
+        rem
+    };
+
+    tail.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
 }

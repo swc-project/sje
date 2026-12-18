@@ -4670,7 +4670,7 @@ fn object_set_prototype_of(
                 "Cannot set prototype of non-extensible object",
             ));
         }
-        heap.get_object_mut(oid).prototype = proto.as_obj_id();
+        heap.set_object_prototype(oid, proto.as_obj_id());
     }
     Ok(target)
 }

@@ -1063,8 +1063,13 @@ pub fn compile_to_cranelift<M: Module>(
 
         sym_name.clear();
         let _ = write!(&mut sym_name, "sje_fn_{proto_id}");
+        let linkage = if proto_id == 0 {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
         let fid = cl_module
-            .declare_function(&sym_name, Linkage::Export, &sig)
+            .declare_function(&sym_name, linkage, &sig)
             .map_err(|e| e.to_string())?;
         fn_ids[proto_id] = Some(fid);
 
@@ -1208,18 +1213,33 @@ pub fn compile_to_cranelift<M: Module>(
                 .returns
                 .push(AbiParam::new(types::I64));
 
-            lower_function(
-                compiled,
-                proto_id as u32,
-                proto,
-                &fn_ids,
-                i32_fn_ids[proto_id],
-                f64_twins[proto_id].as_ref().map(|&(fid, _)| fid),
-                &mut helpers,
-                cl_module,
-                scratch,
-                ptr_ty,
-            )?;
+            if let Some(cl_ifid) = i32_fn_ids[proto_id]
+                && has_loop_or_self_call(proto_id as u32, proto)
+            {
+                lower_pure_i32_wrapper(
+                    proto_id as u32,
+                    proto,
+                    cl_ifid,
+                    &mut helpers,
+                    cl_module,
+                    &mut scratch.ctx,
+                    &mut scratch.fb_ctx,
+                    ptr_ty,
+                )?;
+            } else {
+                lower_function(
+                    compiled,
+                    proto_id as u32,
+                    proto,
+                    &fn_ids,
+                    i32_fn_ids[proto_id],
+                    f64_twins[proto_id].as_ref().map(|&(fid, _)| fid),
+                    &mut helpers,
+                    cl_module,
+                    scratch,
+                    ptr_ty,
+                )?;
+            }
         }
         guard.fb_ctx_clean = true;
 
@@ -1539,6 +1559,96 @@ fn lower_pure_i32_function<M: Module>(
 
     b.seal_all_blocks();
     b.finalize(cl_module.target_config());
+}
+
+/// Returns `true` if `proto` contains a backward jump (loop) or self-recursive
+/// `CallKnown`, indicating a multi-iteration body whose cold NaN-boxed fallback
+/// can be replaced by a lean VM-call wrapper around its unboxed `i32` twin.
+fn has_loop_or_self_call(proto_id: u32, proto: &FunctionProto) -> bool {
+    proto.code.iter().enumerate().any(|(pc, &instr)| {
+        instr_jump_target(instr).is_some_and(|target| target as usize <= pc)
+            || matches!(instr, Instr::CallKnown { proto_id: target, .. } if target == proto_id)
+    })
+}
+
+/// Lowers a lean NaN-boxed wrapper for a looping or self-recursive pure-`i32`
+/// function: dispatches directly to its unboxed `i32` twin when all arguments
+/// are `i32`, and falls back to the VM interpreter via `sje_rt_call_known` on
+/// non-`i32` arguments or arithmetic deoptimization.
+#[allow(clippy::too_many_arguments)]
+fn lower_pure_i32_wrapper<M: Module>(
+    proto_id: u32,
+    proto: &FunctionProto,
+    i32_twin: ClFuncId,
+    helpers: &mut HelperTable,
+    cl_module: &mut M,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    ptr_ty: types::Type,
+) -> Result<(), String> {
+    let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let twin_ref = cl_module.declare_func_in_func(i32_twin, b.func);
+    let call_known_id = helpers.get_or_declare(cl_module, Helper::CallKnown)?;
+    let call_known = cl_module.declare_func_in_func(call_known_id, b.func);
+
+    let entry_block = b.create_block();
+    let fast_call_blk = b.create_block();
+    let ret_fast_blk = b.create_block();
+    let fallback_blk = b.create_block();
+    b.set_cold_block(fallback_blk);
+
+    b.append_block_params_for_function_params(entry_block);
+    b.switch_to_block(entry_block);
+
+    let params_slice = b.block_params(entry_block);
+    let mut entry_params = [params_slice[0]; 2 + MAX_DIRECT_ARITY as usize];
+    entry_params[..params_slice.len()].copy_from_slice(params_slice);
+    let ctx_val = entry_params[0];
+
+    let mut all_int = emit_is_i32(&mut b, entry_params[2]);
+    for i in 1..proto.arity as usize {
+        let ok = emit_is_i32(&mut b, entry_params[2 + i]);
+        all_int = b.ins().band(all_int, ok);
+    }
+    b.ins().brif(all_int, fast_call_blk, &[], fallback_blk, &[]);
+
+    b.switch_to_block(fast_call_blk);
+    let mut i32_args = [ctx_val; MAX_DIRECT_ARITY as usize];
+    for i in 0..proto.arity as usize {
+        i32_args[i] = b.ins().ireduce(types::I32, entry_params[2 + i]);
+    }
+    let call = b.ins().call(twin_ref, &i32_args[..proto.arity as usize]);
+    let raw = b.inst_results(call)[0];
+    let is_deopt = b.ins().icmp_imm_s(IntCC::Equal, raw, I32_DEOPT_SENTINEL);
+    b.ins().brif(is_deopt, fallback_blk, &[], ret_fast_blk, &[]);
+
+    b.switch_to_block(ret_fast_blk);
+    let res_i32 = b.ins().ireduce(types::I32, raw);
+    let boxed = emit_box_i32(&mut b, res_i32);
+    b.ins().return_(&[boxed]);
+
+    // Cold VM fallback: pure-i32 functions never read `this` and callers
+    // already root arguments, so no RootFrame is needed here.
+    b.switch_to_block(fallback_blk);
+    let args_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        u32::from(proto.arity) * 8,
+        3,
+    ));
+    for i in 0..proto.arity as usize {
+        b.ins()
+            .stack_store(ptr_ty, entry_params[2 + i], args_slot, (i as i32) * 8);
+    }
+    let args_ptr = b.ins().stack_addr(ptr_ty, args_slot, 0);
+    let pid = b.ins().iconst(types::I32, proto_id as i64);
+    let cnt = b.ins().iconst(types::I32, proto.arity as i64);
+    let call = b.ins().call(call_known, &[ctx_val, pid, args_ptr, cnt]);
+    let res = b.inst_results(call)[0];
+    b.ins().return_(&[res]);
+
+    b.seal_all_blocks();
+    b.finalize(cl_module.target_config());
+    Ok(())
 }
 
 /// Lowers a pure numeric/boolean looping function into raw unboxed `f64`/`i8`
