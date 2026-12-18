@@ -127,6 +127,31 @@ mod tests {
     }
 
     #[test]
+    fn i32_stack_formatting() {
+        let mut buf = [0u8; 12];
+
+        assert_eq!(format_i32_buf(0, &mut buf), "0");
+        assert_eq!(format_js_i32(0), "0");
+
+        assert_eq!(format_i32_buf(1, &mut buf), "1");
+        assert_eq!(format_i32_buf(-1, &mut buf), "-1");
+
+        assert_eq!(format_i32_buf(9, &mut buf), "9");
+        assert_eq!(format_i32_buf(10, &mut buf), "10");
+        assert_eq!(format_i32_buf(99, &mut buf), "99");
+        assert_eq!(format_i32_buf(100, &mut buf), "100");
+
+        assert_eq!(format_i32_buf(12345, &mut buf), "12345");
+        assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
+
+        assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
+        assert_eq!(format_js_i32(i32::MAX), "2147483647");
+
+        assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
+        assert_eq!(format_js_i32(i32::MIN), "-2147483648");
+    }
+
+    #[test]
     fn simd_is_ascii_edge_cases() {
         fn ascii_boundary(len: usize, tail_byte: u8) -> (bool, bool) {
             let mut buf = vec![0x7fu8; len];

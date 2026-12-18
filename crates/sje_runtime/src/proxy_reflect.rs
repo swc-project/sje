@@ -205,7 +205,7 @@ impl Heap {
                 if let Some(sym) = item.as_sym_id() {
                     out.push(PropKey::Sym(sym));
                 } else if let Some(s) = item.as_str_id() {
-                    out.push(PropKey::Str(s));
+                    out.push(PropKey::Str(self.intern_str_id(s)));
                 } else {
                     return Err(JsError::type_error(
                         "Proxy ownKeys trap must return strings or symbols",
@@ -229,7 +229,7 @@ impl Heap {
         } else if let Some(aid) = target.as_arr_id() {
             let len = self.get_array(aid).elements.len();
             for i in 0..len {
-                let s = self.alloc_string(i.to_string());
+                let s = self.intern(&i.to_string());
                 keys.push(PropKey::Str(s));
             }
             keys.push(PropKey::Str(self.well_known.length));
@@ -574,32 +574,42 @@ impl Heap {
                 "Property description must be an object",
             ));
         }
-        let read_opt =
-            |heap: &mut Heap, inv: &mut dyn JsInvoker, name: &str| -> JsResult<Option<JsValue>> {
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(desc_val);
+        let res = (|| -> JsResult<bool> {
+            let read_opt = |heap: &mut Heap,
+                            inv: &mut dyn JsInvoker,
+                            name: &str|
+             -> JsResult<Option<JsValue>> {
                 let k = heap.intern(name);
                 if heap.has_property_invoker(inv, desc_val, JsValue::from_str_id(k))? {
-                    Ok(Some(heap.get_property_invoker(inv, desc_val, k)?))
+                    let v = heap.get_property_invoker(inv, desc_val, k)?;
+                    heap.push_temp_root(v);
+                    Ok(Some(v))
                 } else {
                     Ok(None)
                 }
             };
-        let value = read_opt(self, invoker, "value")?;
-        let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
-        let get = read_opt(self, invoker, "get")?;
-        let set = read_opt(self, invoker, "set")?;
-        let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
-        let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-        self.object_define_own_property_invoker(
-            invoker,
-            oid,
-            key,
-            value,
-            writable,
-            get,
-            set,
-            enumerable,
-            configurable,
-        )
+            let value = read_opt(self, invoker, "value")?;
+            let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
+            let get = read_opt(self, invoker, "get")?;
+            let set = read_opt(self, invoker, "set")?;
+            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
+            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
+            self.object_define_own_property_invoker(
+                invoker,
+                oid,
+                key,
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            )
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 }
 
@@ -801,10 +811,17 @@ fn extract_array_like(
     let len_v = heap.get_property_invoker(invoker, val, k_len)?;
     let len = heap.to_uint32_val(len_v) as usize;
     let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let elem = heap.get_element_invoker(invoker, val, JsValue::from_i32(i as i32))?;
-        out.push(elem);
-    }
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<()> {
+        for i in 0..len {
+            let elem = heap.get_element_invoker(invoker, val, JsValue::from_i32(i as i32))?;
+            heap.push_temp_root(elem);
+            out.push(elem);
+        }
+        Ok(())
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res?;
     Ok(out)
 }
 

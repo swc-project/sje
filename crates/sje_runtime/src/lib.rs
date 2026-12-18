@@ -718,6 +718,124 @@ mod tests {
     }
 
     #[test]
+    fn string_allocation_equality_and_gc() {
+        let mut heap = Heap::new();
+
+        let empty = heap.alloc_string(String::new());
+        assert_eq!(empty, heap.well_known.empty);
+
+        let a = heap.alloc_string("item42".to_string());
+        let b = heap.alloc_string("item42".to_string());
+        let interned = heap.intern("item42");
+        assert_ne!(a, b);
+        assert!(!heap.get_string(a).interned);
+        assert!(!heap.get_string(b).interned);
+        assert!(heap.get_string(interned).interned);
+        assert!(heap.strings_eq(a, b));
+        assert!(heap.strings_eq(a, interned));
+        assert!(!heap.strings_eq(a, heap.well_known.empty));
+
+        let key_from_dyn = heap.to_property_key(JsValue::from_str_id(a));
+        assert_eq!(key_from_dyn, interned);
+
+        let fresh_dyn = heap.alloc_string("freshKey".to_string());
+        let promoted = heap.to_property_key(JsValue::from_str_id(fresh_dyn));
+        assert_eq!(promoted, fresh_dyn);
+        assert!(heap.get_string(promoted).interned);
+        assert_eq!(heap.intern("freshKey"), promoted);
+
+        let num_key = heap.to_property_key(JsValue::from_i32(-7));
+        assert_eq!(num_key, heap.intern("-7"));
+
+        heap.collect_garbage(&[JsValue::from_str_id(a)]);
+        let reused = heap.alloc_string("reused".to_string());
+        assert_eq!(reused, b);
+        assert_eq!(heap.get_str(a), "item42");
+        assert_eq!(heap.get_str(interned), "item42");
+        assert_eq!(heap.get_str(promoted), "freshKey");
+
+        let sym_desc = heap.alloc_string("symDesc".to_string());
+        let sym = heap.alloc_symbol(Some(sym_desc));
+        heap.collect_garbage(&[]);
+        let _ = heap.alloc_string("overwrite".to_string());
+        assert_eq!(
+            heap.get_str(heap.get_symbol(sym).description.unwrap()),
+            "symDesc"
+        );
+    }
+
+    #[test]
+    fn string_concatenation_fast_paths() {
+        fn add_str(heap: &mut Heap, a: JsValue, b: JsValue) -> sje_value::StrId {
+            let mut invoker = NoopInvoker;
+            heap.add_checked(&mut invoker, a, b)
+                .unwrap()
+                .as_str_id()
+                .unwrap()
+        }
+
+        let mut heap = Heap::new();
+        let prefix = heap.intern("item");
+        let utf8 = heap.intern("café");
+        let empty = heap.well_known.empty;
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(prefix),
+            JsValue::from_i32(42),
+        );
+        assert_eq!(heap.get_str(sid), "item42");
+        assert!(heap.get_string(sid).is_ascii);
+        assert!(!heap.get_string(sid).interned);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(utf8),
+            JsValue::from_i32(i32::MIN),
+        );
+        assert_eq!(heap.get_str(sid), "café-2147483648");
+        assert!(!heap.get_string(sid).is_ascii);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_i32(-123),
+            JsValue::from_str_id(prefix),
+        );
+        assert_eq!(heap.get_str(sid), "-123item");
+        assert!(heap.get_string(sid).is_ascii);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(empty),
+            JsValue::from_str_id(prefix),
+        );
+        assert_eq!(sid, prefix);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(prefix),
+            JsValue::from_str_id(empty),
+        );
+        assert_eq!(sid, prefix);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(prefix),
+            JsValue::from_str_id(utf8),
+        );
+        assert_eq!(heap.get_str(sid), "itemcafé");
+        assert!(!heap.get_string(sid).is_ascii);
+
+        let sid = add_str(
+            &mut heap,
+            JsValue::from_str_id(prefix),
+            JsValue::from_str_id(prefix),
+        );
+        assert_eq!(heap.get_str(sid), "itemitem");
+        assert!(heap.get_string(sid).is_ascii);
+    }
+
+    #[test]
     fn array_hole_inherited_property() {
         let mut heap = Heap::new();
         let arr = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::EMPTY]));

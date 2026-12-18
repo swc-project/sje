@@ -2645,6 +2645,144 @@ mod tests {
     }
 
     #[test]
+    fn coerced_short_string_gc_rooting() {
+        let out = run_js_with_gc(
+            "({ valueOf() { return 'x'.repeat(2); } }) + ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 1; } });",
+        );
+        assert_eq!(out, "xx1");
+
+        let out = run_js_with_gc(
+            "({ valueOf() { return '1' + '2'; } }) - ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 2; } });",
+        );
+        assert_eq!(out, "10");
+
+        let out = run_js_with_gc(
+            "({ valueOf() { return '1' + '2'; } }) | ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 3; } });",
+        );
+        assert_eq!(out, "15");
+
+        let out = run_js_with_gc(
+            "String.prototype.localeCompare.call({ toString() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return 'ab'; } });",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js_with_gc(
+            "('a' + 'b' + 'a').replaceAll('a', (m, i, s) => { for (let j = 0; j < 64; j++) String(j); return s; });",
+        );
+        assert_eq!(out, "abababa");
+
+        let out = run_js_with_gc(
+            "/a/g[Symbol.replace]({ toString() { return 'a' + 'b' + 'a'; } }, (m, i, s) => { for (let j = 0; j < 64; j++) String(j); return s; });",
+        );
+        assert_eq!(out, "abababa");
+
+        let out = run_js_with_gc(
+            "/z/[Symbol.replace]({ toString() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return 'q'; } });",
+        );
+        assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "const r = /a/g; r.lastIndex = { valueOf() { for (let i = 0; i < 64; i++) String(i); return 0; } }; r.exec({ toString() { return 'a' + 'b'; } }).input;",
+        );
+        assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "RegExp.prototype.toString.call({ get source() { return 'x'.repeat(2); }, get flags() { for (let i = 0; i < 64; i++) String(i); return 'g'; } });",
+        );
+        assert_eq!(out, "/xx/g");
+
+        let out = run_js_with_gc(
+            "Object.values({ get a() { return 'x'.repeat(2); }, get b() { for (let i = 0; i < 64; i++) String(i); return 'y'; } }).join(',');",
+        );
+        assert_eq!(out, "xx,y");
+
+        let out = run_js_with_gc(
+            "Object.entries({ get a() { return 'x'.repeat(2); }, get b() { for (let i = 0; i < 64; i++) String(i); return 'y'; } }).map(e => e.join(':')).join(',');",
+        );
+        assert_eq!(out, "a:xx,b:y");
+
+        let out = run_js_with_gc(
+            "new Map([{ get 0() { return 'x'.repeat(2); }, get 1() { for (let i = 0; i < 64; i++) String(i); return 42; } }]).get('xx');",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_with_gc(
+            "const o = {}; Reflect.defineProperty(o, 'p', { get value() { return 'x'.repeat(2); }, get writable() { for (let i = 0; i < 64; i++) String(i); return true; } }); o.p;",
+        );
+        assert_eq!(out, "xx");
+
+        let out = run_js_with_gc(
+            "Reflect.apply((a, b) => a + b, null, { length: 2, get 0() { return 'x'.repeat(2); }, get 1() { for (let i = 0; i < 64; i++) String(i); return 'y'; } });",
+        );
+        assert_eq!(out, "xxy");
+
+        let out = run_js_with_gc(
+            "String.raw({ get raw() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return '-'; } });",
+        );
+        assert_eq!(out, "a-b");
+
+        let out = run_js_with_gc(
+            "const s = Symbol(123456789); for (let i = 0; i < 64; i++) String(i); s.description;",
+        );
+        assert_eq!(out, "123456789");
+
+        let out = run_js_with_gc(
+            "const s = Symbol('x'.repeat(2)); for (let i = 0; i < 64; i++) String(i); String(s);",
+        );
+        assert_eq!(out, "Symbol(xx)");
+
+        let out = run_js_with_gc(
+            "let wr; (function () { wr = new WeakRef(Symbol('a' + 'b')); })(); for (let i = 0; i < 64; i++) String(i); wr.deref().description;",
+        );
+        assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "Array.from([0, 1], v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "[0, 1].map(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "[0, 1].flatMap(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return ['x'.repeat(2)]; }).join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "const a = ['x'.repeat(2), 'y'.repeat(2)]; a.filter((v, i) => { a[i] = null; for (let j = 0; j < 64; j++) String(j); return true; }).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
+
+        let out = run_js_with_gc(
+            "const a = ['b'.repeat(2), 'a'.repeat(2)]; a.sort((x, y) => { a.length = 0; for (let j = 0; j < 64; j++) String(j); return x < y ? -1 : 1; }).join(',');",
+        );
+        assert_eq!(out, "aa,bb");
+
+        let out = run_js_with_gc(
+            "function* gen() { yield 'x'.repeat(2); for (let j = 0; j < 64; j++) String(j); yield 'y'.repeat(2); }\nArray.from(gen()).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
+
+        let out = run_js_with_gc(
+            "[0, 1].values().map(v => { if (v) { for (let j = 0; j < 64; j++) String(j); } return 'x'.repeat(2); }).toArray().join(',');",
+        );
+        assert_eq!(out, "xx,xx");
+
+        let out = run_js_with_gc(
+            "JSON.stringify({ toJSON() { return { a: 'x'.repeat(2), get b() { for (let j = 0; j < 64; j++) String(j); return 'y'.repeat(2); } }; } });",
+        );
+        assert_eq!(out, "{\"a\":\"xx\",\"b\":\"yy\"}");
+
+        let out = run_js_with_gc(
+            "function* gen() { yield 'x'.repeat(2); for (let j = 0; j < 64; j++) String(j); yield 'y'.repeat(2); }\nArray.from(new Set(gen())).join(',');",
+        );
+        assert_eq!(out, "xx,yy");
+    }
+
+    #[test]
     fn array_push_length_and_native_dispatch() {
         let out = run_js(
             "const a = []; let r = 0; for (let i = 0; i < 64; i++) { r = a.push(i * 2); }\n`${r}:${a.length}:${a[0]}:${a[63]}`;",

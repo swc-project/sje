@@ -433,11 +433,11 @@ impl Heap {
     #[inline]
     pub fn to_property_key(&mut self, val: JsValue) -> StrId {
         if let Some(sid) = val.as_str_id() {
-            if self.get_string(sid).interned {
-                return sid;
-            }
-            let owned = self.get_str(sid).to_owned();
-            return self.intern(&owned);
+            return self.intern_str_id(sid);
+        }
+        if let Some(n) = val.as_i32() {
+            let mut buf = [0u8; 12];
+            return self.intern(sje_value::format_i32_buf(n, &mut buf));
         }
         let s = self.value_to_string(val);
         self.intern(&s)
@@ -550,6 +550,45 @@ impl Heap {
         false
     }
 
+    /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap
+    /// reference in the other operand across each JavaScript invocation.
+    #[inline]
+    fn coerce_primitive_pair(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let a = if a.is_object_like() {
+            if b.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(b);
+                let a_res = self.to_primitive(invoker, a, hint);
+                self.temp_roots.truncate(root_len);
+                a_res?
+            } else {
+                self.to_primitive(invoker, a, hint)?
+            }
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            if a.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(a);
+                let b_res = self.to_primitive(invoker, b, hint);
+                self.temp_roots.truncate(root_len);
+                b_res?
+            } else {
+                self.to_primitive(invoker, b, hint)?
+            }
+        } else {
+            b
+        };
+        Ok((a, b))
+    }
+
     /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.
     #[inline]
     pub fn add_checked(
@@ -561,21 +600,51 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.add_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Default)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Default)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Default)?;
         if a.is_string() || b.is_string() {
             if a.is_symbol() || b.is_symbol() {
                 return Err(JsError::type_error(
                     "Cannot convert a Symbol value to a string",
                 ));
+            }
+            if let Some(sa_id) = a.as_str_id() {
+                if let Some(sb_id) = b.as_str_id() {
+                    let sa = self.get_string(sa_id);
+                    let sb = self.get_string(sb_id);
+                    if sa.data.is_empty() {
+                        return Ok(JsValue::from_str_id(sb_id));
+                    }
+                    if sb.data.is_empty() {
+                        return Ok(JsValue::from_str_id(sa_id));
+                    }
+                    let is_ascii = sa.is_ascii && sb.is_ascii;
+                    let mut out = String::with_capacity(sa.data.len() + sb.data.len());
+                    out.push_str(&sa.data);
+                    out.push_str(&sb.data);
+                    let id = self.alloc_string_with_ascii(out, is_ascii);
+                    return Ok(JsValue::from_str_id(id));
+                }
+                if let Some(n) = b.as_i32() {
+                    let mut buf = [0u8; 12];
+                    let num = sje_value::format_i32_buf(n, &mut buf);
+                    let sa = self.get_string(sa_id);
+                    let is_ascii = sa.is_ascii;
+                    let mut out = String::with_capacity(sa.data.len() + num.len());
+                    out.push_str(&sa.data);
+                    out.push_str(num);
+                    let id = self.alloc_string_with_ascii(out, is_ascii);
+                    return Ok(JsValue::from_str_id(id));
+                }
+            } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
+                let mut buf = [0u8; 12];
+                let num = sje_value::format_i32_buf(n, &mut buf);
+                let sb = self.get_string(sb_id);
+                let is_ascii = sb.is_ascii;
+                let mut out = String::with_capacity(num.len() + sb.data.len());
+                out.push_str(num);
+                out.push_str(&sb.data);
+                let id = self.alloc_string_with_ascii(out, is_ascii);
+                return Ok(JsValue::from_str_id(id));
             }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
@@ -610,16 +679,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.sub_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let diff = self.get_bigint(ba) - self.get_bigint(bb);
@@ -645,16 +705,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.mul_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let prod = self.get_bigint(ba) * self.get_bigint(bb);
@@ -680,16 +731,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.div_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -719,16 +761,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.rem_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -755,16 +788,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let exp = self.get_bigint(bb);
@@ -845,16 +869,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
                 return Err(JsError::type_error(
