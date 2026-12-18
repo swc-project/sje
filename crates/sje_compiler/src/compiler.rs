@@ -1,6 +1,7 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
 use std::borrow::Cow;
+use std::cell::{RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::Allocator;
@@ -43,55 +44,96 @@ pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledMod
     compile_with_source_type(source, filename, SourceType::Module)
 }
 
+/// Maximum retained arena capacity for the thread-local parser allocator.
+/// Arenas larger than this are dropped after compilation so a huge file does
+/// not permanently pin memory on the thread.
+const MAX_RETAINED_ALLOCATOR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum constant pool size searched linearly before spilling into a hash map.
+const CONST_POOL_LINEAR_THRESHOLD: usize = 16;
+
+thread_local! {
+    static PARSER_ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
+}
+
+struct ParserAllocGuard<'a> {
+    alloc: RefMut<'a, Allocator>,
+}
+
+impl Drop for ParserAllocGuard<'_> {
+    fn drop(&mut self) {
+        self.alloc.reset();
+        if self.alloc.allocated_bytes() > MAX_RETAINED_ALLOCATOR_BYTES {
+            *self.alloc = Allocator::default();
+        }
+    }
+}
+
+fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(Some(res)) = PARSER_ALLOC.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|alloc| {
+            let guard = ParserAllocGuard { alloc };
+            (f.take().unwrap())(&guard.alloc)
+        })
+    }) {
+        return res;
+    }
+    // Re-entrant compilation or thread teardown: fall back to a fresh allocator.
+    let alloc = Allocator::default();
+    (f.take().unwrap())(&alloc)
+}
+
 fn compile_with_source_type(
     source: &str,
     _filename: &str,
     source_type: SourceType,
 ) -> Result<CompiledModule, CompileError> {
-    let allocator = Allocator::default();
-    let options = Options {
-        source_type,
-        lang: Lang::Js,
-        preserve_parens: false,
-        comments: CommentMode::None,
-        decode_jsx_html_entities: false,
-    };
+    let mut module = with_parser_allocator(|allocator| {
+        let options = Options {
+            source_type,
+            lang: Lang::Js,
+            preserve_parens: false,
+            comments: CommentMode::None,
+            decode_jsx_html_entities: false,
+        };
 
-    let parsed = Parser::init(&allocator, source, options, NoTokenParserConfig).parse();
-    if !parsed.diagnostics.is_empty() {
-        let msgs: Vec<String> = parsed
-            .diagnostics
-            .iter()
-            .map(|d| d.message.to_string())
-            .collect();
-        return Err(CompileError {
-            message: format!("SyntaxError: {}", msgs.join("; ")),
-        });
-    }
+        let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+        if !parsed.diagnostics.is_empty() {
+            let msgs: Vec<String> = parsed
+                .diagnostics
+                .iter()
+                .map(|d| d.message.to_string())
+                .collect();
+            return Err(CompileError {
+                message: format!("SyntaxError: {}", msgs.join("; ")),
+            });
+        }
 
-    let sem_ret = swc_next_ecma_semantic::analyze(
-        &parsed.ast,
-        AnalyzeOptions {
-            check_syntax: SyntaxChecks::all(),
-        },
-    );
-    if !sem_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = sem_ret
-            .diagnostics
-            .iter()
-            .map(|d| d.message.to_string())
-            .collect();
-        return Err(CompileError {
-            message: format!("SyntaxError: {}", msgs.join("; ")),
-        });
-    }
+        let sem_ret = swc_next_ecma_semantic::analyze(
+            &parsed.ast,
+            AnalyzeOptions {
+                check_syntax: SyntaxChecks::all(),
+            },
+        );
+        if !sem_ret.diagnostics.is_empty() {
+            let msgs: Vec<String> = sem_ret
+                .diagnostics
+                .iter()
+                .map(|d| d.message.to_string())
+                .collect();
+            return Err(CompileError {
+                message: format!("SyntaxError: {}", msgs.join("; ")),
+            });
+        }
 
-    let is_module = source_type == SourceType::Module;
-    let semantic = sem_ret.semantic.semantic();
-    let mut module = parsed.ast.with(|ast| {
-        let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
-        ctx.compile_program(ast.root_program())?;
-        Ok(ctx.finish())
+        let is_module = source_type == SourceType::Module;
+        let semantic = sem_ret.semantic.semantic();
+        parsed.ast.with(|ast| {
+            let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
+            ctx.compile_program(ast.root_program())?;
+            Ok(ctx.finish())
+        })
     })?;
 
     optimize_module(&mut module);
@@ -485,12 +527,43 @@ fn placeholder_proto() -> FunctionProto {
     }
 }
 
+/// Bit-exact deduplication key for [`ConstValue`].
+///
+/// Uses `f64::to_bits` for floats so `-0.0` vs `+0.0` and distinct NaN payloads
+/// remain distinct pool entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Int(i32),
+    FloatBits(u64),
+    Str(u32),
+    Bool(bool),
+    Null,
+    Undefined,
+    BigInt(u32),
+}
+
+impl ConstKey {
+    #[inline]
+    fn from_const(val: &ConstValue) -> Self {
+        match *val {
+            ConstValue::Int(v) => Self::Int(v),
+            ConstValue::Float(v) => Self::FloatBits(v.to_bits()),
+            ConstValue::Str(id) => Self::Str(id),
+            ConstValue::Bool(b) => Self::Bool(b),
+            ConstValue::Null => Self::Null,
+            ConstValue::Undefined => Self::Undefined,
+            ConstValue::BigInt(id) => Self::BigInt(id),
+        }
+    }
+}
+
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
     semantic: &'s Semantic<'a>,
     strings: Vec<String>,
     string_map: FxHashMap<Cow<'a, str>, u32>,
     constants: Vec<ConstValue>,
+    const_map: FxHashMap<ConstKey, u32>,
     functions: Vec<FunctionProto>,
     template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     fn_stack: Vec<FunctionBuilder<'a, B>>,
@@ -531,6 +604,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             strings: Vec::with_capacity(16),
             string_map: FxHashMap::with_capacity_and_hasher(16, Default::default()),
             constants: Vec::new(),
+            const_map: FxHashMap::default(),
             functions: Vec::new(),
             template_sites: Vec::new(),
             fn_stack: Vec::new(),
@@ -728,9 +802,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn add_const(&mut self, val: ConstValue) -> u32 {
-        let id = self.constants.len() as u32;
-        self.constants.push(val);
-        id
+        let key = ConstKey::from_const(&val);
+        if self.const_map.is_empty() {
+            for (idx, existing) in self.constants.iter().enumerate() {
+                if ConstKey::from_const(existing) == key {
+                    return idx as u32;
+                }
+            }
+            let id = self.constants.len() as u32;
+            self.constants.push(val);
+            if self.constants.len() > CONST_POOL_LINEAR_THRESHOLD {
+                self.const_map.reserve(self.constants.len());
+                for (idx, c) in self.constants.iter().enumerate() {
+                    self.const_map.insert(ConstKey::from_const(c), idx as u32);
+                }
+            }
+            id
+        } else if let Some(&id) = self.const_map.get(&key) {
+            id
+        } else {
+            let id = self.constants.len() as u32;
+            self.constants.push(val);
+            self.const_map.insert(key, id);
+            id
+        }
     }
 
     fn cur(&self) -> &FunctionBuilder<'a, B> {
@@ -5927,5 +6022,32 @@ fn enclosing_function_scope(semantic: &Semantic<'_>, mut scope_id: ScopeId) -> S
             Some(parent) => scope_id = parent,
             None => return scope_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_key_preserves_float_bit_patterns() {
+        let pos_zero = ConstKey::from_const(&ConstValue::Float(0.0));
+        let neg_zero = ConstKey::from_const(&ConstValue::Float(-0.0));
+        assert_ne!(pos_zero, neg_zero);
+
+        let nan_a = ConstKey::from_const(&ConstValue::Float(f64::from_bits(0x7ff8_0000_0000_0001)));
+        let nan_b = ConstKey::from_const(&ConstValue::Float(f64::from_bits(0x7ff8_0000_0000_0002)));
+        assert_ne!(nan_a, nan_b);
+
+        assert_eq!(
+            ConstKey::from_const(&ConstValue::Float(-0.0)),
+            ConstKey::from_const(&ConstValue::Float(-0.0))
+        );
+    }
+
+    #[test]
+    fn parser_allocator_handles_reentrant_compilation() {
+        let outer = with_parser_allocator(|_| compile_source("1 + 2;", "nested.js").unwrap());
+        assert_eq!(outer.functions.len(), 1);
     }
 }

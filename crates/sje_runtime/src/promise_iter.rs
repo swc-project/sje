@@ -809,7 +809,7 @@ impl Heap {
             return false;
         };
         let obj = self.get_object(proto);
-        let val = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+        let val = if let Some(dict) = obj.dict() {
             let Some(&v) = dict.get(&key) else {
                 return false;
             };
@@ -822,8 +822,7 @@ impl Heap {
         if val != JsValue::from_native_fn_id(expected_id) {
             return false;
         }
-        obj.rare()
-            .and_then(|r| r.attrs.as_ref())
+        obj.attrs()
             .and_then(|a| a.get(&PropKey::Str(key)))
             .is_none_or(|attrs| matches!(attrs.kind, PropKind::Data { .. }))
     }
