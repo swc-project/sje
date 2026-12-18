@@ -1,7 +1,8 @@
 //! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
 
 use crate::ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ReturnHandler, UpvalueDesc,
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
+    UpvalueDesc,
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
@@ -56,6 +57,13 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         encode_function(&mut out, func);
     }
 
+    // Static ES module dependencies
+    write_u32(&mut out, module.module_deps.len() as u32);
+    for dep in &module.module_deps {
+        write_u32(&mut out, dep.spec);
+        out.push(dep.is_json as u8);
+    }
+
     out
 }
 
@@ -104,10 +112,19 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
         functions.push(decode_function(&mut cur)?);
     }
 
+    let dep_count = cur.read_u32()? as usize;
+    let mut module_deps = Vec::with_capacity(dep_count);
+    for _ in 0..dep_count {
+        let spec = cur.read_u32()?;
+        let is_json = cur.read_u8()? != 0;
+        module_deps.push(ModuleDep { spec, is_json });
+    }
+
     Ok(CompiledModule {
         strings,
         constants,
         functions,
+        module_deps,
     })
 }
 
@@ -231,6 +248,7 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
     })
 }
 
+#[inline(always)]
 fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
     match instr {
         Instr::LoadConst { dst, idx } => {
@@ -656,6 +674,12 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::ExportStar { ns } => {
             out.push(108);
             write_u16(out, ns);
+        }
+        Instr::ReexportBinding { name, ns, src_name } => {
+            out.push(109);
+            write_u32(out, name);
+            write_u16(out, ns);
+            write_u32(out, src_name);
         }
         Instr::Nop => out.push(73),
     }
@@ -1139,6 +1163,11 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         },
         108 => Instr::ExportStar {
             ns: cur.read_u16()?,
+        },
+        109 => Instr::ReexportBinding {
+            name: cur.read_u32()?,
+            ns: cur.read_u16()?,
+            src_name: cur.read_u32()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

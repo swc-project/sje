@@ -538,6 +538,11 @@ pub enum Instr {
         name: u32,
         val: u16,
     },
+    ReexportBinding {
+        name: u32,
+        ns: u16,
+        src_name: u32,
+    },
     ExportStar {
         ns: u16,
     },
@@ -580,6 +585,15 @@ pub struct FunctionProto {
     pub code: Vec<Instr>,
 }
 
+/// Static ES module dependency specifier (`import`, `export ... from`, `export * from`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleDep {
+    /// Specifier string index into `CompiledModule::strings`.
+    pub spec: u32,
+    /// Whether this import carries `with { type: "json" }`.
+    pub is_json: bool,
+}
+
 /// Complete ahead-of-time compiled module ready for VM execution, Cranelift AOT
 /// codegen, or `.sjec` serialization.
 #[derive(Clone, Debug)]
@@ -590,4 +604,6 @@ pub struct CompiledModule {
     pub constants: Vec<ConstValue>,
     /// Function prototypes (`functions[0]` is always the top-level entry).
     pub functions: Vec<FunctionProto>,
+    /// Static ES module dependencies in source order (empty for scripts).
+    pub module_deps: Vec<ModuleDep>,
 }
