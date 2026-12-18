@@ -6,7 +6,7 @@
 //!   `bits < INT_TAG` (`0xFFF8_8000_0000_0000`).
 //! - Tagged values occupy the negative quiet-NaN space starting at
 //!   `0xFFF8_8000_0000_0000`. Bits `50..=47` carry a non-zero 4-bit tag
-//!   (`1..=11`) so raw x86 negative quiet `NaN` (`0xFFF8_0000_0000_0000`) can
+//!   (`1..=12`) so raw x86 negative quiet `NaN` (`0xFFF8_0000_0000_0000`) can
 //!   never collide with any tagged value. Bits `46..=0` carry the payload
 //!   (32-bit signed integer, special constant, or 32-bit heap handle).
 
