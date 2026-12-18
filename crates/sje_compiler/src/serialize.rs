@@ -495,18 +495,26 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::GetWithVar {
             dst,
             name,
+            limit,
             has_lexical,
         } => {
             out.push(93);
             write_u16(out, dst);
             write_u32(out, name);
+            write_u16(out, limit);
             out.push(u8::from(has_lexical));
         }
-        Instr::SetWithVar { handled, name, src } => {
+        Instr::SetWithVar {
+            handled,
+            name,
+            src,
+            limit,
+        } => {
             out.push(94);
             write_u16(out, handled);
             write_u32(out, name);
             write_u16(out, src);
+            write_u16(out, limit);
         }
         Instr::Dispose { reg, is_async } => {
             out.push(95);
@@ -1089,12 +1097,14 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         93 => Instr::GetWithVar {
             dst: cur.read_u16()?,
             name: cur.read_u32()?,
+            limit: cur.read_u16()?,
             has_lexical: cur.read_u8()? != 0,
         },
         94 => Instr::SetWithVar {
             handled: cur.read_u16()?,
             name: cur.read_u32()?,
             src: cur.read_u16()?,
+            limit: cur.read_u16()?,
         },
         95 => Instr::Dispose {
             reg: cur.read_u16()?,

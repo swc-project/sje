@@ -164,7 +164,7 @@ struct FunctionBuilder<B> {
     finally_stack: Vec<FinallyEntry<B>>,
     try_exclusions: Vec<Vec<(u32, u32)>>,
     using_scopes: Vec<UsingScope>,
-    with_depth: u32,
+    with_scopes: Vec<u32>,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
 }
@@ -196,7 +196,7 @@ impl<B> FunctionBuilder<B> {
             finally_stack: Vec::new(),
             try_exclusions: Vec::new(),
             using_scopes: Vec::new(),
-            with_depth: 0,
+            with_scopes: Vec::new(),
             completion_reg: None,
         }
     }
@@ -343,12 +343,33 @@ impl<B> FunctionBuilder<B> {
     }
 
     fn lookup_local(&self, name: &str) -> Option<VarStorage> {
+        self.lookup_local_with_depth(name).map(|(s, _)| s)
+    }
+
+    fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some(b.storage);
+                return Some((b.storage, b.scope_depth));
             }
         }
         None
+    }
+
+    /// Number of active `with` scopes entered inside the lexical binding of `name`
+    /// (or all active `with` scopes if `name` is not declared in this function).
+    fn inner_with_count(&self, name: &str) -> u16 {
+        if self.with_scopes.is_empty() {
+            return 0;
+        }
+        match self.lookup_local_with_depth(name) {
+            Some((_, local_depth)) => self
+                .with_scopes
+                .iter()
+                .rev()
+                .take_while(|&&wd| wd >= local_depth)
+                .count() as u16,
+            None => self.with_scopes.len() as u16,
+        }
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
@@ -804,7 +825,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_load_var(&mut self, dst: u16, name: &str) {
-        if self.cur().with_depth > 0 {
+        let with_limit = self.cur().inner_with_count(name);
+        if with_limit > 0 {
             let name_id = self.intern_str(name);
             let lexical = self.resolve_variable(name);
             let has_lexical = lexical.is_some();
@@ -826,6 +848,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::GetWithVar {
                 dst,
                 name: name_id,
+                limit: with_limit,
                 has_lexical,
             });
             return;
@@ -871,7 +894,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_store_var(&mut self, name: &str, src: u16) {
-        if self.cur().with_depth > 0 {
+        let with_limit = self.cur().inner_with_count(name);
+        if with_limit > 0 {
             let name_id = self.intern_str(name);
             let save = self.cur().next_reg;
             let handled = self.cur_mut().alloc_reg();
@@ -879,6 +903,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 handled,
                 name: name_id,
                 src,
+                limit: with_limit,
             });
             let skip = self.cur_mut().emit(Instr::JumpIfTrue {
                 cond: handled,
@@ -1687,9 +1712,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let obj_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(with_stmt.object(self.ast), obj_reg)?;
                 self.cur_mut().emit(Instr::PushWith { obj: obj_reg });
-                self.cur_mut().with_depth += 1;
+                let depth = self.cur().scope_depth;
+                self.cur_mut().with_scopes.push(depth);
                 let res = self.compile_stmt(with_stmt.body(self.ast));
-                self.cur_mut().with_depth -= 1;
+                self.cur_mut().with_scopes.pop();
                 self.cur_mut().emit(Instr::PopWith);
                 self.cur_mut().next_reg = save;
                 res
@@ -3738,7 +3764,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     UnaryOperator::Typeof => {
                         // Safe `typeof undeclaredVar` returns "undefined" instead of throwing.
-                        if self.cur().with_depth == 0
+                        if self.cur().with_scopes.is_empty()
                             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
@@ -4106,12 +4132,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(arg) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
-                if self.is_const_binding(&name) {
+                let no_inner_with = self.cur().inner_with_count(&name) == 0;
+                if no_inner_with && self.is_const_binding(&name) {
                     let msg = self.intern_str("Assignment to constant variable.");
                     self.cur_mut().emit(Instr::ThrowTypeError { msg });
                     return Ok(());
                 }
-                if self.cur().with_depth == 0
+                if no_inner_with
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
                 {
                     if prefix {
@@ -4266,7 +4293,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast)).to_owned();
                 let save = self.cur().next_reg;
-                let lhs = if self.cur().with_depth == 0
+                let lhs = if self.cur().inner_with_count(&name) == 0
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(&name)
                 {
                     r

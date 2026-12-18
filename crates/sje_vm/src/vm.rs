@@ -1698,13 +1698,21 @@ impl Vm {
                 Instr::GetWithVar {
                     dst,
                     name,
+                    limit,
                     has_lexical,
                 } => {
                     let key_id = self.prepared.str_ids[name as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
                         .rare
                         .as_ref()
-                        .map(|r| r.with_stack.iter().rev().copied().collect())
+                        .map(|r| {
+                            r.with_stack
+                                .iter()
+                                .rev()
+                                .take(limit as usize)
+                                .copied()
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;
@@ -1748,13 +1756,25 @@ impl Vm {
                         }
                     }
                 }
-                Instr::SetWithVar { handled, name, src } => {
+                Instr::SetWithVar {
+                    handled,
+                    name,
+                    src,
+                    limit,
+                } => {
                     let key_id = self.prepared.str_ids[name as usize];
                     let val = self.regs[base + src as usize];
                     let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
                         .rare
                         .as_ref()
-                        .map(|r| r.with_stack.iter().rev().copied().collect())
+                        .map(|r| {
+                            r.with_stack
+                                .iter()
+                                .rev()
+                                .take(limit as usize)
+                                .copied()
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let mut found_oid = None;
                     let unscopables_sym = heap.well_known_symbols.unscopables;

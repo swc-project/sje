@@ -302,6 +302,16 @@ mod tests {
         assert_eq!(out, "109");
 
         let out = run_js(
+            "const o = { x: 1 }; let out = 0; with (o) { let x = 2; x = 5; out = x; }\n[out, o.x].join(',');",
+        );
+        assert_eq!(out, "5,1");
+
+        let out = run_js(
+            "const o1 = { x: 1 }; const o2 = { y: 9 }; let r1 = 0; let r2 = 0; with (o1) { let x = 2; with (o2) { r1 = x + y; x = 7; } r2 = x; }\n[r1, r2, o1.x].join(',');",
+        );
+        assert_eq!(out, "11,7,1");
+
+        let out = run_js(
             "const f = new Function('a', 'b', 'return a * b + 1'); [eval('2 + 3 * 4'), f(6, 7)].join(',');",
         );
         assert_eq!(out, "14,43");

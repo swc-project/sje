@@ -436,12 +436,14 @@ pub enum Instr {
     GetWithVar {
         dst: u16,
         name: u32,
+        limit: u16,
         has_lexical: bool,
     },
     SetWithVar {
         handled: u16,
         name: u32,
         src: u16,
+        limit: u16,
     },
     Dispose {
         reg: u16,
