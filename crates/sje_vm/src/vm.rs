@@ -371,17 +371,43 @@ impl Vm {
         args: &[JsValue],
         construct_obj: Option<ObjId>,
     ) -> JsResult<JsValue> {
-        self.call_proto_with_new_target(
+        let (is_gen, is_async) = {
+            let p = &self.prepared.module.functions[proto_id as usize];
+            (p.is_generator, p.is_async)
+        };
+        if is_gen {
+            return Ok(JsValue::from_obj_id(self.create_generator_object(
+                heap, proto_id, closure_id, this_val, args, is_async, true,
+            )));
+        }
+        if is_async {
+            return self.start_async_function(heap, proto_id, closure_id, this_val, args);
+        }
+        let entry_depth = self.frames.len();
+        self.push_frame(
             heap,
             proto_id,
             closure_id,
             this_val,
             args,
-            construct_obj,
             None,
-        )
+            construct_obj,
+        )?;
+        let result = self.run_loop_outcome(heap, entry_depth);
+        if result.is_err() {
+            // Unwind any remaining frames belonging to this invocation.
+            while self.frames.len() > entry_depth {
+                let frame = self.frames.pop().unwrap();
+                self.regs.truncate(frame.base);
+            }
+        }
+        match result? {
+            FrameOutcome::Returned(v) => Ok(v),
+            FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => Ok(v),
+        }
     }
 
+    #[cold]
     #[allow(clippy::too_many_arguments)]
     fn call_proto_with_new_target(
         &mut self,
@@ -391,7 +417,7 @@ impl Vm {
         this_val: JsValue,
         args: &[JsValue],
         construct_obj: Option<ObjId>,
-        new_target_override: Option<JsValue>,
+        new_target: JsValue,
     ) -> JsResult<JsValue> {
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
@@ -415,9 +441,7 @@ impl Vm {
             None,
             construct_obj,
         )?;
-        if let Some(nt) = new_target_override {
-            self.frames.last_mut().unwrap().rare_mut().new_target = nt;
-        }
+        self.frames.last_mut().unwrap().rare_mut().new_target = new_target;
         let result = self.run_loop_outcome(heap, entry_depth);
         if result.is_err() {
             // Unwind any remaining frames belonging to this invocation.
@@ -2445,15 +2469,19 @@ impl Vm {
             {
                 self.invoke(heap, fi, cur_this, &[])?;
             }
-            self.call_proto_with_new_target(
-                heap,
-                s_proto_id,
-                Some(sfid),
-                cur_this,
-                &args,
-                cur_construct,
-                (!cur_new_target.is_undefined()).then_some(cur_new_target),
-            )?
+            if cur_new_target.is_undefined() {
+                self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
+            } else {
+                self.call_proto_with_new_target(
+                    heap,
+                    s_proto_id,
+                    Some(sfid),
+                    cur_this,
+                    &args,
+                    cur_construct,
+                    cur_new_target,
+                )?
+            }
         } else {
             self.invoke(heap, sc, cur_this, &args)?
         };
@@ -2872,6 +2900,16 @@ impl JsInvoker for Vm {
             if !has_super && let Some(fi) = field_init {
                 self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])?;
             }
+            if new_target == target {
+                return self.call_proto(
+                    heap,
+                    cl_proto,
+                    Some(fid),
+                    JsValue::from_obj_id(inst),
+                    args,
+                    Some(inst),
+                );
+            }
             return self.call_proto_with_new_target(
                 heap,
                 cl_proto,
@@ -2879,7 +2917,7 @@ impl JsInvoker for Vm {
                 JsValue::from_obj_id(inst),
                 args,
                 Some(inst),
-                Some(new_target),
+                new_target,
             );
         }
         if let Some(oid) = target.as_obj_id() {
