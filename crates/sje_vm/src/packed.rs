@@ -212,6 +212,7 @@ pub(crate) fn lower_function(
     let str_len = str_ids.len();
 
     let mut out = Vec::with_capacity(len);
+    let mut dead_query = DeadRegQuery::new();
     let mut i = 0usize;
     while i < len {
         // 3-instruction fusion:
@@ -238,8 +239,8 @@ pub(crate) fn lower_function(
             && (target as usize) < len
             && let Ok(imm16) = i16::try_from(imm)
             && let Some(lhs_u8) = fit_reg(lhs, num_regs)
-            && is_reg_dead_from(func, cond, i + 3, target as usize)
-            && (tmp == cond || is_reg_dead_from(func, tmp, i + 3, target as usize))
+            && dead_query.is_reg_dead_from(func, cond, i + 3, target as usize)
+            && (tmp == cond || dead_query.is_reg_dead_from(func, tmp, i + 3, target as usize))
         {
             let op = if (target as usize) <= i {
                 OP_GT_INT_IMM_JUMP_FALSE_BACK
@@ -270,7 +271,7 @@ pub(crate) fn lower_function(
             && jcond == cond
             && (target as usize) < len
             && let (Some(lhs_u8), Some(rhs_u8)) = (fit_reg(lhs, num_regs), fit_reg(rhs, num_regs))
-            && is_reg_dead_from(func, cond, i + 2, target as usize)
+            && dead_query.is_reg_dead_from(func, cond, i + 2, target as usize)
         {
             let op = if (target as usize) <= i {
                 OP_GT_JUMP_FALSE_BACK
@@ -300,7 +301,7 @@ pub(crate) fn lower_function(
             && jcond == cond
             && (target as usize) < len
             && let (Some(lhs_u8), Some(rhs_u8)) = (fit_reg(lhs, num_regs), fit_reg(rhs, num_regs))
-            && is_reg_dead_from(func, cond, i + 2, target as usize)
+            && dead_query.is_reg_dead_from(func, cond, i + 2, target as usize)
         {
             let op = if (target as usize) <= i {
                 OP_GE_JUMP_FALSE_BACK
@@ -762,73 +763,107 @@ fn jump_target(instr: Instr) -> Option<u32> {
     }
 }
 
-/// Conservatively verifies that `reg` is never read along any control-flow path
-/// (including exception and generator return handlers) reachable from `start1`
-/// or `start2` before being definitely overwritten.
-fn is_reg_dead_from(func: &FunctionProto, reg: u16, start1: usize, start2: usize) -> bool {
-    let code = &func.code;
-    let len = code.len();
-    let mut visited_stack = [false; 256];
-    let mut visited_heap = Vec::new();
-    let visited: &mut [bool] = if len <= visited_stack.len() {
-        &mut visited_stack[..len]
-    } else {
-        visited_heap.resize(len, false);
-        &mut visited_heap
-    };
+/// Reusable generation-stamped scratch buffer for conservative dead-register
+/// queries during compare-branch fusion.
+struct DeadRegQuery {
+    visited_gen: Vec<u32>,
+    gen_id: u32,
+    stack: SmallVec<[usize; 32]>,
+}
 
-    let mut stack: SmallVec<[usize; 32]> = SmallVec::new();
-    stack.push(start1);
-    stack.push(start2);
+const MAX_DEAD_REG_STEPS: usize = 512;
 
-    while let Some(p) = stack.pop() {
-        if p >= len || visited[p] {
-            continue;
-        }
-        visited[p] = true;
-
-        let p_u32 = p as u32;
-        for h in &func.handlers {
-            if p_u32 >= h.try_start && p_u32 < h.try_end && h.catch_reg != reg {
-                stack.push(h.catch_pc as usize);
-            }
-        }
-        for rh in &func.return_handlers {
-            if p_u32 >= rh.try_start && p_u32 < rh.try_end && rh.ret_reg != reg {
-                stack.push(rh.handler_pc as usize);
-            }
-        }
-
-        let instr = code[p];
-        if instr_reads_reg(instr, reg) {
-            return false;
-        }
-        if instr_kills_reg(instr, reg) {
-            continue;
-        }
-
-        match instr {
-            Instr::Return { .. } | Instr::Throw { .. } => {}
-            Instr::Jump { target } => {
-                stack.push(target as usize);
-            }
-            Instr::JumpIfFalse { target, .. }
-            | Instr::JumpIfTrue { target, .. }
-            | Instr::JumpIfNullish { target, .. }
-            | Instr::JumpIfNotNullish { target, .. }
-            | Instr::LtJumpFalse { target, .. }
-            | Instr::LeJumpFalse { target, .. }
-            | Instr::LtIntImmJumpFalse { target, .. } => {
-                stack.push(p + 1);
-                stack.push(target as usize);
-            }
-            _ => {
-                stack.push(p + 1);
-            }
+impl DeadRegQuery {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            visited_gen: Vec::new(),
+            gen_id: 0,
+            stack: SmallVec::new(),
         }
     }
 
-    true
+    /// Conservatively verifies that `reg` is never read along any control-flow path
+    /// (including exception and generator return handlers) reachable from `start1`
+    /// or `start2` before being definitely overwritten.
+    fn is_reg_dead_from(
+        &mut self,
+        func: &FunctionProto,
+        reg: u16,
+        start1: usize,
+        start2: usize,
+    ) -> bool {
+        let code = &func.code;
+        let len = code.len();
+        if self.visited_gen.len() < len {
+            self.visited_gen.resize(len, 0);
+        }
+        if self.gen_id == u32::MAX {
+            self.visited_gen.fill(0);
+            self.gen_id = 1;
+        } else {
+            self.gen_id += 1;
+        }
+        let gen_id = self.gen_id;
+
+        self.stack.clear();
+        self.stack.push(start1);
+        self.stack.push(start2);
+
+        let mut steps = 0usize;
+        while let Some(p) = self.stack.pop() {
+            if p >= len || self.visited_gen[p] == gen_id {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_DEAD_REG_STEPS {
+                return false;
+            }
+            self.visited_gen[p] = gen_id;
+
+            let p_u32 = p as u32;
+            for h in &func.handlers {
+                if p_u32 >= h.try_start && p_u32 < h.try_end && h.catch_reg != reg {
+                    self.stack.push(h.catch_pc as usize);
+                }
+            }
+            for rh in &func.return_handlers {
+                if p_u32 >= rh.try_start && p_u32 < rh.try_end && rh.ret_reg != reg {
+                    self.stack.push(rh.handler_pc as usize);
+                }
+            }
+
+            let instr = code[p];
+            if instr_reads_reg(instr, reg) {
+                return false;
+            }
+            if instr_kills_reg(instr, reg) {
+                continue;
+            }
+
+            match instr {
+                Instr::Return { .. } | Instr::Throw { .. } => {}
+                Instr::Jump { target } => {
+                    self.stack.push(target as usize);
+                }
+                Instr::JumpIfFalse { target, .. }
+                | Instr::JumpIfTrue { target, .. }
+                | Instr::JumpIfNullish { target, .. }
+                | Instr::JumpIfNotNullish { target, .. }
+                | Instr::LtJumpFalse { target, .. }
+                | Instr::LeJumpFalse { target, .. }
+                | Instr::LtIntImmJumpFalse { target, .. } => {
+                    self.stack.push(p + 1);
+                    self.stack.push(target as usize);
+                }
+                _ => {
+                    self.stack.push(p + 1);
+                }
+            }
+        }
+
+        true
+    }
 }
 
 #[inline(always)]
