@@ -3436,7 +3436,8 @@ fn apply_property_descriptor(
     } else {
         None
     };
-    heap.object_define_own_property(
+    if !heap.object_define_own_property_invoker(
+        invoker,
         oid,
         pkey,
         value,
@@ -3445,7 +3446,10 @@ fn apply_property_descriptor(
         set,
         enumerable,
         configurable,
-    )
+    )? {
+        return Err(JsError::type_error("Cannot define property"));
+    }
+    Ok(())
 }
 
 fn object_define_property(

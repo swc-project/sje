@@ -1608,6 +1608,18 @@ impl Heap {
             ));
         }
 
+        if let PropKey::Str(sid) = key
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && crate::binary::canonical_numeric_index_string(self.get_str(sid)).is_some()
+        {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define TypedArray element property",
+            ));
+        }
+
         let current = self.get_own_prop_attrs(obj_id, key);
         if let Some(cur) = current {
             if !cur.configurable {
@@ -1756,6 +1768,74 @@ impl Heap {
             self.sync_object_view(obj_id);
         }
         Ok(())
+    }
+
+    /// Defines an own property with `TypedArray` exotic integer-index semantics
+    /// per ECMA-262 10.4.5.3 `[[DefineOwnProperty]]`, falling back to
+    /// [`Self::object_define_own_property`] for non-numeric keys or ordinary objects.
+    ///
+    /// Returns `Ok(true)` if the property was defined, `Ok(false)` if rejected by
+    /// exotic or ordinary invariants, or `Err` if descriptor validation or element
+    /// value coercion throws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn object_define_own_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        obj_id: ObjId,
+        key: PropKey,
+        value: Option<JsValue>,
+        writable: Option<bool>,
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+        enumerable: Option<bool>,
+        configurable: Option<bool>,
+    ) -> crate::error::JsResult<bool> {
+        let is_accessor_desc = get.is_some() || set.is_some();
+        let is_data_desc = value.is_some() || writable.is_some();
+        if is_accessor_desc && is_data_desc {
+            return Err(crate::error::JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
+
+        if let PropKey::Str(sid) = key
+            && matches!(
+                self.get_object(obj_id).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            )
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(sid))
+        {
+            let Some(len) = self.typed_array_len_checked(obj_id) else {
+                return Ok(false);
+            };
+            if crate::binary::valid_integer_index(num, len).is_none() {
+                return Ok(false);
+            }
+            if configurable == Some(false)
+                || enumerable == Some(false)
+                || is_accessor_desc
+                || writable == Some(false)
+            {
+                return Ok(false);
+            }
+            if let Some(val) = value {
+                self.typed_array_set_canonical_index(invoker, obj_id, num, val)?;
+            }
+            return Ok(true);
+        }
+
+        Ok(self
+            .object_define_own_property(
+                obj_id,
+                key,
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            )
+            .is_ok())
     }
 
     /// Reads the raw stored slot value for an own property on `obj_id`.
@@ -2066,7 +2146,14 @@ impl Heap {
         for i in 0..ta_len {
             out.push(self.alloc_string(i.to_string()));
         }
-        out.extend(ordinary);
+        for k in ordinary {
+            if crate::binary::canonical_numeric_index_string(self.get_str(k))
+                .and_then(|n| crate::binary::valid_integer_index(n, ta_len))
+                .is_none()
+            {
+                out.push(k);
+            }
+        }
         out
     }
 
@@ -2086,7 +2173,14 @@ impl Heap {
         for i in 0..ta_len {
             out.push(self.alloc_string(i.to_string()));
         }
-        out.extend(ordinary);
+        for k in ordinary {
+            if crate::binary::canonical_numeric_index_string(self.get_str(k))
+                .and_then(|n| crate::binary::valid_integer_index(n, ta_len))
+                .is_none()
+            {
+                out.push(k);
+            }
+        }
         out
     }
 

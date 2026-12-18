@@ -524,18 +524,17 @@ impl Heap {
         let set = read_opt(self, invoker, "set")?;
         let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
         let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-        Ok(self
-            .object_define_own_property(
-                oid,
-                key,
-                value,
-                writable,
-                get,
-                set,
-                enumerable,
-                configurable,
-            )
-            .is_ok())
+        self.object_define_own_property_invoker(
+            invoker,
+            oid,
+            key,
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        )
     }
 }
 
