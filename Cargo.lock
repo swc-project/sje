@@ -219,8 +219,10 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sje"
 version = "0.0.0"
 dependencies = [
+ "sje_compiler",
  "sje_malloc",
- "sje_value",
+ "sje_runtime",
+ "sje_vm",
 ]
 
 [[package]]
@@ -256,6 +258,16 @@ name = "sje_value"
 version = "0.0.0"
 dependencies = [
  "fearless_simd",
+]
+
+[[package]]
+name = "sje_vm"
+version = "0.0.0"
+dependencies = [
+ "sje_compiler",
+ "sje_runtime",
+ "sje_value",
+ "smallvec",
 ]
 
 [[package]]
