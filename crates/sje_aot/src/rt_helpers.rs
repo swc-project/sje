@@ -85,7 +85,10 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sje_rt_shl", sje_rt_shl as *const u8),
         ("sje_rt_shr", sje_rt_shr as *const u8),
         ("sje_rt_ushr", sje_rt_ushr as *const u8),
+        ("sje_rt_inc", sje_rt_inc as *const u8),
+        ("sje_rt_dec", sje_rt_dec as *const u8),
         ("sje_rt_to_number", sje_rt_to_number as *const u8),
+        ("sje_rt_to_string", sje_rt_to_string as *const u8),
         ("sje_rt_to_boolean", sje_rt_to_boolean as *const u8),
         ("sje_rt_typeof", sje_rt_typeof as *const u8),
         ("sje_rt_strict_eq", sje_rt_strict_eq as *const u8),
@@ -108,6 +111,10 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sje_rt_delete_elem", sje_rt_delete_elem as *const u8),
         ("sje_rt_object_keys", sje_rt_object_keys as *const u8),
         ("sje_rt_set_proto", sje_rt_set_proto as *const u8),
+        (
+            "sje_rt_define_accessor",
+            sje_rt_define_accessor as *const u8,
+        ),
         ("sje_rt_make_closure", sje_rt_make_closure as *const u8),
         ("sje_rt_call", sje_rt_call as *const u8),
         ("sje_rt_call_method", sje_rt_call_method as *const u8),
@@ -135,104 +142,197 @@ unsafe fn args_slice<'a>(args_ptr: *const u64, argc: u32) -> &'a [JsValue] {
 }
 
 unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().add(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.add_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_sub(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().sub(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.sub_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_mul(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().mul(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.mul_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_div(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().div(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.div_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_rem(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().rem(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.rem_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_pow(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().pow(v(a), v(b)).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.pow_checked(vm, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_neg(ctx: *mut AotContext, a: u64) -> u64 {
-    let val = v(a);
-    let res = if let Some(i) = val.as_i32() {
-        if i == 0 {
-            JsValue::from_f64(-0.0)
-        } else if let Some(n) = i.checked_neg() {
-            JsValue::from_i32(n)
-        } else {
-            JsValue::from_f64(-(i as f64))
-        }
-    } else {
-        unsafe { JsValue::from_f64(-(*ctx).heap().to_number(val)) }
-    };
-    res.raw_bits()
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.neg_checked(vm, v(a));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_bit_not(ctx: *mut AotContext, a: u64) -> u64 {
-    unsafe { JsValue::from_i32(!(*ctx).heap().to_int32_val(v(a))).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_not_checked(vm, v(a));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_bit_and(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        JsValue::from_i32(h.to_int32_val(v(a)) & h.to_int32_val(v(b))).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 0, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_or(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        JsValue::from_i32(h.to_int32_val(v(a)) | h.to_int32_val(v(b))).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 1, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_bit_xor(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        JsValue::from_i32(h.to_int32_val(v(a)) ^ h.to_int32_val(v(b))).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 2, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_shl(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        let x = h.to_int32_val(v(a));
-        let y = h.to_uint32_val(v(b)) & 0x1f;
-        JsValue::from_i32(x.wrapping_shl(y)).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 3, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_shr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        let x = h.to_int32_val(v(a));
-        let y = h.to_uint32_val(v(b)) & 0x1f;
-        JsValue::from_i32(x.wrapping_shr(y)).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 4, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_ushr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let h = (*ctx).heap();
-        let x = h.to_uint32_val(v(a));
-        let y = h.to_uint32_val(v(b)) & 0x1f;
-        let r = x.wrapping_shr(y);
-        if r <= i32::MAX as u32 {
-            JsValue::from_i32(r as i32).raw_bits()
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.bit_op_checked(vm, 5, v(a), v(b));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_inc(ctx: *mut AotContext, a: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let val = v(a);
+        let res = if let Some(bid) = val.as_bigint_id() {
+            let next = heap.get_bigint(bid) + 1;
+            Ok(JsValue::from_bigint_id(heap.alloc_bigint(next)))
         } else {
-            JsValue::from_f64(r as f64).raw_bits()
-        }
+            heap.to_number_checked(vm, val)
+                .map(|n| JsValue::from_f64(n + 1.0))
+        };
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_dec(ctx: *mut AotContext, a: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let val = v(a);
+        let res = if let Some(bid) = val.as_bigint_id() {
+            let next = heap.get_bigint(bid) - 1;
+            Ok(JsValue::from_bigint_id(heap.alloc_bigint(next)))
+        } else {
+            heap.to_number_checked(vm, val)
+                .map(|n| JsValue::from_f64(n - 1.0))
+        };
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_to_number(ctx: *mut AotContext, a: u64) -> u64 {
-    unsafe { JsValue::from_number((*ctx).heap().to_number(v(a))).raw_bits() }
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_number_checked(vm, v(a)).map(JsValue::from_number);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_to_string(ctx: *mut AotContext, a: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_string_checked(vm, v(a)).map(JsValue::from_str_id);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
 }
 
 unsafe extern "C" fn sje_rt_to_boolean(ctx: *mut AotContext, a: u64) -> u64 {
@@ -386,8 +486,12 @@ unsafe extern "C" fn sje_rt_get_prop(
 ) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
-        let ic = &mut (*ctx).vm().prepared.ics[proto_id as usize][ic_idx as usize];
-        let res = (*ctx).heap().get_property_ic(v(obj), key, ic);
+        let vm = (*ctx).vm();
+        let mut ic = vm.prepared.ics[proto_id as usize][ic_idx as usize];
+        let res = (*ctx)
+            .heap()
+            .get_property_ic_invoker(vm, v(obj), key, &mut ic);
+        vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -403,11 +507,13 @@ unsafe extern "C" fn sje_rt_set_prop(
 ) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
-        let ic = &mut (*ctx).vm().prepared.ics[proto_id as usize][ic_idx as usize];
+        let vm = (*ctx).vm();
+        let mut ic = vm.prepared.ics[proto_id as usize][ic_idx as usize];
         let res = (*ctx)
             .heap()
-            .set_property_ic(v(obj), key, v(val), ic)
+            .set_property_ic_invoker(vm, v(obj), key, v(val), &mut ic)
             .map(|()| JsValue::UNDEFINED);
+        vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -415,16 +521,19 @@ unsafe extern "C" fn sje_rt_set_prop(
 
 unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
     unsafe {
-        let res = (*ctx).heap().get_element(v(obj), v(key));
+        let vm = (*ctx).vm();
+        let res = (*ctx).heap().get_element_invoker(vm, v(obj), v(key));
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, val: u64) -> u64 {
     unsafe {
+        let vm = (*ctx).vm();
         let res = (*ctx)
             .heap()
-            .set_element(v(obj), v(key), v(val))
+            .set_element_invoker(vm, v(obj), v(key), v(val))
             .map(|()| JsValue::UNDEFINED);
         (*ctx).refresh_views();
         (*ctx).finish(res)
@@ -466,6 +575,23 @@ unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64
     unsafe {
         if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
             (*ctx).heap().get_object_mut(oid).prototype = Some(pid);
+        }
+    }
+}
+
+unsafe extern "C" fn sje_rt_define_accessor(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    func: u64,
+    is_setter: u32,
+) {
+    unsafe {
+        if let Some(oid) = v(obj).as_obj_id() {
+            let heap = (*ctx).heap();
+            let pkey = heap.to_prop_key(v(key));
+            heap.object_define_accessor(oid, pkey, v(func), is_setter != 0);
+            (*ctx).refresh_views();
         }
     }
 }
@@ -526,10 +652,14 @@ unsafe extern "C" fn sje_rt_call_method(
         let recv = v(obj);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let ic = &mut vm.prepared.ics[proto_id as usize][ic_idx as usize];
-        let method = match heap.get_property_ic(recv, key, ic) {
-            Ok(m) => m,
+        let mut ic = vm.prepared.ics[proto_id as usize][ic_idx as usize];
+        let method = match heap.get_property_ic_invoker(vm, recv, key, &mut ic) {
+            Ok(m) => {
+                vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
+                m
+            }
             Err(e) => {
+                vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
                 (*ctx).last_error = Some(e);
                 return EXCEPTION_SENTINEL;
             }
@@ -599,6 +729,13 @@ unsafe extern "C" fn sje_rt_construct(
                 args,
                 Some(inst),
             )
+        } else if let Some(oid) = callee_val.as_obj_id()
+            && {
+                let no_ctor = heap.intern("__no_construct__");
+                heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+            }
+        {
+            Err(JsError::type_error("Target is not a constructor"))
         } else {
             vm.invoke(heap, callee_val, JsValue::UNDEFINED, args)
         };

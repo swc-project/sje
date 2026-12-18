@@ -41,6 +41,10 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
             }
             ConstValue::Null => out.push(4),
             ConstValue::Undefined => out.push(5),
+            ConstValue::BigInt(idx) => {
+                out.push(6);
+                write_u32(&mut out, idx);
+            }
         }
     }
 
@@ -86,6 +90,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
             3 => ConstValue::Bool(cur.read_u8()? != 0),
             4 => ConstValue::Null,
             5 => ConstValue::Undefined,
+            6 => ConstValue::BigInt(cur.read_u32()?),
             _ => return Err(format!("unknown constant tag {tag}")),
         };
         constants.push(val);
@@ -375,6 +380,19 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::DeleteElem { dst, obj, key } => write_rrr(out, 62, dst, obj, key),
         Instr::ObjectKeys { dst, obj } => write_rr(out, 63, dst, obj),
         Instr::SetProto { obj, proto } => write_rr(out, 64, obj, proto),
+        Instr::DefineAccessor {
+            obj,
+            key,
+            func,
+            is_setter,
+        } => {
+            out.push(74);
+            write_u16(out, obj);
+            write_u16(out, key);
+            write_u16(out, func);
+            out.push(u8::from(is_setter));
+        }
+        Instr::ToString { dst, src } => write_rr(out, 75, dst, src),
         Instr::MakeClosure { dst, proto_id } => {
             out.push(65);
             write_u16(out, dst);
@@ -789,6 +807,16 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
             val: cur.read_u16()?,
         },
         73 => Instr::Nop,
+        74 => Instr::DefineAccessor {
+            obj: cur.read_u16()?,
+            key: cur.read_u16()?,
+            func: cur.read_u16()?,
+            is_setter: cur.read_u8()? != 0,
+        },
+        75 => Instr::ToString {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })
 }

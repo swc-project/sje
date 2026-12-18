@@ -25,6 +25,8 @@ fearless_simd          = "1.3.0"
 # repository. It is not on crates.io: the name `mimalloc` there belongs to
 # another crate (purpleprotocol/mimalloc_rust).
 mimalloc               = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2" }
+num-bigint             = "0.5.1"
+num-traits             = "0.2.19"
 rustc-hash             = "2.1.4"
 sje_aot                = { path = "crates/sje_aot" }
 sje_compiler           = { path = "crates/sje_compiler" }

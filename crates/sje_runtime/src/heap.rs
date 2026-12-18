@@ -2,9 +2,11 @@
 
 use std::time::Instant;
 
+use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sje_value::{
-    ArrId, ErrId, FuncId, JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId, simd_str,
+    ArrId, BigIntId, ErrId, FuncId, JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId,
+    simd_str,
 };
 use smallvec::SmallVec;
 
@@ -128,6 +130,39 @@ impl JsString {
     }
 }
 
+/// Unified property key supporting both string and symbol keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropKey {
+    Str(StrId),
+    Sym(SymId),
+}
+
+/// Property storage kind (data vs accessor descriptor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropKind {
+    Data { writable: bool },
+    Accessor { get: JsValue, set: JsValue },
+}
+
+/// ECMAScript property descriptor attributes for non-default properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropAttrs {
+    pub kind: PropKind,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl Default for PropAttrs {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            kind: PropKind::Data { writable: true },
+            enumerable: true,
+            configurable: true,
+        }
+    }
+}
+
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 #[derive(Clone, Debug)]
 pub struct JsObject {
@@ -136,6 +171,11 @@ pub struct JsObject {
     pub prototype: Option<ObjId>,
     pub dict: Option<FxHashMap<StrId, JsValue>>,
     pub dict_order: Option<Vec<StrId>>,
+    pub symbol_props: Option<Box<FxHashMap<SymId, JsValue>>>,
+    pub symbol_order: Option<Box<Vec<SymId>>>,
+    pub attrs: Option<Box<FxHashMap<PropKey, PropAttrs>>>,
+    pub extensible: bool,
+    pub sealed: bool,
     pub frozen: bool,
     pub constructor_tag: Option<JsValue>,
 }
@@ -149,6 +189,11 @@ impl JsObject {
             prototype,
             dict: None,
             dict_order: None,
+            symbol_props: None,
+            symbol_order: None,
+            attrs: None,
+            extensible: true,
+            sealed: false,
             frozen: false,
             constructor_tag: None,
         }
@@ -162,9 +207,24 @@ impl JsObject {
             prototype,
             dict: None,
             dict_order: None,
+            symbol_props: None,
+            symbol_order: None,
+            attrs: None,
+            extensible: true,
+            sealed: false,
             frozen: false,
             constructor_tag: None,
         }
+    }
+
+    /// Returns `true` when the object qualifies for inline shape-IC fast paths.
+    #[inline(always)]
+    pub fn is_fast_shape(&self) -> bool {
+        self.dict.is_none()
+            && !self.frozen
+            && !self.sealed
+            && self.extensible
+            && self.attrs.is_none()
     }
 }
 
@@ -203,6 +263,7 @@ pub struct JsClosure {
 pub enum CollectionKey {
     Raw(u64),
     Str(String),
+    BigInt(BigInt),
 }
 
 /// Heap-allocated insertion-ordered JavaScript `Map`.
@@ -264,6 +325,26 @@ pub struct WellKnownStrings {
     pub syntax_error: StrId,
 }
 
+/// Well-known ECMAScript symbols (`Symbol.*`).
+#[derive(Clone, Copy, Debug)]
+pub struct WellKnownSymbols {
+    pub iterator: SymId,
+    pub async_iterator: SymId,
+    pub to_string_tag: SymId,
+    pub to_primitive: SymId,
+    pub has_instance: SymId,
+    pub is_concat_spreadable: SymId,
+    pub species: SymId,
+    pub match_sym: SymId,
+    pub match_all: SymId,
+    pub replace: SymId,
+    pub search: SymId,
+    pub split: SymId,
+    pub unscopables: SymId,
+    pub dispose: SymId,
+    pub async_dispose: SymId,
+}
+
 /// Built-in prototype object handles.
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinPrototypes {
@@ -271,6 +352,9 @@ pub struct BuiltinPrototypes {
     pub array_proto: ObjId,
     pub string_proto: ObjId,
     pub number_proto: ObjId,
+    pub boolean_proto: ObjId,
+    pub bigint_proto: ObjId,
+    pub symbol_proto: ObjId,
     pub function_proto: ObjId,
     pub map_proto: ObjId,
     pub set_proto: ObjId,
@@ -352,8 +436,14 @@ pub struct Heap {
     free_errors: Vec<u32>,
 
     pub symbols: Vec<JsSymbol>,
+    pub symbol_registry: FxHashMap<String, SymId>,
+    pub symbol_registry_rev: FxHashMap<SymId, String>,
+
+    pub bigints: Vec<Option<BigInt>>,
+    free_bigints: Vec<u32>,
 
     pub well_known: WellKnownStrings,
+    pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
@@ -362,6 +452,9 @@ pub struct Heap {
     pub array_methods: FxHashMap<StrId, NativeFnId>,
     pub string_methods: FxHashMap<StrId, NativeFnId>,
     pub number_methods: FxHashMap<StrId, NativeFnId>,
+    pub boolean_methods: FxHashMap<StrId, NativeFnId>,
+    pub bigint_methods: FxHashMap<StrId, NativeFnId>,
+    pub symbol_methods: FxHashMap<StrId, NativeFnId>,
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
@@ -456,11 +549,41 @@ impl Heap {
         let array_proto = alloc_proto(Some(object_proto));
         let string_proto = alloc_proto(Some(object_proto));
         let number_proto = alloc_proto(Some(object_proto));
+        let boolean_proto = alloc_proto(Some(object_proto));
+        let bigint_proto = alloc_proto(Some(object_proto));
+        let symbol_proto = alloc_proto(Some(object_proto));
         let function_proto = alloc_proto(Some(object_proto));
         let map_proto = alloc_proto(Some(object_proto));
         let set_proto = alloc_proto(Some(object_proto));
         let error_proto = alloc_proto(Some(object_proto));
         let global_obj = alloc_proto(Some(object_proto));
+
+        let mut symbols = Vec::with_capacity(32);
+        let mut alloc_wk_sym = |desc: &str| -> SymId {
+            let desc_id = intern(desc);
+            let id = SymId(symbols.len() as u32);
+            symbols.push(JsSymbol {
+                description: Some(desc_id),
+            });
+            id
+        };
+        let well_known_symbols = WellKnownSymbols {
+            iterator: alloc_wk_sym("Symbol.iterator"),
+            async_iterator: alloc_wk_sym("Symbol.asyncIterator"),
+            to_string_tag: alloc_wk_sym("Symbol.toStringTag"),
+            to_primitive: alloc_wk_sym("Symbol.toPrimitive"),
+            has_instance: alloc_wk_sym("Symbol.hasInstance"),
+            is_concat_spreadable: alloc_wk_sym("Symbol.isConcatSpreadable"),
+            species: alloc_wk_sym("Symbol.species"),
+            match_sym: alloc_wk_sym("Symbol.match"),
+            match_all: alloc_wk_sym("Symbol.matchAll"),
+            replace: alloc_wk_sym("Symbol.replace"),
+            search: alloc_wk_sym("Symbol.search"),
+            split: alloc_wk_sym("Symbol.split"),
+            unscopables: alloc_wk_sym("Symbol.unscopables"),
+            dispose: alloc_wk_sym("Symbol.dispose"),
+            async_dispose: alloc_wk_sym("Symbol.asyncDispose"),
+        };
 
         Self {
             shapes: ShapeTable::new(),
@@ -484,13 +607,21 @@ impl Heap {
             free_sets: Vec::new(),
             errors: Vec::new(),
             free_errors: Vec::new(),
-            symbols: Vec::new(),
+            symbols,
+            symbol_registry: FxHashMap::default(),
+            symbol_registry_rev: FxHashMap::default(),
+            bigints: Vec::new(),
+            free_bigints: Vec::new(),
             well_known,
+            well_known_symbols,
             protos: BuiltinPrototypes {
                 object_proto,
                 array_proto,
                 string_proto,
                 number_proto,
+                boolean_proto,
+                bigint_proto,
+                symbol_proto,
                 function_proto,
                 map_proto,
                 set_proto,
@@ -501,6 +632,9 @@ impl Heap {
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
+            boolean_methods: FxHashMap::default(),
+            bigint_methods: FxHashMap::default(),
+            symbol_methods: FxHashMap::default(),
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
@@ -666,7 +800,7 @@ impl Heap {
         }
     }
 
-    /// Refreshes `fast_objects[id]` after any layout, shape, or freeze change.
+    /// Refreshes `fast_objects[id]` after any layout, shape, or descriptor change.
     #[inline(always)]
     pub fn sync_object_view(&mut self, id: ObjId) {
         let idx = id.index();
@@ -674,7 +808,7 @@ impl Heap {
             Some(obj) => FastObjectView {
                 slots: obj.slots.as_mut_ptr() as *mut u64,
                 shape_id: obj.shape_id,
-                flags: u32::from(obj.dict.is_some() || obj.frozen),
+                flags: u32::from(!obj.is_fast_shape()),
             },
             None => FastObjectView::default(),
         };
@@ -888,6 +1022,47 @@ impl Heap {
         &self.symbols[id.index()]
     }
 
+    /// Looks up or creates a symbol in the global symbol registry (`Symbol.for`).
+    pub fn symbol_for(&mut self, key: &str) -> SymId {
+        if let Some(&id) = self.symbol_registry.get(key) {
+            return id;
+        }
+        let desc = self.intern(key);
+        let id = self.alloc_symbol(Some(desc));
+        self.symbol_registry.insert(key.to_owned(), id);
+        self.symbol_registry_rev.insert(id, key.to_owned());
+        id
+    }
+
+    /// Returns the global registry key for `sym`, if registered via `Symbol.for`.
+    pub fn symbol_key_for(&self, sym: SymId) -> Option<&str> {
+        self.symbol_registry_rev.get(&sym).map(String::as_str)
+    }
+
+    /// Allocates a heap `BigInt`.
+    #[inline]
+    pub fn alloc_bigint(&mut self, val: BigInt) -> BigIntId {
+        self.alloc_since_gc += 1;
+        if let Some(slot) = self.free_bigints.pop() {
+            self.bigints[slot as usize] = Some(val);
+            BigIntId(slot)
+        } else {
+            let id = BigIntId(self.bigints.len() as u32);
+            self.bigints.push(Some(val));
+            id
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_bigint(&self, id: BigIntId) -> &BigInt {
+        self.bigints[id.index()].as_ref().expect("valid BigIntId")
+    }
+
+    #[inline]
+    pub fn bigints_eq(&self, a: BigIntId, b: BigIntId) -> bool {
+        a == b || self.get_bigint(a) == self.get_bigint(b)
+    }
+
     /// Defines a global binding both in the fast global map and on `globalThis`.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
@@ -912,6 +1087,9 @@ impl Heap {
         if let Some(sid) = val.as_str_id() {
             return CollectionKey::Str(self.get_str(sid).to_owned());
         }
+        if let Some(bid) = val.as_bigint_id() {
+            return CollectionKey::BigInt(self.get_bigint(bid).clone());
+        }
         if let Some(n) = val.as_number() {
             if n == 0.0 {
                 return CollectionKey::Raw(JsValue::ZERO.raw_bits());
@@ -924,11 +1102,34 @@ impl Heap {
         CollectionKey::Raw(val.raw_bits())
     }
 
+    /// Fast inline-cache hit path for plain objects without descriptors/accessors.
+    #[inline(always)]
+    pub fn get_object_prop_ic_fast(&self, obj_id: ObjId, ic: &ShapeIc) -> Option<JsValue> {
+        let obj = self.get_object(obj_id);
+        if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
+            Some(obj.slots[ic.slot as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Fast inline-cache hit path for mutating an existing own data property on a plain object.
+    #[inline(always)]
+    pub fn set_object_prop_ic_fast(&mut self, obj_id: ObjId, value: JsValue, ic: &ShapeIc) -> bool {
+        let obj = self.get_object_mut(obj_id);
+        if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
+            obj.slots[ic.slot as usize] = value;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reads an own property from `obj_id` using a monomorphic inline cache.
     #[inline(always)]
     pub fn get_object_prop_ic(&self, obj_id: ObjId, key: StrId, ic: &mut ShapeIc) -> JsValue {
         let obj = self.get_object(obj_id);
-        if obj.shape_id == ic.shape_id && obj.dict.is_none() {
+        if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
             return obj.slots[ic.slot as usize];
         }
         self.get_object_prop_slow(obj_id, key, Some(ic))
@@ -950,7 +1151,10 @@ impl Heap {
                     return val;
                 }
             } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
-                if is_own && let Some(cache) = ic {
+                if is_own
+                    && obj.is_fast_shape()
+                    && let Some(cache) = ic
+                {
                     cache.shape_id = obj.shape_id;
                     cache.slot = slot;
                 }
@@ -960,6 +1164,503 @@ impl Heap {
             is_own = false;
         }
         JsValue::UNDEFINED
+    }
+
+    /// Reads an own or inherited symbol-keyed data property from `obj_id`.
+    pub fn get_object_symbol_prop(&self, obj_id: ObjId, sym: SymId) -> JsValue {
+        let mut cur = Some(obj_id);
+        while let Some(oid) = cur {
+            let obj = self.get_object(oid);
+            if let Some(sym_props) = &obj.symbol_props
+                && let Some(&val) = sym_props.get(&sym)
+            {
+                return val;
+            }
+            cur = obj.prototype;
+        }
+        JsValue::UNDEFINED
+    }
+
+    /// Returns `true` if `obj_id` has an own symbol property `sym`.
+    pub fn has_own_object_symbol_prop(&self, obj_id: ObjId, sym: SymId) -> bool {
+        self.get_object(obj_id)
+            .symbol_props
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&sym))
+    }
+
+    /// Returns `true` if `obj_id` or its prototype chain has symbol property `sym`.
+    pub fn has_object_symbol_prop(&self, obj_id: ObjId, sym: SymId) -> bool {
+        let mut cur = Some(obj_id);
+        while let Some(oid) = cur {
+            if self.has_own_object_symbol_prop(oid, sym) {
+                return true;
+            }
+            cur = self.get_object(oid).prototype;
+        }
+        false
+    }
+
+    /// Sets an own symbol property on `obj_id`, respecting extensibility and writability.
+    pub fn set_object_symbol_prop(&mut self, obj_id: ObjId, sym: SymId, value: JsValue) -> bool {
+        let pkey = PropKey::Sym(sym);
+        let obj = self.get_object(obj_id);
+        if obj.frozen {
+            return false;
+        }
+        let exists = obj
+            .symbol_props
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&sym));
+        if !exists && (!obj.extensible || obj.sealed) {
+            return false;
+        }
+        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey)) {
+            match attrs.kind {
+                PropKind::Data { writable: false } => return false,
+                PropKind::Accessor { .. } => return false,
+                PropKind::Data { writable: true } => {}
+            }
+        }
+        let obj = self.get_object_mut(obj_id);
+        let map = obj
+            .symbol_props
+            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+        let inserted = map.insert(sym, value).is_none();
+        if inserted {
+            let order = obj.symbol_order.get_or_insert_with(|| Box::new(Vec::new()));
+            order.push(sym);
+        }
+        true
+    }
+
+    /// Deletes an own symbol property on `obj_id`, respecting configurability.
+    pub fn delete_object_symbol_prop(&mut self, obj_id: ObjId, sym: SymId) -> bool {
+        let pkey = PropKey::Sym(sym);
+        let obj = self.get_object(obj_id);
+        if !self.has_own_object_symbol_prop(obj_id, sym) {
+            return true;
+        }
+        if obj.frozen || obj.sealed {
+            return false;
+        }
+        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey))
+            && !attrs.configurable
+        {
+            return false;
+        }
+        let obj = self.get_object_mut(obj_id);
+        if let Some(map) = &mut obj.symbol_props {
+            map.remove(&sym);
+        }
+        if let Some(order) = &mut obj.symbol_order {
+            order.retain(|&s| s != sym);
+        }
+        if let Some(attrs) = &mut obj.attrs {
+            attrs.remove(&pkey);
+        }
+        true
+    }
+
+    /// Returns own symbol keys of `obj_id` in insertion order.
+    pub fn object_own_symbols(&self, obj_id: ObjId) -> Vec<SymId> {
+        self.get_object(obj_id)
+            .symbol_order
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns property attributes for an own property on `obj_id`, if present.
+    pub fn get_own_prop_attrs(&self, obj_id: ObjId, key: PropKey) -> Option<PropAttrs> {
+        let has = match key {
+            PropKey::Str(s) => self.has_own_object_prop(obj_id, s),
+            PropKey::Sym(s) => self.has_own_object_symbol_prop(obj_id, s),
+        };
+        if !has {
+            return None;
+        }
+        let obj = self.get_object(obj_id);
+        let mut attrs = obj
+            .attrs
+            .as_ref()
+            .and_then(|m| m.get(&key).copied())
+            .unwrap_or_default();
+        if obj.frozen {
+            attrs.configurable = false;
+            if let PropKind::Data { ref mut writable } = attrs.kind {
+                *writable = false;
+            }
+        } else if obj.sealed {
+            attrs.configurable = false;
+        }
+        Some(attrs)
+    }
+
+    /// Looks up a property descriptor along the prototype chain, returning
+    /// `(owner_obj, attrs, raw_data_value)` if found.
+    pub fn lookup_prop_in_chain(
+        &self,
+        obj_id: ObjId,
+        key: PropKey,
+    ) -> Option<(ObjId, PropAttrs, JsValue)> {
+        let mut cur = Some(obj_id);
+        while let Some(oid) = cur {
+            let obj = self.get_object(oid);
+            let found_val = match key {
+                PropKey::Str(s) => {
+                    if let Some(dict) = &obj.dict {
+                        dict.get(&s).copied()
+                    } else {
+                        self.shapes
+                            .lookup_slot(obj.shape_id, s)
+                            .map(|slot| obj.slots[slot as usize])
+                    }
+                }
+                PropKey::Sym(s) => obj.symbol_props.as_ref().and_then(|m| m.get(&s).copied()),
+            };
+            if let Some(val) = found_val {
+                let attrs = self.get_own_prop_attrs(oid, key).unwrap_or_default();
+                return Some((oid, attrs, val));
+            }
+            cur = obj.prototype;
+        }
+        None
+    }
+
+    /// Writes a raw own data slot on `obj_id` bypassing writability/extensibility
+    /// checks (used internally by `Object.defineProperty` and object initialization).
+    pub fn force_set_own_raw_value(&mut self, obj_id: ObjId, key: PropKey, value: JsValue) {
+        match key {
+            PropKey::Str(s) => {
+                let shape_id = self.get_object(obj_id).shape_id;
+                if self.get_object(obj_id).dict.is_some() {
+                    let obj = self.get_object_mut(obj_id);
+                    let inserted = obj.dict.as_mut().unwrap().insert(s, value).is_none();
+                    if inserted && let Some(order) = &mut obj.dict_order {
+                        order.push(s);
+                    }
+                } else if let Some(slot) = self.shapes.lookup_slot(shape_id, s) {
+                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, s) {
+                    let obj = self.get_object_mut(obj_id);
+                    obj.shape_id = new_shape;
+                    obj.slots.push(value);
+                    self.sync_object_view(obj_id);
+                } else {
+                    self.convert_object_to_dict(obj_id);
+                    let obj = self.get_object_mut(obj_id);
+                    obj.dict.as_mut().unwrap().insert(s, value);
+                    obj.dict_order.as_mut().unwrap().push(s);
+                }
+            }
+            PropKey::Sym(sym) => {
+                let obj = self.get_object_mut(obj_id);
+                let map = obj
+                    .symbol_props
+                    .get_or_insert_with(|| Box::new(FxHashMap::default()));
+                let inserted = map.insert(sym, value).is_none();
+                if inserted {
+                    let order = obj.symbol_order.get_or_insert_with(|| Box::new(Vec::new()));
+                    order.push(sym);
+                }
+            }
+        }
+    }
+
+    /// Defines or updates a getter or setter accessor on `obj_id` (used for
+    /// object literal `{ get k() {}, set k(v) {} }` and class accessors).
+    pub fn object_define_accessor(
+        &mut self,
+        obj_id: ObjId,
+        key: PropKey,
+        func: JsValue,
+        is_setter: bool,
+    ) {
+        let existing = self
+            .get_object(obj_id)
+            .attrs
+            .as_ref()
+            .and_then(|m| m.get(&key).copied());
+        let (mut get, mut set) = match existing {
+            Some(PropAttrs {
+                kind: PropKind::Accessor { get, set },
+                ..
+            }) => (get, set),
+            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+        };
+        if is_setter {
+            set = func;
+        } else {
+            get = func;
+        }
+        self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
+        let new_attrs = PropAttrs {
+            kind: PropKind::Accessor { get, set },
+            enumerable: true,
+            configurable: true,
+        };
+        let obj = self.get_object_mut(obj_id);
+        obj.attrs
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
+            .insert(key, new_attrs);
+        self.sync_object_view(obj_id);
+    }
+
+    /// Defines an own property with explicit attributes per `OrdinaryDefineOwnProperty`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn object_define_own_property(
+        &mut self,
+        obj_id: ObjId,
+        key: PropKey,
+        value: Option<JsValue>,
+        writable: Option<bool>,
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+        enumerable: Option<bool>,
+        configurable: Option<bool>,
+    ) -> crate::error::JsResult<()> {
+        let is_accessor_desc = get.is_some() || set.is_some();
+        let is_data_desc = value.is_some() || writable.is_some();
+        if is_accessor_desc && is_data_desc {
+            return Err(crate::error::JsError::type_error(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
+
+        let current = self.get_own_prop_attrs(obj_id, key);
+        if let Some(cur) = current {
+            if !cur.configurable {
+                if configurable == Some(true) {
+                    return Err(crate::error::JsError::type_error(
+                        "Cannot redefine non-configurable property",
+                    ));
+                }
+                if let Some(e) = enumerable
+                    && e != cur.enumerable
+                {
+                    return Err(crate::error::JsError::type_error(
+                        "Cannot redefine non-configurable property",
+                    ));
+                }
+                match cur.kind {
+                    PropKind::Data { writable: cur_w } => {
+                        if is_accessor_desc {
+                            return Err(crate::error::JsError::type_error(
+                                "Cannot redefine non-configurable property",
+                            ));
+                        }
+                        if !cur_w {
+                            if writable == Some(true) {
+                                return Err(crate::error::JsError::type_error(
+                                    "Cannot redefine non-configurable property",
+                                ));
+                            }
+                            if let Some(new_v) = value {
+                                let cur_v = self
+                                    .get_own_raw_value(obj_id, key)
+                                    .unwrap_or(JsValue::UNDEFINED);
+                                if !self.same_value(cur_v, new_v) {
+                                    return Err(crate::error::JsError::type_error(
+                                        "Cannot redefine non-configurable property",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    PropKind::Accessor {
+                        get: cur_g,
+                        set: cur_s,
+                    } => {
+                        if is_data_desc {
+                            return Err(crate::error::JsError::type_error(
+                                "Cannot redefine non-configurable property",
+                            ));
+                        }
+                        if let Some(new_g) = get
+                            && !self.same_value(cur_g, new_g)
+                        {
+                            return Err(crate::error::JsError::type_error(
+                                "Cannot redefine non-configurable property",
+                            ));
+                        }
+                        if let Some(new_s) = set
+                            && !self.same_value(cur_s, new_s)
+                        {
+                            return Err(crate::error::JsError::type_error(
+                                "Cannot redefine non-configurable property",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let new_kind = if is_accessor_desc {
+                let (prev_g, prev_s) = match cur.kind {
+                    PropKind::Accessor { get, set } => (get, set),
+                    PropKind::Data { .. } => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+                };
+                self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
+                PropKind::Accessor {
+                    get: get.unwrap_or(prev_g),
+                    set: set.unwrap_or(prev_s),
+                }
+            } else if is_data_desc {
+                let prev_w = match cur.kind {
+                    PropKind::Data { writable } => writable,
+                    PropKind::Accessor { .. } => false,
+                };
+                if let Some(v) = value {
+                    self.force_set_own_raw_value(obj_id, key, v);
+                } else if matches!(cur.kind, PropKind::Accessor { .. }) {
+                    self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
+                }
+                PropKind::Data {
+                    writable: writable.unwrap_or(prev_w),
+                }
+            } else {
+                cur.kind
+            };
+
+            let new_attrs = PropAttrs {
+                kind: new_kind,
+                enumerable: enumerable.unwrap_or(cur.enumerable),
+                configurable: configurable.unwrap_or(cur.configurable),
+            };
+            let obj = self.get_object_mut(obj_id);
+            obj.attrs
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .insert(key, new_attrs);
+            self.sync_object_view(obj_id);
+            return Ok(());
+        }
+
+        // New property: object must be extensible.
+        let obj = self.get_object(obj_id);
+        if !obj.extensible || obj.sealed || obj.frozen {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define property on non-extensible object",
+            ));
+        }
+
+        let new_kind = if is_accessor_desc {
+            self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
+            PropKind::Accessor {
+                get: get.unwrap_or(JsValue::UNDEFINED),
+                set: set.unwrap_or(JsValue::UNDEFINED),
+            }
+        } else {
+            self.force_set_own_raw_value(obj_id, key, value.unwrap_or(JsValue::UNDEFINED));
+            PropKind::Data {
+                writable: writable.unwrap_or(false),
+            }
+        };
+        let new_attrs = PropAttrs {
+            kind: new_kind,
+            enumerable: enumerable.unwrap_or(false),
+            configurable: configurable.unwrap_or(false),
+        };
+        let is_default = new_attrs == PropAttrs::default();
+        if !is_default || self.get_object(obj_id).attrs.is_some() {
+            let obj = self.get_object_mut(obj_id);
+            obj.attrs
+                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                .insert(key, new_attrs);
+            self.sync_object_view(obj_id);
+        }
+        Ok(())
+    }
+
+    /// Reads the raw stored slot value for an own property on `obj_id`.
+    pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
+        let obj = self.get_object(obj_id);
+        match key {
+            PropKey::Str(s) => {
+                if let Some(dict) = &obj.dict {
+                    dict.get(&s).copied()
+                } else {
+                    self.shapes
+                        .lookup_slot(obj.shape_id, s)
+                        .map(|slot| obj.slots[slot as usize])
+                }
+            }
+            PropKey::Sym(sym) => obj.symbol_props.as_ref().and_then(|m| m.get(&sym).copied()),
+        }
+    }
+
+    /// Marks `obj_id` as non-extensible (`Object.preventExtensions`).
+    pub fn object_prevent_extensions(&mut self, obj_id: ObjId) {
+        self.get_object_mut(obj_id).extensible = false;
+        self.sync_object_view(obj_id);
+    }
+
+    /// Seals `obj_id` (`Object.seal`).
+    pub fn object_seal(&mut self, obj_id: ObjId) {
+        let obj = self.get_object_mut(obj_id);
+        obj.extensible = false;
+        obj.sealed = true;
+        self.sync_object_view(obj_id);
+    }
+
+    /// Freezes `obj_id` (`Object.freeze`).
+    pub fn object_freeze(&mut self, obj_id: ObjId) {
+        let obj = self.get_object_mut(obj_id);
+        obj.extensible = false;
+        obj.sealed = true;
+        obj.frozen = true;
+        self.sync_object_view(obj_id);
+    }
+
+    /// Returns `true` if `obj_id` is sealed (`Object.isSealed`).
+    pub fn object_is_sealed(&self, obj_id: ObjId) -> bool {
+        let obj = self.get_object(obj_id);
+        if obj.sealed || obj.frozen {
+            return true;
+        }
+        if obj.extensible {
+            return false;
+        }
+        for k in self.object_own_all_keys(obj_id) {
+            if let Some(attrs) = self.get_own_prop_attrs(obj_id, PropKey::Str(k))
+                && attrs.configurable
+            {
+                return false;
+            }
+        }
+        for s in self.object_own_symbols(obj_id) {
+            if let Some(attrs) = self.get_own_prop_attrs(obj_id, PropKey::Sym(s))
+                && attrs.configurable
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `obj_id` is frozen (`Object.isFrozen`).
+    pub fn object_is_frozen(&self, obj_id: ObjId) -> bool {
+        let obj = self.get_object(obj_id);
+        if obj.frozen {
+            return true;
+        }
+        if obj.extensible {
+            return false;
+        }
+        for k in self.object_own_all_keys(obj_id) {
+            if let Some(attrs) = self.get_own_prop_attrs(obj_id, PropKey::Str(k))
+                && (attrs.configurable || matches!(attrs.kind, PropKind::Data { writable: true }))
+            {
+                return false;
+            }
+        }
+        for s in self.object_own_symbols(obj_id) {
+            if let Some(attrs) = self.get_own_prop_attrs(obj_id, PropKey::Sym(s))
+                && (attrs.configurable || matches!(attrs.kind, PropKind::Data { writable: true }))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `true` if `obj_id` has an own property named `key`.
@@ -994,7 +1695,7 @@ impl Heap {
         ic: &mut ShapeIc,
     ) {
         let obj = self.get_object_mut(obj_id);
-        if obj.shape_id == ic.shape_id && obj.dict.is_none() && !obj.frozen {
+        if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
             obj.slots[ic.slot as usize] = value;
             return;
         }
@@ -1014,11 +1715,22 @@ impl Heap {
         value: JsValue,
         ic: Option<&mut ShapeIc>,
     ) {
-        if self.get_object(obj_id).frozen {
+        let obj = self.get_object(obj_id);
+        if obj.frozen {
             return;
         }
-        let shape_id = self.get_object(obj_id).shape_id;
-        let is_dict = self.get_object(obj_id).dict.is_some();
+        let exists = self.has_own_object_prop(obj_id, key);
+        if !exists && (!obj.extensible || obj.sealed) {
+            return;
+        }
+        if exists
+            && let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&PropKey::Str(key)))
+            && !matches!(attrs.kind, PropKind::Data { writable: true })
+        {
+            return;
+        }
+        let shape_id = obj.shape_id;
+        let is_dict = obj.dict.is_some();
 
         if is_dict {
             let obj = self.get_object_mut(obj_id);
@@ -1033,7 +1745,9 @@ impl Heap {
         if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
             let obj = self.get_object_mut(obj_id);
             obj.slots[slot as usize] = value;
-            if let Some(cache) = ic {
+            if obj.is_fast_shape()
+                && let Some(cache) = ic
+            {
                 cache.shape_id = shape_id;
                 cache.slot = slot;
             }
@@ -1044,8 +1758,9 @@ impl Heap {
             let obj = self.get_object_mut(obj_id);
             obj.shape_id = new_shape;
             obj.slots.push(value);
+            let is_fast = obj.is_fast_shape();
             self.sync_object_view(obj_id);
-            if let Some(cache) = ic {
+            if is_fast && let Some(cache) = ic {
                 cache.shape_id = new_shape;
                 cache.slot = slot;
             }
@@ -1060,17 +1775,19 @@ impl Heap {
 
     /// Deletes an own property on `obj_id`, converting to dictionary mode if needed.
     pub fn delete_object_prop(&mut self, obj_id: ObjId, key: StrId) -> bool {
-        if self.get_object(obj_id).frozen {
+        if !self.has_own_object_prop(obj_id, key) {
+            return true;
+        }
+        let obj = self.get_object(obj_id);
+        if obj.frozen || obj.sealed {
             return false;
         }
-        if self.get_object(obj_id).dict.is_none() {
-            if self
-                .shapes
-                .lookup_slot(self.get_object(obj_id).shape_id, key)
-                .is_none()
-            {
-                return true;
-            }
+        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&PropKey::Str(key)))
+            && !attrs.configurable
+        {
+            return false;
+        }
+        if obj.dict.is_none() {
             self.convert_object_to_dict(obj_id);
         }
         let obj = self.get_object_mut(obj_id);
@@ -1079,6 +1796,9 @@ impl Heap {
             && let Some(order) = &mut obj.dict_order
         {
             order.retain(|&k| k != key);
+        }
+        if let Some(attrs) = &mut obj.attrs {
+            attrs.remove(&PropKey::Str(key));
         }
         true
     }
@@ -1097,14 +1817,25 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
-    /// Returns own enumerable keys of `obj_id` in insertion order.
-    pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
+    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
+    pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
         if let Some(order) = &obj.dict_order {
             order.clone()
         } else {
             self.shapes.get(obj.shape_id).keys.clone()
         }
+    }
+
+    /// Returns own enumerable string keys of `obj_id` in insertion order.
+    pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
+        let all = self.object_own_all_keys(obj_id);
+        let Some(attrs) = &self.get_object(obj_id).attrs else {
+            return all;
+        };
+        all.into_iter()
+            .filter(|&k| attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable))
+            .collect()
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.
@@ -1144,8 +1875,9 @@ impl Heap {
         let mut marked_sets = FxHashSet::default();
         let mut marked_errs = FxHashSet::default();
         let mut marked_strs = FxHashSet::default();
+        let mut marked_bigints = FxHashSet::default();
 
-        let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 16);
+        let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
         worklist.extend(self.globals.values().copied());
         worklist.push(JsValue::from_obj_id(self.global_obj));
@@ -1153,6 +1885,9 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.array_proto));
         worklist.push(JsValue::from_obj_id(self.protos.string_proto));
         worklist.push(JsValue::from_obj_id(self.protos.number_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.boolean_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.bigint_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.symbol_proto));
         worklist.push(JsValue::from_obj_id(self.protos.function_proto));
         worklist.push(JsValue::from_obj_id(self.protos.map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.set_proto));
@@ -1164,6 +1899,8 @@ impl Heap {
             }
             if let Some(sid) = val.as_str_id() {
                 marked_strs.insert(sid.0);
+            } else if let Some(bid) = val.as_bigint_id() {
+                marked_bigints.insert(bid.0);
             } else if let Some(oid) = val.as_obj_id() {
                 if !marked_objs.insert(oid.0) {
                     continue;
@@ -1180,6 +1917,19 @@ impl Heap {
                         for (&k, &v) in dict {
                             marked_strs.insert(k.0);
                             worklist.push(v);
+                        }
+                    }
+                    if let Some(sym_props) = &obj.symbol_props {
+                        for &v in sym_props.values() {
+                            worklist.push(v);
+                        }
+                    }
+                    if let Some(attrs) = &obj.attrs {
+                        for a in attrs.values() {
+                            if let PropKind::Accessor { get, set } = a.kind {
+                                worklist.push(get);
+                                worklist.push(set);
+                            }
                         }
                     }
                 }
@@ -1306,6 +2056,13 @@ impl Heap {
             {
                 *slot = None;
                 self.free_strings.push(i as u32);
+                freed += 1;
+            }
+        }
+        for (i, slot) in self.bigints.iter_mut().enumerate() {
+            if slot.is_some() && !marked_bigints.contains(&(i as u32)) {
+                *slot = None;
+                self.free_bigints.push(i as u32);
                 freed += 1;
             }
         }

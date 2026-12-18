@@ -1,12 +1,35 @@
 //! ECMAScript abstract and runtime value operations on `Heap`.
 
-use sje_value::{JsValue, StrId, format_js_i32, format_js_number, to_int32, to_uint32};
+use std::cmp::Ordering;
+
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive as NumToPrimitive, Zero};
+use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32, to_uint32};
 
 use crate::{
     error::{JsError, JsResult},
-    heap::Heap,
+    heap::{Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
     shape::ShapeIc,
 };
+
+/// Hint passed to ECMAScript `ToPrimitive` (`Symbol.toPrimitive`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
+impl PrimitiveHint {
+    #[inline(always)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Number => "number",
+            Self::String => "string",
+        }
+    }
+}
 
 impl Heap {
     /// Evaluates ECMAScript `ToBoolean`.
@@ -18,7 +41,116 @@ impl Heap {
         if let Some(sid) = val.as_str_id() {
             return !self.get_str(sid).is_empty();
         }
+        if let Some(bid) = val.as_bigint_id() {
+            return !self.get_bigint(bid).is_zero();
+        }
         true
+    }
+
+    /// Evaluates ECMAScript `ToPrimitive` (ECMA-262 §7.1.1).
+    pub fn to_primitive(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<JsValue> {
+        if !val.is_object_like() {
+            return Ok(val);
+        }
+        let sym = self.well_known_symbols.to_primitive;
+        let exotic_fn = self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))?;
+        if !exotic_fn.is_nullish() {
+            if !exotic_fn.is_callable() {
+                return Err(JsError::type_error("@@toPrimitive is not a function"));
+            }
+            let hint_str = JsValue::from_str_id(self.intern(hint.as_str()));
+            let res = invoker.invoke(self, exotic_fn, val, &[hint_str])?;
+            if res.is_object_like() {
+                return Err(JsError::type_error(
+                    "Cannot convert object to primitive value",
+                ));
+            }
+            return Ok(res);
+        }
+
+        let order = match hint {
+            PrimitiveHint::String => [self.well_known.to_string, self.well_known.value_of],
+            PrimitiveHint::Default | PrimitiveHint::Number => {
+                [self.well_known.value_of, self.well_known.to_string]
+            }
+        };
+        for key in order {
+            let method = self.get_prop_key_invoker(invoker, val, PropKey::Str(key))?;
+            if method.is_callable() {
+                let res = invoker.invoke(self, method, val, &[])?;
+                if !res.is_object_like() {
+                    return Ok(res);
+                }
+            }
+        }
+        Err(JsError::type_error(
+            "Cannot convert object to primitive value",
+        ))
+    }
+
+    /// Evaluates ECMAScript `ToString` with `ToPrimitive(String)` and `Symbol` TypeError check.
+    pub fn to_string_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<StrId> {
+        if let Some(sid) = val.as_str_id() {
+            return Ok(sid);
+        }
+        if val.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a string",
+            ));
+        }
+        if val.is_object_like() {
+            let prim = self.to_primitive(invoker, val, PrimitiveHint::String)?;
+            return self.to_string_checked(invoker, prim);
+        }
+        Ok(self.to_js_string(val))
+    }
+
+    /// Evaluates ECMAScript `ToNumber` (throws `TypeError` for `BigInt` and `Symbol`).
+    pub fn to_number_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<f64> {
+        if let Some(n) = val.to_number_fast() {
+            return Ok(n);
+        }
+        if val.is_bigint() {
+            return Err(JsError::type_error(
+                "Cannot convert a BigInt value to a number",
+            ));
+        }
+        if val.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        if let Some(sid) = val.as_str_id() {
+            return Ok(parse_js_number_str(self.get_str(sid)));
+        }
+        if val.is_object_like() {
+            let prim = self.to_primitive(invoker, val, PrimitiveHint::Number)?;
+            return self.to_number_checked(invoker, prim);
+        }
+        Ok(f64::NAN)
+    }
+
+    /// Converts a `JsValue` into a `PropKey` (`Sym` for symbols, interned `Str` otherwise).
+    #[inline]
+    pub fn to_prop_key(&mut self, val: JsValue) -> PropKey {
+        if let Some(sym) = val.as_sym_id() {
+            PropKey::Sym(sym)
+        } else {
+            PropKey::Str(self.to_property_key(val))
+        }
     }
 
     /// Evaluates ECMAScript `ToNumber`.
@@ -123,6 +255,9 @@ impl Heap {
                 .unwrap_or("");
             return format!("Symbol({desc})");
         }
+        if let Some(bid) = val.as_bigint_id() {
+            return self.get_bigint(bid).to_string();
+        }
         if val.is_map() {
             return "[object Map]".to_owned();
         }
@@ -136,6 +271,9 @@ impl Heap {
     pub fn format_console_value(&self, val: JsValue, depth: usize) -> String {
         if let Some(sid) = val.as_str_id() {
             return self.get_str(sid).to_owned();
+        }
+        if let Some(bid) = val.as_bigint_id() {
+            return format!("{}n", self.get_bigint(bid));
         }
         if depth > 4 {
             return "[Object]".to_owned();
@@ -218,6 +356,39 @@ impl Heap {
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.strings_eq(sa, sb);
         }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.bigints_eq(ba, bb);
+        }
+        false
+    }
+
+    /// Evaluates ECMAScript `SameValue` (`Object.is`).
+    #[inline(always)]
+    pub fn same_value(&self, a: JsValue, b: JsValue) -> bool {
+        if let Some(res) = a.same_value_fast(b) {
+            return res;
+        }
+        if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+            return self.strings_eq(sa, sb);
+        }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.bigints_eq(ba, bb);
+        }
+        false
+    }
+
+    /// Evaluates ECMAScript `SameValueZero`.
+    #[inline(always)]
+    pub fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
+        if let Some(res) = a.same_value_zero_fast(b) {
+            return res;
+        }
+        if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+            return self.strings_eq(sa, sb);
+        }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.bigints_eq(ba, bb);
+        }
         false
     }
 
@@ -228,7 +399,8 @@ impl Heap {
                 || a.is_bool() && b.is_bool()
                 || a.is_object_like() && b.is_object_like()
                 || a.is_undefined() && b.is_undefined()
-                || a.is_null() && b.is_null())
+                || a.is_null() && b.is_null()
+                || a.is_symbol() && b.is_symbol())
         {
             return res;
         }
@@ -237,6 +409,25 @@ impl Heap {
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.strings_eq(sa, sb);
+        }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.bigints_eq(ba, bb);
+        }
+        if let Some(ba) = a.as_bigint_id() {
+            if let Some(n) = b.as_number() {
+                return bigint_eq_f64(self.get_bigint(ba), n);
+            }
+            if let Some(sb) = b.as_str_id() {
+                return parse_js_bigint_str(self.get_str(sb))
+                    .is_some_and(|bi| &bi == self.get_bigint(ba));
+            }
+            if let Some(bv) = b.as_bool() {
+                return bigint_eq_f64(self.get_bigint(ba), if bv { 1.0 } else { 0.0 });
+            }
+            return false;
+        }
+        if b.is_bigint() {
+            return self.abstract_eq(b, a);
         }
         if a.is_number() && b.is_string() {
             return a.as_number().unwrap() == self.to_number(b);
@@ -253,24 +444,376 @@ impl Heap {
         false
     }
 
-    /// Evaluates JavaScript `+` operator (numeric addition or string concatenation).
+    /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.
     #[inline]
-    pub fn add(&mut self, a: JsValue, b: JsValue) -> JsValue {
+    pub fn add_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
         if a.is_number() && b.is_number() {
-            return a.add_numbers(b);
+            return Ok(a.add_numbers(b));
         }
-        if a.is_string() || b.is_string() || a.is_object_like() || b.is_object_like() {
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Default)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Default)?
+        } else {
+            b
+        };
+        if a.is_string() || b.is_string() {
+            if a.is_symbol() || b.is_symbol() {
+                return Err(JsError::type_error(
+                    "Cannot convert a Symbol value to a string",
+                ));
+            }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
             let mut out = String::with_capacity(sa.len() + sb.len());
             out.push_str(&sa);
             out.push_str(&sb);
             let id = self.alloc_string(out);
-            return JsValue::from_str_id(id);
+            return Ok(JsValue::from_str_id(id));
         }
-        let na = self.to_number(a);
-        let nb = self.to_number(b);
-        JsValue::from_number(na + nb)
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let sum = self.get_bigint(ba) + self.get_bigint(bb);
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(sum)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        Ok(JsValue::from_number(na + nb))
+    }
+
+    /// Evaluates JavaScript `-` with `BigInt` and `ToPrimitive` support.
+    #[inline]
+    pub fn sub_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        if a.is_number() && b.is_number() {
+            return Ok(a.sub_numbers(b));
+        }
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let diff = self.get_bigint(ba) - self.get_bigint(bb);
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(diff)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        Ok(JsValue::from_number(na - nb))
+    }
+
+    /// Evaluates JavaScript `*` with `BigInt` and `ToPrimitive` support.
+    #[inline]
+    pub fn mul_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        if a.is_number() && b.is_number() {
+            return Ok(a.mul_numbers(b));
+        }
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let prod = self.get_bigint(ba) * self.get_bigint(bb);
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(prod)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        Ok(JsValue::from_number(na * nb))
+    }
+
+    /// Evaluates JavaScript `/` with `BigInt` and `ToPrimitive` support.
+    #[inline]
+    pub fn div_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        if a.is_number() && b.is_number() {
+            return Ok(a.div_numbers(b));
+        }
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let divisor = self.get_bigint(bb);
+                if divisor.is_zero() {
+                    return Err(JsError::range_error("Division by zero"));
+                }
+                let q = self.get_bigint(ba) / divisor;
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(q)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        Ok(JsValue::from_number(na / nb))
+    }
+
+    /// Evaluates JavaScript `%` with `BigInt` and `ToPrimitive` support.
+    #[inline]
+    pub fn rem_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        if a.is_number() && b.is_number() {
+            return Ok(a.rem_numbers(b));
+        }
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let divisor = self.get_bigint(bb);
+                if divisor.is_zero() {
+                    return Err(JsError::range_error("Division by zero"));
+                }
+                let r = self.get_bigint(ba) % divisor;
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(r)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        Ok(JsValue::from_f64(na % nb))
+    }
+
+    /// Evaluates JavaScript `**` with `BigInt` and `ToPrimitive` support.
+    #[inline]
+    pub fn pow_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+                let exp = self.get_bigint(bb);
+                if exp.is_negative() {
+                    return Err(JsError::range_error("Exponent must be positive"));
+                }
+                let base = self.get_bigint(ba);
+                if exp.is_zero() {
+                    return Ok(JsValue::from_bigint_id(self.alloc_bigint(BigInt::from(1))));
+                }
+                let exp_u32 = exp
+                    .to_u32()
+                    .ok_or_else(|| JsError::range_error("Maximum BigInt size exceeded"))?;
+                let res = base.pow(exp_u32);
+                return Ok(JsValue::from_bigint_id(self.alloc_bigint(res)));
+            }
+            return Err(JsError::type_error(
+                "Cannot mix BigInt and other types, use explicit conversions",
+            ));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        if nb.is_nan() {
+            return Ok(JsValue::NAN);
+        }
+        if nb == 0.0 {
+            return Ok(JsValue::ONE);
+        }
+        if na.abs() == 1.0 && nb.is_infinite() {
+            return Ok(JsValue::NAN);
+        }
+        Ok(JsValue::from_number(na.powf(nb)))
+    }
+
+    /// Evaluates JavaScript unary `-` with `BigInt` support.
+    #[inline]
+    pub fn neg_checked(&mut self, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<JsValue> {
+        if let Some(i) = val.as_i32() {
+            return Ok(if i == 0 {
+                JsValue::from_f64(-0.0)
+            } else if let Some(neg) = i.checked_neg() {
+                JsValue::from_i32(neg)
+            } else {
+                JsValue::from_f64(-(i as f64))
+            });
+        }
+        if let Some(bid) = val.as_bigint_id() {
+            let neg = -self.get_bigint(bid);
+            return Ok(JsValue::from_bigint_id(self.alloc_bigint(neg)));
+        }
+        let n = self.to_number_checked(invoker, val)?;
+        Ok(JsValue::from_f64(-n))
+    }
+
+    /// Evaluates JavaScript unary `~` with `BigInt` support.
+    #[inline]
+    pub fn bit_not_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<JsValue> {
+        if let Some(i) = val.as_i32() {
+            return Ok(JsValue::from_i32(!i));
+        }
+        if let Some(bid) = val.as_bigint_id() {
+            let res = !self.get_bigint(bid);
+            return Ok(JsValue::from_bigint_id(self.alloc_bigint(res)));
+        }
+        let n = self.to_number_checked(invoker, val)?;
+        Ok(JsValue::from_i32(!to_int32(n)))
+    }
+
+    /// Evaluates JavaScript `&`, `|`, `^`, `<<`, `>>`, `>>>` with `BigInt` support.
+    pub fn bit_op_checked(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        op: u8,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
+        let a = if a.is_object_like() {
+            self.to_primitive(invoker, a, PrimitiveHint::Number)?
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            self.to_primitive(invoker, b, PrimitiveHint::Number)?
+        } else {
+            b
+        };
+        if a.is_bigint() || b.is_bigint() {
+            let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
+                return Err(JsError::type_error(
+                    "Cannot mix BigInt and other types, use explicit conversions",
+                ));
+            };
+            let res = match op {
+                0 => self.get_bigint(ba) & self.get_bigint(bb),
+                1 => self.get_bigint(ba) | self.get_bigint(bb),
+                2 => self.get_bigint(ba) ^ self.get_bigint(bb),
+                3 => {
+                    let shift = self
+                        .get_bigint(bb)
+                        .to_i64()
+                        .ok_or_else(|| JsError::range_error("Maximum BigInt size exceeded"))?;
+                    if shift >= 0 {
+                        self.get_bigint(ba) << (shift as usize)
+                    } else {
+                        self.get_bigint(ba) >> ((-shift) as usize)
+                    }
+                }
+                4 => {
+                    let shift = self
+                        .get_bigint(bb)
+                        .to_i64()
+                        .ok_or_else(|| JsError::range_error("Maximum BigInt size exceeded"))?;
+                    if shift >= 0 {
+                        self.get_bigint(ba) >> (shift as usize)
+                    } else {
+                        self.get_bigint(ba) << ((-shift) as usize)
+                    }
+                }
+                _ => {
+                    return Err(JsError::type_error(
+                        "BigInts have no unsigned right shift, use >> instead",
+                    ));
+                }
+            };
+            return Ok(JsValue::from_bigint_id(self.alloc_bigint(res)));
+        }
+        let na = self.to_number_checked(invoker, a)?;
+        let nb = self.to_number_checked(invoker, b)?;
+        let res = match op {
+            0 => JsValue::from_i32(to_int32(na) & to_int32(nb)),
+            1 => JsValue::from_i32(to_int32(na) | to_int32(nb)),
+            2 => JsValue::from_i32(to_int32(na) ^ to_int32(nb)),
+            3 => JsValue::from_i32(to_int32(na).wrapping_shl(to_uint32(nb) & 0x1f)),
+            4 => JsValue::from_i32(to_int32(na).wrapping_shr(to_uint32(nb) & 0x1f)),
+            _ => {
+                let r = to_uint32(na).wrapping_shr(to_uint32(nb) & 0x1f);
+                if r <= i32::MAX as u32 {
+                    JsValue::from_i32(r as i32)
+                } else {
+                    JsValue::from_f64(r as f64)
+                }
+            }
+        };
+        Ok(res)
+    }
+
+    /// Evaluates JavaScript `+` operator (numeric addition or string concatenation).
+    #[inline]
+    pub fn add(&mut self, a: JsValue, b: JsValue) -> JsValue {
+        self.add_checked(&mut NoopInvoker, a, b)
+            .unwrap_or(JsValue::NAN)
     }
 
     /// Evaluates JavaScript `-` operator.
@@ -338,6 +881,29 @@ impl Heap {
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.get_str(sa) < self.get_str(sb);
         }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.get_bigint(ba) < self.get_bigint(bb);
+        }
+        if let Some(ba) = a.as_bigint_id() {
+            if let Some(nb) = b.as_number() {
+                return bigint_cmp_f64(self.get_bigint(ba), nb) == Some(Ordering::Less);
+            }
+            if let Some(sb) = b.as_str_id() {
+                return parse_js_bigint_str(self.get_str(sb))
+                    .is_some_and(|bi| self.get_bigint(ba) < &bi);
+            }
+            return false;
+        }
+        if let Some(bb) = b.as_bigint_id() {
+            if let Some(na) = a.as_number() {
+                return bigint_cmp_f64(self.get_bigint(bb), na) == Some(Ordering::Greater);
+            }
+            if let Some(sa) = a.as_str_id() {
+                return parse_js_bigint_str(self.get_str(sa))
+                    .is_some_and(|bi| &bi < self.get_bigint(bb));
+            }
+            return false;
+        }
         self.to_number(a) < self.to_number(b)
     }
 
@@ -352,6 +918,35 @@ impl Heap {
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.get_str(sa) <= self.get_str(sb);
+        }
+        if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+            return self.get_bigint(ba) <= self.get_bigint(bb);
+        }
+        if let Some(ba) = a.as_bigint_id() {
+            if let Some(nb) = b.as_number() {
+                return matches!(
+                    bigint_cmp_f64(self.get_bigint(ba), nb),
+                    Some(Ordering::Less | Ordering::Equal)
+                );
+            }
+            if let Some(sb) = b.as_str_id() {
+                return parse_js_bigint_str(self.get_str(sb))
+                    .is_some_and(|bi| self.get_bigint(ba) <= &bi);
+            }
+            return false;
+        }
+        if let Some(bb) = b.as_bigint_id() {
+            if let Some(na) = a.as_number() {
+                return matches!(
+                    bigint_cmp_f64(self.get_bigint(bb), na),
+                    Some(Ordering::Greater | Ordering::Equal)
+                );
+            }
+            if let Some(sa) = a.as_str_id() {
+                return parse_js_bigint_str(self.get_str(sa))
+                    .is_some_and(|bi| &bi <= self.get_bigint(bb));
+            }
+            return false;
         }
         self.to_number(a) <= self.to_number(b)
     }
@@ -368,7 +963,25 @@ impl Heap {
         self.less_eq(b, a)
     }
 
-    /// Named property read with monomorphic inline cache.
+    /// Named property read with monomorphic inline cache and accessor getter invocation.
+    #[inline]
+    pub fn get_property_ic_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+        ic: &mut ShapeIc,
+    ) -> JsResult<JsValue> {
+        if let Some(oid) = target.as_obj_id() {
+            if let Some(val) = self.get_object_prop_ic_fast(oid, ic) {
+                return Ok(val);
+            }
+            return self.get_object_prop_invoker(invoker, oid, PropKey::Str(key), Some(ic));
+        }
+        self.get_prop_key_invoker(invoker, target, PropKey::Str(key))
+    }
+
+    /// Named property read with monomorphic inline cache (no JS getter execution).
     #[inline]
     pub fn get_property_ic(
         &mut self,
@@ -376,23 +989,90 @@ impl Heap {
         key: StrId,
         ic: &mut ShapeIc,
     ) -> JsResult<JsValue> {
-        if let Some(oid) = target.as_obj_id() {
-            return Ok(self.get_object_prop_ic(oid, key, ic));
-        }
-        self.get_property_slow(target, key)
+        self.get_property_ic_invoker(&mut NoopInvoker, target, key, ic)
     }
 
     /// Named property read without an inline cache.
     #[inline]
     pub fn get_property(&mut self, target: JsValue, key: StrId) -> JsResult<JsValue> {
-        if let Some(oid) = target.as_obj_id() {
-            return Ok(self.get_object_prop(oid, key));
-        }
-        self.get_property_slow(target, key)
+        self.get_prop_key_invoker(&mut NoopInvoker, target, PropKey::Str(key))
     }
 
-    fn get_property_slow(&mut self, target: JsValue, key: StrId) -> JsResult<JsValue> {
+    fn get_object_prop_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        obj_id: ObjId,
+        pkey: PropKey,
+        ic: Option<&mut ShapeIc>,
+    ) -> JsResult<JsValue> {
+        let mut cur = Some(obj_id);
+        let mut is_own = true;
+        let receiver = JsValue::from_obj_id(obj_id);
+        while let Some(oid) = cur {
+            let obj = self.get_object(oid);
+            let found = match pkey {
+                PropKey::Str(key) => {
+                    if let Some(dict) = &obj.dict {
+                        dict.get(&key).copied().map(|v| (v, None))
+                    } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
+                        let can_cache = is_own && obj.is_fast_shape();
+                        Some((
+                            obj.slots[slot as usize],
+                            can_cache.then_some((obj.shape_id, slot)),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                PropKey::Sym(sym) => obj
+                    .symbol_props
+                    .as_ref()
+                    .and_then(|m| m.get(&sym).copied())
+                    .map(|v| (v, None)),
+            };
+            if let Some((val, cache_info)) = found {
+                if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey).copied())
+                    && let PropKind::Accessor { get, .. } = attrs.kind
+                {
+                    if get.is_callable() {
+                        return invoker.invoke(self, get, receiver, &[]);
+                    }
+                    return Ok(JsValue::UNDEFINED);
+                }
+                if let (Some(cache), Some((shape_id, slot))) = (ic, cache_info) {
+                    cache.shape_id = shape_id;
+                    cache.slot = slot;
+                }
+                return Ok(val);
+            }
+            cur = obj.prototype;
+            is_own = false;
+        }
+        Ok(JsValue::UNDEFINED)
+    }
+
+    /// Unified property read for string or symbol keys with accessor getter support.
+    pub fn get_prop_key_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        pkey: PropKey,
+    ) -> JsResult<JsValue> {
+        if let Some(oid) = target.as_obj_id() {
+            return self.get_object_prop_invoker(invoker, oid, pkey, None);
+        }
         if target.is_nullish() {
+            let key_desc = match pkey {
+                PropKey::Str(s) => self.get_str(s).to_owned(),
+                PropKey::Sym(sym) => {
+                    let d = self
+                        .get_symbol(sym)
+                        .description
+                        .map(|id| self.get_str(id))
+                        .unwrap_or("");
+                    format!("Symbol({d})")
+                }
+            };
             return Err(JsError::type_error(format!(
                 "Cannot read properties of {} (reading '{}')",
                 if target.is_null() {
@@ -400,9 +1080,59 @@ impl Heap {
                 } else {
                     "undefined"
                 },
-                self.get_str(key)
+                key_desc
             )));
         }
+
+        if let PropKey::Sym(sym) = pkey {
+            if let Some(aid) = target.as_arr_id() {
+                if let Some(extra) = self.get_array(aid).extra_props
+                    && self.has_own_object_symbol_prop(extra, sym)
+                {
+                    return self.get_object_prop_invoker(invoker, extra, pkey, None);
+                }
+                return self.get_object_prop_invoker(invoker, self.protos.array_proto, pkey, None);
+            }
+            if let Some(fid) = target.as_func_id() {
+                if let Some(extra) = self.get_closure(fid).extra_props
+                    && self.has_own_object_symbol_prop(extra, sym)
+                {
+                    return self.get_object_prop_invoker(invoker, extra, pkey, None);
+                }
+                return self.get_object_prop_invoker(
+                    invoker,
+                    self.protos.function_proto,
+                    pkey,
+                    None,
+                );
+            }
+            let proto = if target.is_string() {
+                self.protos.string_proto
+            } else if target.is_number() {
+                self.protos.number_proto
+            } else if target.is_bool() {
+                self.protos.boolean_proto
+            } else if target.is_bigint() {
+                self.protos.bigint_proto
+            } else if target.is_symbol() {
+                self.protos.symbol_proto
+            } else if target.is_map() {
+                self.protos.map_proto
+            } else if target.is_set() {
+                self.protos.set_proto
+            } else if target.is_error() {
+                self.protos.error_proto
+            } else if target.is_native_fn() {
+                self.protos.function_proto
+            } else {
+                self.protos.object_proto
+            };
+            return self.get_object_prop_invoker(invoker, proto, pkey, None);
+        }
+
+        let PropKey::Str(key) = pkey else {
+            unreachable!()
+        };
 
         if let Some(aid) = target.as_arr_id() {
             if key == self.well_known.length {
@@ -412,17 +1142,16 @@ impl Heap {
             if let Some(&method) = self.array_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            if let Some(extra) = self.get_array(aid).extra_props {
-                let v = self.get_object_prop(extra, key);
-                if !v.is_undefined() {
-                    return Ok(v);
-                }
+            if let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, key)
+            {
+                return self.get_object_prop_invoker(invoker, extra, pkey, None);
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let elems = &self.get_array(aid).elements;
                 return Ok(elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED));
             }
-            return Ok(self.get_object_prop(self.protos.array_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.array_proto, pkey, None);
         }
 
         if let Some(sid) = target.as_str_id() {
@@ -436,14 +1165,42 @@ impl Heap {
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 return Ok(self.string_char_at_value(sid, idx));
             }
-            return Ok(self.get_object_prop(self.protos.string_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.string_proto, pkey, None);
         }
 
         if target.is_number() {
             if let Some(&method) = self.number_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            return Ok(self.get_object_prop(self.protos.number_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.number_proto, pkey, None);
+        }
+
+        if target.is_bool() {
+            if let Some(&method) = self.boolean_methods.get(&key) {
+                return Ok(JsValue::from_native_fn_id(method));
+            }
+            return self.get_object_prop_invoker(invoker, self.protos.boolean_proto, pkey, None);
+        }
+
+        if target.is_bigint() {
+            if let Some(&method) = self.bigint_methods.get(&key) {
+                return Ok(JsValue::from_native_fn_id(method));
+            }
+            return self.get_object_prop_invoker(invoker, self.protos.bigint_proto, pkey, None);
+        }
+
+        if let Some(sym_id) = target.as_sym_id() {
+            if self.get_str(key) == "description" {
+                return Ok(self
+                    .get_symbol(sym_id)
+                    .description
+                    .map(JsValue::from_str_id)
+                    .unwrap_or(JsValue::UNDEFINED));
+            }
+            if let Some(&method) = self.symbol_methods.get(&key) {
+                return Ok(JsValue::from_native_fn_id(method));
+            }
+            return self.get_object_prop_invoker(invoker, self.protos.symbol_proto, pkey, None);
         }
 
         if let Some(fid) = target.as_func_id() {
@@ -457,16 +1214,15 @@ impl Heap {
             if key == self.well_known.length {
                 return Ok(JsValue::from_i32(self.get_closure(fid).arity as i32));
             }
-            if let Some(extra) = self.get_closure(fid).extra_props {
-                let v = self.get_object_prop(extra, key);
-                if !v.is_undefined() {
-                    return Ok(v);
-                }
+            if let Some(extra) = self.get_closure(fid).extra_props
+                && self.has_own_object_prop(extra, key)
+            {
+                return self.get_object_prop_invoker(invoker, extra, pkey, None);
             }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            return Ok(self.get_object_prop(self.protos.function_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.function_proto, pkey, None);
         }
 
         if let Some(nid) = target.as_native_fn_id() {
@@ -479,7 +1235,7 @@ impl Heap {
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            return Ok(self.get_object_prop(self.protos.function_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.function_proto, pkey, None);
         }
 
         if let Some(mid) = target.as_map_id() {
@@ -489,7 +1245,7 @@ impl Heap {
             if let Some(&method) = self.map_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            return Ok(self.get_object_prop(self.protos.map_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.map_proto, pkey, None);
         }
 
         if let Some(sid) = target.as_set_id() {
@@ -499,7 +1255,7 @@ impl Heap {
             if let Some(&method) = self.set_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            return Ok(self.get_object_prop(self.protos.set_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.set_proto, pkey, None);
         }
 
         if let Some(eid) = target.as_err_id() {
@@ -514,10 +1270,29 @@ impl Heap {
                 let s = err.stack.join("\n");
                 return Ok(JsValue::from_str_id(self.alloc_string(s)));
             }
-            return Ok(self.get_object_prop(self.protos.error_proto, key));
+            return self.get_object_prop_invoker(invoker, self.protos.error_proto, pkey, None);
         }
 
-        Ok(self.get_object_prop(self.protos.object_proto, key))
+        self.get_object_prop_invoker(invoker, self.protos.object_proto, pkey, None)
+    }
+
+    /// Named property write with monomorphic inline cache and accessor setter invocation.
+    #[inline]
+    pub fn set_property_ic_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+        value: JsValue,
+        ic: &mut ShapeIc,
+    ) -> JsResult<()> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.set_object_prop_ic_fast(oid, value, ic) {
+                return Ok(());
+            }
+            return self.set_object_prop_invoker(invoker, oid, PropKey::Str(key), value, Some(ic));
+        }
+        self.set_prop_key_invoker(invoker, target, PropKey::Str(key), value)
     }
 
     /// Named property write with monomorphic inline cache.
@@ -529,25 +1304,78 @@ impl Heap {
         value: JsValue,
         ic: &mut ShapeIc,
     ) -> JsResult<()> {
-        if let Some(oid) = target.as_obj_id() {
-            self.set_object_prop_ic(oid, key, value, ic);
-            return Ok(());
-        }
-        self.set_property_slow(target, key, value)
+        self.set_property_ic_invoker(&mut NoopInvoker, target, key, value, ic)
     }
 
     /// Named property write without an inline cache.
     #[inline]
     pub fn set_property(&mut self, target: JsValue, key: StrId, value: JsValue) -> JsResult<()> {
-        if let Some(oid) = target.as_obj_id() {
-            self.set_object_prop(oid, key, value);
-            return Ok(());
-        }
-        self.set_property_slow(target, key, value)
+        self.set_prop_key_invoker(&mut NoopInvoker, target, PropKey::Str(key), value)
     }
 
-    fn set_property_slow(&mut self, target: JsValue, key: StrId, value: JsValue) -> JsResult<()> {
+    fn set_object_prop_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        obj_id: ObjId,
+        pkey: PropKey,
+        value: JsValue,
+        ic: Option<&mut ShapeIc>,
+    ) -> JsResult<()> {
+        let receiver = JsValue::from_obj_id(obj_id);
+        // Check own or inherited property descriptor (for accessors or non-writable data props).
+        if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
+            match attrs.kind {
+                PropKind::Accessor { set, .. } => {
+                    if set.is_callable() {
+                        invoker.invoke(self, set, receiver, &[value])?;
+                    }
+                    return Ok(());
+                }
+                PropKind::Data { writable: false } => {
+                    let _ = owner;
+                    return Ok(());
+                }
+                PropKind::Data { writable: true } => {}
+            }
+        }
+        match pkey {
+            PropKey::Str(key) => {
+                if let Some(cache) = ic {
+                    self.set_object_prop_ic(obj_id, key, value, cache);
+                } else {
+                    self.set_object_prop(obj_id, key, value);
+                }
+            }
+            PropKey::Sym(sym) => {
+                self.set_object_symbol_prop(obj_id, sym, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified property write for string or symbol keys with accessor setter support.
+    pub fn set_prop_key_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<()> {
+        if let Some(oid) = target.as_obj_id() {
+            return self.set_object_prop_invoker(invoker, oid, pkey, value, None);
+        }
         if target.is_nullish() {
+            let key_desc = match pkey {
+                PropKey::Str(s) => self.get_str(s).to_owned(),
+                PropKey::Sym(sym) => {
+                    let d = self
+                        .get_symbol(sym)
+                        .description
+                        .map(|id| self.get_str(id))
+                        .unwrap_or("");
+                    format!("Symbol({d})")
+                }
+            };
             return Err(JsError::type_error(format!(
                 "Cannot set properties of {} (setting '{}')",
                 if target.is_null() {
@@ -555,30 +1383,32 @@ impl Heap {
                 } else {
                     "undefined"
                 },
-                self.get_str(key)
+                key_desc
             )));
         }
 
         if let Some(aid) = target.as_arr_id() {
-            if key == self.well_known.length {
-                let new_len = self.to_uint32_val(value) as usize;
-                self.get_array_mut(aid)
-                    .elements
-                    .resize(new_len, JsValue::UNDEFINED);
-                self.sync_array_view(aid);
-                return Ok(());
-            }
-            if let Ok(idx) = self.get_str(key).parse::<usize>() {
-                let arr = self.get_array_mut(aid);
-                let grew = idx >= arr.elements.len();
-                if grew {
-                    arr.elements.resize(idx + 1, JsValue::UNDEFINED);
-                }
-                arr.elements[idx] = value;
-                if grew {
+            if let PropKey::Str(key) = pkey {
+                if key == self.well_known.length {
+                    let new_len = self.to_uint32_val(value) as usize;
+                    self.get_array_mut(aid)
+                        .elements
+                        .resize(new_len, JsValue::UNDEFINED);
                     self.sync_array_view(aid);
+                    return Ok(());
                 }
-                return Ok(());
+                if let Ok(idx) = self.get_str(key).parse::<usize>() {
+                    let arr = self.get_array_mut(aid);
+                    let grew = idx >= arr.elements.len();
+                    if grew {
+                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                    }
+                    arr.elements[idx] = value;
+                    if grew {
+                        self.sync_array_view(aid);
+                    }
+                    return Ok(());
+                }
             }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,
@@ -588,12 +1418,12 @@ impl Heap {
                     id
                 }
             };
-            self.set_object_prop(extra, key, value);
-            return Ok(());
+            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
         }
 
         if let Some(fid) = target.as_func_id() {
-            if key == self.well_known.prototype
+            if let PropKey::Str(key) = pkey
+                && key == self.well_known.prototype
                 && let Some(proto_id) = value.as_obj_id()
             {
                 self.get_closure_mut(fid).prototype = Some(proto_id);
@@ -607,16 +1437,20 @@ impl Heap {
                     id
                 }
             };
-            self.set_object_prop(extra, key, value);
-            return Ok(());
+            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
         }
 
         Ok(())
     }
 
-    /// Indexed / computed property read (`target[key]`).
+    /// Indexed / computed property read (`target[key]`) with getter/symbol support.
     #[inline]
-    pub fn get_element(&mut self, target: JsValue, key: JsValue) -> JsResult<JsValue> {
+    pub fn get_element_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<JsValue> {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
@@ -633,13 +1467,25 @@ impl Heap {
         {
             return Ok(self.string_char_at_value(sid, idx as usize));
         }
-        let prop_key = self.to_property_key(key);
-        self.get_property(target, prop_key)
+        let pkey = self.to_prop_key(key);
+        self.get_prop_key_invoker(invoker, target, pkey)
     }
 
-    /// Indexed / computed property write (`target[key] = value`).
+    /// Indexed / computed property read (`target[key]`).
     #[inline]
-    pub fn set_element(&mut self, target: JsValue, key: JsValue, value: JsValue) -> JsResult<()> {
+    pub fn get_element(&mut self, target: JsValue, key: JsValue) -> JsResult<JsValue> {
+        self.get_element_invoker(&mut NoopInvoker, target, key)
+    }
+
+    /// Indexed / computed property write (`target[key] = value`) with setter/symbol support.
+    #[inline]
+    pub fn set_element_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+        value: JsValue,
+    ) -> JsResult<()> {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
@@ -655,8 +1501,14 @@ impl Heap {
             }
             return Ok(());
         }
-        let prop_key = self.to_property_key(key);
-        self.set_property(target, prop_key, value)
+        let pkey = self.to_prop_key(key);
+        self.set_prop_key_invoker(invoker, target, pkey, value)
+    }
+
+    /// Indexed / computed property write (`target[key] = value`).
+    #[inline]
+    pub fn set_element(&mut self, target: JsValue, key: JsValue, value: JsValue) -> JsResult<()> {
+        self.set_element_invoker(&mut NoopInvoker, target, key, value)
     }
 
     /// Evaluates `key in target`.
@@ -665,6 +1517,28 @@ impl Heap {
             return Err(JsError::type_error(
                 "Cannot use 'in' operator to search in non-object",
             ));
+        }
+        if let Some(sym) = key.as_sym_id() {
+            if let Some(oid) = target.as_obj_id() {
+                return Ok(self.has_object_symbol_prop(oid, sym));
+            }
+            if let Some(aid) = target.as_arr_id() {
+                if let Some(extra) = self.get_array(aid).extra_props
+                    && self.has_own_object_symbol_prop(extra, sym)
+                {
+                    return Ok(true);
+                }
+                return Ok(self.has_object_symbol_prop(self.protos.array_proto, sym));
+            }
+            if let Some(fid) = target.as_func_id() {
+                if let Some(extra) = self.get_closure(fid).extra_props
+                    && self.has_own_object_symbol_prop(extra, sym)
+                {
+                    return Ok(true);
+                }
+                return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
+            }
+            return Ok(false);
         }
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
@@ -690,6 +1564,12 @@ impl Heap {
 
     /// Evaluates `delete target[key]`.
     pub fn delete_element(&mut self, target: JsValue, key: JsValue) -> bool {
+        if let Some(sym) = key.as_sym_id() {
+            if let Some(oid) = target.as_obj_id() {
+                return self.delete_object_symbol_prop(oid, sym);
+            }
+            return true;
+        }
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
@@ -817,4 +1697,90 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
             .unwrap_or(f64::NAN);
     }
     s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Parses a JavaScript string into a `BigInt` per ECMA-262 `StringToBigInt`.
+pub fn parse_js_bigint_str(raw: &str) -> Option<BigInt> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(BigInt::zero());
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return BigInt::parse_bytes(hex.as_bytes(), 16);
+    }
+    if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        return BigInt::parse_bytes(bin.as_bytes(), 2);
+    }
+    if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        return BigInt::parse_bytes(oct.as_bytes(), 8);
+    }
+    let (neg, digits) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bi = BigInt::parse_bytes(digits.as_bytes(), 10)?;
+    Some(if neg { -bi } else { bi })
+}
+
+/// Exact mathematical equality between a `BigInt` and an IEEE-754 `f64`.
+pub fn bigint_eq_f64(bi: &BigInt, n: f64) -> bool {
+    if !n.is_finite() || n.fract() != 0.0 {
+        return false;
+    }
+    bigint_cmp_f64(bi, n) == Some(Ordering::Equal)
+}
+
+/// Exact mathematical comparison between a `BigInt` and an IEEE-754 `f64`.
+/// Returns `None` if `n` is `NaN`.
+pub fn bigint_cmp_f64(bi: &BigInt, n: f64) -> Option<Ordering> {
+    if n.is_nan() {
+        return None;
+    }
+    if n.is_infinite() {
+        return Some(if n.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if n == 0.0 {
+        return Some(bi.cmp(&BigInt::zero()));
+    }
+    let bits = n.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let mant_bits = bits & 0x000f_ffff_ffff_ffff;
+    if exp_bits == 0 {
+        // Subnormal: |n| < 1
+        return Some(if bi.is_zero() {
+            if neg {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        } else if bi.is_positive() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        });
+    }
+    let exp = exp_bits - 1023 - 52;
+    let sig = BigInt::from(mant_bits | (1u64 << 52));
+    if exp >= 0 {
+        let exact = sig << (exp as usize);
+        let target = if neg { -exact } else { exact };
+        Some(bi.cmp(&target))
+    } else {
+        // n = (-1)^neg * sig / 2^(-exp), compare bi * 2^(-exp) with (-1)^neg * sig
+        let shift = (-exp) as usize;
+        let scaled_bi = bi << shift;
+        let target = if neg { -sig } else { sig };
+        Some(scaled_bi.cmp(&target))
+    }
 }

@@ -9,6 +9,8 @@ pub enum ConstValue {
     Bool(bool),
     Null,
     Undefined,
+    /// Decimal string index in `CompiledModule::strings` representing a `BigInt`.
+    BigInt(u32),
 }
 
 /// Describes how a closure captures one upvalue from its enclosing function.
@@ -180,6 +182,10 @@ pub enum Instr {
         dst: u16,
         src: u16,
     },
+    ToString {
+        dst: u16,
+        src: u16,
+    },
     Not {
         dst: u16,
         src: u16,
@@ -333,6 +339,12 @@ pub enum Instr {
     SetProto {
         obj: u16,
         proto: u16,
+    },
+    DefineAccessor {
+        obj: u16,
+        key: u16,
+        func: u16,
+        is_setter: bool,
     },
 
     // Closures, calls & exceptions

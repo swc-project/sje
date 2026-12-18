@@ -180,6 +180,13 @@ mod tests {
         );
         assert_eq!(vm, "1,20,,50,,10,7");
         assert_eq!(vm, aot);
+
+        // BigInt, Symbol keys, and getter/setter descriptor parity
+        let (vm, aot) = run_both(
+            "let n = 100n; n++; const s = Symbol('t'); const o = { _x: 5, get x() { return this._x * 3; }, set x(v) { this._x = v; }, [s]: n }; o.x = 7; [o.x, o[s], typeof o[s]].join(',');",
+        );
+        assert_eq!(vm, "21,101,bigint");
+        assert_eq!(vm, aot);
     }
 
     #[test]
