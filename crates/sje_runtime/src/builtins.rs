@@ -3994,9 +3994,8 @@ fn object_proto_to_string(
         return Ok(JsValue::from_str_id(heap.intern("[object Null]")));
     }
     let tag_sym = heap.well_known_symbols.to_string_tag;
-    if let Ok(tag_val) = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))
-        && let Some(sid) = tag_val.as_str_id()
-    {
+    let tag_val = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))?;
+    if let Some(sid) = tag_val.as_str_id() {
         let s = format!("[object {}]", heap.get_str(sid));
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }

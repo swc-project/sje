@@ -177,6 +177,18 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "const o = { get [Symbol.toStringTag]() { throw 7; } }; let caught = 0; try { Object.prototype.toString.call(o); } catch (e) { caught = e; }\ncaught;"
+            ),
+            "7"
+        );
+
+        assert_eq!(
+            run_js("Object.prototype.toString.call({ [Symbol.toStringTag]: 42 });"),
+            "[object Object]"
+        );
+
+        assert_eq!(
+            run_js(
                 "const obj = { _v: 1, get v() { return this._v * 2; }, set v(x) { this._v = x + 1; } }; obj.v = 10; obj.v;"
             ),
             "22"
