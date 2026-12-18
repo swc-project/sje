@@ -246,6 +246,30 @@ mod tests {
         );
         assert!(is_err);
         assert!(output.is_empty());
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { delete this.b; return 1; }, b: 2 }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "let bRead = false; const s = { get a() { Object.defineProperty(this, 'b', { enumerable: false }); return 1; }, get b() { bRead = true; return 2; } }; [Object.keys({ ...s }).join(','), bRead].join('|');",
+        );
+        assert_eq!(vm, "a|false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { Object.defineProperty(this, 'b', { enumerable: true }); return 1; } }; Object.defineProperty(s, 'b', { value: 2, enumerable: false, configurable: true }); const c = { ...s }; [Object.keys(c).join(','), c.b].join('|');",
+        );
+        assert_eq!(vm, "a,b|2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { this.added = 9; return 1; } }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
     }
 
     /// Runs `src` on the AOT engine with a collection on every VM step, and

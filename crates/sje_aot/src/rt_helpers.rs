@@ -546,19 +546,12 @@ unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let mut res = Ok(JsValue::UNDEFINED);
-        if let (Some(dst_oid), Some(src_oid)) = (v(obj).as_obj_id(), v(src).as_obj_id()) {
-            let keys = heap.object_own_keys_mut(src_oid);
-            for k in keys {
-                match heap.get_property_invoker(vm, v(src), k) {
-                    Ok(val) => heap.set_object_prop(dst_oid, k, val),
-                    Err(e) => {
-                        res = Err(e);
-                        break;
-                    }
-                }
-            }
-        }
+        let res = if let Some(dst_oid) = v(obj).as_obj_id() {
+            heap.copy_data_properties(vm, dst_oid, v(src))
+                .map(|()| JsValue::UNDEFINED)
+        } else {
+            Ok(JsValue::UNDEFINED)
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

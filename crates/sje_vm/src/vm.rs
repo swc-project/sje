@@ -1922,18 +1922,9 @@ impl Vm {
                     }
                 }
                 Instr::ObjectSpread { obj, src } => {
-                    if let (Some(dst_oid), Some(src_oid)) = (
-                        self.regs[base + obj as usize].as_obj_id(),
-                        self.regs[base + src as usize].as_obj_id(),
-                    ) {
+                    if let Some(dst_oid) = self.regs[base + obj as usize].as_obj_id() {
                         let src_val = self.regs[base + src as usize];
-                        let keys = heap.object_own_keys_mut(src_oid);
-                        keys.into_iter()
-                            .try_for_each(|k| {
-                                let v = heap.get_property_invoker(self, src_val, k)?;
-                                heap.set_object_prop(dst_oid, k, v);
-                                Ok(())
-                            })
+                        heap.copy_data_properties(self, dst_oid, src_val)
                             .map(|()| None)
                     } else {
                         Ok(None)
