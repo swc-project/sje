@@ -508,7 +508,12 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
             Some(i64t),
         )?,
         array_push: decl(module, "sje_rt_array_push", &[ptr_ty, i64t, i64t], None)?,
-        array_spread: decl(module, "sje_rt_array_spread", &[ptr_ty, i64t, i64t], None)?,
+        array_spread: decl(
+            module,
+            "sje_rt_array_spread",
+            &[ptr_ty, i64t, i64t],
+            Some(i64t),
+        )?,
         object_spread: decl(module, "sje_rt_object_spread", &[ptr_ty, i64t, i64t], None)?,
         get_prop: decl(
             module,
@@ -1644,7 +1649,9 @@ fn lower_function<M: Module>(
                 let a = b.use_var(vars[arr as usize]);
                 let s = b.use_var(vars[src as usize]);
                 roots.spill(&mut b);
-                b.ins().call(h_array_spread, &[ctx_val, a, s]);
+                let call = b.ins().call(h_array_spread, &[ctx_val, a, s]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
             }
             Instr::ObjectSpread { obj, src } => {
                 let o = b.use_var(vars[obj as usize]);
