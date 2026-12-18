@@ -477,16 +477,27 @@ mod tests {
         assert_eq!(vm, "16,22,true");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_all_native(
-            "function Prim(x) { this.x = x; return 42; }\nfunction NullRet(x) { this.x = x; return null; }\n[new Prim(7).x, new NullRet(8).x].join(',');",
-        );
-        assert_eq!(vm, "7,8");
+        let (vm, aot) =
+            run_both_all_native("function Prim(x) { this.x = x; return 42; }\nnew Prim(7).x;");
+        assert_eq!(vm, "7");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function ObjRet(x) { this.x = x; return { k: x * 2 }; }\nfunction ArrRet(x) { this.x = x; return [x, x + 1]; }\n[new ObjRet(5).k, new ArrRet(3).join(':')].join(',');",
+            "function NullRet(x) { this.x = x; return null; }\nnew NullRet(8).x;",
         );
-        assert_eq!(vm, "10,3:4");
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ObjRet(x) { this.x = x; return { k: x * 2 }; }\nnew ObjRet(5).k;",
+        );
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function ArrRet(x) { this.x = x; return [x, x + 1]; }\nnew ArrRet(3).join(':');",
+        );
+        assert_eq!(vm, "3:4");
         assert_eq!(vm, aot);
 
         let (err, unlinked) =
@@ -495,12 +506,27 @@ mod tests {
         assert!(unlinked);
 
         let (vm, aot) = run_both_all_native(
-            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst fnRef = pack; const o = { m: pack }; [fnRef(1, 2), fnRef(1, 2, 3, 4, 5), o.m(9), o.m(1, 2, 3, 4, 5, 6)].join('|');",
+            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst fnRef = pack; fnRef(1, 2);",
         );
-        assert_eq!(
-            vm,
-            "1,2,undefined,undefined|1,2,3,4|9,undefined,undefined,undefined|1,2,3,4"
+        assert_eq!(vm, "1,2,undefined,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst fnRef = pack; fnRef(1, 2, 3, 4, 5);",
         );
+        assert_eq!(vm, "1,2,3,4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst o = { m: pack }; o.m(9);",
+        );
+        assert_eq!(vm, "9,undefined,undefined,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function pack(a, b, c, d) { return [a, b, c, d].map(String).join(','); }\nconst o = { m: pack }; o.m(1, 2, 3, 4, 5, 6);",
+        );
+        assert_eq!(vm, "1,2,3,4");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
@@ -522,9 +548,15 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_all_native(
-            "function make() { return () => this.v; }\nconst o = { v: 77, make }; const f = o.make(); const other = { v: 1, f }; [f(), other.f()].join(',');",
+            "function make() { return () => this.v; }\nconst o = { v: 77, make }; const f = o.make(); f();",
         );
-        assert_eq!(vm, "77,77");
+        assert_eq!(vm, "77");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function make() { return () => this.v; }\nconst o = { v: 77, make }; const other = { v: 1, f: o.make() }; other.f();",
+        );
+        assert_eq!(vm, "77");
         assert_eq!(vm, aot);
 
         let (err, unlinked) =
