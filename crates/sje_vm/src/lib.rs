@@ -517,6 +517,11 @@ mod tests {
             out,
             "0,1,x|7,8,9|0:7,1:8,x:9|0,1,x|0,1,x|7|8|9|7|8|0,1,x|7|{\"0\":7,\"1\":8,\"x\":9}|true"
         );
+
+        let out = run_js(
+            "const a = new Uint8Array([1]); const iv = a.values(); a[0] = 9; const v0 = iv.next().value; const b = new ArrayBuffer(1, { maxByteLength: 4 }); const u = new Uint8Array(b); const ie = u.entries(); const e0 = ie.next().value.join(':'); b.resize(2); u[1] = 7; const e1 = ie.next().value.join(':'); const d1 = ie.next().done; b.resize(3); const d2 = ie.next().done; const b2 = new ArrayBuffer(2); const u2 = new Uint8Array(b2); const ik = u2.keys(); const k0 = ik.next().value; b2.transfer(); let detErr = ''; try { ik.next(); } catch (e) { detErr = e.name; } [v0, e0, e1, d1, d2, k0, detErr].join('|');",
+        );
+        assert_eq!(out, "9|0:0|1:7|true|true|0|TypeError");
     }
 
     #[test]

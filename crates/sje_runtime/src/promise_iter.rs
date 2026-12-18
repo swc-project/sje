@@ -636,7 +636,7 @@ impl Heap {
         if let Some(oid) = iter.as_obj_id() {
             match self.get_object(oid).exotic() {
                 Some(ExoticObject::ArrayIterator { .. }) => {
-                    return Ok(self.step_array_iterator(oid));
+                    return self.step_array_iterator(oid);
                 }
                 Some(ExoticObject::StringIterator { .. }) => {
                     return Ok(self.step_string_iterator(oid));
@@ -729,15 +729,53 @@ impl Heap {
         Ok(out)
     }
 
-    fn step_array_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+    fn step_array_iterator(&mut self, oid: ObjId) -> JsResult<(JsValue, bool)> {
         let (target, idx, kind) = match self.get_object(oid).exotic() {
             Some(ExoticObject::ArrayIterator {
                 target,
                 index,
                 kind,
             }) => (*target, *index, *kind),
-            _ => return (JsValue::UNDEFINED, true),
+            _ => return Ok((JsValue::UNDEFINED, true)),
         };
+        if target.is_undefined() {
+            return Ok((JsValue::UNDEFINED, true));
+        }
+        if let Some(toid) = target.as_obj_id()
+            && matches!(
+                self.get_object(toid).exotic(),
+                Some(ExoticObject::TypedArray(_))
+            )
+        {
+            let Some(len) = self.typed_array_len_checked(toid) else {
+                return Err(JsError::type_error(
+                    "TypedArray buffer is detached or out of bounds",
+                ));
+            };
+            if idx >= len {
+                if let Some(ExoticObject::ArrayIterator { target, .. }) =
+                    self.get_object_mut(oid).exotic_mut()
+                {
+                    *target = JsValue::UNDEFINED;
+                }
+                return Ok((JsValue::UNDEFINED, true));
+            }
+            if let Some(ExoticObject::ArrayIterator { index, .. }) =
+                self.get_object_mut(oid).exotic_mut()
+            {
+                *index = idx + 1;
+            }
+            let val = match kind {
+                IterKind::Keys => JsValue::from_number(idx as f64),
+                IterKind::Values => self.typed_array_get_elem(toid, idx),
+                IterKind::Entries => {
+                    let elem = self.typed_array_get_elem(toid, idx);
+                    let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+                    JsValue::from_arr_id(pair)
+                }
+            };
+            return Ok((val, false));
+        }
         let (len, elem) = if let Some(aid) = target.as_arr_id() {
             let elems = &self.get_array(aid).elements;
             if idx < elems.len() {
@@ -758,7 +796,12 @@ impl Heap {
             (0, JsValue::UNDEFINED)
         };
         if idx >= len {
-            return (JsValue::UNDEFINED, true);
+            if let Some(ExoticObject::ArrayIterator { target, .. }) =
+                self.get_object_mut(oid).exotic_mut()
+            {
+                *target = JsValue::UNDEFINED;
+            }
+            return Ok((JsValue::UNDEFINED, true));
         }
         if let Some(ExoticObject::ArrayIterator { index, .. }) =
             self.get_object_mut(oid).exotic_mut()
@@ -773,7 +816,7 @@ impl Heap {
                 JsValue::from_arr_id(pair)
             }
         };
-        (val, false)
+        Ok((val, false))
     }
 
     fn step_string_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
@@ -1237,7 +1280,7 @@ fn builtin_iter_next(
         ));
     };
     let (val, done) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid),
+        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid)?,
         Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
         Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
         Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),

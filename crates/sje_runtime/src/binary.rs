@@ -2551,37 +2551,26 @@ fn ta_to_string(
 }
 
 fn ta_values(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
-    let vals: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
-    let arr = h.alloc_array(vals);
+    let (oid, _, _) = require_ta(h, t)?;
     Ok(JsValue::from_obj_id(h.alloc_array_iterator(
-        JsValue::from_arr_id(arr),
+        JsValue::from_obj_id(oid),
         IterKind::Values,
     )))
 }
 
 fn ta_keys(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_, _, len) = require_ta(h, t)?;
-    let vals: Vec<JsValue> = (0..len).map(|i| JsValue::from_i32(i as i32)).collect();
-    let arr = h.alloc_array(vals);
+    let (oid, _, _) = require_ta(h, t)?;
     Ok(JsValue::from_obj_id(h.alloc_array_iterator(
-        JsValue::from_arr_id(arr),
-        IterKind::Values,
+        JsValue::from_obj_id(oid),
+        IterKind::Keys,
     )))
 }
 
 fn ta_entries(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
-    let mut pairs = Vec::with_capacity(len);
-    for i in 0..len {
-        let v = h.typed_array_get_elem(oid, i);
-        let p = h.alloc_array(vec![JsValue::from_i32(i as i32), v]);
-        pairs.push(JsValue::from_arr_id(p));
-    }
-    let arr = h.alloc_array(pairs);
+    let (oid, _, _) = require_ta(h, t)?;
     Ok(JsValue::from_obj_id(h.alloc_array_iterator(
-        JsValue::from_arr_id(arr),
-        IterKind::Values,
+        JsValue::from_obj_id(oid),
+        IterKind::Entries,
     )))
 }
 
