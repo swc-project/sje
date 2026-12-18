@@ -16,8 +16,9 @@ use sje_runtime::{
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use smallvec::SmallVec;
 
-/// Extended VM-only inline cache state stored parallel to [`ShapeIc`] so
-/// `#[repr(C)] ShapeIc` stays unchanged for `sje_aot`.
+/// Extended inline cache state stored parallel to [`ShapeIc`] in
+/// [`PreparedModule::ic_ext`] so `#[repr(C)] ShapeIc` stays unchanged for
+/// inline machine-code access in `sje_aot`.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum VmIcExt {
     #[default]
@@ -1927,11 +1928,8 @@ impl Vm {
                                 if let Some(val) = heap
                                     .get_object_prop_ic_fast(oid, &prepared.ics[proto_id][ic_idx])
                                     .or_else(|| {
-                                        get_object_prop_proto_ic_fast(
-                                            heap,
-                                            oid,
-                                            &prepared.ic_ext[proto_id][ic_idx],
-                                        )
+                                        prepared.ic_ext[proto_id][ic_idx]
+                                            .get_proto_prop_fast(heap, oid)
                                     })
                                 {
                                     regs[dst as usize] = val;
@@ -1966,12 +1964,8 @@ impl Vm {
                                     oid,
                                     v,
                                     &prepared.ics[proto_id][ic_idx],
-                                ) || set_object_prop_transition_ic_fast(
-                                    heap,
-                                    oid,
-                                    v,
-                                    &prepared.ic_ext[proto_id][ic_idx],
-                                ))
+                                ) || prepared.ic_ext[proto_id][ic_idx]
+                                    .set_transition_prop_fast(heap, oid, v))
                             {
                             } else {
                                 break InnerExit::Slow(instr);
@@ -2181,11 +2175,8 @@ impl Vm {
                         let mut ic_val = self.prepared.ics[proto_id][ic_idx];
                         if let Some(val) =
                             heap.get_object_prop_ic_fast(oid, &ic_val).or_else(|| {
-                                get_object_prop_proto_ic_fast(
-                                    heap,
-                                    oid,
-                                    &self.prepared.ic_ext[proto_id][ic_idx],
-                                )
+                                self.prepared.ic_ext[proto_id][ic_idx]
+                                    .get_proto_prop_fast(heap, oid)
                             })
                         {
                             Ok(val)
@@ -2194,13 +2185,8 @@ impl Vm {
                             let r = heap.get_property_ic_invoker(self, recv, key_id, &mut ic_val);
                             self.prepared.ics[proto_id][ic_idx] = ic_val;
                             if r.is_ok() {
-                                try_populate_proto_read(
-                                    heap,
-                                    oid,
-                                    key_id,
-                                    &ic_val,
-                                    &mut self.prepared.ic_ext[proto_id][ic_idx],
-                                );
+                                self.prepared.ic_ext[proto_id][ic_idx]
+                                    .try_populate_proto_read(heap, oid, key_id, &ic_val);
                             }
                             r
                         }
@@ -2578,13 +2564,8 @@ impl Vm {
                     let res = heap.get_property_ic_invoker(self, target, key_id, &mut ic_val);
                     self.prepared.ics[proto_id][ic_idx] = ic_val;
                     if res.is_ok() {
-                        try_populate_proto_read(
-                            heap,
-                            oid,
-                            key_id,
-                            &ic_val,
-                            &mut self.prepared.ic_ext[proto_id][ic_idx],
-                        );
+                        self.prepared.ic_ext[proto_id][ic_idx]
+                            .try_populate_proto_read(heap, oid, key_id, &ic_val);
                     }
                     let v = res?;
                     self.regs[base + dst as usize] = v;
@@ -2610,13 +2591,8 @@ impl Vm {
                 if res.is_ok()
                     && let Some((oid, from_shape)) = pre_state
                 {
-                    try_populate_transition_store(
-                        heap,
-                        oid,
-                        from_shape,
-                        key_id,
-                        &mut self.prepared.ic_ext[proto_id][ic_idx],
-                    );
+                    self.prepared.ic_ext[proto_id][ic_idx]
+                        .try_populate_transition_store(heap, oid, from_shape, key_id);
                 }
                 res
             }
@@ -4120,165 +4096,170 @@ impl JsInvoker for Vm {
     }
 }
 
-#[inline(always)]
-fn get_object_prop_proto_ic_fast(heap: &Heap, oid: ObjId, ic_ext: &VmIcExt) -> Option<JsValue> {
-    if let VmIcExt::ProtoRead {
-        gc_epoch,
-        recv_shape,
-        proto_oid,
-        proto_shape,
-        proto_slot,
-    } = *ic_ext
-        && gc_epoch == heap.gc_collections
-    {
+impl VmIcExt {
+    /// Looks up a cached 1-hop prototype-chain data property without walking the chain.
+    #[inline(always)]
+    pub fn get_proto_prop_fast(&self, heap: &Heap, oid: ObjId) -> Option<JsValue> {
+        if let Self::ProtoRead {
+            gc_epoch,
+            recv_shape,
+            proto_oid,
+            proto_shape,
+            proto_slot,
+        } = *self
+            && gc_epoch == heap.gc_collections
+        {
+            let obj = heap.get_object(oid);
+            if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape()
+            {
+                let proto = heap.get_object(proto_oid);
+                if proto.shape_id == proto_shape && proto.is_fast_shape() {
+                    return Some(proto.slots[proto_slot as usize]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Populates a [`Self::ProtoRead`] entry after a slow-path lookup found a
+    /// fast-shape data property on the receiver's immediate prototype.
+    #[cold]
+    pub fn try_populate_proto_read(
+        &mut self,
+        heap: &Heap,
+        oid: ObjId,
+        key_id: StrId,
+        ic: &ShapeIc,
+    ) {
         let obj = heap.get_object(oid);
-        if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape() {
+        if obj.shape_id == ic.shape_id || !obj.is_fast_shape() {
+            return;
+        }
+        if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
+            return;
+        }
+        if let Some(proto_oid) = obj.prototype {
             let proto = heap.get_object(proto_oid);
-            if proto.shape_id == proto_shape && proto.is_fast_shape() {
-                return Some(proto.slots[proto_slot as usize]);
+            if proto.is_fast_shape()
+                && let Some(proto_slot) = heap.shapes.lookup_slot(proto.shape_id, key_id)
+            {
+                *self = Self::ProtoRead {
+                    gc_epoch: heap.gc_collections,
+                    recv_shape: obj.shape_id,
+                    proto_oid,
+                    proto_shape: proto.shape_id,
+                    proto_slot,
+                };
             }
         }
     }
-    None
-}
 
-#[cold]
-fn try_populate_proto_read(
-    heap: &Heap,
-    oid: ObjId,
-    key_id: StrId,
-    ic: &ShapeIc,
-    ic_ext: &mut VmIcExt,
-) {
-    let obj = heap.get_object(oid);
-    if obj.shape_id == ic.shape_id || !obj.is_fast_shape() {
-        return;
-    }
-    if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
-        return;
-    }
-    if let Some(proto_oid) = obj.prototype {
-        let proto = heap.get_object(proto_oid);
-        if proto.is_fast_shape()
-            && let Some(proto_slot) = heap.shapes.lookup_slot(proto.shape_id, key_id)
+    /// Applies a cached fast-shape property-addition transition in place,
+    /// updating both `JsObject` and `Heap::fast_objects[oid]`.
+    #[inline(always)]
+    pub fn set_transition_prop_fast(&self, heap: &mut Heap, oid: ObjId, value: JsValue) -> bool {
+        if let Self::TransitionStore {
+            gc_epoch,
+            from_shape,
+            to_shape,
+            proto1,
+            proto2,
+        } = *self
+            && gc_epoch == heap.gc_collections
         {
-            *ic_ext = VmIcExt::ProtoRead {
-                gc_epoch: heap.gc_collections,
-                recv_shape: obj.shape_id,
-                proto_oid,
-                proto_shape: proto.shape_id,
-                proto_slot,
-            };
-        }
-    }
-}
-
-#[inline(always)]
-fn set_object_prop_transition_ic_fast(
-    heap: &mut Heap,
-    oid: ObjId,
-    value: JsValue,
-    ic_ext: &VmIcExt,
-) -> bool {
-    if let VmIcExt::TransitionStore {
-        gc_epoch,
-        from_shape,
-        to_shape,
-        proto1,
-        proto2,
-    } = *ic_ext
-        && gc_epoch == heap.gc_collections
-    {
-        let obj = heap.get_object(oid);
-        if obj.shape_id == from_shape && obj.is_fast_shape() {
-            let chain_ok = match proto1 {
-                None => obj.prototype.is_none(),
-                Some((p1_oid, p1_shape)) => {
-                    if obj.prototype == Some(p1_oid) {
-                        let p1 = heap.get_object(p1_oid);
-                        if p1.shape_id == p1_shape && p1.is_fast_shape() {
-                            match proto2 {
-                                None => p1.prototype.is_none(),
-                                Some((p2_oid, p2_shape)) => {
-                                    if p1.prototype == Some(p2_oid) {
-                                        let p2 = heap.get_object(p2_oid);
-                                        p2.shape_id == p2_shape
-                                            && p2.is_fast_shape()
-                                            && p2.prototype.is_none()
-                                    } else {
-                                        false
+            let obj = heap.get_object(oid);
+            if obj.shape_id == from_shape && obj.is_fast_shape() {
+                let chain_ok = match proto1 {
+                    None => obj.prototype.is_none(),
+                    Some((p1_oid, p1_shape)) => {
+                        if obj.prototype == Some(p1_oid) {
+                            let p1 = heap.get_object(p1_oid);
+                            if p1.shape_id == p1_shape && p1.is_fast_shape() {
+                                match proto2 {
+                                    None => p1.prototype.is_none(),
+                                    Some((p2_oid, p2_shape)) => {
+                                        if p1.prototype == Some(p2_oid) {
+                                            let p2 = heap.get_object(p2_oid);
+                                            p2.shape_id == p2_shape
+                                                && p2.is_fast_shape()
+                                                && p2.prototype.is_none()
+                                        } else {
+                                            false
+                                        }
                                     }
                                 }
+                            } else {
+                                false
                             }
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                }
-            };
-            if chain_ok {
-                let obj = heap.get_object_mut(oid);
-                obj.shape_id = to_shape;
-                obj.slots.push(value);
-                let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
-                heap.fast_objects[oid.index()] = FastObjectView {
-                    slots: slots_ptr,
-                    shape_id: to_shape,
-                    flags: 0,
                 };
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[cold]
-fn try_populate_transition_store(
-    heap: &Heap,
-    oid: ObjId,
-    from_shape: u32,
-    key_id: StrId,
-    ic_ext: &mut VmIcExt,
-) {
-    let obj = heap.get_object(oid);
-    let to_shape = obj.shape_id;
-    if to_shape == from_shape
-        || !obj.is_fast_shape()
-        || heap.shapes.lookup_transition(from_shape, key_id) != Some(to_shape)
-    {
-        return;
-    }
-    let (proto1, proto2) = match obj.prototype {
-        None => (None, None),
-        Some(p1_oid) => {
-            let p1 = heap.get_object(p1_oid);
-            if !p1.is_fast_shape() || heap.shapes.lookup_slot(p1.shape_id, key_id).is_some() {
-                return;
-            }
-            let p2_entry = match p1.prototype {
-                None => None,
-                Some(p2_oid) => {
-                    let p2 = heap.get_object(p2_oid);
-                    if !p2.is_fast_shape()
-                        || p2.prototype.is_some()
-                        || heap.shapes.lookup_slot(p2.shape_id, key_id).is_some()
-                    {
-                        return;
-                    }
-                    Some((p2_oid, p2.shape_id))
+                if chain_ok {
+                    let obj = heap.get_object_mut(oid);
+                    obj.shape_id = to_shape;
+                    obj.slots.push(value);
+                    let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+                    heap.fast_objects[oid.index()] = FastObjectView {
+                        slots: slots_ptr,
+                        shape_id: to_shape,
+                        flags: 0,
+                    };
+                    return true;
                 }
-            };
-            (Some((p1_oid, p1.shape_id)), p2_entry)
+            }
         }
-    };
-    *ic_ext = VmIcExt::TransitionStore {
-        gc_epoch: heap.gc_collections,
-        from_shape,
-        to_shape,
-        proto1,
-        proto2,
-    };
+        false
+    }
+
+    /// Populates a [`Self::TransitionStore`] entry after a slow-path store
+    /// transitioned `oid` from `from_shape` with a clean prototype chain.
+    #[cold]
+    pub fn try_populate_transition_store(
+        &mut self,
+        heap: &Heap,
+        oid: ObjId,
+        from_shape: u32,
+        key_id: StrId,
+    ) {
+        let obj = heap.get_object(oid);
+        let to_shape = obj.shape_id;
+        if to_shape == from_shape
+            || !obj.is_fast_shape()
+            || heap.shapes.lookup_transition(from_shape, key_id) != Some(to_shape)
+        {
+            return;
+        }
+        let (proto1, proto2) = match obj.prototype {
+            None => (None, None),
+            Some(p1_oid) => {
+                let p1 = heap.get_object(p1_oid);
+                if !p1.is_fast_shape() || heap.shapes.lookup_slot(p1.shape_id, key_id).is_some() {
+                    return;
+                }
+                let p2_entry = match p1.prototype {
+                    None => None,
+                    Some(p2_oid) => {
+                        let p2 = heap.get_object(p2_oid);
+                        if !p2.is_fast_shape()
+                            || p2.prototype.is_some()
+                            || heap.shapes.lookup_slot(p2.shape_id, key_id).is_some()
+                        {
+                            return;
+                        }
+                        Some((p2_oid, p2.shape_id))
+                    }
+                };
+                (Some((p1_oid, p1.shape_id)), p2_entry)
+            }
+        };
+        *self = Self::TransitionStore {
+            gc_epoch: heap.gc_collections,
+            from_shape,
+            to_shape,
+            proto1,
+            proto2,
+        };
+    }
 }
