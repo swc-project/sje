@@ -1,21 +1,32 @@
 //! Fast `JSON.parse` and `fearless_simd`-accelerated `JSON.stringify`.
 
-use rustc_hash::FxHashSet;
-use sje_value::{JsValue, format_js_i32, format_js_number, simd_str};
+use std::ops::Range;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use sje_value::{ArrId, JsValue, ObjId, StrId, format_js_i32, format_js_number, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
     heap::Heap,
 };
 
+/// Parse-node metadata captured during `JSON.parse` when a reviver is supplied,
+/// preserving exact source token spans for primitive values.
+#[derive(Debug, Clone)]
+pub enum JsonParseNode {
+    Primitive(JsValue, Range<usize>),
+    Array(ArrId, Vec<JsonParseNode>),
+    Object(ObjId, FxHashMap<StrId, JsonParseNode>),
+}
+
 /// Parses a JSON string into a heap `JsValue`.
 pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
-    let mut parser = JsonParser {
+    let mut parser = JsonParser::<false> {
         bytes: input.as_bytes(),
         pos: 0,
     };
     parser.skip_ws();
-    let val = parser.parse_value(heap)?;
+    let (val, _) = parser.parse_value(heap)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(JsError::syntax_error(format!(
@@ -26,12 +37,31 @@ pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
     Ok(val)
 }
 
-struct JsonParser<'a> {
+/// Parses a JSON string into a heap `JsValue` together with its parse-node tree
+/// for `JSON.parse` reviver `context.source` tracking.
+pub fn json_parse_with_nodes(heap: &mut Heap, input: &str) -> JsResult<(JsValue, JsonParseNode)> {
+    let mut parser = JsonParser::<true> {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_ws();
+    let (val, node) = parser.parse_value(heap)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(JsError::syntax_error(format!(
+            "Unexpected token in JSON at position {}",
+            parser.pos
+        )));
+    }
+    Ok((val, node.expect("TRACK_NODES always produces a node")))
+}
+
+struct JsonParser<'a, const TRACK_NODES: bool> {
     bytes: &'a [u8],
     pos: usize,
 }
 
-impl<'a> JsonParser<'a> {
+impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
     #[inline]
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
@@ -47,22 +77,41 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
+    fn parse_value(&mut self, heap: &mut Heap) -> JsResult<(JsValue, Option<JsonParseNode>)> {
         self.skip_ws();
+        let start = self.pos;
         let b = self
             .peek()
             .ok_or_else(|| JsError::syntax_error("Unexpected end of JSON input"))?;
         match b {
-            b'n' => self.parse_literal(b"null", JsValue::NULL),
-            b't' => self.parse_literal(b"true", JsValue::TRUE),
-            b'f' => self.parse_literal(b"false", JsValue::FALSE),
+            b'n' => {
+                let val = self.parse_literal(b"null", JsValue::NULL)?;
+                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                Ok((val, node))
+            }
+            b't' => {
+                let val = self.parse_literal(b"true", JsValue::TRUE)?;
+                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                Ok((val, node))
+            }
+            b'f' => {
+                let val = self.parse_literal(b"false", JsValue::FALSE)?;
+                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                Ok((val, node))
+            }
             b'"' => {
                 let s = self.parse_string()?;
-                Ok(JsValue::from_str_id(heap.alloc_string(s)))
+                let val = JsValue::from_str_id(heap.alloc_string(s));
+                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                Ok((val, node))
             }
             b'[' => self.parse_array(heap),
             b'{' => self.parse_object(heap),
-            b'-' | b'0'..=b'9' => self.parse_number(),
+            b'-' | b'0'..=b'9' => {
+                let val = self.parse_number()?;
+                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                Ok((val, node))
+            }
             _ => Err(JsError::syntax_error(format!(
                 "Unexpected token '{}' in JSON at position {}",
                 b as char, self.pos
@@ -212,17 +261,23 @@ impl<'a> JsonParser<'a> {
         Ok(JsValue::from_number(f))
     }
 
-    fn parse_array(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
+    fn parse_array(&mut self, heap: &mut Heap) -> JsResult<(JsValue, Option<JsonParseNode>)> {
         self.pos += 1; // skip '['
         let mut elements = Vec::new();
+        let mut child_nodes = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsValue::from_arr_id(heap.alloc_array(elements)));
+            let aid = heap.alloc_array(elements);
+            let node = TRACK_NODES.then_some(JsonParseNode::Array(aid, child_nodes));
+            return Ok((JsValue::from_arr_id(aid), node));
         }
         loop {
-            let v = self.parse_value(heap)?;
+            let (v, child_node) = self.parse_value(heap)?;
             elements.push(v);
+            if TRACK_NODES {
+                child_nodes.push(child_node.expect("TRACK_NODES always produces a node"));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -230,7 +285,9 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsValue::from_arr_id(heap.alloc_array(elements)));
+                    let aid = heap.alloc_array(elements);
+                    let node = TRACK_NODES.then_some(JsonParseNode::Array(aid, child_nodes));
+                    return Ok((JsValue::from_arr_id(aid), node));
                 }
                 _ => {
                     return Err(JsError::syntax_error(format!(
@@ -242,13 +299,15 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
+    fn parse_object(&mut self, heap: &mut Heap) -> JsResult<(JsValue, Option<JsonParseNode>)> {
         self.pos += 1; // skip '{'
         let obj_id = heap.alloc_object();
+        let mut child_nodes = FxHashMap::default();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(JsValue::from_obj_id(obj_id));
+            let node = TRACK_NODES.then_some(JsonParseNode::Object(obj_id, child_nodes));
+            return Ok((JsValue::from_obj_id(obj_id), node));
         }
         loop {
             self.skip_ws();
@@ -268,8 +327,14 @@ impl<'a> JsonParser<'a> {
                 )));
             }
             self.pos += 1;
-            let val = self.parse_value(heap)?;
+            let (val, child_node) = self.parse_value(heap)?;
             heap.set_object_prop(obj_id, key_id, val);
+            if TRACK_NODES {
+                child_nodes.insert(
+                    key_id,
+                    child_node.expect("TRACK_NODES always produces a node"),
+                );
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -277,7 +342,8 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(JsValue::from_obj_id(obj_id));
+                    let node = TRACK_NODES.then_some(JsonParseNode::Object(obj_id, child_nodes));
+                    return Ok((JsValue::from_obj_id(obj_id), node));
                 }
                 _ => {
                     return Err(JsError::syntax_error(format!(
