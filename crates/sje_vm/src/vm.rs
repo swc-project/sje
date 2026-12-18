@@ -2111,26 +2111,24 @@ impl Vm {
                     } else {
                         false
                     };
+                    let spec_res = heap
+                        .to_string_checked(self, spec_val)
+                        .map(|spec_sid| heap.get_str(spec_sid).to_owned());
                     let pid = heap.alloc_promise();
-                    match heap.to_string_checked(self, spec_val) {
-                        Ok(spec_sid) => {
-                            let spec_str = heap.get_str(spec_sid).to_owned();
-                            match self.load_module(heap, &spec_str, is_json) {
-                                Ok(ns) => {
-                                    heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns))
-                                }
-                                Err(e) => {
-                                    let ev = error_to_js_value(heap, e);
-                                    heap.reject_promise(pid, ev);
-                                }
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                    match spec_res {
+                        Ok(spec_str) => match self.load_module(heap, &spec_str, is_json) {
+                            Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
+                            Err(e) => {
+                                let ev = error_to_js_value(heap, e);
+                                heap.reject_promise(pid, ev);
                             }
-                        }
+                        },
                         Err(e) => {
                             let ev = error_to_js_value(heap, e);
                             heap.reject_promise(pid, ev);
                         }
                     }
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
                     Ok(None)
                 }
                 Instr::LoadImportMeta { dst } => {

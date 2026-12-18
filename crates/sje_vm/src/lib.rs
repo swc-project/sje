@@ -498,9 +498,16 @@ mod tests {
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");
     }
 
-    fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
+    fn run_esm_with_gc(
+        entry_src: &str,
+        modules: &[(&str, &str)],
+        gc_threshold: Option<usize>,
+    ) -> String {
         let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
         let mut heap = Heap::new();
+        if let Some(threshold) = gc_threshold {
+            heap.gc_threshold = threshold;
+        }
         heap.enable_output_capture();
         let mut vm = Vm::new(compiled, &mut heap);
         for &(spec, src) in modules {
@@ -514,6 +521,10 @@ mod tests {
             let val = heap.get_object_prop(ns, def_key);
             heap.value_to_string(val)
         }
+    }
+
+    fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
+        run_esm_with_gc(entry_src, modules, None)
     }
 
     #[test]
@@ -580,5 +591,12 @@ mod tests {
             ],
         );
         assert_eq!(out, "77:true");
+
+        let out = run_esm_with_gc(
+            "const m = await import('./dep.mjs'); export default m.x;",
+            &[("dep.mjs", "export const x = 1;")],
+            Some(1),
+        );
+        assert_eq!(out, "1");
     }
 }
