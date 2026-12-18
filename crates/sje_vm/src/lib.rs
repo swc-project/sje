@@ -450,6 +450,14 @@ mod tests {
             "const b = new ArrayBuffer(4, { maxByteLength: 8 }); let err = ''; try { b.transfer(9); } catch (e) { err = e.name; } const attached = !b.detached; const t1 = b.transfer(6); const t1Info = [t1.byteLength, t1.maxByteLength, t1.resizable].join(':'); const t2 = t1.transferToFixedLength(10); [err, attached, b.detached, t1Info, t2.byteLength, t2.maxByteLength, t2.resizable].join(',');",
         );
         assert_eq!(out, "RangeError,true,true,6:8:true,10,10,false");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(2)); dv.setFloat16(0, 1.0004883110523224, true); [new Float16Array([1.0004883110523224])[0], dv.getFloat16(0, true), Math.f16round(1.0004883110523224), Math.f16round(2 ** -25), Math.f16round(2 ** -25 + 2 ** -77), Math.f16round(65519), Math.f16round(65520), Object.is(Math.f16round(-0), -0)].join(',');",
+        );
+        assert_eq!(
+            out,
+            "1.0009765625,1.0009765625,1.0009765625,0,5.960464477539063e-8,65504,Infinity,true"
+        );
     }
 
     #[test]

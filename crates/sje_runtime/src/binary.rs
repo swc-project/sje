@@ -143,35 +143,39 @@ pub fn f16_bits_to_f64(bits: u16) -> f64 {
     f32::from_bits(f32_bits) as f64
 }
 
-/// Converts `f64` to IEEE 754 binary16 (`u16` bits) using round-to-nearest-even.
+/// Converts `f64` to IEEE 754 binary16 (`u16` bits) using direct round-to-nearest-even.
 #[inline]
 pub fn f64_to_f16_bits(val: f64) -> u16 {
-    let f = val as f32;
-    let bits = f.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
+    let bits = val.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
 
-    if exp == 0xFF {
+    if exp == 0x7FF {
         // Inf or NaN
         if mant == 0 {
             return sign | 0x7C00;
         }
-        return sign | 0x7E00 | ((mant >> 13) as u16);
+        return sign | 0x7E00 | ((mant >> 42) as u16);
     }
-    let half_exp = exp - 127 + 15;
+    if exp == 0 {
+        // f64 zero or subnormal (< 2^-1022) always underflows to signed zero in binary16.
+        return sign;
+    }
+
+    let half_exp = exp - 1023 + 15;
     if half_exp >= 31 {
         return sign | 0x7C00; // Overflow to infinity
     }
     if half_exp <= 0 {
         if half_exp < -10 {
-            return sign; // Underflow to signed zero
+            return sign; // Underflow to signed zero (< 2^-25)
         }
-        let full_mant = mant | 0x0080_0000;
-        let shift = (14 - half_exp) as u32;
+        let full_mant = mant | (1u64 << 52);
+        let shift = (43 - half_exp) as u32;
         let half_mant = full_mant >> shift;
-        let rem = full_mant & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
+        let rem = full_mant & ((1u64 << shift) - 1);
+        let halfway = 1u64 << (shift - 1);
         let rounded = if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
             half_mant + 1
         } else {
@@ -179,10 +183,12 @@ pub fn f64_to_f16_bits(val: f64) -> u16 {
         };
         return sign | (rounded as u16);
     }
-    let half_mant = mant >> 13;
-    let rem = mant & 0x1FFF;
-    let mut result = sign | ((half_exp as u16) << 10) | (half_mant as u16);
-    if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
+
+    let half_mant = (mant >> 42) as u16;
+    let rem = mant & ((1u64 << 42) - 1);
+    let halfway = 1u64 << 41;
+    let mut result = sign | ((half_exp as u16) << 10) | half_mant;
+    if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
         result += 1;
     }
     result
