@@ -196,19 +196,14 @@ impl Vm {
             .insert(key.clone(), ModuleEvalState::Linked);
         let mut newly_cached = vec![(key.clone(), ns)];
         let mut linked = Vec::new();
-        let dep_keys = match self.link_module_deps(
-            heap,
-            &key,
-            &root_deps,
-            &mut linked,
-            &mut newly_cached,
-        ) {
-            Ok(dep_keys) => dep_keys,
-            Err(err) => {
-                self.rollback_modules(&newly_cached);
-                return Err(err);
-            }
-        };
+        let dep_keys =
+            match self.link_module_deps(heap, &key, &root_deps, &mut linked, &mut newly_cached) {
+                Ok(dep_keys) => dep_keys,
+                Err(err) => {
+                    self.rollback_modules(&newly_cached);
+                    return Err(err);
+                }
+            };
         linked.push(LinkedModule {
             key: key.clone(),
             ns,

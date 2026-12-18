@@ -1796,20 +1796,18 @@ impl Heap {
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         match key {
-            PropKey::Str(s) => {
-                if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
-                    dict.get(&s).copied()
-                } else {
-                    self.shapes
-                        .lookup_slot(obj.shape_id, s)
-                        .map(|slot| obj.slots[slot as usize])
-                }
-                .or_else(|| {
-                    matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-                        .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
-                        .flatten()
-                })
+            PropKey::Str(s) => if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                dict.get(&s).copied()
+            } else {
+                self.shapes
+                    .lookup_slot(obj.shape_id, s)
+                    .map(|slot| obj.slots[slot as usize])
             }
+            .or_else(|| {
+                matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                    .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
+                    .flatten()
+            }),
             PropKey::Sym(sym) => obj
                 .rare()
                 .and_then(|r| r.symbol_props.as_ref())
