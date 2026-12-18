@@ -2181,6 +2181,16 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 10; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { value: 20, configurable: true }); const first = a.shift();\n[first, a.length, a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
         );
         assert_eq!(out, "10,1,true,true");
+
+        let out = run_js_with_gc(
+            "const inner = new Proxy({}, { getOwnPropertyDescriptor() { for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; } return { value: 1, writable: true, enumerable: true, configurable: true }; } }); const outer = new Proxy(inner, { get() { return { label: 'fresh-get-trap-result' }; } });\nouter.x.label;",
+        );
+        assert_eq!(out, "fresh-get-trap-result");
+
+        let out = run_js_with_gc(
+            "const inner = new Proxy({}, { getOwnPropertyDescriptor() { for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; } return { value: 1, writable: false, enumerable: true, configurable: false }; } }); const outer = new Proxy(inner, { get() { return { label: 'mismatch' }; } }); let err = ''; try { outer.x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
     }
 
     fn run_js_with_gc(src: &str) -> String {

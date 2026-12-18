@@ -120,7 +120,12 @@ impl Heap {
         if let Some(trap) = self.get_proxy_trap(invoker, handler, "get")? {
             let k = self.prop_key_to_js(key);
             let trap_result = invoker.invoke(self, trap, handler, &[target, k, receiver])?;
-            self.validate_proxy_get_result(invoker, target, key, trap_result)?;
+            let root_len = self.temp_roots.len();
+            self.temp_roots.push(trap_result);
+            self.temp_roots.push(k);
+            let validation = self.validate_proxy_get_result(invoker, target, key, trap_result);
+            self.temp_roots.truncate(root_len);
+            validation?;
             return Ok(trap_result);
         }
         if let Some(toid) = target.as_obj_id()
@@ -144,55 +149,11 @@ impl Heap {
                 if desc.is_undefined() {
                     return Ok(());
                 }
-                let k_conf = self.intern("configurable");
-                let configurable =
-                    self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_conf))? && {
-                        let v = self.get_property_invoker(invoker, desc, k_conf)?;
-                        self.to_boolean(v)
-                    };
-                if configurable {
-                    return Ok(());
-                }
-                let k_get = self.intern("get");
-                let k_set = self.intern("set");
-                let has_get =
-                    self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_get))?;
-                let has_set =
-                    self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_set))?;
-                if has_get || has_set {
-                    let getter = if has_get {
-                        self.get_property_invoker(invoker, desc, k_get)?
-                    } else {
-                        JsValue::UNDEFINED
-                    };
-                    if getter.is_undefined() && !trap_result.is_undefined() {
-                        return Err(JsError::type_error(
-                            "'get' on proxy: property is a non-configurable accessor property without a getter on the proxy target but the proxy did not return undefined",
-                        ));
-                    }
-                    return Ok(());
-                }
-                let k_w = self.intern("writable");
-                let writable =
-                    self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_w))? && {
-                        let v = self.get_property_invoker(invoker, desc, k_w)?;
-                        self.to_boolean(v)
-                    };
-                if !writable {
-                    let k_val = self.intern("value");
-                    let target_val =
-                        if self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_val))? {
-                            self.get_property_invoker(invoker, desc, k_val)?
-                        } else {
-                            JsValue::UNDEFINED
-                        };
-                    if !self.same_value(trap_result, target_val) {
-                        return Err(JsError::type_error(
-                            "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
-                        ));
-                    }
-                }
-                return Ok(());
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(desc);
+                let res = self.validate_proxy_get_desc(invoker, desc, trap_result);
+                self.temp_roots.truncate(root_len);
+                return res;
             }
             return self.validate_ordinary_get_invariant(toid, key, trap_result);
         }
@@ -217,6 +178,60 @@ impl Heap {
             && let Some(extra) = self.get_closure(fid).extra_props
         {
             return self.validate_ordinary_get_invariant(extra, key, trap_result);
+        }
+        Ok(())
+    }
+
+    fn validate_proxy_get_desc(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        desc: JsValue,
+        trap_result: JsValue,
+    ) -> JsResult<()> {
+        let k_conf = self.intern("configurable");
+        let configurable =
+            self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_conf))? && {
+                let v = self.get_property_invoker(invoker, desc, k_conf)?;
+                self.to_boolean(v)
+            };
+        if configurable {
+            return Ok(());
+        }
+        let k_get = self.intern("get");
+        let k_set = self.intern("set");
+        let has_get = self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_get))?;
+        let has_set = self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_set))?;
+        if has_get || has_set {
+            let getter = if has_get {
+                self.get_property_invoker(invoker, desc, k_get)?
+            } else {
+                JsValue::UNDEFINED
+            };
+            if getter.is_undefined() && !trap_result.is_undefined() {
+                return Err(JsError::type_error(
+                    "'get' on proxy: property is a non-configurable accessor property without a getter on the proxy target but the proxy did not return undefined",
+                ));
+            }
+            return Ok(());
+        }
+        let k_w = self.intern("writable");
+        let writable = self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_w))? && {
+            let v = self.get_property_invoker(invoker, desc, k_w)?;
+            self.to_boolean(v)
+        };
+        if !writable {
+            let k_val = self.intern("value");
+            let target_val =
+                if self.has_property_invoker(invoker, desc, JsValue::from_str_id(k_val))? {
+                    self.get_property_invoker(invoker, desc, k_val)?
+                } else {
+                    JsValue::UNDEFINED
+                };
+            if !self.same_value(trap_result, target_val) {
+                return Err(JsError::type_error(
+                    "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
+                ));
+            }
         }
         Ok(())
     }
