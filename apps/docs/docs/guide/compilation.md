@@ -1,0 +1,52 @@
+# Compilation
+
+SJE uses SWC Next to parse JavaScript and compiles the syntax tree to register bytecode.
+The virtual machine (VM) can execute this bytecode directly.
+The ahead-of-time (AOT) compiler uses Cranelift to translate functions into native machine code.
+
+The examples use [hello.js](./getting-started.md#run-a-script).
+
+## Choose an execution engine
+
+By default, SJE compiles functions to native code in memory before execution.
+The VM handles functions that the AOT compiler does not support.
+To run the entire script in the VM, use `--engine=vm`.
+
+```sh
+sje run hello.js --engine=vm
+```
+
+## Save and run bytecode
+
+Use `compile` to save the bytecode. Use the `.sjec` extension so that `run` recognizes the file as bytecode.
+
+```sh
+sje compile hello.js -o hello.sjec
+sje run hello.sjec
+```
+
+The second command loads the bytecode and prints `42`. It skips parsing and bytecode generation.
+You can still choose which engine executes the file.
+
+## Compare execution stages
+
+Add `--profile` to send timing data to standard error.
+Compare these runs to see how much time SJE spends compiling source, loading bytecode, and generating native code.
+
+```sh
+sje run hello.js --profile
+sje run hello.sjec --profile
+sje run hello.sjec --engine=vm --profile
+```
+
+Look for `compile` when you run source and `load` when you run bytecode.
+The AOT profile also reports `codegen` time and the number of functions compiled to native code.
+
+## Emit a native object file
+
+```sh
+sje build hello.js -o hello.o
+```
+
+The object file contains native code for the host platform. You can inspect it with tools such as `llvm-objdump -d hello.o`.
+It requires linking before use as an executable. The `sje run` command accepts only JavaScript source and SJE bytecode.
