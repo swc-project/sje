@@ -891,6 +891,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             name,
             arity,
             prototype: None,
+            prototype_writable: true,
             bound_this,
             is_arrow,
             extra_props: None,
@@ -1091,18 +1092,9 @@ unsafe extern "C" fn sje_rt_call_method(
                 if argc == 1
                     && let Some(aid) = recv.as_arr_id()
                     && key == heap.well_known.push
+                    && let Some(len) = heap.array_push_one_fast(aid, v(*args_ptr))
                 {
-                    let idx = aid.index();
-                    let arr = heap.arrays[idx].as_mut().expect("valid ArrId");
-                    if !arr.frozen {
-                        arr.elements.push(v(*args_ptr));
-                        let len = arr.elements.len();
-                        heap.fast_arrays[idx] = FastArrayView {
-                            data: arr.elements.as_mut_ptr() as *mut u64,
-                            len,
-                        };
-                        return box_usize(len);
-                    }
+                    return box_usize(len);
                 }
                 let vm = (*ctx).vm();
                 match heap.get_prop_key_invoker(vm, recv, PropKey::Str(key)) {
