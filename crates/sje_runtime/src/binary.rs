@@ -1037,7 +1037,7 @@ fn ab_transfer_impl(
         .filter(|v| !v.is_undefined())
         .map(|v| parse_byte_len(heap, invoker, v))
         .transpose()?;
-    let (mut old_data, old_max) = {
+    let (mut old_data, new_len, new_max) = {
         let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
             return Err(JsError::type_error("transfer requires an ArrayBuffer"));
         };
@@ -1049,14 +1049,13 @@ fn ab_transfer_impl(
                 "Cannot transfer a detached ArrayBuffer",
             ));
         }
+        let new_len = req_len.unwrap_or(ab.data.len());
+        let new_max = preserve_resizable.then_some(ab.max_byte_length).flatten();
+        if new_max.is_some_and(|m| new_len > m) {
+            return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
+        }
         ab.detached = true;
-        (std::mem::take(&mut ab.data), ab.max_byte_length)
-    };
-    let new_len = req_len.unwrap_or(old_data.len());
-    let new_max = if preserve_resizable {
-        old_max.map(|m| m.max(new_len))
-    } else {
-        None
+        (std::mem::take(&mut ab.data), new_len, new_max)
     };
     old_data.resize(new_len, 0);
     let dst = heap.alloc_array_buffer(0, new_max, false)?;

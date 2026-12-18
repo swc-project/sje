@@ -445,6 +445,11 @@ mod tests {
             "const b1 = new ArrayBuffer(4, { maxByteLength: 4 }); new Uint8Array(b1).set([1, 2, 3, 4]); const s1 = b1.slice({ valueOf() { b1.resize(2); return 0; } }); const b2 = new ArrayBuffer(4); let detErr = ''; try { b2.slice({ valueOf() { b2.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [new Uint8Array(s1).join(','), detErr].join('|');",
         );
         assert_eq!(out, "1,2,0,0|TypeError");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); let err = ''; try { b.transfer(9); } catch (e) { err = e.name; } const attached = !b.detached; const t1 = b.transfer(6); const t1Info = [t1.byteLength, t1.maxByteLength, t1.resizable].join(':'); const t2 = t1.transferToFixedLength(10); [err, attached, b.detached, t1Info, t2.byteLength, t2.maxByteLength, t2.resizable].join(',');",
+        );
+        assert_eq!(out, "RangeError,true,true,6:8:true,10,10,false");
     }
 
     #[test]
