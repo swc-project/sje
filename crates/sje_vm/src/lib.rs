@@ -907,13 +907,42 @@ mod tests {
         );
         assert_eq!(out, "false,false,false,false,,,1");
 
-        let out = run_js(
-            "const a = new Uint8Array([7, 8]); a.x = 9; const assigned = Object.assign({}, a); const spread = { ...a }; const forIn = []; for (const k in a) forIn.push(k); const descs = Object.getOwnPropertyDescriptors(a); [Object.keys(a).join(','), Object.values(a).join(','), Object.entries(a).map(e => e.join(':')).join(','), Reflect.ownKeys(a).join(','), Object.getOwnPropertyNames(a).join(','), assigned[0], assigned[1], assigned.x, spread[0], spread[1], forIn.join(','), descs[0].value, JSON.stringify(a), Object.hasOwn(a, '0')].join('|');",
-        );
+        let run_ta_enum = |expr: &str| {
+            run_js(&format!(
+                "const a = new Uint8Array([7, 8]); a.x = 9;\n{expr}"
+            ))
+        };
+
+        assert_eq!(run_ta_enum("Object.keys(a).join(',')"), "0,1,x");
+
+        assert_eq!(run_ta_enum("Object.values(a).join(',')"), "7,8,9");
+
+        let out = run_ta_enum("Object.entries(a).map(e => e.join(':')).join(',')");
+        assert_eq!(out, "0:7,1:8,x:9");
+
+        assert_eq!(run_ta_enum("Reflect.ownKeys(a).join(',')"), "0,1,x");
+
+        let out = run_ta_enum("Object.getOwnPropertyNames(a).join(',')");
+        assert_eq!(out, "0,1,x");
+
+        let out = run_ta_enum("const o = Object.assign({}, a); [o[0], o[1], o.x].join(',');");
+        assert_eq!(out, "7,8,9");
+
+        let out = run_ta_enum("const o = { ...a }; [o[0], o[1], o.x].join(',');");
+        assert_eq!(out, "7,8,9");
+
+        let out = run_ta_enum("const ks = []; for (const k in a) ks.push(k); ks.join(',');");
+        assert_eq!(out, "0,1,x");
+
+        let out = run_ta_enum("Object.getOwnPropertyDescriptors(a)[0].value");
+        assert_eq!(out, "7");
+
         assert_eq!(
-            out,
-            "0,1,x|7,8,9|0:7,1:8,x:9|0,1,x|0,1,x|7|8|9|7|8|0,1,x|7|{\"0\":7,\"1\":8,\"x\":9}|true"
+            run_ta_enum("JSON.stringify(a)"),
+            "{\"0\":7,\"1\":8,\"x\":9}"
         );
+
+        assert_eq!(run_ta_enum("Object.hasOwn(a, '0')"), "true");
 
         let out = run_js(
             "const a = new Uint8Array(1); Object.defineProperty(a, '0', { value: 7, enumerable: true, writable: true, configurable: true }); [a[0], Object.keys(a).join(','), Reflect.ownKeys(a).join(','), Object.getOwnPropertyNames(a).join(',')].join('|');",
