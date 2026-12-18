@@ -104,4 +104,199 @@ mod tests {
             b"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\ntail"
         ));
     }
+
+    #[test]
+    fn simd_is_ascii_edge_cases() {
+        fn with_byte_at(len: usize, pos: usize, byte: u8) -> Vec<u8> {
+            let mut buf = vec![0x7fu8; len];
+            buf[pos] = byte;
+            buf
+        }
+
+        assert!(simd_str::is_ascii(b""));
+
+        assert!(simd_str::is_ascii(&[0x7f; 15]));
+        assert!(!simd_str::is_ascii(&with_byte_at(15, 14, 0x80)));
+
+        for len in [16, 32, 64, 128, 256, 1024, 1025, 65_537] {
+            assert!(simd_str::is_ascii(&vec![0x7fu8; len]));
+            assert!(!simd_str::is_ascii(&with_byte_at(len, len - 1, 0x80)));
+        }
+
+        for pos in 0..129 {
+            assert!(!simd_str::is_ascii(&with_byte_at(129, pos, 0x80)));
+            assert!(!simd_str::is_ascii(&with_byte_at(129, pos, 0xff)));
+        }
+
+        assert!(!simd_str::is_ascii(&with_byte_at(65_537, 1023, 0x80)));
+        assert!(!simd_str::is_ascii(&with_byte_at(65_537, 1024, 0x80)));
+    }
+
+    #[test]
+    fn simd_find_byte_and_find_bytes_edge_cases() {
+        fn with_byte_at(len: usize, pos: usize, byte: u8) -> Vec<u8> {
+            let mut buf = vec![b'a'; len];
+            buf[pos] = byte;
+            buf
+        }
+
+        fn with_slice_at(len: usize, pos: usize, needle: &[u8]) -> Vec<u8> {
+            let mut buf = vec![b'a'; len];
+            buf[pos..pos + needle.len()].copy_from_slice(needle);
+            buf
+        }
+
+        assert_eq!(simd_str::find_byte(b"", b'x'), None);
+        assert_eq!(simd_str::find_byte(b"short", b't'), Some(4));
+        assert_eq!(simd_str::find_byte(b"short", b'z'), None);
+
+        for len in [16, 32, 64, 128, 129, 65_537] {
+            assert_eq!(simd_str::find_byte(&vec![b'a'; len], b'z'), None);
+            assert_eq!(
+                simd_str::find_byte(&with_byte_at(len, len - 1, b'z'), b'z'),
+                Some(len - 1)
+            );
+        }
+
+        for pos in 0..129 {
+            let mut buf = with_byte_at(135, pos, b'z');
+            buf[134] = b'z';
+            assert_eq!(simd_str::find_byte(&buf, b'z'), Some(pos));
+        }
+
+        assert_eq!(simd_str::find_bytes(b"", b""), Some(0));
+        assert_eq!(simd_str::find_bytes(b"abc", b""), Some(0));
+        assert_eq!(simd_str::find_bytes(b"ab", b"abc"), None);
+        assert_eq!(simd_str::find_bytes(b"short needle", b"n"), Some(6));
+        assert_eq!(simd_str::find_bytes(b"short needle", b"le"), Some(10));
+
+        for needle in [b"xy".as_slice(), b"xyz", b"wxyz", b"needle-123"] {
+            for pos in 0..129 {
+                let buf = with_slice_at(129 + needle.len(), pos, needle);
+                assert_eq!(simd_str::find_bytes(&buf, needle), Some(pos));
+            }
+        }
+
+        let mut false_pos = vec![b'a'; 200];
+        false_pos[10..15].copy_from_slice(b"n___t");
+        false_pos[70..75].copy_from_slice(b"n__xt");
+        false_pos[130..135].copy_from_slice(b"n12xt");
+        assert_eq!(simd_str::find_bytes(&false_pos, b"n12xt"), Some(130));
+
+        let large_haystack = with_slice_at(65_537, 65_530, b"endmark");
+        assert_eq!(
+            simd_str::find_bytes(&large_haystack, b"endmark"),
+            Some(65_530)
+        );
+        assert_eq!(simd_str::find_bytes(&large_haystack, b"absent!"), None);
+    }
+
+    #[test]
+    fn simd_count_byte_edge_cases() {
+        assert_eq!(simd_str::count_byte(b"", b'a'), 0);
+        assert_eq!(simd_str::count_byte(b"ababa", b'a'), 3);
+
+        for len in [
+            15, 16, 31, 32, 48, 63, 64, 127, 128, 255, 256, 4_032, 4_033, 5_000, 8_064, 16_319,
+            16_320, 16_321, 32_639, 32_640, 32_641, 65_279, 65_280, 65_281, 65_535, 65_536, 65_537,
+        ] {
+            assert_eq!(simd_str::count_byte(&vec![b'x'; len], b'x'), len);
+            assert_eq!(simd_str::count_byte(&vec![b'x'; len], b'y'), 0);
+        }
+
+        for pos in 0..129 {
+            let mut buf = vec![b'a'; 129];
+            buf[pos] = b'z';
+            assert_eq!(simd_str::count_byte(&buf, b'z'), 1);
+        }
+
+        let alternating: Vec<u8> = (0..70_000)
+            .map(|i| if i % 3 == 0 { b'\n' } else { b'a' })
+            .collect();
+        let expected = alternating.iter().filter(|&&b| b == b'\n').count();
+        assert_eq!(simd_str::count_byte(&alternating, b'\n'), expected);
+    }
+
+    #[test]
+    fn simd_ascii_case_conversion_edge_cases() {
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let expected_lower: Vec<u8> = all_bytes.iter().map(u8::to_ascii_lowercase).collect();
+        let expected_upper: Vec<u8> = all_bytes.iter().map(u8::to_ascii_uppercase).collect();
+
+        assert_eq!(simd_str::to_ascii_lowercase(b""), b"");
+        assert_eq!(simd_str::to_ascii_uppercase(b""), b"");
+
+        let boundaries = b"@AZ[`az{\x1f\x20\x7f\x80\"\\";
+        assert_eq!(
+            simd_str::to_ascii_lowercase(boundaries),
+            b"@az[`az{\x1f\x20\x7f\x80\"\\"
+        );
+        assert_eq!(
+            simd_str::to_ascii_uppercase(boundaries),
+            b"@AZ[`AZ{\x1f\x20\x7f\x80\"\\"
+        );
+
+        assert_eq!(simd_str::to_ascii_lowercase(&all_bytes), expected_lower);
+        assert_eq!(simd_str::to_ascii_uppercase(&all_bytes), expected_upper);
+
+        for len in [15, 16, 32, 64, 128, 129, 65_537] {
+            let input: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let want_lo: Vec<u8> = input.iter().map(u8::to_ascii_lowercase).collect();
+            let want_hi: Vec<u8> = input.iter().map(u8::to_ascii_uppercase).collect();
+            assert_eq!(simd_str::to_ascii_lowercase(&input), want_lo);
+            assert_eq!(simd_str::to_ascii_uppercase(&input), want_hi);
+        }
+    }
+
+    #[test]
+    fn simd_needs_json_escape_edge_cases() {
+        fn with_byte_at(len: usize, pos: usize, byte: u8) -> Vec<u8> {
+            let mut buf = vec![b' '; len];
+            buf[pos] = byte;
+            buf
+        }
+
+        assert!(!simd_str::needs_json_escape(b""));
+        assert!(!simd_str::needs_json_escape(b" !#\x7f\x80\xff"));
+        assert!(simd_str::needs_json_escape(b"short\x1f"));
+        assert!(simd_str::needs_json_escape(b"short\""));
+        assert!(simd_str::needs_json_escape(b"short\\"));
+
+        for len in [16, 32, 64, 128, 129, 65_537] {
+            assert!(!simd_str::needs_json_escape(&vec![0x20u8; len]));
+            assert!(!simd_str::needs_json_escape(&with_byte_at(
+                len,
+                len - 1,
+                0x7f
+            )));
+            assert!(!simd_str::needs_json_escape(&with_byte_at(
+                len,
+                len - 1,
+                0x80
+            )));
+            assert!(simd_str::needs_json_escape(&with_byte_at(
+                len,
+                len - 1,
+                0x1f
+            )));
+            assert!(simd_str::needs_json_escape(&with_byte_at(
+                len,
+                len - 1,
+                b'"'
+            )));
+            assert!(simd_str::needs_json_escape(&with_byte_at(
+                len,
+                len - 1,
+                b'\\'
+            )));
+        }
+
+        for pos in 0..129 {
+            assert!(simd_str::needs_json_escape(&with_byte_at(129, pos, 0x00)));
+            assert!(simd_str::needs_json_escape(&with_byte_at(129, pos, 0x1f)));
+            assert!(simd_str::needs_json_escape(&with_byte_at(129, pos, b'"')));
+            assert!(simd_str::needs_json_escape(&with_byte_at(129, pos, b'\\')));
+            assert!(!simd_str::needs_json_escape(&with_byte_at(129, pos, 0x20)));
+        }
+    }
 }
