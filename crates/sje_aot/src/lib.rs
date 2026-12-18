@@ -5,16 +5,131 @@ mod liveness;
 pub mod rt_helpers;
 
 use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::FuncId as ClFuncId;
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use sje_compiler::{CompiledModule, compile_source};
+use sje_compiler::{CompiledModule, Instr, compile_source};
 use sje_runtime::{Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
 use crate::{
     codegen::{build_host_isa, compile_to_cranelift},
-    rt_helpers::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, lookup_runtime_symbol},
+    rt_helpers::{
+        AotContext, EXCEPTION_SENTINEL, MAX_NATIVE_DEPTH, NativeFnEntry, lookup_runtime_symbol,
+    },
 };
+
+#[derive(Clone, Copy)]
+enum DirectDepthState {
+    Unvisited,
+    Visiting,
+    Done(Option<u16>),
+}
+
+/// Computes the maximum nested direct native `CallKnown` depth reachable from each
+/// compiled function, returning `None` when a function is not compiled, can reach a
+/// direct native recursion cycle, or exceeds `MAX_NATIVE_DEPTH - 1`.
+fn compute_direct_call_depths(
+    module: &CompiledModule,
+    fn_ids: &[Option<ClFuncId>],
+) -> Vec<Option<u16>> {
+    let n = module.functions.len();
+    let mut state = vec![DirectDepthState::Unvisited; n];
+    let mut stack: Vec<(usize, usize, u32, bool)> = Vec::new();
+
+    for start in 0..n {
+        if !matches!(state[start], DirectDepthState::Unvisited) {
+            continue;
+        }
+        if fn_ids[start].is_none() {
+            state[start] = DirectDepthState::Done(None);
+            continue;
+        }
+        state[start] = DirectDepthState::Visiting;
+        stack.push((start, 0, 0, false));
+
+        while let Some((u, pc, max_depth, unsafe_path)) = stack.pop() {
+            if unsafe_path {
+                state[u] = DirectDepthState::Done(None);
+                if let Some(parent) = stack.last_mut() {
+                    parent.3 = true;
+                }
+                continue;
+            }
+
+            let code = &module.functions[u].code;
+            let mut idx = pc;
+            let mut paused = false;
+            let mut cur_max = max_depth;
+            let mut cur_unsafe = false;
+
+            while idx < code.len() {
+                let instr = code[idx];
+                idx += 1;
+                let Instr::CallKnown { proto_id, argc, .. } = instr else {
+                    continue;
+                };
+                let v = proto_id as usize;
+                if v >= n || fn_ids[v].is_none() || argc > module.functions[v].arity {
+                    continue;
+                }
+                match state[v] {
+                    DirectDepthState::Visiting | DirectDepthState::Done(None) => {
+                        cur_unsafe = true;
+                        break;
+                    }
+                    DirectDepthState::Done(Some(d)) => {
+                        let needed = u32::from(d) + 1;
+                        if needed >= MAX_NATIVE_DEPTH {
+                            cur_unsafe = true;
+                            break;
+                        }
+                        cur_max = cur_max.max(needed);
+                    }
+                    DirectDepthState::Unvisited => {
+                        stack.push((u, idx, cur_max, false));
+                        state[v] = DirectDepthState::Visiting;
+                        stack.push((v, 0, 0, false));
+                        paused = true;
+                        break;
+                    }
+                }
+            }
+
+            if paused {
+                continue;
+            }
+
+            let res = if cur_unsafe || cur_max >= MAX_NATIVE_DEPTH {
+                None
+            } else {
+                Some(cur_max as u16)
+            };
+            state[u] = DirectDepthState::Done(res);
+            if let Some(parent) = stack.last_mut() {
+                match res {
+                    None => parent.3 = true,
+                    Some(d) => {
+                        let needed = u32::from(d) + 1;
+                        if needed >= MAX_NATIVE_DEPTH {
+                            parent.3 = true;
+                        } else {
+                            parent.2 = parent.2.max(needed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state
+        .into_iter()
+        .map(|s| match s {
+            DirectDepthState::Done(d) => d,
+            _ => None,
+        })
+        .collect()
+}
 
 /// Native execution engine backed by Cranelift-compiled machine code with
 /// seamless fallback to [`Vm`] for non-native functions.
@@ -37,15 +152,24 @@ impl AotEngine {
         jit.finalize_definitions().map_err(|e| e.to_string())?;
 
         let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
+        let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
+        let direct_depths = compute_direct_call_depths(module, &fn_ids);
         let native_fns: Vec<NativeFnEntry> = fn_ids
             .iter()
             .enumerate()
-            .map(|(idx, id)| NativeFnEntry {
-                ptr: id.map_or(std::ptr::null(), |fid| jit.get_finalized_function(fid)),
-                arity: module.functions[idx].arity,
+            .map(|(idx, id)| match (*id, direct_depths[idx]) {
+                (Some(fid), Some(direct_call_depth)) => NativeFnEntry {
+                    ptr: jit.get_finalized_function(fid),
+                    arity: module.functions[idx].arity,
+                    direct_call_depth,
+                },
+                _ => NativeFnEntry {
+                    ptr: std::ptr::null(),
+                    arity: module.functions[idx].arity,
+                    direct_call_depth: 0,
+                },
             })
             .collect();
-        let entry_ptr = (!native_fns[0].ptr.is_null()).then_some(native_fns[0].ptr);
 
         Ok(Self {
             _jit: jit,
@@ -580,5 +704,59 @@ mod tests {
             }
         ));
         assert!(unlinked);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function rec(n) { if (n <= 0) return 0; return 1 + rec(n - 1); }\nconst o = { m: rec }; o.m(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function rec(n) { if (n <= 0) return 0; return 1 + rec(n - 1); }\nconst f = rec; f(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function a(n) { return n <= 0 ? 0 : 1 + b(n - 1); }\nfunction b(n) { return n <= 0 ? 0 : 1 + a(n - 1); }\nconst o = { m: a }; o.m(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function rec(n) { if (n <= 0) return 0; return 1 + rec(n - 1); }\nfunction C(n) { this.v = rec(n); }\nnew C(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_all_native(
+            "function step(o, n) { return n <= 0 ? 0 : 1 + o.m(n - 1); }\nconst o = { m(n) { return step(this, n); } }; o.m(1500);",
+        );
+        assert_eq!(vm, "1500");
+        assert_eq!(vm, aot);
     }
 }

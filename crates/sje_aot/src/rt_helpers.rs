@@ -17,18 +17,20 @@ pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 
 /// Maximum nested native helper-dispatched calls before falling back to [`Vm`]
 /// to preserve deep JavaScript recursion limits without risking host stack overflow.
-const MAX_NATIVE_DEPTH: u32 = 256;
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 256;
 
 const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
 
-/// Compiled native entry point and declared fixed parameter count for a module function.
+/// Compiled native entry point, declared fixed parameter count, and maximum
+/// nested direct native `CallKnown` depth reachable from a module function.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFnEntry {
     pub ptr: *const u8,
     pub arity: u16,
+    pub direct_call_depth: u16,
 }
 
 #[repr(C)]
@@ -861,6 +863,10 @@ unsafe fn lookup_native_entry(
     if entry.ptr.is_null() || entry.arity > MAX_DIRECT_ARITY {
         return None;
     }
+    let depth_needed = 1 + u32::from(entry.direct_call_depth);
+    if unsafe { (*ctx).native_depth }.saturating_add(depth_needed) > MAX_NATIVE_DEPTH {
+        return None;
+    }
     Some(entry)
 }
 
@@ -872,7 +878,7 @@ unsafe fn invoke_native_entry(
     args: &[JsValue],
 ) -> u64 {
     let depth = unsafe { (*ctx).native_depth };
-    unsafe { (*ctx).native_depth = depth + 1 };
+    unsafe { (*ctx).native_depth = depth + 1 + u32::from(entry.direct_call_depth) };
     let raw = match entry.arity {
         0 => {
             let f: extern "C" fn(*mut AotContext, u64) -> u64 =
