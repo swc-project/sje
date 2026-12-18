@@ -311,6 +311,7 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     flags: RegExpFlags,
+    active_mods: ModFlags,
     capture_count: usize,
     named_groups: Vec<(String, Vec<usize>)>,
 }
@@ -321,6 +322,11 @@ impl Parser {
             chars: pattern.chars().collect(),
             pos: 0,
             flags,
+            active_mods: ModFlags {
+                ignore_case: flags.ignore_case,
+                multiline: flags.multiline,
+                dot_all: flags.dot_all,
+            },
             capture_count: 0,
             named_groups: Vec::new(),
         }
@@ -552,12 +558,10 @@ impl Parser {
                 }
                 // ES2025 inline modifier groups: `(?ims-ims:...)`
                 Some('i' | 'm' | 's' | '-') => {
-                    let mut mods = ModFlags {
-                        ignore_case: self.flags.ignore_case,
-                        multiline: self.flags.multiline,
-                        dot_all: self.flags.dot_all,
-                    };
+                    let prev_mods = self.active_mods;
+                    let mut mods = prev_mods;
                     let mut setting = true;
+                    let mut seen_colon = false;
                     while let Some(mc) = self.peek() {
                         match mc {
                             'i' => {
@@ -578,6 +582,7 @@ impl Parser {
                             }
                             ':' => {
                                 self.pos += 1;
+                                seen_colon = true;
                                 break;
                             }
                             _ => {
@@ -587,7 +592,15 @@ impl Parser {
                             }
                         }
                     }
-                    let body = self.parse_alt()?;
+                    if !seen_colon {
+                        return Err(JsError::syntax_error(
+                            "Invalid inline modifier group in regular expression",
+                        ));
+                    }
+                    self.active_mods = mods;
+                    let body = self.parse_alt();
+                    self.active_mods = prev_mods;
+                    let body = body?;
                     self.expect_char(')')?;
                     return Ok(Node::Group {
                         index: None,

@@ -405,6 +405,17 @@ mod tests {
     }
 
     #[test]
+    fn regexp_matching_and_string_methods() {
+        assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
+
+        assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('AbC')"), "true");
+
+        assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('ABC')"), "false");
+
+        assert_eq!(run_js("/(?i:a(?s:b))c/.test('aBC')"), "false");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",
