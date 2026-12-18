@@ -1,0 +1,102 @@
+name: CodSpeed Benchmarks
+
+# A pull request runs the benchmarks only when it has the `Codspeed` label. For
+# such a pull request, the `changes` job selects only the benchmarks that the
+# change can affect: the benchmarks that use a changed crate, directly or
+# through other crates. A scheduled hourly run on `main` measures every
+# benchmark on both architectures when `main` has benchmark-affecting commits
+# since the last complete baseline, and skips otherwise. A manual run always
+# measures every benchmark on both architectures. See
+# .github/scripts/codspeed-changes.mjs and .github/scripts/codspeed-baseline.mjs.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  schedule:
+    # Refresh the x86_64 and arm64 baselines at most once per hour when main
+    # has benchmark-affecting commits since the last complete baseline.
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codspeed-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Select benchmarks
+    # Run a pull request only when it has the `Codspeed` label. Of the
+    # `labeled` events, only the one that adds the `Codspeed` label starts a
+    # run.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'Codspeed') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'Codspeed'))
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      bench-args: ${{ steps.select.outputs.bench-args }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'schedule' && '0' || '2' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # The script runs `cargo metadata --no-deps`, which works with the stable
+      # toolchain of the runner. This skips the install of the toolchain in
+      # rust-toolchain.toml.
+      - id: select
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            node .github/scripts/codspeed-changes.mjs --all
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            node .github/scripts/codspeed-baseline.mjs
+          else
+            node .github/scripts/codspeed-changes.mjs --base HEAD^1
+          fi
+
+  benchmarks:
+    name: Measure walltime (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.bench-args != ''
+    runs-on: ${{ matrix.arch == 'x86_64' && 'codspeed-macro-x64-ryzen-9950x-ubuntu-24-04' || 'codspeed-macro-arm64-graviton-ubuntu-22-04' }}
+    timeout-minutes: 45
+    # Keep each architecture on its own machine. Results are comparable only
+    # when they come from the same machine.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      # Keep this version equal to the version of `criterion`
+      # (codspeed-criterion-compat) in the root Cargo.toml.
+      - name: Install cargo-codspeed
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-codspeed@6.1.0
+      # codspeed-changes.mjs makes `bench-args` only from the fixed target
+      # names in its TARGETS list.
+      - name: Build walltime benchmarks
+        env:
+          BENCH_ARGS: ${{ needs.changes.outputs.bench-args }}
+        run: cargo codspeed build -m walltime -p benchmark $BENCH_ARGS --locked
+      - name: Run walltime benchmarks
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        with:
+          mode: walltime
+          run: cargo codspeed run -m walltime -p benchmark ${{ needs.changes.outputs.bench-args }}
