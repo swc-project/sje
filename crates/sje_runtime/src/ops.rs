@@ -1554,7 +1554,14 @@ impl Heap {
             if self.set_object_prop_ic_fast(oid, value, ic) {
                 return Ok(());
             }
-            return self.set_object_prop_invoker(invoker, oid, PropKey::Str(key), value, Some(ic));
+            return self.set_object_prop_invoker(
+                invoker,
+                oid,
+                target,
+                PropKey::Str(key),
+                value,
+                Some(ic),
+            );
         }
         self.set_prop_key_invoker(invoker, target, PropKey::Str(key), value)
     }
@@ -1581,11 +1588,11 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         obj_id: ObjId,
+        receiver: JsValue,
         pkey: PropKey,
         value: JsValue,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<()> {
-        let receiver = JsValue::from_obj_id(obj_id);
         if self.is_proxy_obj(obj_id) {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
             return Ok(());
@@ -1603,7 +1610,7 @@ impl Heap {
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
                 PropKind::Accessor { set, .. } => {
-                    if set.is_callable() {
+                    if self.is_callable_val(set) {
                         invoker.invoke(self, set, receiver, &[value])?;
                     }
                     return Ok(());
@@ -1639,7 +1646,7 @@ impl Heap {
         value: JsValue,
     ) -> JsResult<()> {
         if let Some(oid) = target.as_obj_id() {
-            return self.set_object_prop_invoker(invoker, oid, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, oid, target, pkey, value, None);
         }
         if target.is_nullish() {
             let key_desc = match pkey {
@@ -1732,7 +1739,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(fid) = target.as_func_id() {
@@ -1755,7 +1762,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(mid) = target.as_map_id() {
@@ -1767,7 +1774,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(sid) = target.as_set_id() {
@@ -1779,7 +1786,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(eid) = target.as_err_id() {
@@ -1791,7 +1798,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         if let Some(nid) = target.as_native_fn_id() {
@@ -1803,7 +1810,7 @@ impl Heap {
                     id
                 }
             };
-            return self.set_object_prop_invoker(invoker, extra, pkey, value, None);
+            return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
         Ok(())

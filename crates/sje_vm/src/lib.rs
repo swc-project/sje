@@ -2759,6 +2759,14 @@ mod tests {
             "const a = [0];\na.flatMap(() => { const sub = [0, 0]; Reflect.defineProperty(sub, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return { x: 'kept-from-flat-map' }; }, configurable: true }); Reflect.defineProperty(sub, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return sub; })[0].x;",
         );
         assert_eq!(out, "kept-from-flat-map");
+
+        let out = run_js(
+            "const sym = Symbol('s'); function check(t) { let sOk = false, gOk = false, symOk = false; Reflect.defineProperty(t, 'x', { get() { gOk = this === t; return 7; }, set(v) { sOk = this === t && v === 1; }, configurable: true }); Reflect.defineProperty(t, sym, { set(v) { symOk = this === t && v === 2; }, configurable: true }); t.x = 1; const v = t.x; t[sym] = 2; return [sOk, gOk, v, symOk].join(':'); }\n[check(new Map()), check(new Set()), check(new Error('e')), check(Object.keys), check(() => {})].join('|');",
+        );
+        assert_eq!(
+            out,
+            "true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true"
+        );
     }
 
     fn run_js_with_gc(src: &str) -> String {
