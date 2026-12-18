@@ -404,6 +404,249 @@ fn is_pure_int_body(proto_id: u32, proto: &FunctionProto) -> bool {
     true
 }
 
+/// Returns `true` if `proto` contains a backward branch (a loop).
+pub(crate) fn has_backward_jump(proto: &FunctionProto) -> bool {
+    proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| instr_jump_target(instr).is_some_and(|target| target as usize <= pc))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureF64RegTy {
+    Invalid,
+    F64,
+    Bool,
+}
+
+struct PureF64Plan {
+    entry_states: Vec<Option<Vec<PureF64RegTy>>>,
+    is_target: Vec<bool>,
+    reg_uses_f64: Vec<bool>,
+    reg_uses_bool: Vec<bool>,
+}
+
+/// Analyzes whether `proto`'s bytecode body is a pure numeric/boolean looping
+/// function that can be lowered directly to an unboxed `f64` twin without
+/// NaN-boxing, tag checks, or deoptimization.
+fn analyze_pure_f64_body(
+    compiled: &CompiledModule,
+    proto_id: u32,
+    proto: &FunctionProto,
+) -> Option<PureF64Plan> {
+    let code_len = proto.code.len();
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
+    if proto_id == 0
+        || code_len == 0
+        || num_regs < arity
+        || !proto_uses_floats(compiled, proto)
+        || !has_backward_jump(proto)
+    {
+        return None;
+    }
+
+    let mut is_target = vec![false; code_len];
+    is_target[0] = true;
+    for &instr in &proto.code {
+        if let Some(t) = instr_jump_target(instr) {
+            let t = t as usize;
+            if t >= code_len {
+                return None;
+            }
+            is_target[t] = true;
+        }
+    }
+
+    let mut entry_states: Vec<Option<Vec<PureF64RegTy>>> = vec![None; code_len];
+    let mut init_state = vec![PureF64RegTy::Invalid; num_regs];
+    let mut reg_uses_f64 = vec![false; num_regs];
+    let mut reg_uses_bool = vec![false; num_regs];
+    for r in 0..arity {
+        init_state[r] = PureF64RegTy::F64;
+        reg_uses_f64[r] = true;
+    }
+    entry_states[0] = Some(init_state);
+    let mut worklist = vec![0usize];
+
+    let merge_into = |target_pc: usize,
+                      state: &[PureF64RegTy],
+                      entry_states: &mut [Option<Vec<PureF64RegTy>>],
+                      worklist: &mut Vec<usize>| {
+        match &mut entry_states[target_pc] {
+            None => {
+                entry_states[target_pc] = Some(state.to_vec());
+                worklist.push(target_pc);
+            }
+            Some(existing) => {
+                let mut changed = false;
+                for (dst, &src) in existing.iter_mut().zip(state.iter()) {
+                    if *dst != src && *dst != PureF64RegTy::Invalid {
+                        *dst = PureF64RegTy::Invalid;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    worklist.push(target_pc);
+                }
+            }
+        }
+    };
+
+    let set_reg =
+        |state: &mut [PureF64RegTy], uses: &mut [bool], dst: u16, ty: PureF64RegTy| -> Option<()> {
+            let idx = dst as usize;
+            *state.get_mut(idx)? = ty;
+            uses[idx] = true;
+            Some(())
+        };
+
+    while let Some(start_pc) = worklist.pop() {
+        let mut state = entry_states[start_pc].clone().unwrap();
+        let mut pc = start_pc;
+        loop {
+            if pc >= code_len {
+                // Falling off the end implicitly returns `undefined`.
+                return None;
+            }
+            if pc > start_pc && is_target[pc] {
+                merge_into(pc, &state, &mut entry_states, &mut worklist);
+                break;
+            }
+            match proto.code[pc] {
+                Instr::LoadInt { dst, .. } => {
+                    set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                }
+                Instr::LoadConst { dst, idx } => match compiled.constants.get(idx as usize)? {
+                    ConstValue::Int(_) | ConstValue::Float(_) => {
+                        set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                    }
+                    ConstValue::Bool(_) => {
+                        set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                    }
+                    _ => return None,
+                },
+                Instr::LoadTrue { dst } | Instr::LoadFalse { dst } => {
+                    set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                }
+                Instr::Move { dst, src } => match *state.get(src as usize)? {
+                    PureF64RegTy::F64 => {
+                        set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                    }
+                    PureF64RegTy::Bool => {
+                        set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                    }
+                    PureF64RegTy::Invalid => return None,
+                },
+                Instr::Add { dst, lhs, rhs }
+                | Instr::Sub { dst, lhs, rhs }
+                | Instr::Mul { dst, lhs, rhs }
+                | Instr::Div { dst, lhs, rhs } => {
+                    if *state.get(lhs as usize)? != PureF64RegTy::F64
+                        || *state.get(rhs as usize)? != PureF64RegTy::F64
+                    {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                }
+                Instr::AddIntImm { dst, lhs, .. } | Instr::SubIntImm { dst, lhs, .. } => {
+                    if *state.get(lhs as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                }
+                Instr::Inc { reg } | Instr::Dec { reg } => {
+                    if *state.get(reg as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_f64, reg, PureF64RegTy::F64)?;
+                }
+                Instr::Neg { dst, src } => {
+                    if *state.get(src as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                }
+                Instr::Not { dst, src } => {
+                    if *state.get(src as usize)? == PureF64RegTy::Invalid {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                }
+                Instr::Lt { dst, lhs, rhs }
+                | Instr::Le { dst, lhs, rhs }
+                | Instr::Gt { dst, lhs, rhs }
+                | Instr::Ge { dst, lhs, rhs } => {
+                    if *state.get(lhs as usize)? != PureF64RegTy::F64
+                        || *state.get(rhs as usize)? != PureF64RegTy::F64
+                    {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                }
+                Instr::StrictEq { dst, lhs, rhs } | Instr::StrictNe { dst, lhs, rhs } => {
+                    if *state.get(lhs as usize)? == PureF64RegTy::Invalid
+                        || *state.get(rhs as usize)? == PureF64RegTy::Invalid
+                    {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
+                }
+                Instr::Jump { target } => {
+                    merge_into(target as usize, &state, &mut entry_states, &mut worklist);
+                    break;
+                }
+                Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
+                    if *state.get(cond as usize)? == PureF64RegTy::Invalid {
+                        return None;
+                    }
+                    merge_into(target as usize, &state, &mut entry_states, &mut worklist);
+                }
+                Instr::LtJumpFalse { lhs, rhs, target }
+                | Instr::LeJumpFalse { lhs, rhs, target } => {
+                    if *state.get(lhs as usize)? != PureF64RegTy::F64
+                        || *state.get(rhs as usize)? != PureF64RegTy::F64
+                    {
+                        return None;
+                    }
+                    merge_into(target as usize, &state, &mut entry_states, &mut worklist);
+                }
+                Instr::LtIntImmJumpFalse { lhs, target, .. } => {
+                    if *state.get(lhs as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    merge_into(target as usize, &state, &mut entry_states, &mut worklist);
+                }
+                Instr::Return { val } => {
+                    if *state.get(val as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    break;
+                }
+                Instr::Nop => {}
+                _ => return None,
+            }
+            pc += 1;
+        }
+    }
+
+    Some(PureF64Plan {
+        entry_states,
+        is_target,
+        reg_uses_f64,
+        reg_uses_bool,
+    })
+}
+
+/// Returns `true` if `proto` is a pure numeric/boolean looping function
+/// eligible for an unboxed `f64` native fast-path twin.
+pub fn is_pure_f64_eligible(module: &CompiledModule, proto_id: u32, proto: &FunctionProto) -> bool {
+    is_native_eligible(module, proto)
+        && !is_pure_int_body(proto_id, proto)
+        && analyze_pure_f64_body(module, proto_id, proto).is_some()
+}
+
 /// Returns `true` if `proto` is a pure integer-only function (no side effects,
 /// no heap allocation, no external calls other than self-recursion) eligible for
 /// an unboxed `i32` native fast-path twin with overflow deoptimization fallback.
@@ -707,9 +950,11 @@ pub fn compile_to_cranelift<M: Module>(
     let ptr_ty = cl_module.target_config().pointer_type();
     let mut helpers = HelperTable::new(cl_module, ptr_ty);
 
-    // Pass 1: Declare every eligible function AND its optional unboxed `i32` twin.
+    // Pass 1: Declare every eligible function AND its optional unboxed `i32` or `f64` twin.
     let mut fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
     let mut i32_fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
+    let mut f64_twins: Vec<Option<(ClFuncId, PureF64Plan)>> =
+        (0..compiled.functions.len()).map(|_| None).collect();
     let mut sig = cl_module.make_signature();
     let mut sym_name = String::with_capacity(24);
 
@@ -744,6 +989,18 @@ pub fn compile_to_cranelift<M: Module>(
                 .declare_function(&sym_name, Linkage::Local, &sig)
                 .map_err(|e| e.to_string())?;
             i32_fn_ids[proto_id] = Some(ifid);
+        } else if let Some(plan) = analyze_pure_f64_body(compiled, proto_id as u32, proto) {
+            cl_module.clear_signature(&mut sig);
+            for _ in 0..proto.arity {
+                sig.params.push(AbiParam::new(types::F64));
+            }
+            sig.returns.push(AbiParam::new(types::F64));
+            sym_name.clear();
+            let _ = write!(&mut sym_name, "sje_fn_f64_{proto_id}");
+            let ffid = cl_module
+                .declare_function(&sym_name, Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?;
+            f64_twins[proto_id] = Some((ffid, plan));
         }
     }
 
@@ -767,7 +1024,24 @@ pub fn compile_to_cranelift<M: Module>(
             .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e:?}"))?;
     }
 
-    // Pass 2b: Define standard NaN-boxed functions (with fast prologue to i32 twin if present).
+    // Pass 2b: Define unboxed `f64` twin functions.
+    for (proto_id, proto) in compiled.functions.iter().enumerate() {
+        let Some((cl_ffid, ref plan)) = f64_twins[proto_id] else {
+            continue;
+        };
+        cl_module.clear_context(&mut ctx);
+        for _ in 0..proto.arity {
+            ctx.func.signature.params.push(AbiParam::new(types::F64));
+        }
+        ctx.func.signature.returns.push(AbiParam::new(types::F64));
+
+        lower_pure_f64_function(compiled, proto, plan, cl_module, &mut ctx, &mut fb_ctx);
+        cl_module
+            .define_function(cl_ffid, &mut ctx)
+            .map_err(|e| format!("Cranelift f64 codegen failed for fn {proto_id}: {e:?}"))?;
+    }
+
+    // Pass 2c: Define standard NaN-boxed functions (with fast prologue to twin if present).
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
         let Some(cl_fid) = fn_ids[proto_id] else {
             continue;
@@ -786,6 +1060,7 @@ pub fn compile_to_cranelift<M: Module>(
             proto,
             &fn_ids,
             i32_fn_ids[proto_id],
+            f64_twins[proto_id].as_ref().map(|&(fid, _)| fid),
             &mut helpers,
             cl_module,
             &mut ctx,
@@ -1108,6 +1383,374 @@ fn lower_pure_i32_function<M: Module>(
     b.finalize(cl_module.target_config());
 }
 
+/// Lowers a pure numeric/boolean looping function into raw unboxed `f64`/`i8`
+/// Cranelift SSA with zero NaN-boxing, zero tag checks, and zero deopt blocks.
+fn lower_pure_f64_function<M: Module>(
+    compiled: &CompiledModule,
+    proto: &FunctionProto,
+    plan: &PureF64Plan,
+    cl_module: &mut M,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+) {
+    let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+
+    let entry_block = b.create_block();
+    let mut pc_blocks: Vec<Option<Block>> = vec![None; proto.code.len()];
+    for (pc, state) in plan.entry_states.iter().enumerate() {
+        if state.is_some() {
+            pc_blocks[pc] = Some(b.create_block());
+        }
+    }
+
+    b.append_block_params_for_function_params(entry_block);
+    b.switch_to_block(entry_block);
+
+    let zero_f64 = b.ins().f64const(0.0);
+    let zero_i8 = b.ins().iconst(types::I8, 0);
+    let mut entry_params = [zero_f64; MAX_DIRECT_ARITY as usize];
+    if proto.arity > 0 {
+        let params_slice = b.block_params(entry_block);
+        entry_params[..params_slice.len()].copy_from_slice(params_slice);
+    }
+
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
+    let mut f64_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
+    let mut bool_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
+    for r in 0..num_regs {
+        let fv = if plan.reg_uses_f64[r] {
+            let var = b.declare_var(types::F64);
+            let init = if r < arity { entry_params[r] } else { zero_f64 };
+            b.def_var(var, init);
+            Some(var)
+        } else {
+            None
+        };
+        f64_vars.push(fv);
+
+        let bv = if plan.reg_uses_bool[r] {
+            let var = b.declare_var(types::I8);
+            b.def_var(var, zero_i8);
+            Some(var)
+        } else {
+            None
+        };
+        bool_vars.push(bv);
+    }
+    b.ins().jump(pc_blocks[0].unwrap(), &[]);
+
+    for start_pc in 0..proto.code.len() {
+        let Some(ref entry_state) = plan.entry_states[start_pc] else {
+            continue;
+        };
+        b.switch_to_block(pc_blocks[start_pc].unwrap());
+        let mut state = entry_state.clone();
+        let mut pc = start_pc;
+
+        loop {
+            if pc > start_pc && plan.is_target[pc] {
+                b.ins().jump(pc_blocks[pc].unwrap(), &[]);
+                break;
+            }
+            match proto.code[pc] {
+                Instr::LoadInt { dst, imm } => {
+                    let v = b.ins().f64const(f64::from(imm));
+                    b.def_var(f64_vars[dst as usize].unwrap(), v);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::LoadConst { dst, idx } => match compiled.constants[idx as usize] {
+                    ConstValue::Int(i) => {
+                        let v = b.ins().f64const(f64::from(i));
+                        b.def_var(f64_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::F64;
+                    }
+                    ConstValue::Float(f) => {
+                        let v = b.ins().f64const(f);
+                        b.def_var(f64_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::F64;
+                    }
+                    ConstValue::Bool(val) => {
+                        let v = b.ins().iconst(types::I8, i64::from(val));
+                        b.def_var(bool_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::Bool;
+                    }
+                    _ => unreachable!("excluded by analyze_pure_f64_body"),
+                },
+                Instr::LoadTrue { dst } => {
+                    let v = b.ins().iconst(types::I8, 1);
+                    b.def_var(bool_vars[dst as usize].unwrap(), v);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::LoadFalse { dst } => {
+                    let v = b.ins().iconst(types::I8, 0);
+                    b.def_var(bool_vars[dst as usize].unwrap(), v);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Move { dst, src } => match state[src as usize] {
+                    PureF64RegTy::F64 => {
+                        let v = b.use_var(f64_vars[src as usize].unwrap());
+                        b.def_var(f64_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::F64;
+                    }
+                    PureF64RegTy::Bool => {
+                        let v = b.use_var(bool_vars[src as usize].unwrap());
+                        b.def_var(bool_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::Bool;
+                    }
+                    PureF64RegTy::Invalid => unreachable!("excluded by analyze_pure_f64_body"),
+                },
+                Instr::Add { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fadd(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::Sub { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fsub(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::Mul { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fmul(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::Div { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fdiv(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::AddIntImm { dst, lhs, imm } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.ins().f64const(f64::from(imm));
+                    let r = b.ins().fadd(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::SubIntImm { dst, lhs, imm } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.ins().f64const(f64::from(imm));
+                    let r = b.ins().fsub(a, c);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::Inc { reg } => {
+                    let a = b.use_var(f64_vars[reg as usize].unwrap());
+                    let one = b.ins().f64const(1.0);
+                    let r = b.ins().fadd(a, one);
+                    b.def_var(f64_vars[reg as usize].unwrap(), r);
+                    state[reg as usize] = PureF64RegTy::F64;
+                }
+                Instr::Dec { reg } => {
+                    let a = b.use_var(f64_vars[reg as usize].unwrap());
+                    let one = b.ins().f64const(1.0);
+                    let r = b.ins().fsub(a, one);
+                    b.def_var(f64_vars[reg as usize].unwrap(), r);
+                    state[reg as usize] = PureF64RegTy::F64;
+                }
+                Instr::Neg { dst, src } => {
+                    let a = b.use_var(f64_vars[src as usize].unwrap());
+                    let r = b.ins().fneg(a);
+                    b.def_var(f64_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::F64;
+                }
+                Instr::Not { dst, src } => {
+                    let r = match state[src as usize] {
+                        PureF64RegTy::Bool => {
+                            let v = b.use_var(bool_vars[src as usize].unwrap());
+                            b.ins().icmp_imm_s(IntCC::Equal, v, 0)
+                        }
+                        PureF64RegTy::F64 => {
+                            let v = b.use_var(f64_vars[src as usize].unwrap());
+                            let zero = b.ins().f64const(0.0);
+                            b.ins().fcmp(FloatCC::UnorderedOrEqual, v, zero)
+                        }
+                        PureF64RegTy::Invalid => unreachable!("excluded by analyze_pure_f64_body"),
+                    };
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Lt { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Le { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fcmp(FloatCC::LessThanOrEqual, a, c);
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Gt { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fcmp(FloatCC::GreaterThan, a, c);
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Ge { dst, lhs, rhs } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let r = b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, c);
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::StrictEq { dst, lhs, rhs } => {
+                    let r = match (state[lhs as usize], state[rhs as usize]) {
+                        (PureF64RegTy::F64, PureF64RegTy::F64) => {
+                            let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                            let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                            b.ins().fcmp(FloatCC::Equal, a, c)
+                        }
+                        (PureF64RegTy::Bool, PureF64RegTy::Bool) => {
+                            let a = b.use_var(bool_vars[lhs as usize].unwrap());
+                            let c = b.use_var(bool_vars[rhs as usize].unwrap());
+                            b.ins().icmp(IntCC::Equal, a, c)
+                        }
+                        (PureF64RegTy::F64, PureF64RegTy::Bool)
+                        | (PureF64RegTy::Bool, PureF64RegTy::F64) => b.ins().iconst(types::I8, 0),
+                        _ => unreachable!("excluded by analyze_pure_f64_body"),
+                    };
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::StrictNe { dst, lhs, rhs } => {
+                    let r = match (state[lhs as usize], state[rhs as usize]) {
+                        (PureF64RegTy::F64, PureF64RegTy::F64) => {
+                            let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                            let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                            b.ins().fcmp(FloatCC::NotEqual, a, c)
+                        }
+                        (PureF64RegTy::Bool, PureF64RegTy::Bool) => {
+                            let a = b.use_var(bool_vars[lhs as usize].unwrap());
+                            let c = b.use_var(bool_vars[rhs as usize].unwrap());
+                            b.ins().icmp(IntCC::NotEqual, a, c)
+                        }
+                        (PureF64RegTy::F64, PureF64RegTy::Bool)
+                        | (PureF64RegTy::Bool, PureF64RegTy::F64) => b.ins().iconst(types::I8, 1),
+                        _ => unreachable!("excluded by analyze_pure_f64_body"),
+                    };
+                    b.def_var(bool_vars[dst as usize].unwrap(), r);
+                    state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::Jump { target } => {
+                    b.ins().jump(pc_blocks[target as usize].unwrap(), &[]);
+                    break;
+                }
+                Instr::JumpIfFalse { cond, target } => {
+                    let truthy = match state[cond as usize] {
+                        PureF64RegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
+                        PureF64RegTy::F64 => {
+                            let v = b.use_var(f64_vars[cond as usize].unwrap());
+                            let zero = b.ins().f64const(0.0);
+                            b.ins().fcmp(FloatCC::OrderedNotEqual, v, zero)
+                        }
+                        PureF64RegTy::Invalid => unreachable!("excluded by analyze_pure_f64_body"),
+                    };
+                    let tgt = pc_blocks[target as usize].unwrap();
+                    let next_pc = pc + 1;
+                    if plan.is_target[next_pc] {
+                        b.ins()
+                            .brif(truthy, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
+                        break;
+                    }
+                    let fall = b.create_block();
+                    b.ins().brif(truthy, fall, &[], tgt, &[]);
+                    b.switch_to_block(fall);
+                }
+                Instr::JumpIfTrue { cond, target } => {
+                    let truthy = match state[cond as usize] {
+                        PureF64RegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
+                        PureF64RegTy::F64 => {
+                            let v = b.use_var(f64_vars[cond as usize].unwrap());
+                            let zero = b.ins().f64const(0.0);
+                            b.ins().fcmp(FloatCC::OrderedNotEqual, v, zero)
+                        }
+                        PureF64RegTy::Invalid => unreachable!("excluded by analyze_pure_f64_body"),
+                    };
+                    let tgt = pc_blocks[target as usize].unwrap();
+                    let next_pc = pc + 1;
+                    if plan.is_target[next_pc] {
+                        b.ins()
+                            .brif(truthy, tgt, &[], pc_blocks[next_pc].unwrap(), &[]);
+                        break;
+                    }
+                    let fall = b.create_block();
+                    b.ins().brif(truthy, tgt, &[], fall, &[]);
+                    b.switch_to_block(fall);
+                }
+                Instr::LtJumpFalse { lhs, rhs, target } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let cond = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    let tgt = pc_blocks[target as usize].unwrap();
+                    let next_pc = pc + 1;
+                    if plan.is_target[next_pc] {
+                        b.ins()
+                            .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
+                        break;
+                    }
+                    let fall = b.create_block();
+                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    b.switch_to_block(fall);
+                }
+                Instr::LeJumpFalse { lhs, rhs, target } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let cond = b.ins().fcmp(FloatCC::LessThanOrEqual, a, c);
+                    let tgt = pc_blocks[target as usize].unwrap();
+                    let next_pc = pc + 1;
+                    if plan.is_target[next_pc] {
+                        b.ins()
+                            .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
+                        break;
+                    }
+                    let fall = b.create_block();
+                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    b.switch_to_block(fall);
+                }
+                Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let c = b.ins().f64const(f64::from(imm));
+                    let cond = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    let tgt = pc_blocks[target as usize].unwrap();
+                    let next_pc = pc + 1;
+                    if plan.is_target[next_pc] {
+                        b.ins()
+                            .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
+                        break;
+                    }
+                    let fall = b.create_block();
+                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    b.switch_to_block(fall);
+                }
+                Instr::Return { val } => {
+                    let v = b.use_var(f64_vars[val as usize].unwrap());
+                    b.ins().return_(&[v]);
+                    break;
+                }
+                Instr::Nop => {}
+                _ => unreachable!("excluded by analyze_pure_f64_body"),
+            }
+            pc += 1;
+        }
+    }
+
+    b.seal_all_blocks();
+    b.finalize(cl_module.target_config());
+}
+
 /// Computes the maximum stack-passed argument count across all instructions in `proto`.
 fn max_stack_args(proto: &FunctionProto) -> u32 {
     let mut max_args: u32 = 0;
@@ -1153,6 +1796,7 @@ fn lower_function<M: Module>(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
+    f64_twin: Option<ClFuncId>,
     helpers: &mut HelperTable,
     cl_module: &mut M,
     ctx: &mut Context,
@@ -1161,6 +1805,25 @@ fn lower_function<M: Module>(
 ) -> Result<(), String> {
     let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let i32_twin_ref = i32_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
+    let f64_twin_ref = f64_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
+
+    // A 0-arity `f64` twin never deopts and needs no argument type guard, so
+    // the fallback NaN-boxed body is unreachable.
+    if let Some(twin_ref) = f64_twin_ref
+        && proto.arity == 0
+    {
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+        b.switch_to_block(entry_block);
+        let call = b.ins().call(twin_ref, &[]);
+        let res_f64 = b.inst_results(call)[0];
+        let boxed = emit_box_number(&mut b, res_f64);
+        b.ins().return_(&[boxed]);
+        b.seal_all_blocks();
+        b.finalize(cl_module.target_config());
+        return Ok(());
+    }
+
     let mut refs = FuncRefs::new(helpers, fn_ids, cl_module);
 
     let max_args = max_stack_args(proto);
@@ -1193,6 +1856,9 @@ fn lower_function<M: Module>(
     let exc_block = b.create_block();
     b.set_cold_block(exc_block);
     let uses_floats = proto_uses_floats(compiled, proto);
+    // When an `f64` twin is present, the NaN-boxed body only runs for non-number
+    // arguments; emit direct helper calls to keep codegen and object size lean.
+    let cold_fallback = f64_twin_ref.is_some();
 
     b.append_block_params_for_function_params(entry_block);
     b.switch_to_block(entry_block);
@@ -1203,8 +1869,8 @@ fn lower_function<M: Module>(
     let ctx_val = entry_params[0];
     let this_val = entry_params[1];
 
-    // Fast prologue: if this function has an unboxed `i32` twin and all arguments
-    // are `i32`, execute the unboxed native twin immediately!
+    // Fast prologue: if this function has an unboxed twin and all arguments
+    // match its numeric domain, execute the unboxed native twin immediately.
     if let Some(twin_ref) = i32_twin_ref {
         let mut all_int = emit_is_i32(&mut b, entry_params[2]);
         for i in 1..proto.arity as usize {
@@ -1228,6 +1894,25 @@ fn lower_function<M: Module>(
         b.switch_to_block(ret_fast_blk);
         let res_i32 = b.ins().ireduce(types::I32, raw);
         let boxed = emit_box_i32(&mut b, res_i32);
+        b.ins().return_(&[boxed]);
+    } else if let Some(twin_ref) = f64_twin_ref {
+        let mut all_num = emit_is_number(&mut b, entry_params[2]);
+        for i in 1..proto.arity as usize {
+            let ok = emit_is_number(&mut b, entry_params[2 + i]);
+            all_num = b.ins().band(all_num, ok);
+        }
+        let fast_call_blk = b.create_block();
+        b.set_cold_block(init_block);
+        b.ins().brif(all_num, fast_call_blk, &[], init_block, &[]);
+
+        b.switch_to_block(fast_call_blk);
+        let mut f64_args = [ctx_val; MAX_DIRECT_ARITY as usize];
+        for i in 0..proto.arity as usize {
+            f64_args[i] = emit_number_to_f64(&mut b, entry_params[2 + i]);
+        }
+        let call = b.ins().call(twin_ref, &f64_args[..proto.arity as usize]);
+        let res_f64 = b.inst_results(call)[0];
+        let boxed = emit_box_number(&mut b, res_f64);
         b.ins().return_(&[boxed]);
     } else {
         b.ins().jump(init_block, &[]);
@@ -1376,7 +2061,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                } else if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -1404,7 +2091,12 @@ fn lower_function<M: Module>(
             Instr::AddIntImm { dst, lhs, imm } => {
                 let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    let boxed_imm = b
+                        .ins()
+                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
+                } else if uses_floats {
                     emit_float_arith_imm(&mut b, &roots, ctx_val, a, imm as i32, true, h, exc_block)
                 } else {
                     emit_int_arith_imm(&mut b, &roots, ctx_val, a, imm as i32, true, h, exc_block)
@@ -1415,7 +2107,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Sub)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                } else if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -1443,7 +2137,12 @@ fn lower_function<M: Module>(
             Instr::SubIntImm { dst, lhs, imm } => {
                 let h = refs.helper(b.func, Helper::Sub)?;
                 let a = b.use_var(vars[lhs as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    let boxed_imm = b
+                        .ins()
+                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
+                } else if uses_floats {
                     emit_float_arith_imm(
                         &mut b, &roots, ctx_val, a, imm as i32, false, h, exc_block,
                     )
@@ -1456,7 +2155,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Mul)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                } else if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -1485,16 +2186,20 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Div)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = emit_float_arith_binop(
-                    &mut b,
-                    &roots,
-                    ctx_val,
-                    a,
-                    c,
-                    FloatArithOp::Div,
-                    h,
-                    exc_block,
-                );
+                let res = if cold_fallback {
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                } else {
+                    emit_float_arith_binop(
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        a,
+                        c,
+                        FloatArithOp::Div,
+                        h,
+                        exc_block,
+                    )
+                };
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Rem { dst, lhs, rhs } => {
@@ -1517,7 +2222,9 @@ fn lower_function<M: Module>(
             Instr::Neg { dst, src } => {
                 let h = refs.helper(b.func, Helper::Neg)?;
                 let a = b.use_var(vars[src as usize]);
-                let res = if uses_floats {
+                let res = if cold_fallback {
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                } else if uses_floats {
                     emit_float_neg(&mut b, &roots, ctx_val, a, h, exc_block)
                 } else {
                     roots.spill_if_object(&mut b, &[a]);
@@ -1582,13 +2289,21 @@ fn lower_function<M: Module>(
             Instr::Inc { reg } => {
                 let h = refs.helper(b.func, Helper::Inc)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, true, h, exc_block);
+                let res = if cold_fallback {
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                } else {
+                    emit_int_inc_dec(&mut b, &roots, ctx_val, a, true, h, exc_block)
+                };
                 b.def_var(vars[reg as usize], res);
             }
             Instr::Dec { reg } => {
                 let h = refs.helper(b.func, Helper::Dec)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, false, h, exc_block);
+                let res = if cold_fallback {
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                } else {
+                    emit_int_inc_dec(&mut b, &roots, ctx_val, a, false, h, exc_block)
+                };
                 b.def_var(vars[reg as usize], res);
             }
             Instr::ToNumber { dst, src } => {
@@ -1612,7 +2327,11 @@ fn lower_function<M: Module>(
             Instr::Not { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let a = b.use_var(vars[src as usize]);
-                let truthy = emit_to_bool(&mut b, ctx_val, a, h);
+                let truthy = if cold_fallback {
+                    emit_cold_to_bool(&mut b, ctx_val, a, h)
+                } else {
+                    emit_to_bool(&mut b, ctx_val, a, h)
+                };
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(truthy, f_val, t_val);
@@ -1628,7 +2347,11 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = emit_strict_eq(&mut b, ctx_val, a, c, h);
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else {
+                    emit_strict_eq(&mut b, ctx_val, a, c, h)
+                };
                 let res = bool_to_jsval(&mut b, cond);
                 b.def_var(vars[dst as usize], res);
             }
@@ -1636,7 +2359,11 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = emit_strict_eq(&mut b, ctx_val, a, c, h);
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else {
+                    emit_strict_eq(&mut b, ctx_val, a, c, h)
+                };
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(cond, f_val, t_val);
@@ -1666,7 +2393,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThan, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThan, h)
@@ -1678,7 +2407,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThanOrEqual, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThanOrEqual, h)
@@ -1690,7 +2421,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, c, a, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, c, a, FloatCC::LessThan, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, c, a, IntCC::SignedLessThan, h)
@@ -1702,7 +2435,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, c, a, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, c, a, FloatCC::LessThanOrEqual, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, c, a, IntCC::SignedLessThanOrEqual, h)
@@ -1738,7 +2473,11 @@ fn lower_function<M: Module>(
             Instr::JumpIfFalse { cond, target } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let v = b.use_var(vars[cond as usize]);
-                let truthy = emit_to_bool(&mut b, ctx_val, v, h);
+                let truthy = if cold_fallback {
+                    emit_cold_to_bool(&mut b, ctx_val, v, h)
+                } else {
+                    emit_to_bool(&mut b, ctx_val, v, h)
+                };
                 let tgt = pc_blocks[target as usize].unwrap();
                 let fall = b.create_block();
                 b.ins().brif(truthy, fall, &[], tgt, &[]);
@@ -1747,7 +2486,11 @@ fn lower_function<M: Module>(
             Instr::JumpIfTrue { cond, target } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let v = b.use_var(vars[cond as usize]);
-                let truthy = emit_to_bool(&mut b, ctx_val, v, h);
+                let truthy = if cold_fallback {
+                    emit_cold_to_bool(&mut b, ctx_val, v, h)
+                } else {
+                    emit_to_bool(&mut b, ctx_val, v, h)
+                };
                 let tgt = pc_blocks[target as usize].unwrap();
                 let fall = b.create_block();
                 b.ins().brif(truthy, tgt, &[], fall, &[]);
@@ -1779,7 +2522,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThan, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThan, h)
@@ -1793,7 +2538,9 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
+                } else if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThanOrEqual, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThanOrEqual, h)
@@ -1806,7 +2553,12 @@ fn lower_function<M: Module>(
             Instr::LtIntImmJumpFalse { lhs, imm, target } => {
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
-                let cond = if uses_floats {
+                let cond = if cold_fallback {
+                    let boxed_imm = b
+                        .ins()
+                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
+                    emit_cold_cmp(&mut b, ctx_val, a, boxed_imm, h)
+                } else if uses_floats {
                     emit_float_lt_imm(&mut b, ctx_val, a, imm as i32, h)
                 } else {
                     emit_int_lt_imm(&mut b, ctx_val, a, imm as i32, h)
@@ -2567,6 +3319,24 @@ fn emit_box_f64(b: &mut FunctionBuilder<'_>, f: Value) -> Value {
     b.ins().select(is_nan, canon_nan, bits)
 }
 
+/// Boxes an `f64` matching [`JsValue::from_number`] exactly: canonicalizes `NaN`
+/// and narrows exact `i32` values (excluding `-0.0`) into inline integers.
+#[inline]
+fn emit_box_number(b: &mut FunctionBuilder<'_>, f: Value) -> Value {
+    let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), f);
+    let is_nan = b.ins().fcmp(FloatCC::Unordered, f, f);
+    let canon_nan = b.ins().iconst(types::I64, CANONICAL_NAN_BITS as i64);
+    let boxed_f64 = b.ins().select(is_nan, canon_nan, bits);
+
+    let i = b.ins().fcvt_to_sint_sat(types::I32, f);
+    let back = b.ins().fcvt_from_sint(types::F64, i);
+    let is_exact_int = b.ins().fcmp(FloatCC::Equal, back, f);
+    let not_neg_zero = b.ins().icmp_imm_s(IntCC::NotEqual, bits, i64::MIN);
+    let use_i32 = b.ins().band(is_exact_int, not_neg_zero);
+    let boxed_i32 = emit_box_i32(b, i);
+    b.ins().select(use_i32, boxed_i32, boxed_f64)
+}
+
 #[inline]
 fn bool_to_jsval(b: &mut FunctionBuilder<'_>, cond: Value) -> Value {
     let t = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
@@ -2582,6 +3352,64 @@ fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: Block) {
     let ok_block = b.create_block();
     b.ins().brif(is_exc, exc_block, &[], ok_block, &[]);
     b.switch_to_block(ok_block);
+}
+
+#[inline]
+fn emit_cold_binop(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
+    ctx: Value,
+    a: Value,
+    c: Value,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
+    roots.spill(b);
+    let call = b.ins().call(slow_fn, &[ctx, a, c]);
+    let res = b.inst_results(call)[0];
+    emit_exc_check(b, res, exc_block);
+    res
+}
+
+#[inline]
+fn emit_cold_unop(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame,
+    ctx: Value,
+    a: Value,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
+    roots.spill(b);
+    let call = b.ins().call(slow_fn, &[ctx, a]);
+    let res = b.inst_results(call)[0];
+    emit_exc_check(b, res, exc_block);
+    res
+}
+
+#[inline]
+fn emit_cold_cmp(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    a: Value,
+    c: Value,
+    slow_fn: FuncRef,
+) -> Value {
+    let call = b.ins().call(slow_fn, &[ctx, a, c]);
+    let rv = b.inst_results(call)[0];
+    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
+}
+
+#[inline]
+fn emit_cold_to_bool(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    val: Value,
+    slow_fn: FuncRef,
+) -> Value {
+    let call = b.ins().call(slow_fn, &[ctx, val]);
+    let rv = b.inst_results(call)[0];
+    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
 }
 
 #[derive(Clone, Copy)]
