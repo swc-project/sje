@@ -2,7 +2,7 @@
 
 mod vm;
 
-pub use vm::{PreparedModule, Vm, VmIc};
+pub use vm::{PreparedFuncMeta, PreparedModule, Vm, VmIc};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};
@@ -2568,6 +2568,802 @@ mod tests {
             )],
         );
         assert_eq!(out, "1:object\nentry");
+    }
+
+    #[test]
+    fn proxy_and_reflect() {
+        let out = run_js(
+            "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
+        );
+        assert_eq!(out, "a");
+
+        let out = run_js("Object.keys(new Proxy([10, 20], {})).join(',');");
+        assert_eq!(out, "0,1");
+
+        let out = run_js("Object.values(new Proxy([10, 20], {})).join(',');");
+        assert_eq!(out, "10,20");
+
+        let out =
+            run_js("Object.entries(new Proxy([10, 20], {})).map(e => e.join(':')).join(',');");
+        assert_eq!(out, "0:10,1:20");
+
+        let out = run_js(
+            "const d = Reflect.getOwnPropertyDescriptor(new Proxy([10, 20], {}), 'length');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "2,true,false,false");
+
+        let out = run_js(
+            "const p = new Proxy({ a: 1, b: 2, c: 3 }, { ownKeys() { return ['a', 'b', 'c']; }, getOwnPropertyDescriptor(t, k) { if (k === 'a') return { enumerable: true, configurable: true }; if (k === 'b') return { enumerable: false, configurable: true }; return undefined; } });\n[Object.keys(p).join(','), Object.values(p).join(','), Object.entries(p).map(e => e.join(':')).join(',')].join('|');",
+        );
+        assert_eq!(out, "a|1|a:1");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = {};\n[Reflect.set(target, 'x', 2, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "true,1,2");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = Object.preventExtensions({});\n[Reflect.set(target, 'x', 2, receiver), target.x, 'x' in receiver].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const target = { x: 1 }; const receiver = Object.defineProperty({}, 'x', { value: 9, writable: false });\n[Reflect.set(target, 'x', 2, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "false,1,9");
+
+        let out = run_js(
+            "let called = false; const target = { x: 1 }; const receiver = { set x(v) { called = true; } };\n[Reflect.set(target, 'x', 2, receiver), called, target.x].join(',');",
+        );
+        assert_eq!(out, "false,false,1");
+
+        let out = run_js(
+            "let got = ''; const proto = { set x(v) { got = this.tag + ':' + v; } }; const target = Object.create(proto); const receiver = { tag: 'r' };\n[Reflect.set(target, 'x', 7, receiver), got].join(',');",
+        );
+        assert_eq!(out, "true,r:7");
+
+        let out = run_js(
+            "const proto = Object.defineProperty({}, 'x', { value: 1, writable: false }); const target = Object.create(proto); const receiver = {};\n[Reflect.set(target, 'x', 2, receiver), 'x' in receiver].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js(
+            "let seen = ''; const protoProxy = new Proxy({}, { set(t, k, v, r) { seen = k + '=' + v + ':' + r.tag; return true; } }); const target = Object.create(protoProxy);\n[Reflect.set(target, 'k', 5, { tag: 'ok' }), seen].join(',');",
+        );
+        assert_eq!(out, "true,k=5:ok");
+
+        let out = run_js(
+            "const log = []; const rTarget = {}; const receiver = new Proxy(rTarget, { getOwnPropertyDescriptor(t, k) { log.push('gopd:' + k); return Reflect.getOwnPropertyDescriptor(t, k); }, defineProperty(t, k, d) { log.push('def:' + k + '=' + d.value); return Reflect.defineProperty(t, k, d); } });\n[Reflect.set({ x: 1 }, 'x', 8, receiver), rTarget.x, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "true|8|gopd:x,def:x=8");
+
+        let out = run_js("Reflect.set({ x: 1 }, 'x', 2, 42);");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const target = { x: 1 }; const p = new Proxy(target, {}); const receiver = {};\n[Reflect.set(p, 'x', 3, receiver), target.x, receiver.x].join(',');",
+        );
+        assert_eq!(out, "true,1,3");
+
+        let out =
+            run_js("const arr = [1, 2]; const p = new Proxy(arr, {}); p[1] = 9;\narr.join(',');");
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "let err = ''; try { new Proxy(Object.freeze({ x: 1 }), { get() { return 2; } }).x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "new Proxy(Object.freeze({ x: 1 }), { get() { return 1; } }).x + ':' + Number.isNaN(new Proxy(Object.freeze({ n: NaN }), { get() { return NaN; } }).n);",
+        );
+        assert_eq!(out, "1:true");
+
+        let out = run_js(
+            "let err = ''; try { new Proxy(Object.freeze({ z: -0 }), { get() { return 0; } }).z; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("new Proxy(Object.seal({ x: 1 }), { get() { return 2; } }).x;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "const target = Object.defineProperty({}, 'a', { set() {}, configurable: false }); let err = ''; try { new Proxy(target, { get() { return 1; } }).a; } catch (e) { err = e.name; }\n[err, new Proxy(target, { get() { return undefined; } }).a === undefined].join(',');",
+        );
+        assert_eq!(out, "TypeError,true");
+
+        let out = run_js(
+            "const inner = new Proxy(Object.freeze({ x: 1 }), {}); let err = ''; try { new Proxy(inner, { get() { return 2; } }).x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const result = {}; function F() { return result; } function N() {} const o = Reflect.construct(F, [], N);\n[o === result, Object.getPrototypeOf(result) === Object.prototype, Object.getPrototypeOf(result) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_js(
+            "function F(x) { this.x = x; this.isN = new.target === N; this.protoOk = Object.getPrototypeOf(this) === N.prototype; } function N() {} const o = Reflect.construct(F, [7], N);\n[o.x, o.isN, o.protoOk, o instanceof N, o instanceof F].join(',');",
+        );
+        assert_eq!(out, "7,true,true,true,false");
+
+        let out = run_js(
+            "class A { constructor() { this.aNt = new.target === N; } } class B extends A { constructor() { super(); this.bNt = new.target === N; } } function N() {} const o = Reflect.construct(B, [], N);\n[o.aNt, o.bNt, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "let seen = false; function F() {} function N() {} const p = new Proxy(F, { construct(t, args, nt) { seen = nt === N; return Reflect.construct(t, args, nt); } }); const o = Reflect.construct(p, [], N);\n[seen, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "function F() { this.ok = new.target === N; } function N() {} const o = Reflect.construct(new Proxy(F, {}), [], N);\n[o.ok, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const errs = []; for (const fn of [() => Reflect.construct(() => {}, []), () => Reflect.construct(function() {}, [], () => {}), () => Reflect.construct(function() {}, [], Symbol), () => Reflect.construct({}, [])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\nerrs.join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError,TypeError");
+
+        let out =
+            run_js("function F() { return { x: 1 }; }\nReflect.construct(F.bind(null), []).x;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function F(a, b) { this.sum = a + b; this.isN = new.target === N; } function N() {} const o = Reflect.construct(F.bind({ tag: 'ignored' }, 10), [5], N);\n[o.sum, o.isN, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "15,true,true");
+
+        let out = run_js(
+            "function F(a) { this.a = a; this.isF = new.target === F; } const o = new (F.bind(null, 7))();\n[o.a, o.isF, o instanceof F].join(',');",
+        );
+        assert_eq!(out, "7,true,true");
+
+        let out = run_js(
+            "const rev = Proxy.revocable({}, {}).revoke; const errs = []; for (const fn of [() => Reflect.construct((() => {}).bind(null), []), () => Reflect.construct(rev, []), () => Reflect.construct(Uint8Array.from, [[]])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\n[errs.join(','), Reflect.construct(Error, ['boom']).message, Reflect.construct(Uint8Array, [3]).length].join('|');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError|boom|3");
+
+        let out = run_js(
+            "function N() {}\nObject.getPrototypeOf(Reflect.construct(Object, [], N)) === N.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const existing = {}; function N() {} const o = Reflect.construct(Object, [existing], N);\n[o !== existing, Object.getPrototypeOf(o) === N.prototype, Object.getPrototypeOf(existing) === Object.prototype, Reflect.construct(Object, [existing]) === existing].join(',');",
+        );
+        assert_eq!(out, "true,true,true,true");
+
+        let out = run_js(
+            "const N = new Proxy(function () {}, { get() { return 42; } });\nObject.getPrototypeOf(Reflect.construct(Object, [], N)) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function N() {} const e = Reflect.construct(Error, ['boom'], N); const ta = Reflect.construct(Uint8Array, [2], N);\n[Object.getPrototypeOf(e) === N.prototype, e.message, Object.getPrototypeOf(ta) === N.prototype, ta.length].join(',');",
+        );
+        assert_eq!(out, "true,boom,true,2");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const p = new Proxy(a, {}); p[0] = 7;\n[a[0], p[0], Reflect.getOwnPropertyDescriptor(p, '0').value].join(',');",
+        );
+        assert_eq!(out, "7,7,7");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const p = new Proxy(a, {}); p[5] = 7;\n[a[0], a[5] === undefined, Reflect.getOwnPropertyDescriptor(a, '5') === undefined].join(',');",
+        );
+        assert_eq!(out, "0,true,true");
+
+        let out = run_js(
+            "const a = new Uint8Array(1); const r = {};\n[Reflect.set(a, '0', 7, r), a[0], r[0]].join(',');",
+        );
+        assert_eq!(out, "true,0,7");
+
+        let out = run_js(
+            "const a = new Uint8Array(1);\n[Reflect.defineProperty(a, '0', { value: 9, writable: false }), a[0], Reflect.defineProperty(a, '0', { value: 9 }), a[0]].join(',');",
+        );
+        assert_eq!(out, "false,0,true,9");
+
+        let out = run_js(
+            "const a = [1]; const ok = Reflect.defineProperty(a, '0', { value: 2, writable: false }); const d = Reflect.getOwnPropertyDescriptor(a, '0'); const setOk = Reflect.set(a, '0', 3); a[0] = 4;\n[ok, d.value, d.writable, d.enumerable, d.configurable, setOk, a[0], Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "true,2,false,true,true,false,2,0|length");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 10, enumerable: false, configurable: false });\n[Object.keys(a).join('|'), Object.keys(new Proxy(a, {})).join('|'), Reflect.deleteProperty(a, '0'), Reflect.defineProperty(a, '0', { configurable: true }), Reflect.defineProperty(a, 'length', { value: 0 }), a.length].join(',');",
+        );
+        assert_eq!(out, "1,1,false,false,false,1");
+
+        let out = run_js(
+            "const a = [1]; const ok = Reflect.defineProperty(a, '1', { value: 9 }); const d = Reflect.getOwnPropertyDescriptor(a, '1');\n[ok, a.length, d.value, d.writable, d.enumerable, d.configurable, Reflect.set(a, '1', 10), a[1]].join(',');",
+        );
+        assert_eq!(out, "true,2,9,false,false,false,false,9");
+
+        let out = run_js(
+            "let box = 3; const a = [1]; const ok = Reflect.defineProperty(a, '0', { get() { return box; }, set(v) { box = v * 2; }, enumerable: true, configurable: true }); const before = a[0]; const setOk = Reflect.set(a, '0', 5);\n[ok, before, setOk, a[0]].join(',');",
+        );
+        assert_eq!(out, "true,3,true,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { a.length = 0; return 1; }, enumerable: true, configurable: true });\nObject.values(a).join(',');",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { a.length = 0; return 1; }, enumerable: true, configurable: true });\nObject.entries(a).map((e) => e.join(':')).join(',');",
+        );
+        assert_eq!(out, "0:1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 2, configurable: false }); Reflect.defineProperty(a, '1', { value: 3, configurable: true });\n[Reflect.set(a, 'length', 0), a.length, a[0], a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "false,1,2,true,true");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 2, configurable: false }); Reflect.defineProperty(a, '1', { value: 3, configurable: true }); a.length = 0;\n[a.length, a[0], a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "1,2,true,true");
+
+        let out = run_js(
+            "const a = [1, 20]; Reflect.defineProperty(a, '0', { get() { return [this === a, this.length, this[1]].join(':'); }, enumerable: true, configurable: true });\na[0];",
+        );
+        assert_eq!(out, "true:2:20");
+
+        let out = run_js(
+            "const a = [1]; const r = { tag: 'recv' }; Reflect.defineProperty(a, '0', { get() { return this; }, enumerable: true, configurable: true }); const p = new Proxy(a, {});\n[Reflect.get(a, '0', r) === r, p[0] === p].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "function F() {} const p = new Proxy(F, {}); const proto = { tag: 'ok' };\n[Reflect.set(p, 'prototype', proto), F.prototype === proto, Reflect.getOwnPropertyDescriptor(F, 'prototype').configurable].join(',');",
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_js(
+            "function F(a, b) {} Reflect.defineProperty(F, 'tag', { value: 1, writable: true, enumerable: false, configurable: false }); const p = new Proxy(F, {}); const ok = Reflect.set(p, 'tag', 2); const d = Reflect.getOwnPropertyDescriptor(F, 'tag');\n[ok, F.tag, d.enumerable, d.configurable, Reflect.getOwnPropertyDescriptor(F, 'name').value, Reflect.getOwnPropertyDescriptor(F, 'length').value].join(',');",
+        );
+        assert_eq!(out, "true,2,false,false,F,2");
+
+        let out = run_js(
+            "const a = [1]; const defOk = Reflect.defineProperty(a, 'length', { writable: false }); const d = Reflect.getOwnPropertyDescriptor(a, 'length'); a.length = 0; a[1] = 2;\n[defOk, d.writable, Reflect.set(a, 'length', 0), Reflect.defineProperty(a, 'length', { writable: true }), Reflect.defineProperty(a, 'length', { value: 1 }), Reflect.defineProperty(a, '1', { value: 2 }), Reflect.set(a, '1', 2), a.length].join(',');",
+        );
+        assert_eq!(out, "true,false,false,false,true,false,false,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 1, configurable: false }); const ok = Reflect.defineProperty(a, 'length', { value: 0, writable: false });\n[ok, a.length, Reflect.getOwnPropertyDescriptor(a, 'length').writable].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, '0', { value: 2, configurable: true }); const popped = a.pop();\n[popped, a.length, a[0] === undefined, Reflect.getOwnPropertyDescriptor(a, '0') === undefined].join(',');",
+        );
+        assert_eq!(out, "2,0,true,true");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, '0', { get() { return 42; }, configurable: true }); const popped = a.pop();\n[popped, a.length, a[0] === undefined].join(',');",
+        );
+        assert_eq!(out, "42,0,true");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; Reflect.defineProperty(a, '2', { value: 30, configurable: true }); const removed = a.splice(1, 1);\n[removed.join(','), a.length, a[1], a[2] === undefined, Reflect.getOwnPropertyDescriptor(a, '2') === undefined].join(',');",
+        );
+        assert_eq!(out, "2,2,30,true,true");
+
+        let out = run_js(
+            "let setVal = 0; const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 10; }, set(v) { setVal = v; }, configurable: true }); a.reverse();\n[setVal, a[1]].join(',');",
+        );
+        assert_eq!(out, "2,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 10, writable: false, configurable: true }); let err = ''; try { a.fill(9); } catch (e) { err = e.name; }\n[err, a[0]].join(',');",
+        );
+        assert_eq!(out, "TypeError,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 9; }, configurable: true }); a.copyWithin(1, 0, 1);\na[1];",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "let box = 3; const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return box; }, set(v) { box = v; }, configurable: true }); a.sort((x, y) => x - y);\n[box, a[0], a[1]].join(',');",
+        );
+        assert_eq!(out, "2,2,3");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 10; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { value: 20, configurable: true }); const first = a.shift();\n[first, a.length, a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "10,1,true,true");
+
+        let out = run_js_with_gc(
+            "const inner = new Proxy({}, { getOwnPropertyDescriptor() { for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; } return { value: 1, writable: true, enumerable: true, configurable: true }; } }); const outer = new Proxy(inner, { get() { return { label: 'fresh-get-trap-result' }; } });\nouter.x.label;",
+        );
+        assert_eq!(out, "fresh-get-trap-result");
+
+        let out = run_js_with_gc(
+            "const inner = new Proxy({}, { getOwnPropertyDescriptor() { for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; } return { value: 1, writable: false, enumerable: true, configurable: false }; } }); const outer = new Proxy(inner, { get() { return { label: 'mismatch' }; } }); let err = ''; try { outer.x; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; let err = ''; try { Reflect.defineProperty(a, 'length', { value: 1.5 }); } catch (e) { err = e.name; }\n[err, a.length, a[0], a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,2,1,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { Reflect.defineProperty(a, 'length', { value: -1 }); } catch (e) { err = e.name; }\n[err, a.length, a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,2,2");
+
+        let out = run_js(
+            "const a = [1, 2]; const errs = []; for (const v of [NaN, Infinity, 4294967296, 'bad']) { try { Reflect.defineProperty(a, 'length', { value: v }); } catch (e) { errs.push(e.name); } }\n[errs.join('|'), a.length].join(',');",
+        );
+        assert_eq!(out, "RangeError|RangeError|RangeError|RangeError,2");
+
+        let out = run_js(
+            "const a = [1, 2]; let e1 = '', e2 = ''; try { Reflect.set(a, 'length', 1.5); } catch (e) { e1 = e.name; } try { a.length = -1; } catch (e) { e2 = e.name; }\n[e1, e2, a.length, a[1]].join(',');",
+        );
+        assert_eq!(out, "RangeError,RangeError,2,2");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const ok1 = Reflect.defineProperty(a, 'length', { value: '1' }); const len1 = a.length; const ok2 = Reflect.defineProperty(a, 'length', { value: -0 });\n[ok1, len1, ok2, a.length].join(',');",
+        );
+        assert_eq!(out, "true,1,true,0");
+
+        let out = run_js(
+            "function F() {} const orig = F.prototype; const defOk = Reflect.defineProperty(F, 'prototype', { writable: false }); const d = Reflect.getOwnPropertyDescriptor(F, 'prototype'); F.prototype = {};\n[defOk, d.writable, Reflect.set(F, 'prototype', {}), Reflect.defineProperty(F, 'prototype', { writable: true }), Reflect.defineProperty(F, 'prototype', { value: {} }), Reflect.defineProperty(F, 'prototype', { value: orig }), F.prototype === orig].join(',');",
+        );
+        assert_eq!(out, "true,false,false,false,false,true,true");
+
+        let out = run_js(
+            "function F() {} const custom = { tag: 1 }; const defOk = Reflect.defineProperty(F, 'prototype', { value: custom, writable: false }); const d = Reflect.getOwnPropertyDescriptor(F, 'prototype');\n[defOk, d.value === custom, d.writable, Reflect.set(F, 'prototype', {}), F.prototype === custom].join(',');",
+        );
+        assert_eq!(out, "true,true,false,false,true");
+
+        let out = run_js(
+            "function F() {} Reflect.defineProperty(F, 'prototype', { writable: false }); const p = new Proxy(F, { get() { return {}; } }); let err = ''; try { p.prototype; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.map((x) => x)[0], a.slice()[0], a.join(','), a.at(0), a.concat([3])[0]].join('|');",
+        );
+        assert_eq!(out, "7|7|7,2|7|7");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true }); const seen = []; a.forEach((x) => seen.push(x));\n[seen.join(','), a.filter((x) => x > 5).join(','), a.reduce((s, x) => s + x), a.reduceRight((s, x) => s - x)].join('|');",
+        );
+        assert_eq!(out, "7,2|7|9|-5");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.indexOf(7), a.lastIndexOf(7), a.includes(7), a.some((x) => x === 7), a.every((x) => x >= 2), a.find((x) => x > 5), a.findIndex((x) => x > 5)].join(',');",
+        );
+        assert_eq!(out, "0,0,true,true,true,7,0");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\n[a.findLast((x) => x > 5), a.findLastIndex((x) => x > 5), a.toReversed().join(','), a.toSorted((x, y) => x - y).join(','), a.toSpliced(1, 0, 9).join(','), a.with(1, 8).join(',')].join('|');",
+        );
+        assert_eq!(out, "7|0|2,7|2,7|7,9,2|7,8");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { return 7; }, configurable: true }); const b = [1]; Reflect.defineProperty(b, '0', { get() { return [5, 6]; }, configurable: true });\n[a.flat().join(','), b.flatMap((x) => x).join(','), [...b[0]].join(','), JSON.stringify(a)].join('|');",
+        );
+        assert_eq!(out, "7,2|5,6|5,6|[[7],2]");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true }); const vals = []; for (const v of a) vals.push(v); const sum = Reflect.apply((x, y) => x + y, null, a);\n[vals.join(','), sum].join('|');",
+        );
+        assert_eq!(out, "7,2|9");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-slice-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.slice()[0].x;",
+        );
+        assert_eq!(out, "kept-from-slice-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-concat-getter' }; }, configurable: true }); const b = [0]; Reflect.defineProperty(b, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true });\na.concat(b)[0].x;",
+        );
+        assert_eq!(out, "kept-from-concat-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { return { x: 'kept-from-to-reversed' }; }, configurable: true }); Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.toReversed()[0].x;",
+        );
+        assert_eq!(out, "kept-from-to-reversed");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-error' }; wr = new WeakRef(o); return o; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.slice(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const ok = Reflect.set(a, '0', 2); const d = Reflect.getOwnPropertyDescriptor(a, '0');\n[ok, a[0], d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "false,1,1,false,true,false");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const ok0 = Reflect.set({}, '0', 2, a); const ok1 = Reflect.set({}, '1', 3, a); const okFoo = Reflect.set({}, 'foo', 4, a);\n[ok0, ok1, okFoo, a[0], a.length, 'foo' in a].join(',');",
+        );
+        assert_eq!(out, "false,false,false,1,1,false");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); const r = {}; const ok = Reflect.set(a, '0', 2, r);\n[ok, a[0], '0' in r].join(',');",
+        );
+        assert_eq!(out, "false,1,false");
+
+        let out = run_js(
+            "const a = [0]; Reflect.defineProperty(a, '0', { get() { a.push(2); return 1; }, configurable: true });\n[...a].join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const a = [0, 99]; let secondRead = false; Reflect.defineProperty(a, '0', { get() { a.length = 1; return 1; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { secondRead = true; return 2; }, configurable: true });\n[[...a].join(','), secondRead].join('|');",
+        );
+        assert_eq!(out, "1|false");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { a.push(3); return { x: 'kept-from-spread-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); const res = [...a];\n[res[0].x, res[1], res[2]].join(',');",
+        );
+        assert_eq!(out, "kept-from-spread-getter,2,3");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-values-getter' }; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, enumerable: true, configurable: true });\nObject.values(a)[0].x;",
+        );
+        assert_eq!(out, "kept-from-values-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-entries-getter' }; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, enumerable: true, configurable: true }); const e = Object.entries(a);\n[e[0][0], e[0][1].x].join(':');",
+        );
+        assert_eq!(out, "0:kept-from-entries-getter");
+
+        let out = run_js_with_gc(
+            "const o = {}; Reflect.defineProperty(o, 'a', { get() { return { x: 'kept-obj-entry' }; }, enumerable: true }); Reflect.defineProperty(o, 'b', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, enumerable: true });\n[Object.values(o)[0].x, Object.entries(o)[0][1].x].join('|');",
+        );
+        assert_eq!(out, "kept-obj-entry|kept-obj-entry");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-values-error' }; wr = new WeakRef(o); return o; }, enumerable: true, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, enumerable: true, configurable: true }); let err = ''; try { Object.entries(a); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-shift-getter' }; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.shift().x;",
+        );
+        assert_eq!(out, "kept-from-shift-getter");
+
+        let out = run_js_with_gc(
+            "let stored; const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-reverse-lower' }; }, set() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'upper-' + i }; } return 9; }, set(v) { stored = v; }, configurable: true }); a.reverse();\nstored.x;",
+        );
+        assert_eq!(out, "kept-from-reverse-lower");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-shift-error' }; wr = new WeakRef(o); return o; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.shift(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-reverse-error' }; wr = new WeakRef(o); return o; }, set() {}, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.reverse(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js(
+            "const a = [1]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.splice(0, 1, 2); } catch (e) { err = e.name; }\n[err, a[0], a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.pop(); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,1,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.shift(); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let err = ''; try { a.splice(0, 1); } catch (e) { err = e.name; }\n[err, a[0], a[1] === undefined, a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,2,true,2");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false }); let e1 = '', e2 = ''; try { a.push(3); } catch (e) { e1 = e.name; } try { a.unshift(0); } catch (e) { e2 = e.name; }\n[e1, e2, a[0], a[1], a.length].join(',');",
+        );
+        assert_eq!(out, "TypeError,TypeError,1,2,2");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { a[1] = 9; return 1; }, configurable: true });\na.flat().join(',');",
+        );
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "const log = []; const inner = [0]; Reflect.defineProperty(inner, '0', { get() { log.push('inner0'); return 'i'; }, configurable: true }); const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { log.push('outer0'); return inner; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { log.push('outer1'); return 'o'; }, configurable: true });\n[a.flat().join(','), log.join(',')].join('|');",
+        );
+        assert_eq!(out, "i,o|outer0,inner0,outer1");
+
+        let out = run_js(
+            "const a = [[1], 2]; Reflect.defineProperty(a[0], '0', { get() { a.length = 1; return 1; }, configurable: true }); const b = [[1], 2]; Reflect.defineProperty(b[0], '0', { get() { b.push(3); return 1; }, configurable: true });\n[a.flat().join(','), a.flat().length, b.flat().join(',')].join('|');",
+        );
+        assert_eq!(out, "1|1|1,2");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { const sub = [0, 0]; Reflect.defineProperty(sub, '0', { get() { return { x: 'kept-from-flat-nested' }; }, configurable: true }); Reflect.defineProperty(sub, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'nested-' + i }; } return 2; }, configurable: true }); return sub; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'outer-' + i }; } return 3; }, configurable: true }); const res = a.flat();\n[res[0].x, res[1], res[2]].join(',');",
+        );
+        assert_eq!(out, "kept-from-flat-nested,2,3");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-flat-error' }; wr = new WeakRef(o); return [o]; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.flat(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const nt = new Proxy(function () {}, { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return Object.prototype; } });\nReflect.construct(function (x) { this.x = x; }, { length: 1, get 0() { return { v: 'kept-construct-arg' }; } }, nt).x.v;",
+        );
+        assert_eq!(out, "kept-construct-arg");
+
+        let out = run_js_with_gc(
+            "let wr; const nt = new Proxy(function () {}, { get() { throw new Error('nt-boom'); } }); let err = ''; try { Reflect.construct(function () {}, { length: 1, get 0() { const o = { v: 'released-construct-arg' }; wr = new WeakRef(o); return o; } }, nt); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "nt-boom,true");
+
+        let out = run_js_with_gc(
+            "const target = new Proxy((x) => x.v, { get apply() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return undefined; } });\nReflect.apply(target, null, { length: 1, get 0() { return { v: 'kept-apply-arg' }; } });",
+        );
+        assert_eq!(out, "kept-apply-arg");
+
+        let out = run_js_with_gc(
+            "const trap = new Proxy((t, thisArg, argList) => argList[0].v, { get apply() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return undefined; } }); const p = new Proxy(() => {}, { apply: trap });\np({ v: 'kept-proxy-trap-args' });",
+        );
+        assert_eq!(out, "kept-proxy-trap-args");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return 0; }, configurable: true });\na.reduce((acc, x, i) => (i === 0 ? { v: 'kept-reduce-acc' } : acc), null).v;",
+        );
+        assert_eq!(out, "kept-reduce-acc");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return 0; }, configurable: true });\na.reduceRight((acc, x, i) => (i === 1 ? { v: 'kept-reduce-right-acc' } : acc), null).v;",
+        );
+        assert_eq!(out, "kept-reduce-right-acc");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '1', { get() { throw new Error('reduce-boom'); }, configurable: true }); let err = ''; try { a.reduce((acc, x, i) => { const o = { v: 'released-reduce-acc' }; wr = new WeakRef(o); return o; }, null); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "reduce-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { throw new Error('reduce-right-boom'); }, configurable: true }); let err = ''; try { a.reduceRight((acc, x, i) => { const o = { v: 'released-reduce-right-acc' }; wr = new WeakRef(o); return o; }, null); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "reduce-right-boom,true");
+
+        let out = run_js(
+            "let box = 0; let recvOk = false; const a = [0]; Reflect.defineProperty(a, '0', { set(v) { box = v; recvOk = this === a; }, configurable: true }); Object.freeze(a); a[0] = 7;\n[box, recvOk, Reflect.getOwnPropertyDescriptor(a, '0').configurable, Reflect.set(a, '0', 11), box].join(',');",
+        );
+        assert_eq!(out, "7,true,false,true,11");
+
+        let out = run_js(
+            "let box = 0; let recvOk = false; const a = [0]; Reflect.defineProperty(a, 'foo', { set(v) { box = v; recvOk = this === a; }, configurable: true }); Object.freeze(a); a.foo = 9;\n[box, recvOk].join(',');",
+        );
+        assert_eq!(out, "9,true");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 3, writable: true, configurable: true }); Object.freeze(a); a[0] = 99; a[1] = 88; a[2] = 77; a.foo = 66; a.length = -1;\n[a[0], a[1], a.length, 'foo' in a].join(',');",
+        );
+        assert_eq!(out, "3,2,2,false");
+
+        let out = run_js(
+            "const sym = Symbol('k'); const m = new Map(); const p = new Proxy(m, {}); const ok1 = Reflect.set(p, 'tag', 1); const v1 = m.tag; p.tag = 2; p[sym] = 42; const okSym = Reflect.set(p, sym, 99);\n[ok1, v1, m.tag, p.tag, okSym, m[sym], Object.keys(p).join('|')].join(':');",
+        );
+        assert_eq!(out, "true:1:2:2:true:99:tag");
+
+        let out = run_js(
+            "const m = new Map(); const defOk = Reflect.defineProperty(m, 'ro', { value: 9, writable: false, enumerable: false, configurable: false }); const p = new Proxy(m, {}); const pGet = new Proxy(m, { get() { return 10; } }); let err = ''; try { pGet.ro; } catch (e) { err = e.name; }\n[defOk, Reflect.set(p, 'ro', 10), Reflect.set({}, 'ro', 10, m), m.ro, Reflect.getOwnPropertyDescriptor(m, 'ro').writable, err].join(',');",
+        );
+        assert_eq!(out, "true,false,false,9,false,TypeError");
+
+        let out = run_js(
+            "const s = new Set([1]); const p = new Proxy(s, {}); p.tag = 'ok'; const ok2 = Reflect.set(p, 'tag', 'next');\n[s.tag, p.tag, ok2, Reflect.getOwnPropertyDescriptor(s, 'tag').value, Object.keys(p).join('|')].join(':');",
+        );
+        assert_eq!(out, "next:next:true:next:tag");
+
+        let out = run_js(
+            "let e; try { null.x; } catch (err) { e = err; } const p = new Proxy(e, {}); p.code = 500; const r1 = Reflect.set(p, 'message', 'changed'); const d = Reflect.getOwnPropertyDescriptor(e, 'message'); const r2 = Reflect.set(p, 'message', 'again');\n[e.code, p.code, r1, d.value, d.writable, d.enumerable, d.configurable, r2, e.message].join(':');",
+        );
+        assert_eq!(out, "500:500:true:changed:true:false:true:true:again");
+
+        let out = run_js(
+            "const nf = Object.keys; const p = new Proxy(nf, {}); const ok1 = Reflect.set(p, 'tag', 7); p.tag = 8; const okName = Reflect.set(p, 'name', 'x');\n[ok1, nf.tag, p.tag, Reflect.getOwnPropertyDescriptor(nf, 'tag').value, okName, nf.name].join(':');",
+        );
+        assert_eq!(out, "true:8:8:8:false:keys");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-filter-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.filter(() => true)[0].x;",
+        );
+        assert_eq!(out, "kept-from-filter-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-from-filter-error' }; wr = new WeakRef(o); return o; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('filter-boom'); }, configurable: true }); let err = ''; try { a.filter(() => true); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "filter-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.map((_, i) => (i === 0 ? { x: 'kept-from-map' } : 0))[0].x;",
+        );
+        assert_eq!(out, "kept-from-map");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '1', { get() { throw new Error('map-boom'); }, configurable: true }); let err = ''; try { a.map(() => { const o = { x: 'released-from-map-error' }; wr = new WeakRef(o); return o; }); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "map-boom,true");
+
+        let out = run_js_with_gc(
+            "const a = [0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-find' }; }, configurable: true });\n[a.find(() => { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return true; }).x, a.findLast(() => { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return true; }).x].join('|');",
+        );
+        assert_eq!(out, "kept-from-find|kept-from-find");
+
+        let out = run_js_with_gc(
+            "const a = [0];\na.flatMap(() => { const sub = [0, 0]; Reflect.defineProperty(sub, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return { x: 'kept-from-flat-map' }; }, configurable: true }); Reflect.defineProperty(sub, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return sub; })[0].x;",
+        );
+        assert_eq!(out, "kept-from-flat-map");
+
+        let out = run_js(
+            "const sym = Symbol('s'); function check(t) { let sOk = false, gOk = false, symOk = false; Reflect.defineProperty(t, 'x', { get() { gOk = this === t; return 7; }, set(v) { sOk = this === t && v === 1; }, configurable: true }); Reflect.defineProperty(t, sym, { set(v) { symOk = this === t && v === 2; }, configurable: true }); t.x = 1; const v = t.x; t[sym] = 2; return [sOk, gOk, v, symOk].join(':'); }\n[check(new Map()), check(new Set()), check(new Error('e')), check(Object.keys), check(() => {})].join('|');",
+        );
+        assert_eq!(
+            out,
+            "true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true|true:true:7:true"
+        );
+
+        let out = run_js(
+            "const r = Proxy.revocable(function () {}, {}); const P = new Proxy(r.proxy, { construct() { return { x: 1 }; }, apply() { return 42; } }); const Q = new Proxy(r.proxy, {}); r.revoke(); let e1 = '', e2 = '', e3 = '', e4 = ''; try { new r.proxy(); } catch (e) { e1 = e.name; } try { r.proxy(); } catch (e) { e2 = e.name; } try { new Q(); } catch (e) { e3 = e.name; } try { Q(); } catch (e) { e4 = e.name; }\n[typeof r.proxy, typeof P, new P().x, P(), Reflect.construct(P, []).x, e1, e2, e3, e4].join(',');",
+        );
+        assert_eq!(
+            out,
+            "function,function,1,42,1,TypeError,TypeError,TypeError,TypeError"
+        );
+
+        let out = run_js(
+            "const ra = Proxy.revocable(() => {}, {}); const Pa = new Proxy(ra.proxy, { apply() { return 99; }, construct() { return {}; } }); const ro = Proxy.revocable({}, {}); ra.revoke(); ro.revoke(); let err = ''; try { new Pa(); } catch (e) { err = e.name; }\n[typeof ra.proxy, typeof ro.proxy, Pa(), err].join(',');",
+        );
+        assert_eq!(out, "function,object,99,TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; const r = a.with({ valueOf() { a.length = 0; return 1; } }, 7);\n[r.length, r[0] === undefined, r[1]].join(',');",
+        );
+        assert_eq!(out, "2,true,7");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.with({ valueOf() { a.push(4); a[0] = 99; return 1; } }, 7);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|99,7,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.with({ valueOf() { Reflect.defineProperty(a, '0', { get() { return 42; }, configurable: true }); return 1; } }, 7);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|42,7,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3, 4]; const r = a.toSpliced({ valueOf() { a.length = 1; return 2; } }, 1, 9);\n[r.length, r[0], r[1] === undefined, r[2], r[3] === undefined].join(',');",
+        );
+        assert_eq!(out, "4,1,true,9,true");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.toSpliced({ valueOf() { a.push(4, 5); return 1; } }, 1, 9);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|1,9,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; a.copyWithin({ valueOf() { a.length = 0; return 1; } }, 0);\na.length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; a.copyWithin(0, { valueOf() { a.length = 1; return 1; } }, 3);\n[a.length, a[0] === undefined].join(',');",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; const rep = { x: 'kept-with-rep' }; const r = a.with({ valueOf() { Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return { x: 'kept-with-elem' }; }, configurable: true }); return 1; } }, rep);\n[r[0].x, r[1].x].join(',');",
+        );
+        assert_eq!(out, "kept-with-elem,kept-with-rep");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; const r = a.toSpliced({ valueOf() { Reflect.defineProperty(a, '0', { get() { return { x: 'kept-spliced-0' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return 1; } }, 0, { x: 'kept-spliced-ins' });\n[r[0].x, r[1].x, r[2]].join(',');",
+        );
+        assert_eq!(out, "kept-spliced-0,kept-spliced-ins,2");
+
+        let out = run_js(
+            "const v = Array.prototype.values.call({ length: -1, 0: 7 }).next(); const k = Array.prototype.keys.call({ length: -1, 0: 7 }).next(); const e = Array.prototype.entries.call({ length: -1, 0: 7 }).next();\n[v.done, k.done, e.done].join(',');",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const v = Array.prototype.values.call({ length: 4294967296, 0: 7 }).next(); const k = Array.prototype.keys.call({ length: 4294967296, 0: 7 }).next(); const e = Array.prototype.entries.call({ length: 4294967296, 0: 7 }).next();\n[v.value, v.done, k.value, k.done, e.value.join(':'), e.done].join(',');",
+        );
+        assert_eq!(out, "7,false,0,false,0:7,false");
+
+        let out = run_js(
+            "const a = Array.prototype.values.call({ length: NaN, 0: 7 }).next(); const b = Array.prototype.values.call({ length: -Infinity, 0: 7 }).next(); const c = Array.prototype.values.call({ length: Infinity, 0: 7 }).next(); const d = Array.prototype.values.call({ length: { valueOf() { return 1; } }, 0: 42 }).next();\n[a.done, b.done, c.value, c.done, d.value, d.done].join(',');",
+        );
+        assert_eq!(out, "true,true,7,false,42,false");
+
+        let out = run_js(
+            "let e1 = '', e2 = ''; try { Array.prototype.values.call({ length: { valueOf() { throw new RangeError('boom'); } }, 0: 7 }).next(); } catch (e) { e1 = e.name + ':' + e.message; } try { Array.prototype.values.call({ length: Symbol('s'), 0: 7 }).next(); } catch (e) { e2 = e.name; }\n[e1, e2].join('|');",
+        );
+        assert_eq!(out, "RangeError:boom|TypeError");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } return Reflect.defineProperty; } }); Reflect.set(p, 'x', 1);\np.x;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({ x: 0 }, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } return Reflect.defineProperty; } }); Reflect.set(p, 'x', 2);\np.x;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_with_temp_root_gc(
+            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { get defineProperty() { for (let i = 0; i < 64; i++) { const junk = {}; } throw new Error('boom'); } }); let err = ''; try { Reflect.set(p, 'x', 1); } catch (e) { err = e.message; }\nerr;",
+        );
+        assert_eq!(out, "boom");
+
+        let out = run_js_with_temp_root_gc(
+            "const p = new Proxy({}, { ownKeys() { return { get [Symbol.iterator]() { for (let i = 0; i < 64; i++) { const junk = {}; } return function* () { yield 'a'; yield 'b'; }; } }; } });\nReflect.ownKeys(p).join(',');",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "let log = ''; class B {} class D extends B { constructor() { log += 'D'; super(); } } function Base() {} const N = new Proxy(Base, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log;\n[order, r instanceof Base, Object.getPrototypeOf(r) === Base.prototype, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "DP,true,true,true");
+
+        let out = run_js(
+            "class B {} class D extends B { constructor() { super(); } } function N() {} const r = Reflect.construct(D, [], N);\n[r instanceof N, r instanceof D, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js(
+            "let log = ''; class A { constructor() { log += 'A'; } } class B extends A { constructor() { log += 'B'; super(); } } class C extends B { constructor() { log += 'C'; super(); } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(C, [], N); const order = log;\n[order, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "CBPA,true");
+
+        let out = run_js(
+            "let log = ''; class B {} class D extends B { constructor() { log += 'D'; return { ok: 1 }; } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N);\n[log, r.ok].join(',');",
+        );
+        assert_eq!(out, "D,1");
+
+        let out = run_js(
+            "let log = ''; class D extends Error { constructor() { log += 'D'; super('boom'); } } const N = new Proxy(function () {}, { get(t, k) { log += 'P'; return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log;\n[order, r.message, Object.getPrototypeOf(r) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "DP,boom,true");
+
+        let out = run_js(
+            "const log = []; class B { bx = (log.push('bx'), 1); constructor() { log.push('B'); } } class D extends B { dx = (log.push('dx'), 2); constructor() { log.push('D1'); super(); log.push('D2'); } } const N = new Proxy(function () {}, { get(t, k) { if (k === 'prototype') log.push('P'); return t[k]; } }); const r = Reflect.construct(D, [], N); const order = log.join(',');\n[order, r.bx, r.dx, Object.getPrototypeOf(r) === N.prototype].join('|');",
+        );
+        assert_eq!(out, "D1,P,bx,B,dx,D2|1|2|true");
+
+        let out = run_js_err_name("class B {} class D extends B { constructor() {} } new D();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {} class D extends B { constructor() { super(); return 42; } } new D();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { constructor() { return new Map([['k', 7]]); } } class B extends A { constructor() { super(); } } const m = new B();\nm.get('k');",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "class B {} class D extends B { constructor() { super(); } } const N = new Proxy(function () {}, { get() { return 42; } });\nObject.getPrototypeOf(Reflect.construct(D, [], N)) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
