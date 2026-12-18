@@ -440,6 +440,11 @@ mod tests {
             "let negErr = '', bigErr = ''; try { new ArrayBuffer(-1); } catch (e) { negErr = e.name; } try { new ArrayBuffer(2 ** 53); } catch (e) { bigErr = e.name; } [new ArrayBuffer(-0.5).byteLength, new Uint8Array(-0.9).length, negErr, bigErr].join(',');",
         );
         assert_eq!(out, "0,0,RangeError,RangeError");
+
+        let out = run_js(
+            "const b1 = new ArrayBuffer(4, { maxByteLength: 4 }); new Uint8Array(b1).set([1, 2, 3, 4]); const s1 = b1.slice({ valueOf() { b1.resize(2); return 0; } }); const b2 = new ArrayBuffer(4); let detErr = ''; try { b2.slice({ valueOf() { b2.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [new Uint8Array(s1).join(','), detErr].join('|');",
+        );
+        assert_eq!(out, "1,2,0,0|TypeError");
     }
 
     #[test]

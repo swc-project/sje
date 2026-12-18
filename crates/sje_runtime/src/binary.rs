@@ -940,12 +940,18 @@ fn ab_slice(
         .unwrap_or(len);
     let new_len = end.saturating_sub(start);
     let copied = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayBuffer(ab)) => ab.data[start..start + new_len].to_vec(),
+        Some(ExoticObject::ArrayBuffer(ab)) => {
+            if ab.detached {
+                return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
+            }
+            let avail = ab.data.len().saturating_sub(start).min(new_len);
+            ab.data[start..start + avail].to_vec()
+        }
         _ => Vec::new(),
     };
     let dst = heap.alloc_array_buffer(new_len, None, shared)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
-        ab.data.copy_from_slice(&copied);
+        ab.data[..copied.len()].copy_from_slice(&copied);
     }
     Ok(JsValue::from_obj_id(dst))
 }
