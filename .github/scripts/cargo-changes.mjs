@@ -1,5 +1,5 @@
-// Finds the workspace packages that a change affects. The CodSpeed workflow
-// uses this module through codspeed-changes.mjs.
+// Finds the workspace packages that a change affects. The CI and CodSpeed
+// workflows use this module through ci-changes.mjs and codspeed-changes.mjs.
 //
 // This is a copy of .github/scripts/cargo-changes.mjs in
 // swc-project/swc-next.
