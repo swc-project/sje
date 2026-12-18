@@ -108,6 +108,16 @@ enum CharClassAtom {
 }
 
 #[derive(Clone, Debug)]
+struct QuantNode {
+    body: Box<Node>,
+    min: usize,
+    max: Option<usize>,
+    greedy: bool,
+    capture_range: (usize, usize),
+    deterministic: bool,
+}
+
+#[derive(Clone, Debug)]
 enum Node {
     Empty,
     Literal(u32),
@@ -128,14 +138,7 @@ enum Node {
         body: Box<Node>,
         mods: Option<ModFlags>,
     },
-    Quant {
-        body: Box<Node>,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        capture_range: (usize, usize),
-        deterministic: bool,
-    },
+    Quant(QuantNode),
     Backref(usize),
     NamedBackref(String),
     Lookahead {
@@ -515,14 +518,14 @@ impl Parser {
             true
         };
         let deterministic = is_deterministic(&atom);
-        Ok(Node::Quant {
+        Ok(Node::Quant(QuantNode {
             body: Box::new(atom),
             min,
             max,
             greedy,
             capture_range,
             deterministic,
-        })
+        }))
     }
 
     fn try_parse_brace_quant(&mut self) -> JsResult<Option<(usize, Option<usize>)>> {
@@ -1084,11 +1087,11 @@ fn is_deterministic(node: &Node) -> bool {
         | Node::Lookbehind { .. } => true,
         Node::Seq(items) => items.iter().all(is_deterministic),
         Node::Group { body, .. } => is_deterministic(body),
-        Node::Alt(_) | Node::Quant { .. } => false,
+        Node::Alt(_) | Node::Quant(_) => false,
     }
 }
 
-/// Stack-allocated continuation chain for backtracking across groups, alternations, and quantifiers.
+/// Stack-allocated continuation chain for backtracking across groups and alternations.
 #[derive(Clone, Copy)]
 enum Cont<'a, 'b> {
     Done,
@@ -1102,17 +1105,152 @@ enum Cont<'a, 'b> {
         start_pos: usize,
         next: &'b Cont<'a, 'b>,
     },
+}
+
+/// Explicit heap-allocated continuation frame for bounded-stack quantified backtracking.
+#[derive(Clone, Copy)]
+enum ContFrame<'ast> {
+    Seq {
+        items: &'ast [Node],
+        mods: ModFlags,
+    },
+    CloseGroup {
+        index: usize,
+        start_pos: usize,
+    },
     QuantStep {
-        body: &'a Node,
-        min: usize,
-        max: usize,
-        greedy: bool,
-        capture_range: (usize, usize),
+        quant: &'ast QuantNode,
         count: usize,
         prev_pos: usize,
         mods: ModFlags,
-        next: &'b Cont<'a, 'b>,
     },
+}
+
+enum ContUndo<'ast> {
+    Pushed,
+    Popped(ContFrame<'ast>),
+}
+
+enum Choice<'ast> {
+    Alt {
+        branches: &'ast [Node],
+        pos: usize,
+        mods: ModFlags,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+    QuantExit {
+        pos: usize,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+    QuantMore {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+}
+
+enum BacktrackAction<'ast> {
+    Eval {
+        node: &'ast Node,
+        pos: usize,
+        mods: ModFlags,
+    },
+    EvalSeq {
+        items: &'ast [Node],
+        pos: usize,
+        mods: ModFlags,
+    },
+    Continue {
+        pos: usize,
+    },
+    QuantDecide {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+    },
+    QuantIter {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+    },
+    Backtrack,
+}
+
+#[inline(always)]
+fn set_cap(
+    caps: &mut [Option<(usize, usize)>],
+    cap_trail: &mut Vec<(usize, Option<(usize, usize)>)>,
+    idx: usize,
+    val: Option<(usize, usize)>,
+) {
+    let prev = caps[idx];
+    if prev != val {
+        cap_trail.push((idx, prev));
+        caps[idx] = val;
+    }
+}
+
+#[inline(always)]
+fn unwind_caps(
+    caps: &mut [Option<(usize, usize)>],
+    cap_trail: &mut Vec<(usize, Option<(usize, usize)>)>,
+    target_len: usize,
+) {
+    while cap_trail.len() > target_len {
+        let (idx, prev) = cap_trail.pop().unwrap();
+        caps[idx] = prev;
+    }
+}
+
+#[inline(always)]
+fn push_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    has_choices: bool,
+    frame: ContFrame<'ast>,
+) {
+    cont_stack.push(frame);
+    if has_choices {
+        cont_trail.push(ContUndo::Pushed);
+    }
+}
+
+#[inline(always)]
+fn pop_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    has_choices: bool,
+) -> Option<ContFrame<'ast>> {
+    let frame = cont_stack.pop()?;
+    if has_choices {
+        cont_trail.push(ContUndo::Popped(frame));
+    }
+    Some(frame)
+}
+
+#[inline(always)]
+fn unwind_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    target_len: usize,
+) {
+    while cont_trail.len() > target_len {
+        match cont_trail.pop().unwrap() {
+            ContUndo::Pushed => {
+                cont_stack.pop();
+            }
+            ContUndo::Popped(frame) => {
+                cont_stack.push(frame);
+            }
+        }
+    }
 }
 
 impl Cont<'_, '_> {
@@ -1185,34 +1323,6 @@ impl<'a> Matcher<'a> {
                 }
                 caps[*index] = prev;
                 None
-            }
-            Cont::QuantStep {
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-                count,
-                prev_pos,
-                mods: qmods,
-                next,
-            } => {
-                if *count > *min && pos == *prev_pos {
-                    return None;
-                }
-                self.eval_quant_general(
-                    body,
-                    *min,
-                    *max,
-                    *greedy,
-                    *capture_range,
-                    *count,
-                    pos,
-                    *qmods,
-                    caps,
-                    reverse,
-                    next,
-                )
             }
         }
     }
@@ -1314,26 +1424,7 @@ impl<'a> Matcher<'a> {
                     self.eval(body, pos, eff_mods, caps, reverse, cont)
                 }
             }
-            Node::Quant {
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-                deterministic,
-            } => self.eval_quant(
-                body,
-                *min,
-                *max,
-                *greedy,
-                *capture_range,
-                *deterministic,
-                pos,
-                mods,
-                caps,
-                reverse,
-                cont,
-            ),
+            Node::Quant(quant) => self.eval_quant(quant, pos, mods, caps, reverse, cont),
             Node::Backref(idx) => {
                 let next_pos = if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
                     self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
@@ -1506,21 +1597,20 @@ impl<'a> Matcher<'a> {
     #[allow(clippy::too_many_arguments)]
     fn eval_quant<'ast>(
         &mut self,
-        body: &'ast Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        capture_range: (usize, usize),
-        deterministic: bool,
+        quant: &'ast QuantNode,
         pos: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
         cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
-        let limit = max.unwrap_or(usize::MAX);
+        let body = &quant.body;
+        let min = quant.min;
+        let greedy = quant.greedy;
+        let capture_range = quant.capture_range;
+        let limit = quant.max.unwrap_or(usize::MAX);
 
-        if deterministic {
+        if quant.deterministic {
             // Zero-allocation fast path when the quantified body is deterministic and capture-free.
             if capture_range.0 > capture_range.1 {
                 if !greedy {
@@ -1662,139 +1752,558 @@ impl<'a> Matcher<'a> {
             return None;
         }
 
-        // General CPS backtracking path when `body` contains nested alternations or quantifiers.
-        self.eval_quant_general(
-            body,
-            min,
-            limit,
-            greedy,
-            capture_range,
-            0,
-            pos,
-            mods,
-            caps,
-            reverse,
-            cont,
-        )
+        // Bounded-stack iterative backtracking path when `body` contains alternations or quantifiers.
+        self.eval_quant_iterative(quant, pos, mods, caps, reverse, cont)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_quant_general<'ast>(
+    fn eval_quant_iterative<'ast>(
         &mut self,
-        body: &'ast Node,
-        min: usize,
-        max: usize,
-        greedy: bool,
-        capture_range: (usize, usize),
-        count: usize,
-        pos: usize,
-        mods: ModFlags,
+        root_quant: &'ast QuantNode,
+        start_pos: usize,
+        start_mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
-        cont: &Cont<'ast, '_>,
+        outer_cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
-        self.steps += 1;
-        if self.steps > Self::MAX_STEPS {
-            return None;
-        }
-        if count < min {
-            return self.eval_quant_iter(
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-                count,
-                pos,
-                mods,
-                caps,
-                reverse,
-                cont,
-            );
-        }
-        if count == max {
-            return self.run_cont(cont, pos, caps, reverse);
-        }
-        if greedy {
-            if let Some(end) = self.eval_quant_iter(
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-                count,
-                pos,
-                mods,
-                caps,
-                reverse,
-                cont,
-            ) {
-                return Some(end);
-            }
-            self.run_cont(cont, pos, caps, reverse)
-        } else {
-            if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
-                return Some(end);
-            }
-            self.eval_quant_iter(
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-                count,
-                pos,
-                mods,
-                caps,
-                reverse,
-                cont,
-            )
-        }
-    }
+        let mut cont_stack: Vec<ContFrame<'ast>> = Vec::new();
+        let mut cont_trail: Vec<ContUndo<'ast>> = Vec::new();
+        let mut cap_trail: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        let mut choices: Vec<Choice<'ast>> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_quant_iter<'ast>(
-        &mut self,
-        body: &'ast Node,
-        min: usize,
-        max: usize,
-        greedy: bool,
-        capture_range: (usize, usize),
-        count: usize,
-        pos: usize,
-        mods: ModFlags,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        reverse: bool,
-        cont: &Cont<'ast, '_>,
-    ) -> Option<usize> {
-        let has_caps = capture_range.0 <= capture_range.1 && capture_range.1 < caps.len();
-        let saved = if has_caps {
-            let s = caps[capture_range.0..=capture_range.1].to_vec();
-            for c in &mut caps[capture_range.0..=capture_range.1] {
-                *c = None;
+        let mut action = BacktrackAction::QuantDecide {
+            quant: root_quant,
+            count: 0,
+            pos: start_pos,
+            mods: start_mods,
+        };
+
+        loop {
+            match action {
+                BacktrackAction::QuantDecide {
+                    quant,
+                    count,
+                    pos,
+                    mods,
+                } => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    let limit = quant.max.unwrap_or(usize::MAX);
+                    if count < quant.min {
+                        action = BacktrackAction::QuantIter {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                        };
+                    } else if count == limit {
+                        action = BacktrackAction::Continue { pos };
+                    } else if quant.greedy {
+                        choices.push(Choice::QuantExit {
+                            pos,
+                            cont_trail_len: cont_trail.len(),
+                            cap_trail_len: cap_trail.len(),
+                        });
+                        action = BacktrackAction::QuantIter {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                        };
+                    } else {
+                        choices.push(Choice::QuantMore {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                            cont_trail_len: cont_trail.len(),
+                            cap_trail_len: cap_trail.len(),
+                        });
+                        action = BacktrackAction::Continue { pos };
+                    }
+                }
+                BacktrackAction::QuantIter {
+                    quant,
+                    count,
+                    pos,
+                    mods,
+                } => {
+                    if quant.capture_range.0 <= quant.capture_range.1
+                        && quant.capture_range.1 < caps.len()
+                    {
+                        for ci in quant.capture_range.0..=quant.capture_range.1 {
+                            set_cap(caps, &mut cap_trail, ci, None);
+                        }
+                    }
+                    push_cont(
+                        &mut cont_stack,
+                        &mut cont_trail,
+                        !choices.is_empty(),
+                        ContFrame::QuantStep {
+                            quant,
+                            count: count + 1,
+                            prev_pos: pos,
+                            mods,
+                        },
+                    );
+                    action = BacktrackAction::Eval {
+                        node: &quant.body,
+                        pos,
+                        mods,
+                    };
+                }
+                BacktrackAction::Eval { node, pos, mods } => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    match node {
+                        Node::Empty => {
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Node::Literal(target) => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && chars_equal(ch, *target, mods.ignore_case)
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::Dot => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && (mods.dot_all || !is_line_terminator(ch))
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::Class {
+                            negated,
+                            atoms,
+                            subtract,
+                            intersect,
+                        } => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && eval_class(
+                                    ch,
+                                    *negated,
+                                    atoms,
+                                    subtract,
+                                    intersect,
+                                    mods.ignore_case,
+                                )
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::AnchorStart => {
+                            let ok = pos == 0
+                                || (mods.multiline
+                                    && is_line_terminator(self.chars.unit_at(pos - 1)));
+                            action = if ok {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::AnchorEnd => {
+                            let ok = pos == self.chars.len()
+                                || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
+                            action = if ok {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::WordBoundary(positive) => {
+                            let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
+                            let right_word =
+                                pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                            action = if (left_word != right_word) == *positive {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::Seq(items) => {
+                            action = BacktrackAction::EvalSeq { items, pos, mods };
+                        }
+                        Node::Alt(branches) => match branches.split_first() {
+                            None => action = BacktrackAction::Backtrack,
+                            Some((first, rest)) => {
+                                if !rest.is_empty() {
+                                    choices.push(Choice::Alt {
+                                        branches: rest,
+                                        pos,
+                                        mods,
+                                        cont_trail_len: cont_trail.len(),
+                                        cap_trail_len: cap_trail.len(),
+                                    });
+                                }
+                                action = BacktrackAction::Eval {
+                                    node: first,
+                                    pos,
+                                    mods,
+                                };
+                            }
+                        },
+                        Node::Group {
+                            index,
+                            body,
+                            mods: gmods,
+                        } => {
+                            let eff_mods = gmods.unwrap_or(mods);
+                            if let Some(idx) = *index {
+                                push_cont(
+                                    &mut cont_stack,
+                                    &mut cont_trail,
+                                    !choices.is_empty(),
+                                    ContFrame::CloseGroup {
+                                        index: idx,
+                                        start_pos: pos,
+                                    },
+                                );
+                            }
+                            action = BacktrackAction::Eval {
+                                node: body,
+                                pos,
+                                mods: eff_mods,
+                            };
+                        }
+                        Node::Quant(quant) => {
+                            action = BacktrackAction::QuantDecide {
+                                quant,
+                                count: 0,
+                                pos,
+                                mods,
+                            };
+                        }
+                        Node::Backref(idx) => {
+                            if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
+                                if let Some(next_pos) = self.match_captured_slice(
+                                    sb,
+                                    eb,
+                                    pos,
+                                    mods.ignore_case,
+                                    reverse,
+                                ) {
+                                    action = BacktrackAction::Continue { pos: next_pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            } else {
+                                action = BacktrackAction::Continue { pos };
+                            }
+                        }
+                        Node::NamedBackref(name) => {
+                            if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                                if let Some(next_pos) = self.match_captured_slice(
+                                    sb,
+                                    eb,
+                                    pos,
+                                    mods.ignore_case,
+                                    reverse,
+                                ) {
+                                    action = BacktrackAction::Continue { pos: next_pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            } else {
+                                action = BacktrackAction::Continue { pos };
+                            }
+                        }
+                        Node::Lookahead { body, positive }
+                        | Node::Lookbehind { body, positive } => {
+                            let is_behind = matches!(node, Node::Lookbehind { .. });
+                            if caps.len() <= 1 {
+                                let ok = self
+                                    .eval(body, pos, mods, caps, is_behind, &Cont::Done)
+                                    .is_some();
+                                action = if ok == *positive {
+                                    BacktrackAction::Continue { pos }
+                                } else {
+                                    BacktrackAction::Backtrack
+                                };
+                            } else {
+                                let mut la_caps = caps.clone();
+                                let ok = self
+                                    .eval(body, pos, mods, &mut la_caps, is_behind, &Cont::Done)
+                                    .is_some();
+                                if ok == *positive {
+                                    if *positive {
+                                        for (ci, &new_val) in la_caps.iter().enumerate() {
+                                            set_cap(caps, &mut cap_trail, ci, new_val);
+                                        }
+                                    }
+                                    action = BacktrackAction::Continue { pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            }
+                        }
+                    }
+                }
+                BacktrackAction::EvalSeq { items, pos, mods } => {
+                    let len = items.len();
+                    let mut cur_pos = pos;
+                    let mut next_action = BacktrackAction::Continue { pos: cur_pos };
+                    for idx in 0..len {
+                        let actual_idx = if reverse { len - 1 - idx } else { idx };
+                        let rest = if reverse {
+                            &items[..actual_idx]
+                        } else {
+                            &items[actual_idx + 1..]
+                        };
+                        let item = &items[actual_idx];
+                        match item {
+                            Node::Empty => {}
+                            Node::Literal(target) => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && chars_equal(ch, *target, mods.ignore_case)
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Dot => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && (mods.dot_all || !is_line_terminator(ch))
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Class {
+                                negated,
+                                atoms,
+                                subtract,
+                                intersect,
+                            } => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && eval_class(
+                                        ch,
+                                        *negated,
+                                        atoms,
+                                        subtract,
+                                        intersect,
+                                        mods.ignore_case,
+                                    )
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::AnchorStart => {
+                                let ok = cur_pos == 0
+                                    || (mods.multiline
+                                        && is_line_terminator(self.chars.unit_at(cur_pos - 1)));
+                                if !ok {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::AnchorEnd => {
+                                let ok = cur_pos == self.chars.len()
+                                    || (mods.multiline
+                                        && is_line_terminator(self.chars.unit_at(cur_pos)));
+                                if !ok {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::WordBoundary(positive) => {
+                                let left_word =
+                                    cur_pos > 0 && is_word_char(self.chars.unit_at(cur_pos - 1));
+                                let right_word = cur_pos < self.chars.len()
+                                    && is_word_char(self.chars.unit_at(cur_pos));
+                                if (left_word != right_word) != *positive {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Backref(cap_idx) => {
+                                if let Some(Some((sb, eb))) = caps.get(*cap_idx).copied() {
+                                    if let Some(next_pos) = self.match_captured_slice(
+                                        sb,
+                                        eb,
+                                        cur_pos,
+                                        mods.ignore_case,
+                                        reverse,
+                                    ) {
+                                        cur_pos = next_pos;
+                                    } else {
+                                        next_action = BacktrackAction::Backtrack;
+                                        break;
+                                    }
+                                }
+                            }
+                            Node::NamedBackref(name) => {
+                                if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                                    if let Some(next_pos) = self.match_captured_slice(
+                                        sb,
+                                        eb,
+                                        cur_pos,
+                                        mods.ignore_case,
+                                        reverse,
+                                    ) {
+                                        cur_pos = next_pos;
+                                    } else {
+                                        next_action = BacktrackAction::Backtrack;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                if !rest.is_empty() {
+                                    push_cont(
+                                        &mut cont_stack,
+                                        &mut cont_trail,
+                                        !choices.is_empty(),
+                                        ContFrame::Seq { items: rest, mods },
+                                    );
+                                }
+                                next_action = BacktrackAction::Eval {
+                                    node: item,
+                                    pos: cur_pos,
+                                    mods,
+                                };
+                                break;
+                            }
+                        }
+                        next_action = BacktrackAction::Continue { pos: cur_pos };
+                    }
+                    action = next_action;
+                }
+                BacktrackAction::Continue { pos } => {
+                    match pop_cont(&mut cont_stack, &mut cont_trail, !choices.is_empty()) {
+                        None => {
+                            if outer_cont.is_done() {
+                                return Some(pos);
+                            }
+                            let saved_caps = if caps.len() > 1 {
+                                Some(caps.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(end) = self.run_cont(outer_cont, pos, caps, reverse) {
+                                return Some(end);
+                            }
+                            if let Some(sc) = saved_caps {
+                                *caps = sc;
+                            }
+                            action = BacktrackAction::Backtrack;
+                        }
+                        Some(ContFrame::Seq { items, mods }) => {
+                            action = BacktrackAction::EvalSeq { items, pos, mods };
+                        }
+                        Some(ContFrame::CloseGroup { index, start_pos }) => {
+                            let (a, b) = if reverse {
+                                (pos, start_pos)
+                            } else {
+                                (start_pos, pos)
+                            };
+                            let val = Some((self.idx_to_u16(a), self.idx_to_u16(b)));
+                            set_cap(caps, &mut cap_trail, index, val);
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Some(ContFrame::QuantStep {
+                            quant,
+                            count,
+                            prev_pos,
+                            mods,
+                        }) => {
+                            if count > quant.min && pos == prev_pos {
+                                action = BacktrackAction::Backtrack;
+                            } else {
+                                action = BacktrackAction::QuantDecide {
+                                    quant,
+                                    count,
+                                    pos,
+                                    mods,
+                                };
+                            }
+                        }
+                    }
+                }
+                BacktrackAction::Backtrack => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    let Some(choice) = choices.pop() else {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    };
+                    match choice {
+                        Choice::Alt {
+                            branches,
+                            pos,
+                            mods,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            let (first, rest) = branches.split_first().unwrap();
+                            if !rest.is_empty() {
+                                choices.push(Choice::Alt {
+                                    branches: rest,
+                                    pos,
+                                    mods,
+                                    cont_trail_len,
+                                    cap_trail_len,
+                                });
+                            }
+                            action = BacktrackAction::Eval {
+                                node: first,
+                                pos,
+                                mods,
+                            };
+                        }
+                        Choice::QuantExit {
+                            pos,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Choice::QuantMore {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            action = BacktrackAction::QuantIter {
+                                quant,
+                                count,
+                                pos,
+                                mods,
+                            };
+                        }
+                    }
+                }
             }
-            Some(s)
-        } else {
-            None
-        };
-        let step_cont = Cont::QuantStep {
-            body,
-            min,
-            max,
-            greedy,
-            capture_range,
-            count: count + 1,
-            prev_pos: pos,
-            mods,
-            next: cont,
-        };
-        let res = self.eval(body, pos, mods, caps, reverse, &step_cont);
-        if res.is_none()
-            && let Some(s) = saved
-        {
-            caps[capture_range.0..=capture_range.1].copy_from_slice(&s);
         }
-        res
     }
 
     #[inline(always)]

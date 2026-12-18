@@ -540,6 +540,32 @@ mod tests {
         );
 
         assert_eq!(run_js("JSON.stringify('😀'.split(/(?:)/u))"), r#"["😀"]"#);
+
+        assert_eq!(run_js("/^(?:a|b)+$/.test('a'.repeat(50000))"), "true");
+
+        assert_eq!(
+            run_js("/^(?:a|b)+c$/.test('ab'.repeat(25000) + 'c')"),
+            "true"
+        );
+
+        assert_eq!(run_js("/^(?:a|b)+c$/.test('a'.repeat(50000))"), "false");
+
+        assert_eq!(run_js("/^(?:a+|b)+$/.test('a'.repeat(50000))"), "true");
+
+        assert_eq!(
+            run_js("const m = /(a|)*b/.exec('ab'); [m[0], m[1]].join(',')"),
+            "ab,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?:a|b)+?c/.exec('ababc'); m[0]"),
+            "ababc"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?<=(?:a|b)+)c/.exec('aaabac'); [m[0], m.index].join(',')"),
+            "c,5"
+        );
     }
 
     #[test]
