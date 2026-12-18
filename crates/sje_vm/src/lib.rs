@@ -3764,10 +3764,41 @@ mod tests {
         assert!(aligned);
         assert!(has_op(&ops, OP_GET_LENGTH));
 
-        let out = run_js(
-            "function len(x) { return x.length; }\nconst getterObj = { get length() { return 77; } };\nconst protoLen = Object.create({ length: 88 });\nfunction argLen() { return len(arguments); }\nlet nullErr = '';\ntry { len(null); } catch (e) { nullErr = e.name; }\n[len([]), len([1, 2, 3]), len(''), len('hello'), len('😀'), len({ length: 42 }), len(getterObj), len(protoLen), len(new Uint8Array(5)), argLen(1, 2, 3, 4), nullErr].join(',');",
-        );
-        assert_eq!(out, "0,3,0,5,2,42,77,88,5,4,TypeError");
+        let run_len =
+            |expr: &str| run_js(&format!("function len(x) {{ return x.length; }}\n{expr}"));
+
+        let out = run_len("len([])");
+        assert_eq!(out, "0");
+
+        let out = run_len("len([1, 2, 3])");
+        assert_eq!(out, "3");
+
+        let out = run_len("len('')");
+        assert_eq!(out, "0");
+
+        let out = run_len("len('hello')");
+        assert_eq!(out, "5");
+
+        let out = run_len("len('😀')");
+        assert_eq!(out, "2");
+
+        let out = run_len("len({ length: 42 })");
+        assert_eq!(out, "42");
+
+        let out = run_len("len({ get length() { return 77; } })");
+        assert_eq!(out, "77");
+
+        let out = run_len("len(Object.create({ length: 88 }))");
+        assert_eq!(out, "88");
+
+        let out = run_len("len(new Uint8Array(5))");
+        assert_eq!(out, "5");
+
+        let out = run_len("function f() { return len(arguments); }\nf(1, 2, 3, 4)");
+        assert_eq!(out, "4");
+
+        let out = run_len("let err = '';\ntry { len(null); } catch (e) { err = e.name; }\nerr");
+        assert_eq!(out, "TypeError");
 
         let (ops, aligned) =
             prepare_ops("const r = /ab+/g; [typeof r, 2 ** 5, 'a' in { a: 1 }].join(',');");
