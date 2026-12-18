@@ -1452,10 +1452,17 @@ mod tests {
         );
         assert_eq!(out, "true|hi|-1|cde|a\\nb42|123.5|1.23e+2|true");
 
-        let out = run_js(
-            "['e\\u0301'.normalize() === '\\u00e9', '\\u00e9'.normalize('NFD') === 'e\\u0301', '\\ufb01'.normalize('NFKC'), '\\u212b'.normalize('NFKD') === 'A\\u030a'].join(',');",
-        );
-        assert_eq!(out, "true,true,fi,true");
+        let out = run_js("'e\\u0301'.normalize() === '\\u00e9';");
+        assert_eq!(out, "true");
+
+        let out = run_js("'\\u00e9'.normalize('NFD') === 'e\\u0301';");
+        assert_eq!(out, "true");
+
+        let out = run_js("'\\ufb01'.normalize('NFKC');");
+        assert_eq!(out, "fi");
+
+        let out = run_js("'\\u212b'.normalize('NFKD') === 'A\\u030a';");
+        assert_eq!(out, "true");
 
         let out = run_js_with_gc(
             "String.prototype.normalize.call({ toString() { return 'x'.repeat(32); } }, { toString() { for (let i = 0; i < 64; i++) { const junk = 'y'.repeat(32) + i; } return 'NFC'; } });",
