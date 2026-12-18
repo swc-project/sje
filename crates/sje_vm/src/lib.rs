@@ -46,6 +46,12 @@ mod tests {
         heap.value_to_string(val)
     }
 
+    fn run_js_err_name(src: &str) -> String {
+        run_js(&format!(
+            "let err = ''; try {{ {src} }} catch (e) {{ err = e.name; }}\nerr;"
+        ))
+    }
+
     #[test]
     fn arithmetic_control_flow_and_recursion() {
         assert_eq!(run_js("1 + 2 * 3 - 4 / 2"), "5");
@@ -136,43 +142,53 @@ mod tests {
 
         assert_eq!(run_js("[1n].includes(2n + 0n);"), "false");
 
-        assert_eq!(
-            run_js("BigInt(2 ** 128) === 340282366920938463463374607431768211456n;"),
-            "true"
-        );
+        let out = run_js("BigInt(2 ** 128) === 340282366920938463463374607431768211456n;");
+        assert_eq!(out, "true");
+
+        let out = run_js("BigInt(-(2 ** 128)) === -340282366920938463463374607431768211456n;");
+        assert_eq!(out, "true");
+
+        assert_eq!(run_js("BigInt.asUintN(NaN, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(-0.5, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(undefined, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(2 ** 53 - 1, -1n);"), "-1");
+
+        assert_eq!(run_js("BigInt.asUintN(2 ** 53 - 1, 1n);"), "1");
+
+        assert_eq!(run_js_err_name("BigInt.asIntN(-1, 1n);"), "RangeError");
+
+        assert_eq!(run_js_err_name("BigInt.asIntN(2 ** 53, 1n);"), "RangeError");
 
         assert_eq!(
-            run_js("BigInt(-(2 ** 128)) === -340282366920938463463374607431768211456n;"),
-            "true"
-        );
-
-        assert_eq!(
-            run_js(
-                "[BigInt.asUintN(NaN, 1n), BigInt.asIntN(-0.5, 1n), BigInt.asIntN(undefined, 1n), BigInt.asIntN(2 ** 53 - 1, -1n), BigInt.asUintN(2 ** 53 - 1, 1n)].join(',');"
-            ),
-            "0,0,0,-1,1"
-        );
-
-        assert_eq!(
-            run_js(
-                "let errs = []; for (const w of [-1, 2 ** 53, Infinity]) { try { BigInt.asIntN(w, 1n); } catch (e) { errs.push(e.name); } }\nerrs.join(',');"
-            ),
-            "RangeError,RangeError,RangeError"
-        );
-
-        assert_eq!(
-            run_js(
-                "let err = ''; try { BigInt.asUintN(2 ** 53, 1n); } catch (e) { err = e.name; }\nerr;"
-            ),
+            run_js_err_name("BigInt.asIntN(Infinity, 1n);"),
             "RangeError"
         );
 
         assert_eq!(
-            run_js(
-                "[0n < true, 1n <= true, 0n <= null, 1n > false, 0n >= null, false < 1n, null <= 0n, 0n < undefined, undefined <= 0n].join(',');"
-            ),
-            "true,true,true,true,true,true,true,false,false"
+            run_js_err_name("BigInt.asUintN(2 ** 53, 1n);"),
+            "RangeError"
         );
+
+        assert_eq!(run_js("0n < true;"), "true");
+
+        assert_eq!(run_js("1n <= true;"), "true");
+
+        assert_eq!(run_js("0n <= null;"), "true");
+
+        assert_eq!(run_js("1n > false;"), "true");
+
+        assert_eq!(run_js("0n >= null;"), "true");
+
+        assert_eq!(run_js("false < 1n;"), "true");
+
+        assert_eq!(run_js("null <= 0n;"), "true");
+
+        assert_eq!(run_js("0n < undefined;"), "false");
+
+        assert_eq!(run_js("undefined <= 0n;"), "false");
 
         assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
