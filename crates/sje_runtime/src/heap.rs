@@ -93,6 +93,16 @@ pub trait JsInvoker {
         target: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
+        self.construct_value_with_new_target(heap, target, args, target)
+    }
+
+    fn construct_value_with_new_target(
+        &mut self,
+        heap: &mut Heap,
+        target: JsValue,
+        args: &[JsValue],
+        _new_target: JsValue,
+    ) -> JsResult<JsValue> {
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }
 }
@@ -346,7 +356,7 @@ impl JsObject {
     /// Returns `true` if this object may carry an inherited setter, non-writable
     /// data property, or exotic behavior that can intercept a child property set.
     #[inline(always)]
-    pub(crate) fn may_intercept_proto_set(&self) -> bool {
+    pub fn may_intercept_proto_set(&self) -> bool {
         self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0
     }
 
@@ -436,6 +446,7 @@ impl JsObject {
 pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub extra_props: Option<ObjId>,
+    pub length_writable: bool,
     pub frozen: bool,
 }
 
@@ -445,6 +456,7 @@ impl JsArray {
         Self {
             elements,
             extra_props: None,
+            length_writable: true,
             frozen: false,
         }
     }
@@ -458,6 +470,7 @@ pub struct JsClosure {
     pub name: StrId,
     pub arity: u16,
     pub prototype: Option<ObjId>,
+    pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
     pub extra_props: Option<ObjId>,
@@ -702,10 +715,15 @@ pub struct Heap {
     pub well_known: WellKnownStrings,
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
+    pub object_ctor: Option<ObjId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
     pub globals_version: u64,
+    /// Monotonic version counter bumped whenever any object gains a prototype-set
+    /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
+    /// GC runs (preventing recycled `ObjId` false hits).
+    pub proto_set_version: u64,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -949,9 +967,11 @@ impl Heap {
                 typed_array_protos,
                 date_proto,
             },
+            object_ctor: None,
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
+            proto_set_version: 1,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -1354,6 +1374,21 @@ impl Heap {
         };
     }
 
+    /// Bumps [`Heap::proto_set_version`] (skipping `0`) to invalidate cached
+    /// prototype-chain non-interception guards.
+    #[inline]
+    pub fn bump_proto_set_version(&mut self) {
+        let next = self.proto_set_version.wrapping_add(1);
+        self.proto_set_version = if next == 0 { 1 } else { next };
+    }
+
+    /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
+    #[inline]
+    pub fn set_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
+        self.get_object_mut(obj_id).prototype = proto;
+        self.bump_proto_set_version();
+    }
+
     #[inline(always)]
     pub fn get_object(&self, id: ObjId) -> &JsObject {
         self.objects[id.index()].as_ref().expect("valid ObjId")
@@ -1391,7 +1426,7 @@ impl Heap {
     pub fn sync_array_view(&mut self, id: ArrId) {
         let idx = id.index();
         self.fast_arrays[idx] = match &mut self.arrays[idx] {
-            Some(arr) if !arr.frozen => FastArrayView {
+            Some(arr) if arr.extra_props.is_none() && !arr.frozen => FastArrayView {
                 data: arr.elements.as_mut_ptr() as *mut u64,
                 len: arr.elements.len(),
             },
@@ -1407,7 +1442,7 @@ impl Heap {
     pub fn array_push_one_fast(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
         let idx = id.index();
         let arr = self.arrays[idx].as_mut().expect("valid ArrId");
-        if arr.frozen {
+        if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {
             return None;
         }
         arr.elements.push(val);
@@ -2021,6 +2056,7 @@ impl Heap {
             .attrs_mut()
             .insert(key, new_attrs);
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Updates or transitions a fast-shape object's own data property in place.
@@ -2358,6 +2394,7 @@ impl Heap {
                 .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
+            self.bump_proto_set_version();
             return Ok(());
         }
 
@@ -2392,6 +2429,7 @@ impl Heap {
                 .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
+            self.bump_proto_set_version();
         }
         Ok(())
     }
@@ -2492,23 +2530,28 @@ impl Heap {
     pub fn object_prevent_extensions(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_non_extensible();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Seals `obj_id` (`Object.seal`).
     pub fn object_seal(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_sealed();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Freezes `obj_id` (`Object.freeze`).
     pub fn object_freeze(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_frozen();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Freezes `arr_id` (`Object.freeze` on an array or template object).
     pub fn array_freeze(&mut self, arr_id: ArrId) {
-        self.get_array_mut(arr_id).frozen = true;
+        let arr = self.get_array_mut(arr_id);
+        arr.frozen = true;
+        arr.length_writable = false;
         if let Some(extra) = self.get_array(arr_id).extra_props {
             self.object_freeze(extra);
         }
@@ -3061,6 +3104,7 @@ impl Heap {
         let id = self.alloc_object_with_proto(proto);
         self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
+        self.bump_proto_set_version();
         id
     }
 
@@ -3226,9 +3270,45 @@ impl Heap {
                     return true;
                 }
                 Some(ExoticObject::Proxy(p)) => {
-                    return !p.revoked && self.is_callable_val(p.target);
+                    return p.is_callable;
                 }
                 _ => {}
+            }
+            if let Some(&call_key) = self.intern_map.get("__call__") {
+                return self.has_own_object_prop(oid, call_key);
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `val` can be invoked as a constructor (`new` / `Reflect.construct`).
+    pub fn is_constructor_val(&self, val: JsValue) -> bool {
+        if let Some(fid) = val.as_func_id() {
+            return !self.get_closure(fid).is_arrow;
+        }
+        if val.is_native_fn() {
+            return true;
+        }
+        if let Some(oid) = val.as_obj_id() {
+            match self.get_object(oid).exotic() {
+                Some(ExoticObject::Proxy(p)) => {
+                    return p.is_constructor;
+                }
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    return self.is_constructor_val(bf.target);
+                }
+                Some(ExoticObject::BoundNative { is_constructor, .. }) => {
+                    return *is_constructor;
+                }
+                Some(ExoticObject::PromiseResolver { .. }) => {
+                    return false;
+                }
+                _ => {}
+            }
+            if let Some(&no_ctor) = self.intern_map.get("__no_construct__")
+                && self.get_object_prop(oid, no_ctor).as_bool() == Some(true)
+            {
+                return false;
             }
             if let Some(&call_key) = self.intern_map.get("__call__") {
                 return self.has_own_object_prop(oid, call_key);
@@ -3360,6 +3440,9 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        if let Some(oid) = self.object_ctor {
+            worklist.push(JsValue::from_obj_id(oid));
+        }
         let mut frame = self.native_roots;
         while !frame.is_null() {
             // SAFETY: Native code links a frame only while the frame is live and
@@ -3872,6 +3955,7 @@ impl Heap {
 
         self.alloc_since_gc = 0;
         self.gc_collections += 1;
+        self.bump_proto_set_version();
         freed
     }
 }
