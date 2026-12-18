@@ -2688,9 +2688,27 @@ fn function_bind(
                 bound_args,
             })),
         );
-        heap.set_object_prop(bound_obj, len_key, JsValue::from_number(bound_len));
+        heap.object_define_own_property(
+            bound_obj,
+            crate::heap::PropKey::Str(len_key),
+            Some(JsValue::from_number(bound_len)),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(true),
+        )?;
         let bound_name_val = JsValue::from_str_id(heap.alloc_string(bound_name));
-        heap.set_object_prop(bound_obj, name_key, bound_name_val);
+        heap.object_define_own_property(
+            bound_obj,
+            crate::heap::PropKey::Str(name_key),
+            Some(bound_name_val),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(true),
+        )?;
         Ok(JsValue::from_obj_id(bound_obj))
     })();
     heap.truncate_gc_roots(root_mark);

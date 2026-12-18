@@ -1840,6 +1840,19 @@ mod tests {
         );
         assert_eq!(out, "Error");
 
+        let out = run_js("Object.keys((function(a) {}).bind(null)).join(',');");
+        assert_eq!(out, "");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor((function f(a) {}).bind(null), 'length'); [d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "1,false,false,true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor((function f(a) {}).bind(null), 'name'); [d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "bound f,false,false,true");
+
         let out = run_js(
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
