@@ -940,6 +940,21 @@ mod tests {
         assert_eq!(out, "321|true|0");
 
         let out = run_js(
+            "function F() {}\nF[Symbol.hasInstance] = () => false; const B = F.bind(null); new F() instanceof B;",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "function F() {}\nlet recv = null; F[Symbol.hasInstance] = function(v) { recv = this; return v === 42; }; const B = F.bind(null).bind(null); [42 instanceof B, recv === F].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "function F() {}\nF[Symbol.hasInstance] = () => false; const B = F.bind(null); Object.defineProperty(B, Symbol.hasInstance, { value: () => true }); ({}) instanceof B;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
             "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
         );
         assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");

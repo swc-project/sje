@@ -1756,21 +1756,31 @@ impl Heap {
         lhs: JsValue,
         rhs: JsValue,
     ) -> JsResult<bool> {
-        if !rhs.is_callable() && !rhs.is_object() {
-            return Err(JsError::type_error(
-                "Right-hand side of 'instanceof' is not callable",
-            ));
-        }
-        let has_inst_sym = self.well_known_symbols.has_instance;
-        let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
-        if !has_inst.is_nullish() {
-            if !has_inst.is_callable() {
-                return Err(JsError::type_error("@@hasInstance is not a function"));
+        let mut rhs = rhs;
+        loop {
+            if !rhs.is_callable() && !rhs.is_object() {
+                return Err(JsError::type_error(
+                    "Right-hand side of 'instanceof' is not callable",
+                ));
             }
-            let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
-            return Ok(self.to_boolean(res));
+            let has_inst_sym = self.well_known_symbols.has_instance;
+            let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
+            if !has_inst.is_nullish() {
+                if !has_inst.is_callable() {
+                    return Err(JsError::type_error("@@hasInstance is not a function"));
+                }
+                let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
+                return Ok(self.to_boolean(res));
+            }
+            if let Some(oid) = rhs.as_obj_id()
+                && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
+                    self.get_object(oid).exotic()
+            {
+                rhs = bf.target;
+                continue;
+            }
+            return self.instance_of(lhs, rhs);
         }
-        self.instance_of(lhs, rhs)
     }
 
     /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
