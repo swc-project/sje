@@ -6,24 +6,17 @@
 use sje_compiler::{ConstValue, FunctionProto, Instr};
 
 /// Flat table of fixed-size register bit sets, one row per bytecode instruction.
+#[derive(Default)]
 pub(crate) struct RegSetTable {
     words: Vec<u64>,
     stride: usize,
 }
 
 impl RegSetTable {
-    pub(crate) fn empty() -> Self {
-        Self {
-            words: Vec::new(),
-            stride: 0,
-        }
-    }
-
-    fn zeroed(rows: usize, stride: usize) -> Self {
-        Self {
-            words: vec![0; rows * stride],
-            stride,
-        }
+    fn reset_zeroed(&mut self, rows: usize, stride: usize) {
+        self.words.clear();
+        self.words.resize(rows * stride, 0);
+        self.stride = stride;
     }
 
     #[inline]
@@ -479,113 +472,128 @@ fn forward_must_into<F>(
     }
 }
 
-/// Result of register liveness and GC-root analysis for one native function.
-pub(crate) struct FunctionLiveness {
-    /// For each instruction, the registers that must be rooted during a runtime
-    /// call it makes. Empty when `need_call_roots` is `false`.
-    pub(crate) call_roots: RegSetTable,
-    /// For each instruction, the registers live on exit from that instruction
-    /// along any outgoing CFG edge. Empty when `need_live_out` is `false`.
-    pub(crate) live_out: RegSetTable,
+/// Reusable scratch storage for [`LivenessScratch::analyze`].
+#[derive(Default)]
+pub(crate) struct LivenessScratch {
+    uses: RegSetTable,
+    defs: Vec<InstrDef>,
+    live_in: RegSetTable,
+    live_out: RegSetTable,
+    call_roots: RegSetTable,
+    buf: Vec<u64>,
 }
 
-/// Computes backward register liveness (`live_out`) and/or runtime-call GC
-/// root sets (`call_roots`) for `proto`, sharing the backward liveness pass.
-pub(crate) fn analyze(
-    proto: &FunctionProto,
-    constants: &[ConstValue],
-    need_call_roots: bool,
-    need_live_out: bool,
-) -> FunctionLiveness {
-    if !need_call_roots && !need_live_out {
-        return FunctionLiveness {
-            call_roots: RegSetTable::empty(),
-            live_out: RegSetTable::empty(),
-        };
-    }
+impl LivenessScratch {
+    /// Computes backward register liveness (`live_out`) and/or runtime-call GC
+    /// root sets (`call_roots`) for `proto`, sharing the backward liveness pass
+    /// and reusing scratch allocations across functions and compilations.
+    ///
+    /// Returns `(call_roots, live_out)`. When `need_live_out` is `false`,
+    /// `live_out` is empty (`stride == 0`), so [`RegSetTable::contains_or_unknown`]
+    /// conservatively returns `true`.
+    pub(crate) fn analyze(
+        &mut self,
+        proto: &FunctionProto,
+        constants: &[ConstValue],
+        need_call_roots: bool,
+        need_live_out: bool,
+    ) -> (Option<&RegSetTable>, &RegSetTable) {
+        if !need_call_roots && !need_live_out {
+            self.live_out.reset_zeroed(0, 0);
+            return (None, &self.live_out);
+        }
 
-    let code = &proto.code;
-    let num_regs = proto.num_regs as usize;
-    let stride = num_regs.div_ceil(64);
-    let mut uses = RegSetTable::zeroed(code.len(), stride);
-    let mut defs = Vec::with_capacity(code.len());
-    for (pc, &instr) in code.iter().enumerate() {
-        defs.push(uses_and_def(instr, uses.row_mut(pc)));
-    }
+        let code = &proto.code;
+        let num_regs = proto.num_regs as usize;
+        let stride = num_regs.div_ceil(64);
+        self.uses.reset_zeroed(code.len(), stride);
+        self.defs.clear();
+        self.defs.reserve(code.len());
+        for (pc, &instr) in code.iter().enumerate() {
+            self.defs.push(uses_and_def(instr, self.uses.row_mut(pc)));
+        }
 
-    let mut live_in = RegSetTable::zeroed(code.len(), stride);
-    let mut live_out = RegSetTable::zeroed(code.len(), stride);
-    let mut buf = vec![0u64; stride * 2];
-    let (entry, scratch) = buf.split_at_mut(stride);
+        self.live_in.reset_zeroed(code.len(), stride);
+        self.live_out.reset_zeroed(code.len(), stride);
+        self.buf.clear();
+        self.buf.resize(stride * 2, 0);
+        let (entry, scratch) = self.buf.split_at_mut(stride);
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for pc in (0..code.len()).rev() {
-            let out = live_out.row_mut(pc);
-            out.fill(0);
-            for succ in successors(code, pc).into_iter().flatten() {
-                if succ < code.len() {
-                    slice_union_with(out, live_in.row(succ));
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pc in (0..code.len()).rev() {
+                let out = self.live_out.row_mut(pc);
+                out.fill(0);
+                for succ in successors(code, pc).into_iter().flatten() {
+                    if succ < code.len() {
+                        slice_union_with(out, self.live_in.row(succ));
+                    }
+                }
+                scratch.copy_from_slice(out);
+                if let InstrDef::Reg(r) = self.defs[pc] {
+                    slice_set(scratch, r, false);
+                }
+                slice_union_with(scratch, self.uses.row(pc));
+                if slice_copy_from(self.live_in.row_mut(pc), scratch) {
+                    changed = true;
                 }
             }
-            scratch.copy_from_slice(out);
-            if let InstrDef::Reg(r) = defs[pc] {
-                slice_set(scratch, r, false);
-            }
-            slice_union_with(scratch, uses.row(pc));
-            if slice_copy_from(live_in.row_mut(pc), scratch) {
-                changed = true;
-            }
         }
-    }
 
-    if !need_call_roots {
-        return FunctionLiveness {
-            call_roots: RegSetTable::empty(),
-            live_out,
-        };
-    }
+        if !need_call_roots {
+            return (None, &self.live_out);
+        }
 
-    let (mut call_roots, saved_live_out) = if need_live_out {
-        let copy = RegSetTable {
-            words: live_out.words.clone(),
-            stride,
-        };
-        (copy, live_out)
-    } else {
-        (live_out, RegSetTable::empty())
-    };
+        // Start with registers read by the instruction or live after it.
+        // Keep `self.live_out` intact when `need_live_out` is true by working in `self.call_roots`.
+        self.call_roots.words.clear();
+        self.call_roots
+            .words
+            .extend_from_slice(&self.live_out.words);
+        self.call_roots.stride = stride;
+        slice_union_with(&mut self.call_roots.words, &self.uses.words);
 
-    // Start with registers read by the instruction or live after it.
-    slice_union_with(&mut call_roots.words, &uses.words);
+        // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
+        // Registers other than the parameters start as `undefined`.
+        for r in proto.arity..proto.num_regs {
+            slice_insert(entry, r);
+        }
+        forward_must_into(
+            code,
+            &mut self.live_in,
+            entry,
+            scratch,
+            |pc, instr, known| {
+                transfer_non_heap(instr, self.defs[pc], constants, known);
+            },
+        );
+        for (out_w, &nh_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
+            *out_w &= !nh_w;
+        }
 
-    // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
-    // Registers other than the parameters start as `undefined`.
-    for r in proto.arity..proto.num_regs {
-        slice_insert(entry, r);
-    }
-    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, known| {
-        transfer_non_heap(instr, defs[pc], constants, known);
-    });
-    for (out_w, &nh_w) in call_roots.words.iter_mut().zip(&live_in.words) {
-        *out_w &= !nh_w;
-    }
+        // Exclude registers known to still hold an unchanged argument.
+        entry.fill(0);
+        for r in 0..proto.arity.min(proto.num_regs) {
+            slice_insert(entry, r);
+        }
+        forward_must_into(
+            code,
+            &mut self.live_in,
+            entry,
+            scratch,
+            |pc, instr, args| {
+                transfer_args(instr, self.defs[pc], args);
+            },
+        );
+        for (out_w, &arg_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
+            *out_w &= !arg_w;
+        }
 
-    // Exclude registers known to still hold an unchanged argument.
-    entry.fill(0);
-    for r in 0..proto.arity.min(proto.num_regs) {
-        slice_insert(entry, r);
-    }
-    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, args| {
-        transfer_args(instr, defs[pc], args);
-    });
-    for (out_w, &arg_w) in call_roots.words.iter_mut().zip(&live_in.words) {
-        *out_w &= !arg_w;
-    }
+        if !need_live_out {
+            self.live_out.reset_zeroed(0, 0);
+        }
 
-    FunctionLiveness {
-        call_roots,
-        live_out: saved_live_out,
+        (Some(&self.call_roots), &self.live_out)
     }
 }
