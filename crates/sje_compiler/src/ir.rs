@@ -502,6 +502,11 @@ pub enum Instr {
         dst: u16,
         val: u16,
     },
+    NewRegExp {
+        dst: u16,
+        pattern: u32,
+        flags: u32,
+    },
     Nop,
 }
 

@@ -93,7 +93,8 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::IterStep { .. }
             | Instr::IterClose { .. }
             | Instr::Yield { .. }
-            | Instr::Await { .. } => return false,
+            | Instr::Await { .. }
+            | Instr::NewRegExp { .. } => return false,
             _ => {}
         }
     }
@@ -1598,7 +1599,8 @@ fn lower_function<M: Module>(
             | Instr::IterStep { .. }
             | Instr::IterClose { .. }
             | Instr::Yield { .. }
-            | Instr::Await { .. } => {
+            | Instr::Await { .. }
+            | Instr::NewRegExp { .. } => {
                 unreachable!("VM-only instructions excluded by is_native_eligible")
             }
             Instr::Nop => {}

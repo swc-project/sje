@@ -204,6 +204,13 @@ mod tests {
         );
         assert_eq!(vm, "60");
         assert_eq!(vm, aot);
+
+        // Layer 4 RegExp, Proxy, Reflect, and WeakMap parity
+        let (vm, aot) = run_both(
+            "const p = new Proxy({ n: 3 }, { get(t, k) { return Reflect.get(t, k) * 2; } }); const wm = new WeakMap(); wm.set(p, 'ok'); ['abc123'.match(/\\d+/)[0], p.n, wm.get(p)].join(',');",
+        );
+        assert_eq!(vm, "123,6,ok");
+        assert_eq!(vm, aot);
     }
 
     #[test]

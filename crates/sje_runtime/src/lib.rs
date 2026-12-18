@@ -7,7 +7,10 @@ pub mod heap;
 pub mod json;
 pub mod ops;
 pub mod promise_iter;
+pub mod proxy_reflect;
+pub mod regexp;
 pub mod shape;
+pub mod weak;
 
 pub use error::{JsError, JsResult};
 pub use exotic::{
@@ -21,7 +24,12 @@ pub use heap::{
     WellKnownStrings, WellKnownSymbols,
 };
 pub use ops::PrimitiveHint;
+pub use proxy_reflect::ProxyState;
+pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
+pub use weak::{
+    FinalizationCell, FinalizationRegistryState, WeakMapState, WeakRefState, WeakSetState,
+};
 
 #[cfg(test)]
 mod tests {
@@ -76,5 +84,37 @@ mod tests {
         let freed = heap.collect_garbage(&[JsValue::from_obj_id(kept)]);
         assert!(freed >= 2);
         assert_eq!(heap.get_object_prop(kept, k), JsValue::from_i32(7));
+    }
+
+    #[test]
+    fn weak_collections_and_gc_reclamation() {
+        let mut heap = Heap::new();
+        let target = heap.alloc_object();
+        let target_val = JsValue::from_obj_id(target);
+        let wr = heap.alloc_exotic_object(
+            Some(heap.protos.weak_ref_proto),
+            ExoticObject::WeakRef(Box::new(WeakRefState {
+                target: Some(target_val),
+            })),
+        );
+        let wm = heap.alloc_exotic_object(
+            Some(heap.protos.weak_map_proto),
+            ExoticObject::WeakMap(Box::default()),
+        );
+        if let Some(ExoticObject::WeakMap(m)) = heap.get_object_mut(wm).exotic_mut() {
+            m.entries
+                .insert(target_val.raw_bits(), JsValue::from_i32(42));
+        }
+
+        // Collect with only `wr` and `wm` rooted (not `target`): both must drop `target`.
+        heap.collect_garbage(&[JsValue::from_obj_id(wr), JsValue::from_obj_id(wm)]);
+        match heap.get_object(wr).exotic() {
+            Some(ExoticObject::WeakRef(r)) => assert!(r.target.is_none()),
+            _ => panic!("expected WeakRef"),
+        }
+        match heap.get_object(wm).exotic() {
+            Some(ExoticObject::WeakMap(m)) => assert!(m.entries.is_empty()),
+            _ => panic!("expected WeakMap"),
+        }
     }
 }

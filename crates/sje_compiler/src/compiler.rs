@@ -3064,6 +3064,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
+            ExprData::RegExpLiteral(re) => {
+                let pat = self.ast.get_utf8(re.pattern(self.ast)).to_owned();
+                let flg = self.ast.get_utf8(re.flags(self.ast)).to_owned();
+                let pattern = self.intern_str(&pat);
+                let flags = self.intern_str(&flg);
+                self.cur_mut().emit(Instr::NewRegExp {
+                    dst,
+                    pattern,
+                    flags,
+                });
+                Ok(())
+            }
             _ => Err(CompileError {
                 message: "Unsupported expression syntax in SJE v1".to_owned(),
             }),

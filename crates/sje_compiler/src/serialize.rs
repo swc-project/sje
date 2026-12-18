@@ -605,6 +605,16 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         }
         Instr::Yield { dst, val } => write_rr(out, 101, dst, val),
         Instr::Await { dst, val } => write_rr(out, 102, dst, val),
+        Instr::NewRegExp {
+            dst,
+            pattern,
+            flags,
+        } => {
+            out.push(103);
+            write_u16(out, dst);
+            write_u32(out, pattern);
+            write_u32(out, flags);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1062,6 +1072,11 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         102 => Instr::Await {
             dst: cur.read_u16()?,
             val: cur.read_u16()?,
+        },
+        103 => Instr::NewRegExp {
+            dst: cur.read_u16()?,
+            pattern: cur.read_u32()?,
+            flags: cur.read_u32()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

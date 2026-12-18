@@ -44,6 +44,9 @@ pub fn install_builtins(heap: &mut Heap) {
     install_function_methods(heap);
     install_disposable_stacks(heap);
     crate::promise_iter::install_promise_and_iter_builtins(heap);
+    crate::regexp::install_regexp_builtins(heap);
+    crate::proxy_reflect::install_proxy_and_reflect(heap);
+    crate::weak::install_weak_builtins(heap);
 }
 
 fn register_global_fn(heap: &mut Heap, name: &str, arity: u16, func: NativeFn) {
@@ -197,6 +200,9 @@ fn install_string(heap: &mut Heap) {
         ("repeat", 1, string_repeat),
         ("replace", 2, string_replace),
         ("replaceAll", 2, string_replace_all),
+        ("match", 1, string_match),
+        ("matchAll", 1, string_match_all),
+        ("search", 1, string_search),
         ("concat", 1, string_concat),
         ("padStart", 2, string_pad_start),
         ("padEnd", 2, string_pad_end),
@@ -2097,18 +2103,25 @@ fn string_trim_end(
 
 fn string_split(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
     let sep_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let limit = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_uint32_val(v) as usize)
-        .unwrap_or(usize::MAX);
+    let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !sep_val.is_undefined() && !sep_val.is_null() {
+        let sym_split = heap.well_known_symbols.split;
+        let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
+        if heap.is_callable_val(splitter) {
+            return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
+        }
+    }
+    let s = require_string(heap, this_val)?;
+    let limit = if limit_val.is_undefined() {
+        usize::MAX
+    } else {
+        heap.to_uint32_val(limit_val) as usize
+    };
     if limit == 0 {
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
@@ -2154,28 +2167,199 @@ fn string_repeat(
 
 fn string_replace(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !search_val.is_undefined() && !search_val.is_null() {
+        let sym_repl = heap.well_known_symbols.replace;
+        let replacer = heap.get_prop_key_invoker(invoker, search_val, PropKey::Sym(sym_repl))?;
+        if heap.is_callable_val(replacer) {
+            return invoker.invoke(heap, replacer, search_val, &[this_val, repl_val]);
+        }
+    }
     let s = require_string(heap, this_val)?;
-    let search = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let replacement = heap.value_to_string(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    let out = s.replacen(&search, &replacement, 1);
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    let search = heap.value_to_string(search_val);
+    if let Some(pos) = s.find(&search) {
+        let replacement = if heap.is_callable_val(repl_val) {
+            let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
+            let s_val = JsValue::from_str_id(heap.alloc_string(s.clone()));
+            let r = invoker.invoke(
+                heap,
+                repl_val,
+                JsValue::UNDEFINED,
+                &[m_val, JsValue::from_number(pos as f64), s_val],
+            )?;
+            let rsid = heap.to_string_checked(invoker, r)?;
+            heap.get_str(rsid).to_owned()
+        } else {
+            heap.value_to_string(repl_val)
+        };
+        let mut out = String::with_capacity(s.len() + replacement.len());
+        out.push_str(&s[..pos]);
+        out.push_str(&replacement);
+        out.push_str(&s[pos + search.len()..]);
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    } else {
+        Ok(JsValue::from_str_id(heap.alloc_string(s)))
+    }
 }
 
 fn string_replace_all(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(re) = heap.as_regexp(search_val) {
+        if !re.flags.global {
+            return Err(JsError::type_error(
+                "String.prototype.replaceAll called with a non-global RegExp argument",
+            ));
+        }
+        return crate::regexp::regexp_sym_replace(heap, invoker, search_val, &[this_val, repl_val]);
+    }
+    if !search_val.is_undefined() && !search_val.is_null() {
+        let sym_repl = heap.well_known_symbols.replace;
+        let replacer = heap.get_prop_key_invoker(invoker, search_val, PropKey::Sym(sym_repl))?;
+        if heap.is_callable_val(replacer) {
+            return invoker.invoke(heap, replacer, search_val, &[this_val, repl_val]);
+        }
+    }
     let s = require_string(heap, this_val)?;
-    let search = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let replacement = heap.value_to_string(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let search = heap.value_to_string(search_val);
+    if heap.is_callable_val(repl_val) {
+        let s_val = JsValue::from_str_id(heap.alloc_string(s.clone()));
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0usize;
+        if search.is_empty() {
+            for (i, ch) in s.char_indices() {
+                let empty = JsValue::from_str_id(heap.well_known.empty);
+                let r = invoker.invoke(
+                    heap,
+                    repl_val,
+                    JsValue::UNDEFINED,
+                    &[empty, JsValue::from_number(i as f64), s_val],
+                )?;
+                let rsid = heap.to_string_checked(invoker, r)?;
+                out.push_str(heap.get_str(rsid));
+                out.push(ch);
+            }
+            let empty = JsValue::from_str_id(heap.well_known.empty);
+            let r = invoker.invoke(
+                heap,
+                repl_val,
+                JsValue::UNDEFINED,
+                &[empty, JsValue::from_number(s.len() as f64), s_val],
+            )?;
+            let rsid = heap.to_string_checked(invoker, r)?;
+            out.push_str(heap.get_str(rsid));
+        } else {
+            while let Some(rel) = s[last..].find(&search) {
+                let pos = last + rel;
+                out.push_str(&s[last..pos]);
+                let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
+                let r = invoker.invoke(
+                    heap,
+                    repl_val,
+                    JsValue::UNDEFINED,
+                    &[m_val, JsValue::from_number(pos as f64), s_val],
+                )?;
+                let rsid = heap.to_string_checked(invoker, r)?;
+                out.push_str(heap.get_str(rsid));
+                last = pos + search.len();
+            }
+            out.push_str(&s[last..]);
+        }
+        return Ok(JsValue::from_str_id(heap.alloc_string(out)));
+    }
+    let replacement = heap.value_to_string(repl_val);
     let out = s.replace(&search, &replacement);
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+fn string_match(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !re_arg.is_undefined() && !re_arg.is_null() {
+        let sym_m = heap.well_known_symbols.match_sym;
+        let matcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_m))?;
+        if heap.is_callable_val(matcher) {
+            return invoker.invoke(heap, matcher, re_arg, &[this_val]);
+        }
+    }
+    let pat = if re_arg.is_undefined() {
+        String::new()
+    } else {
+        let sid = heap.to_string_checked(invoker, re_arg)?;
+        heap.get_str(sid).to_owned()
+    };
+    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "")?);
+    crate::regexp::regexp_sym_match(heap, invoker, rx, &[this_val])
+}
+
+fn string_match_all(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(re) = heap.as_regexp(re_arg) {
+        if !re.flags.global {
+            return Err(JsError::type_error(
+                "String.prototype.matchAll called with a non-global RegExp argument",
+            ));
+        }
+        return crate::regexp::regexp_sym_match_all(heap, invoker, re_arg, &[this_val]);
+    }
+    if !re_arg.is_undefined() && !re_arg.is_null() {
+        let sym_ma = heap.well_known_symbols.match_all;
+        let matcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_ma))?;
+        if heap.is_callable_val(matcher) {
+            return invoker.invoke(heap, matcher, re_arg, &[this_val]);
+        }
+    }
+    let pat = if re_arg.is_undefined() {
+        String::new()
+    } else {
+        let sid = heap.to_string_checked(invoker, re_arg)?;
+        heap.get_str(sid).to_owned()
+    };
+    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "g")?);
+    crate::regexp::regexp_sym_match_all(heap, invoker, rx, &[this_val])
+}
+
+fn string_search(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !re_arg.is_undefined() && !re_arg.is_null() {
+        let sym_s = heap.well_known_symbols.search;
+        let searcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_s))?;
+        if heap.is_callable_val(searcher) {
+            return invoker.invoke(heap, searcher, re_arg, &[this_val]);
+        }
+    }
+    let pat = if re_arg.is_undefined() {
+        String::new()
+    } else {
+        let sid = heap.to_string_checked(invoker, re_arg)?;
+        heap.get_str(sid).to_owned()
+    };
+    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "")?);
+    crate::regexp::regexp_sym_search(heap, invoker, rx, &[this_val])
 }
 
 fn string_concat(
@@ -2999,16 +3183,26 @@ fn builtin_object_ctor(
 
 fn object_keys(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_keys(oid)
-            .into_iter()
-            .map(JsValue::from_str_id)
-            .collect()
+        if heap.is_proxy_obj(oid) {
+            heap.proxy_own_keys(invoker, oid)?
+                .into_iter()
+                .filter_map(|k| match k {
+                    PropKey::Str(s) => Some(JsValue::from_str_id(s)),
+                    PropKey::Sym(_) => None,
+                })
+                .collect()
+        } else {
+            heap.object_own_keys(oid)
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect()
+        }
     } else if let Some(aid) = target.as_arr_id() {
         let len = heap.get_array(aid).elements.len();
         (0..len)
@@ -3266,6 +3460,14 @@ fn object_define_property(
     };
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    if heap.is_proxy_obj(oid) {
+        if !heap.proxy_define_property(invoker, oid, pkey, desc)? {
+            return Err(JsError::type_error(
+                "'defineProperty' on proxy: trap returned falsish",
+            ));
+        }
+        return Ok(target);
+    }
     apply_property_descriptor(heap, invoker, oid, pkey, desc)?;
     Ok(target)
 }
@@ -3464,27 +3666,41 @@ fn object_is_sealed(
 
 fn object_prevent_extensions(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(oid) = target.as_obj_id() {
-        heap.object_prevent_extensions(oid);
+        if heap.is_proxy_obj(oid) {
+            if !heap.proxy_prevent_extensions(invoker, oid)? {
+                return Err(JsError::type_error(
+                    "'preventExtensions' on proxy: trap returned falsish",
+                ));
+            }
+        } else {
+            heap.object_prevent_extensions(oid);
+        }
     }
     Ok(target)
 }
 
 fn object_is_extensible(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ext = target
-        .as_obj_id()
-        .is_some_and(|oid| heap.get_object(oid).extensible);
+    let ext = if let Some(oid) = target.as_obj_id() {
+        if heap.is_proxy_obj(oid) {
+            heap.proxy_is_extensible(invoker, oid)?
+        } else {
+            heap.get_object(oid).extensible
+        }
+    } else {
+        false
+    };
     Ok(JsValue::from_bool(ext))
 }
 
@@ -3549,12 +3765,15 @@ fn object_is(
 
 fn object_get_prototype_of(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(oid) = target.as_obj_id() {
+        if heap.is_proxy_obj(oid) {
+            return heap.proxy_get_prototype_of(invoker, oid);
+        }
         return Ok(heap
             .get_object(oid)
             .prototype
@@ -3596,13 +3815,21 @@ fn object_get_prototype_of(
 
 fn object_set_prototype_of(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
     if let Some(oid) = target.as_obj_id() {
+        if heap.is_proxy_obj(oid) {
+            if !heap.proxy_set_prototype_of(invoker, oid, proto)? {
+                return Err(JsError::type_error(
+                    "'setPrototypeOf' on proxy: trap returned falsish",
+                ));
+            }
+            return Ok(target);
+        }
         if !heap.get_object(oid).extensible {
             return Err(JsError::type_error(
                 "Cannot set prototype of non-extensible object",

@@ -370,10 +370,12 @@ unsafe extern "C" fn sje_rt_le(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
 
 unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
-        let res = (*ctx)
-            .heap()
-            .has_property(v(b), v(a))
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .has_property_invoker(vm, v(b), v(a))
             .map(JsValue::from_bool);
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }
@@ -533,9 +535,13 @@ unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, v
 
 unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
     unsafe {
-        let ok = (*ctx).heap().delete_element(v(obj), v(key));
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .delete_element_invoker(vm, v(obj), v(key))
+            .map(JsValue::from_bool);
         (*ctx).refresh_views();
-        JsValue::from_bool(ok).raw_bits()
+        (*ctx).finish(res)
     }
 }
 
@@ -734,6 +740,10 @@ unsafe extern "C" fn sje_rt_construct(
                 ),
                 Err(e) => Err(e),
             }
+        } else if let Some(oid) = callee_val.as_obj_id()
+            && heap.is_proxy_obj(oid)
+        {
+            heap.proxy_construct(vm, oid, args, callee_val)
         } else if let Some(oid) = callee_val.as_obj_id()
             && {
                 let no_ctor = heap.intern("__no_construct__");

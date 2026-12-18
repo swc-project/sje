@@ -73,6 +73,15 @@ pub trait JsInvoker {
             "async generators require an active VM",
         ))
     }
+
+    fn construct_value(
+        &mut self,
+        heap: &mut Heap,
+        target: JsValue,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        self.invoke(heap, target, JsValue::UNDEFINED, args)
+    }
 }
 
 /// No-op invoker used when only non-callback runtime operations are exercised.
@@ -447,6 +456,11 @@ pub struct BuiltinPrototypes {
     pub generator_proto: ObjId,
     pub async_generator_proto: ObjId,
     pub promise_proto: ObjId,
+    pub regexp_proto: ObjId,
+    pub weak_map_proto: ObjId,
+    pub weak_set_proto: ObjId,
+    pub weak_ref_proto: ObjId,
+    pub finalization_registry_proto: ObjId,
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -654,6 +668,11 @@ impl Heap {
         let generator_proto = alloc_proto(Some(iterator_proto));
         let async_generator_proto = alloc_proto(Some(async_iterator_proto));
         let promise_proto = alloc_proto(Some(object_proto));
+        let regexp_proto = alloc_proto(Some(object_proto));
+        let weak_map_proto = alloc_proto(Some(object_proto));
+        let weak_set_proto = alloc_proto(Some(object_proto));
+        let weak_ref_proto = alloc_proto(Some(object_proto));
+        let finalization_registry_proto = alloc_proto(Some(object_proto));
         let global_obj = alloc_proto(Some(object_proto));
 
         let mut symbols = Vec::with_capacity(32);
@@ -729,6 +748,11 @@ impl Heap {
                 generator_proto,
                 async_generator_proto,
                 promise_proto,
+                regexp_proto,
+                weak_map_proto,
+                weak_set_proto,
+                weak_ref_proto,
+                finalization_registry_proto,
             },
             global_obj,
             globals: FxHashMap::default(),
@@ -2173,11 +2197,14 @@ impl Heap {
             return true;
         }
         if let Some(oid) = val.as_obj_id() {
-            if matches!(
-                self.get_object(oid).exotic(),
-                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. })
-            ) {
-                return true;
+            match self.get_object(oid).exotic() {
+                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                    return true;
+                }
+                Some(ExoticObject::Proxy(p)) => {
+                    return !p.revoked && self.is_callable_val(p.target);
+                }
+                _ => {}
             }
             if let Some(&call_key) = self.intern_map.get("__call__") {
                 return self.has_own_object_prop(oid, call_key);
@@ -2245,6 +2272,18 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.weak_set_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.finalization_registry_proto,
+        ));
+
+        let mut live_weak_maps: Vec<ObjId> = Vec::new();
+        let mut live_weak_sets: Vec<ObjId> = Vec::new();
+        let mut live_weak_refs: Vec<ObjId> = Vec::new();
+        let mut live_fin_regs: Vec<ObjId> = Vec::new();
 
         for mt in &self.microtasks {
             match mt {
@@ -2446,6 +2485,27 @@ impl Heap {
                                 ExoticObject::BoundNative { state, .. } => {
                                     worklist.push(JsValue::from_obj_id(*state));
                                 }
+                                ExoticObject::RegExp(_) => {}
+                                ExoticObject::Proxy(p) => {
+                                    worklist.push(p.target);
+                                    worklist.push(p.handler);
+                                }
+                                ExoticObject::WeakMap(_) => {
+                                    live_weak_maps.push(oid);
+                                }
+                                ExoticObject::WeakSet(_) => {
+                                    live_weak_sets.push(oid);
+                                }
+                                ExoticObject::WeakRef(_) => {
+                                    live_weak_refs.push(oid);
+                                }
+                                ExoticObject::FinalizationRegistry(fr) => {
+                                    live_fin_regs.push(oid);
+                                    worklist.push(fr.cleanup_callback);
+                                    for c in &fr.cells {
+                                        worklist.push(c.held_value);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2519,6 +2579,176 @@ impl Heap {
                     marked_strs.insert(err.name.0);
                     marked_strs.insert(err.message.0);
                 }
+            }
+        }
+
+        // Ephemeron fixpoint for live WeakMaps: mark values whose keys are live.
+        let is_val_marked = |v: JsValue,
+                             m_objs: &FxHashSet<u32>,
+                             m_arrs: &FxHashSet<u32>,
+                             m_funcs: &FxHashSet<u32>,
+                             m_maps: &FxHashSet<u32>,
+                             m_sets: &FxHashSet<u32>,
+                             m_errs: &FxHashSet<u32>|
+         -> bool {
+            if let Some(o) = v.as_obj_id() {
+                m_objs.contains(&o.0)
+            } else if let Some(a) = v.as_arr_id() {
+                m_arrs.contains(&a.0)
+            } else if let Some(f) = v.as_func_id() {
+                m_funcs.contains(&f.0)
+            } else if let Some(m) = v.as_map_id() {
+                m_maps.contains(&m.0)
+            } else if let Some(s) = v.as_set_id() {
+                m_sets.contains(&s.0)
+            } else if let Some(e) = v.as_err_id() {
+                m_errs.contains(&e.0)
+            } else {
+                true
+            }
+        };
+
+        if !live_weak_maps.is_empty() {
+            loop {
+                let mut added = false;
+                for &wm_oid in &live_weak_maps {
+                    if let Some(Some(obj)) = self.objects.get(wm_oid.index())
+                        && let Some(ExoticObject::WeakMap(wm)) = obj.exotic()
+                    {
+                        for (&k_bits, &val) in &wm.entries {
+                            let k = JsValue::from_raw_bits(k_bits);
+                            if is_val_marked(
+                                k,
+                                &marked_objs,
+                                &marked_arrs,
+                                &marked_funcs,
+                                &marked_maps,
+                                &marked_sets,
+                                &marked_errs,
+                            ) && !is_val_marked(
+                                val,
+                                &marked_objs,
+                                &marked_arrs,
+                                &marked_funcs,
+                                &marked_maps,
+                                &marked_sets,
+                                &marked_errs,
+                            ) {
+                                worklist.push(val);
+                                added = true;
+                            }
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+                while let Some(val) = worklist.pop() {
+                    if let Some(oid) = val.as_obj_id()
+                        && marked_objs.insert(oid.0)
+                        && let Some(obj) = &self.objects[oid.index()]
+                    {
+                        if let Some(proto) = obj.prototype {
+                            worklist.push(JsValue::from_obj_id(proto));
+                        }
+                        worklist.extend(obj.slots.iter().copied());
+                    } else if let Some(aid) = val.as_arr_id()
+                        && marked_arrs.insert(aid.0)
+                        && let Some(arr) = &self.arrays[aid.index()]
+                    {
+                        worklist.extend(arr.elements.iter().copied());
+                    } else if let Some(sid) = val.as_str_id() {
+                        marked_strs.insert(sid.0);
+                    } else if let Some(bid) = val.as_bigint_id() {
+                        marked_bigints.insert(bid.0);
+                    } else if let Some(fid) = val.as_func_id() {
+                        marked_funcs.insert(fid.0);
+                    } else if let Some(mid) = val.as_map_id() {
+                        marked_maps.insert(mid.0);
+                    } else if let Some(set_id) = val.as_set_id() {
+                        marked_sets.insert(set_id.0);
+                    } else if let Some(eid) = val.as_err_id() {
+                        marked_errs.insert(eid.0);
+                    }
+                }
+            }
+        }
+
+        // Weak cleanup: prune dead WeakMap/WeakSet entries, clear dead WeakRefs, queue FinalizationRegistry callbacks.
+        for &wm_oid in &live_weak_maps {
+            if let Some(ExoticObject::WeakMap(wm)) = self.get_object_mut(wm_oid).exotic_mut() {
+                wm.entries.retain(|&k_bits, _| {
+                    is_val_marked(
+                        JsValue::from_raw_bits(k_bits),
+                        &marked_objs,
+                        &marked_arrs,
+                        &marked_funcs,
+                        &marked_maps,
+                        &marked_sets,
+                        &marked_errs,
+                    )
+                });
+            }
+        }
+        for &ws_oid in &live_weak_sets {
+            if let Some(ExoticObject::WeakSet(ws)) = self.get_object_mut(ws_oid).exotic_mut() {
+                ws.entries.retain(|&k_bits| {
+                    is_val_marked(
+                        JsValue::from_raw_bits(k_bits),
+                        &marked_objs,
+                        &marked_arrs,
+                        &marked_funcs,
+                        &marked_maps,
+                        &marked_sets,
+                        &marked_errs,
+                    )
+                });
+            }
+        }
+        for &wr_oid in &live_weak_refs {
+            if let Some(ExoticObject::WeakRef(wr)) = self.get_object_mut(wr_oid).exotic_mut()
+                && let Some(t) = wr.target
+                && !is_val_marked(
+                    t,
+                    &marked_objs,
+                    &marked_arrs,
+                    &marked_funcs,
+                    &marked_maps,
+                    &marked_sets,
+                    &marked_errs,
+                )
+            {
+                wr.target = None;
+            }
+        }
+        for &fr_oid in &live_fin_regs {
+            let mut fired: Vec<(JsValue, JsValue)> = Vec::new();
+            if let Some(ExoticObject::FinalizationRegistry(fr)) =
+                self.get_object_mut(fr_oid).exotic_mut()
+            {
+                let cb = fr.cleanup_callback;
+                fr.cells.retain(|cell| {
+                    let alive = is_val_marked(
+                        cell.target,
+                        &marked_objs,
+                        &marked_arrs,
+                        &marked_funcs,
+                        &marked_maps,
+                        &marked_sets,
+                        &marked_errs,
+                    );
+                    if !alive {
+                        fired.push((cb, cell.held_value));
+                    }
+                    alive
+                });
+            }
+            for (cb, held) in fired {
+                self.microtasks.push_back(Microtask::Invoke {
+                    callee: cb,
+                    this_val: JsValue::UNDEFINED,
+                    args: vec![held],
+                });
             }
         }
 

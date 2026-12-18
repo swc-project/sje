@@ -1005,6 +1005,9 @@ impl Heap {
         pkey: PropKey,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<JsValue> {
+        if self.is_proxy_obj(obj_id) {
+            return self.proxy_get(invoker, obj_id, pkey, JsValue::from_obj_id(obj_id));
+        }
         let mut cur = Some(obj_id);
         let mut is_own = true;
         let receiver = JsValue::from_obj_id(obj_id);
@@ -1335,6 +1338,10 @@ impl Heap {
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<()> {
         let receiver = JsValue::from_obj_id(obj_id);
+        if self.is_proxy_obj(obj_id) {
+            self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
+            return Ok(());
+        }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
@@ -1524,6 +1531,22 @@ impl Heap {
         self.set_element_invoker(&mut NoopInvoker, target, key, value)
     }
 
+    /// Evaluates `key in target`, dispatching through `Proxy` `has` trap when applicable.
+    pub fn has_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
+            let pkey = self.to_prop_key(key);
+            return self.proxy_has(invoker, oid, pkey);
+        }
+        self.has_property(target, key)
+    }
+
     /// Evaluates `key in target`.
     pub fn has_property(&mut self, target: JsValue, key: JsValue) -> JsResult<bool> {
         if !target.is_object_like() {
@@ -1573,6 +1596,22 @@ impl Heap {
             return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
         Ok(false)
+    }
+
+    /// Evaluates `delete target[key]`, dispatching through `Proxy` `deleteProperty` trap.
+    pub fn delete_element_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
+            let pkey = self.to_prop_key(key);
+            return self.proxy_delete(invoker, oid, pkey);
+        }
+        Ok(self.delete_element(target, key))
     }
 
     /// Evaluates `delete target[key]`.
