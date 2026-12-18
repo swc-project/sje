@@ -12,6 +12,14 @@ use crate::{
     heap::{Heap, JsInvoker, PropKey, PropKind},
 };
 
+/// ECMAScript iterator record retaining an iterator object and its cached `next` method.
+#[derive(Clone, Copy, Debug)]
+pub struct IteratorRecord {
+    pub iterator: JsValue,
+    /// Cached `iterator.next` method for non-fast-path iterators (`None` for built-in exotic iterators).
+    pub next_method: Option<JsValue>,
+}
+
 /// Creates an `{ value, done }` IteratorResult object.
 pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue {
     let obj = heap.alloc_object_with_capacity(2);
@@ -316,11 +324,11 @@ impl Heap {
         // Generic thenable check for non-Promise objects.
         if value.is_object_like() {
             let k_then = self.intern("then");
-            let root_len = self.temp_roots.len();
-            self.temp_roots.push(JsValue::from_obj_id(promise_id));
-            self.temp_roots.push(value);
+            let root_mark = self.temp_roots_mark();
+            self.push_temp_root(JsValue::from_obj_id(promise_id));
+            self.push_temp_root(value);
             let then_res = self.get_property_invoker(invoker, value, k_then);
-            self.temp_roots.truncate(root_len);
+            self.truncate_temp_roots(root_mark);
             match then_res {
                 Ok(then_fn) if self.is_callable_val(then_fn) => {
                     let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
@@ -798,37 +806,89 @@ impl Heap {
         self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))
     }
 
-    /// Steps an iterator once, returning `(value, done)` without allocating an
-    /// intermediate `{ value, done }` object on built-in fast paths.
-    pub fn iterator_step(
+    fn is_fast_builtin_iterator(&self, iter: JsValue) -> bool {
+        iter.as_obj_id().is_some_and(|oid| {
+            self.can_fast_step_builtin_iter(oid)
+                && matches!(
+                    self.get_object(oid).exotic(),
+                    Some(
+                        ExoticObject::ArrayIterator { .. }
+                            | ExoticObject::StringIterator { .. }
+                            | ExoticObject::MapIterator { .. }
+                            | ExoticObject::SetIterator { .. }
+                            | ExoticObject::IteratorHelper(_)
+                    )
+                )
+        })
+    }
+
+    fn step_fast_builtin_iterator(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+        preserve_done_value: bool,
+    ) -> Option<JsResult<(JsValue, bool)>> {
+        match self.get_object(oid).exotic() {
+            Some(ExoticObject::ArrayIterator { .. }) => Some(self.step_array_iterator(oid)),
+            Some(ExoticObject::StringIterator { .. }) => Some(Ok(self.step_string_iterator(oid))),
+            Some(ExoticObject::MapIterator { .. }) => Some(Ok(self.step_map_iterator(oid))),
+            Some(ExoticObject::SetIterator { .. }) => Some(Ok(self.step_set_iterator(oid))),
+            Some(ExoticObject::IteratorHelper(_)) => {
+                Some(self.step_iterator_helper(invoker, oid, preserve_done_value))
+            }
+            _ => None,
+        }
+    }
+
+    /// Obtains an iterator record for `iterable`, caching `iterator.next` once up front
+    /// for custom iterators per ECMA-262 `GetIterator`.
+    pub fn get_iterator_record(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        is_async: bool,
+    ) -> JsResult<IteratorRecord> {
+        let iterator = self.get_iterator(invoker, iterable, is_async)?;
+        let next_method = if self.is_fast_builtin_iterator(iterator) {
+            None
+        } else {
+            let root_mark = self.temp_roots_mark();
+            self.push_temp_root(iterator);
+            let k_next = self.intern("next");
+            let next_res = self.get_property_invoker(invoker, iterator, k_next);
+            self.truncate_temp_roots(root_mark);
+            Some(next_res?)
+        };
+        Ok(IteratorRecord {
+            iterator,
+            next_method,
+        })
+    }
+
+    /// Steps an [`IteratorRecord`] once using its cached `next` method (or built-in fast path).
+    pub fn iterator_record_step(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        record: IteratorRecord,
+    ) -> JsResult<(JsValue, bool)> {
+        if let Some(next_fn) = record.next_method {
+            return self.iterator_step_with_next(invoker, record.iterator, next_fn, false);
+        }
+        if let Some(oid) = record.iterator.as_obj_id()
+            && let Some(step) = self.step_fast_builtin_iterator(invoker, oid, false)
+        {
+            return step;
+        }
+        self.iterator_step(invoker, record.iterator)
+    }
+
+    fn iterator_step_with_next(
         &mut self,
         invoker: &mut dyn JsInvoker,
         iter: JsValue,
+        next_fn: JsValue,
+        preserve_done_value: bool,
     ) -> JsResult<(JsValue, bool)> {
-        if let Some(oid) = iter.as_obj_id()
-            && self.can_fast_step_builtin_iter(oid)
-        {
-            match self.get_object(oid).exotic() {
-                Some(ExoticObject::ArrayIterator { .. }) => {
-                    return self.step_array_iterator(oid);
-                }
-                Some(ExoticObject::StringIterator { .. }) => {
-                    return Ok(self.step_string_iterator(oid));
-                }
-                Some(ExoticObject::MapIterator { .. }) => {
-                    return Ok(self.step_map_iterator(oid));
-                }
-                Some(ExoticObject::SetIterator { .. }) => {
-                    return Ok(self.step_set_iterator(oid));
-                }
-                Some(ExoticObject::IteratorHelper(_)) => {
-                    return self.step_iterator_helper(invoker, oid);
-                }
-                _ => {}
-            }
-        }
-        let k_next = self.intern("next");
-        let next_fn = self.get_property_invoker(invoker, iter, k_next)?;
         if !self.is_callable_val(next_fn) {
             return Err(JsError::type_error("Iterator next is not a function"));
         }
@@ -836,12 +896,48 @@ impl Heap {
         if !result.is_object_like() {
             return Err(JsError::type_error("Iterator result is not an object"));
         }
-        let k_done = self.intern("done");
-        let k_val = self.intern("value");
-        let done_val = self.get_property_invoker(invoker, result, k_done)?;
-        let done = self.to_boolean(done_val);
-        let value = self.get_property_invoker(invoker, result, k_val)?;
-        Ok((value, done))
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(result);
+        let step = (|| {
+            let k_done = self.intern("done");
+            let done_val = self.get_property_invoker(invoker, result, k_done)?;
+            let done = self.to_boolean(done_val);
+            if done && !preserve_done_value {
+                return Ok((JsValue::UNDEFINED, true));
+            }
+            let k_val = self.intern("value");
+            let value = self.get_property_invoker(invoker, result, k_val)?;
+            Ok((value, done))
+        })();
+        self.truncate_temp_roots(root_mark);
+        step
+    }
+
+    fn iterator_step_inner(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+        preserve_done_value: bool,
+    ) -> JsResult<(JsValue, bool)> {
+        if let Some(oid) = iter.as_obj_id()
+            && self.can_fast_step_builtin_iter(oid)
+            && let Some(step) = self.step_fast_builtin_iterator(invoker, oid, preserve_done_value)
+        {
+            return step;
+        }
+        let k_next = self.intern("next");
+        let next_fn = self.get_property_invoker(invoker, iter, k_next)?;
+        self.iterator_step_with_next(invoker, iter, next_fn, preserve_done_value)
+    }
+
+    /// Steps an iterator once, returning `(value, done)` without allocating an
+    /// intermediate `{ value, done }` object on built-in fast paths.
+    pub fn iterator_step(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+    ) -> JsResult<(JsValue, bool)> {
+        self.iterator_step_inner(invoker, iter, false)
     }
 
     /// Calls `iter.return()` when closing an iterator early (`break`, `return`, `throw`).
@@ -873,6 +969,21 @@ impl Heap {
         }
         invoker.invoke(self, ret_fn, iter, &[])?;
         Ok(())
+    }
+
+    /// Closes `iter` after an abrupt completion while keeping any thrown value rooted across GC.
+    pub fn iterator_close_on_error(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+        err: &JsError,
+    ) {
+        let root_mark = self.temp_roots_mark();
+        if let JsError::Thrown(val) = *err {
+            self.push_temp_root(val);
+        }
+        let _ = self.iterator_close(invoker, iter);
+        self.truncate_temp_roots(root_mark);
     }
 
     /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
@@ -1117,6 +1228,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         oid: ObjId,
+        preserve_done_value: bool,
     ) -> JsResult<(JsValue, bool)> {
         let state = match self.get_object(oid).exotic() {
             Some(ExoticObject::IteratorHelper(h)) => (**h).clone(),
@@ -1128,7 +1240,7 @@ impl Heap {
                 if done {
                     return Ok((JsValue::UNDEFINED, true));
                 }
-                let (v, d) = self.iterator_step(invoker, inner)?;
+                let (v, d) = self.iterator_step_inner(invoker, inner, preserve_done_value)?;
                 if d && let Some(ExoticObject::IteratorHelper(h)) =
                     self.get_object_mut(oid).exotic_mut()
                     && let IteratorHelperState::Wrap { done, .. } = h.as_mut()
@@ -1470,7 +1582,7 @@ fn builtin_iter_next(
         Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
         Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
         Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),
-        Some(ExoticObject::IteratorHelper(_)) => heap.step_iterator_helper(invoker, oid)?,
+        Some(ExoticObject::IteratorHelper(_)) => heap.step_iterator_helper(invoker, oid, true)?,
         _ => return Err(JsError::type_error("Incompatible iterator receiver")),
     };
     Ok(make_iter_result(heap, val, done))
