@@ -506,6 +506,17 @@ mod tests {
             "let caught = null; try { JSON.stringify({ get toJSON() { throw 42; } }, []); } catch (e) { caught = e; } caught;",
         );
         assert_eq!(out, "42");
+
+        let out = run_js("JSON.parse('9007199254740993', (k, v, ctx) => ctx.source);");
+        assert_eq!(out, "9007199254740993");
+
+        let out = run_js(r#"JSON.parse('"\\u0061"', (k, v, ctx) => ctx.source);"#);
+        assert_eq!(out, r#""\u0061""#);
+
+        let out = run_js(
+            "const seen = []; JSON.parse('{\"a\":1,\"b\":2}', function(k, v, ctx) { if (k === 'a') this.b = 99; seen.push(k + ':' + ('source' in ctx) + ':' + ctx.source); return v; }); seen.join('|');",
+        );
+        assert_eq!(out, "a:true:1|b:false:undefined|:false:undefined");
     }
 
     fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {

@@ -15,7 +15,7 @@ use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
     heap::{Heap, JsInvoker, NativeFn},
-    json::json_parse,
+    json::{JsonParseNode, json_parse, json_parse_with_nodes},
 };
 
 const MAX_TIME_MS: f64 = 8.64e15;
@@ -2217,36 +2217,48 @@ fn json_parse_full(
     let sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let text = heap.get_str(sid).to_owned();
-    let parsed = json_parse(heap, &text)?;
     let reviver = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !heap.is_callable_val(reviver) {
-        return Ok(parsed);
+        return json_parse(heap, &text);
     }
+    let (parsed, root_node) = json_parse_with_nodes(heap, &text)?;
     let root = heap.alloc_object();
     let empty_key = heap.well_known.empty;
     heap.set_object_prop(root, empty_key, parsed);
     internalize_json_property(
         heap,
         invoker,
+        &text,
         JsValue::from_obj_id(root),
         empty_key,
         reviver,
+        Some(&root_node),
     )
 }
 
 fn internalize_json_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
+    text: &str,
     holder: JsValue,
     name: sje_value::StrId,
     reviver: JsValue,
+    snapshot: Option<&JsonParseNode>,
 ) -> JsResult<JsValue> {
     let val = heap.get_property_invoker(invoker, holder, name)?;
     if let Some(aid) = val.as_arr_id() {
+        let child_nodes = match snapshot {
+            Some(JsonParseNode::Array(orig_aid, children)) if *orig_aid == aid => {
+                Some(children.as_slice())
+            }
+            _ => None,
+        };
         let len = heap.get_array(aid).elements.len();
         for i in 0..len {
             let k = heap.alloc_string(i.to_string());
-            let new_el = internalize_json_property(heap, invoker, val, k, reviver)?;
+            let child_snap = child_nodes.and_then(|c| c.get(i));
+            let new_el =
+                internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
             if new_el.is_undefined() {
                 heap.delete_element(val, JsValue::from_i32(i as i32));
             } else {
@@ -2254,9 +2266,15 @@ fn internalize_json_property(
             }
         }
     } else if let Some(oid) = val.as_obj_id() {
+        let child_nodes = match snapshot {
+            Some(JsonParseNode::Object(orig_oid, children)) if *orig_oid == oid => Some(children),
+            _ => None,
+        };
         let keys = heap.object_own_keys(oid);
         for k in keys {
-            let new_el = internalize_json_property(heap, invoker, val, k, reviver)?;
+            let child_snap = child_nodes.and_then(|c| c.get(&k));
+            let new_el =
+                internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
             if new_el.is_undefined() {
                 heap.delete_object_prop(oid, k);
             } else {
@@ -2265,10 +2283,11 @@ fn internalize_json_property(
         }
     }
     let ctx = heap.alloc_object();
-    if !val.is_object_like() {
+    if let Some(JsonParseNode::Primitive(orig, span)) = snapshot
+        && heap.same_value(val, *orig)
+    {
         let k_src = heap.intern("source");
-        let src_s = heap.value_to_string(val);
-        let sv = JsValue::from_str_id(heap.alloc_string(src_s));
+        let sv = JsValue::from_str_id(heap.alloc_string(text[span.clone()].to_owned()));
         heap.set_object_prop(ctx, k_src, sv);
     }
     invoker.invoke(
