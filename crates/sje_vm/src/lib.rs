@@ -481,6 +481,46 @@ mod tests {
             run_js("const m = /(?<=a(a+))c/.exec('aaac'); [m[0], m[1]].join(',')"),
             "c,aa"
         );
+
+        assert_eq!(run_js("/^..$/.test('😀')"), "true");
+
+        assert_eq!(run_js("/^.$/.test('😀')"), "false");
+
+        assert_eq!(run_js("/^.$/u.test('😀')"), "true");
+
+        assert_eq!(run_js("/^..$/u.test('😀')"), "false");
+
+        assert_eq!(run_js("/😀/.test('😀')"), "true");
+
+        assert_eq!(run_js("/^😀$/.test('😀')"), "true");
+
+        assert_eq!(
+            run_js("const m = /(..)/d.exec('a😀b'); [m.index, m.indices[1].join('-')].join(',')"),
+            "0,0-2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const m = /a(..)(b)/d.exec('a😀b'); [m[1], m[2], m.indices[1].join('-'), m.indices[2].join('-')].join(',')"
+            ),
+            "😀,b,1-3,3-4"
+        );
+
+        assert_eq!(run_js("'a😀b'.replace(/😀/, 'X')"), "aXb");
+
+        assert_eq!(
+            run_js(
+                "const re = /./g; const idx = []; let m; while ((m = re.exec('😀')) !== null) idx.push(m.index); idx.join(',')"
+            ),
+            "0,1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /./gu; const idx = []; let m; while ((m = re.exec('😀')) !== null) idx.push(m.index); idx.join(',')"
+            ),
+            "0"
+        );
     }
 
     #[test]

@@ -99,8 +99,8 @@ struct ModFlags {
 
 #[derive(Clone, Debug)]
 enum CharClassAtom {
-    Single(char),
-    Range(char, char),
+    Single(u32),
+    Range(u32, u32),
     Digit(bool), // true = \d, false = \D
     Word(bool),  // true = \w, false = \W
     Space(bool), // true = \s, false = \S
@@ -110,7 +110,7 @@ enum CharClassAtom {
 #[derive(Clone, Debug)]
 enum Node {
     Empty,
-    Literal(char),
+    Literal(u32),
     Dot,
     Class {
         negated: bool,
@@ -164,7 +164,7 @@ pub struct CompiledRegExp {
 /// Result of a single RegExp match execution.
 #[derive(Clone, Debug)]
 pub struct RegExpMatch {
-    /// Byte offsets `(start, end)` in the UTF-8 input string for group 0 (full match) and 1..=N.
+    /// UTF-16 code-unit offsets `(start, end)` in the input string for group 0 (full match) and 1..=N.
     pub captures: Vec<Option<(usize, usize)>>,
 }
 
@@ -174,12 +174,60 @@ pub struct RegExpState {
     pub compiled: Arc<CompiledRegExp>,
 }
 
+/// Cached ASCII/UTF-16 view of a JS string for zero-overhead ASCII slicing and safe UTF-16 slicing.
+struct Utf16Input<'a> {
+    raw: &'a str,
+    is_ascii: bool,
+    units: Option<Vec<u16>>,
+}
+
+impl<'a> Utf16Input<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        let is_ascii = simd_str::is_ascii(raw.as_bytes());
+        let units = if is_ascii {
+            None
+        } else {
+            Some(raw.encode_utf16().collect())
+        };
+        Self {
+            raw,
+            is_ascii,
+            units,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match &self.units {
+            None => self.raw.len(),
+            Some(u) => u.len(),
+        }
+    }
+
+    #[inline]
+    fn slice(&self, start: usize, end: usize) -> String {
+        match &self.units {
+            None => self.raw[start..end].to_owned(),
+            Some(u) => String::from_utf16_lossy(&u[start..end]),
+        }
+    }
+
+    #[inline]
+    fn push_slice_to(&self, start: usize, end: usize, out: &mut String) {
+        match &self.units {
+            None => out.push_str(&self.raw[start..end]),
+            Some(u) => out.push_str(&String::from_utf16_lossy(&u[start..end])),
+        }
+    }
+}
+
 impl CompiledRegExp {
     pub fn compile(pattern: &str, flags_str: &str) -> JsResult<Self> {
         let flags = RegExpFlags::parse(flags_str)?;
         let mut parser = Parser::new(pattern, flags);
         let root = parser.parse_alt()?;
-        if parser.pos < parser.chars.len() {
+        if parser.pos < parser.units.len() {
             return Err(JsError::syntax_error("Unmatched ')' in regular expression"));
         }
         let ascii_prefix = if !flags.ignore_case && !flags.sticky {
@@ -201,21 +249,40 @@ impl CompiledRegExp {
         })
     }
 
-    /// Executes the compiled RegExp on `input` starting at UTF-8 byte offset `start_byte`.
-    pub fn exec_at(&self, input: &str, start_byte: usize) -> Option<RegExpMatch> {
-        let is_ascii = simd_str::is_ascii(input.as_bytes());
+    /// Executes the compiled RegExp on `input` starting at UTF-16 code-unit offset `start_u16`.
+    pub fn exec_at(&self, input: &str, start_u16: usize) -> Option<RegExpMatch> {
+        let u16_input = Utf16Input::new(input);
+        self.exec_at_input(&u16_input, start_u16)
+    }
+
+    fn exec_at_input(&self, input: &Utf16Input<'_>, start_u16: usize) -> Option<RegExpMatch> {
         let unicode_buf;
-        let chars = if is_ascii {
-            InputChars::Ascii(input.as_bytes())
+        let (chars, u16_len) = if input.is_ascii {
+            (InputChars::Ascii(input.raw.as_bytes()), input.raw.len())
+        } else if self.flags.unicode || self.flags.unicode_sets {
+            let mut u16_pos = 0usize;
+            unicode_buf = input
+                .raw
+                .chars()
+                .map(|c| {
+                    let off = u16_pos;
+                    u16_pos += c.len_utf16();
+                    (off, c)
+                })
+                .collect::<Vec<(usize, char)>>();
+            (InputChars::Unicode(&unicode_buf), u16_pos)
         } else {
-            unicode_buf = input.char_indices().collect::<Vec<(usize, char)>>();
-            InputChars::Unicode(&unicode_buf)
+            let units = input.units.as_deref().unwrap();
+            (InputChars::Utf16(units), units.len())
         };
+        if start_u16 > u16_len {
+            return None;
+        }
         let char_len = chars.len();
-        let start_char = if start_byte >= input.len() {
+        let start_char = if start_u16 == u16_len {
             char_len
         } else {
-            chars.byte_to_char(start_byte)
+            chars.u16_to_idx(start_u16)
         };
 
         let mods = ModFlags {
@@ -227,20 +294,28 @@ impl CompiledRegExp {
         let mut caps = vec![None; self.num_captures + 1];
 
         if self.flags.sticky {
-            return self.match_from(chars, input.len(), start_char, mods, &mut caps);
+            let actual_u16 = if start_char >= char_len {
+                u16_len
+            } else {
+                chars.u16_at(start_char)
+            };
+            if actual_u16 != start_u16 {
+                return None;
+            }
+            return self.match_from(chars, u16_len, start_char, mods, &mut caps);
         }
 
         // SIMD ASCII prefix fast-forward when applicable.
         if let Some(ref prefix) = self.ascii_prefix
             && !prefix.is_empty()
-            && is_ascii
+            && input.is_ascii
         {
-            let bytes = input.as_bytes();
-            let mut bpos = start_byte;
+            let bytes = input.raw.as_bytes();
+            let mut bpos = start_u16;
             while bpos <= bytes.len() {
                 let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
                 let cand = bpos + rel;
-                if let Some(m) = self.match_from(chars, input.len(), cand, mods, &mut caps) {
+                if let Some(m) = self.match_from(chars, u16_len, cand, mods, &mut caps) {
                     return Some(m);
                 }
                 bpos = cand + 1;
@@ -249,7 +324,7 @@ impl CompiledRegExp {
         }
 
         for pos in start_char..=char_len {
-            if let Some(m) = self.match_from(chars, input.len(), pos, mods, &mut caps) {
+            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps) {
                 return Some(m);
             }
         }
@@ -259,7 +334,7 @@ impl CompiledRegExp {
     fn match_from(
         &self,
         chars: InputChars<'_>,
-        byte_len: usize,
+        u16_len: usize,
         start_char: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
@@ -267,14 +342,14 @@ impl CompiledRegExp {
         caps.fill(None);
         let mut matcher = Matcher {
             chars,
-            byte_len,
+            u16_len,
             named_groups: &self.named_groups,
             steps: 0,
         };
         let end_char = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)?;
-        let start_b = matcher.char_to_byte(start_char);
-        let end_b = matcher.char_to_byte(end_char);
-        caps[0] = Some((start_b, end_b));
+        let start_u = matcher.idx_to_u16(start_char);
+        let end_u = matcher.idx_to_u16(end_char);
+        caps[0] = Some((start_u, end_u));
         Some(RegExpMatch {
             captures: std::mem::take(caps),
         })
@@ -283,12 +358,12 @@ impl CompiledRegExp {
 
 fn extract_ascii_prefix(node: &Node) -> Option<Vec<u8>> {
     match node {
-        Node::Literal(c) if c.is_ascii() => Some(vec![*c as u8]),
+        Node::Literal(c) if *c < 128 => Some(vec![*c as u8]),
         Node::Seq(items) => {
             let mut out = Vec::new();
             for item in items {
                 if let Node::Literal(c) = item
-                    && c.is_ascii()
+                    && *c < 128
                 {
                     out.push(*c as u8);
                 } else {
@@ -308,8 +383,18 @@ fn extract_ascii_prefix(node: &Node) -> Option<Vec<u8>> {
 // Recursive-Descent RegExp Parser
 // ============================================================================
 
+fn parse_decimal_units(units: &[u32]) -> usize {
+    let mut val = 0usize;
+    for &u in units {
+        val = val
+            .saturating_mul(10)
+            .saturating_add((u - '0' as u32) as usize);
+    }
+    val
+}
+
 struct Parser {
-    chars: Vec<char>,
+    units: Vec<u32>,
     pos: usize,
     flags: RegExpFlags,
     active_mods: ModFlags,
@@ -319,8 +404,13 @@ struct Parser {
 
 impl Parser {
     fn new(pattern: &str, flags: RegExpFlags) -> Self {
+        let units = if flags.unicode || flags.unicode_sets {
+            pattern.chars().map(u32::from).collect()
+        } else {
+            pattern.encode_utf16().map(u32::from).collect()
+        };
         Self {
-            chars: pattern.chars().collect(),
+            units,
             pos: 0,
             flags,
             active_mods: ModFlags {
@@ -333,19 +423,32 @@ impl Parser {
         }
     }
 
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+    fn peek(&self) -> Option<u32> {
+        self.units.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<char> {
-        let c = self.chars.get(self.pos).copied()?;
+    fn peek_is(&self, ch: char) -> bool {
+        self.peek() == Some(ch as u32)
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        let u = self.units.get(self.pos).copied()?;
         self.pos += 1;
-        Some(c)
+        Some(u)
+    }
+
+    fn units_to_string(&self, units: &[u32]) -> String {
+        if self.flags.unicode || self.flags.unicode_sets {
+            units.iter().filter_map(|&u| char::from_u32(u)).collect()
+        } else {
+            let u16s: Vec<u16> = units.iter().map(|&u| u as u16).collect();
+            String::from_utf16_lossy(&u16s)
+        }
     }
 
     fn parse_alt(&mut self) -> JsResult<Node> {
         let mut branches = vec![self.parse_seq()?];
-        while self.peek() == Some('|') {
+        while self.peek_is('|') {
             self.pos += 1;
             branches.push(self.parse_seq()?);
         }
@@ -358,8 +461,8 @@ impl Parser {
 
     fn parse_seq(&mut self) -> JsResult<Node> {
         let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == ')' || c == '|' {
+        while let Some(u) = self.peek() {
+            if u == ')' as u32 || u == '|' as u32 {
                 break;
             }
             let cap_before = self.capture_count;
@@ -378,23 +481,23 @@ impl Parser {
     }
 
     fn parse_quantifier(&mut self, atom: Node, capture_range: (usize, usize)) -> JsResult<Node> {
-        let Some(c) = self.peek() else {
+        let Some(u) = self.peek() else {
             return Ok(atom);
         };
-        let (min, max) = match c {
-            '*' => {
+        let (min, max) = match char::from_u32(u) {
+            Some('*') => {
                 self.pos += 1;
                 (0, None)
             }
-            '+' => {
+            Some('+') => {
                 self.pos += 1;
                 (1, None)
             }
-            '?' => {
+            Some('?') => {
                 self.pos += 1;
                 (0, Some(1))
             }
-            '{' => {
+            Some('{') => {
                 let save = self.pos;
                 if let Some((mn, mx)) = self.try_parse_brace_quant()? {
                     (mn, mx)
@@ -405,7 +508,7 @@ impl Parser {
             }
             _ => return Ok(atom),
         };
-        let greedy = if self.peek() == Some('?') {
+        let greedy = if self.peek_is('?') {
             self.pos += 1;
             false
         } else {
@@ -425,41 +528,39 @@ impl Parser {
     fn try_parse_brace_quant(&mut self) -> JsResult<Option<(usize, Option<usize>)>> {
         self.pos += 1; // skip '{'
         let start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        while self
+            .peek()
+            .is_some_and(|u| u < 128 && (u as u8).is_ascii_digit())
+        {
             self.pos += 1;
         }
         if self.pos == start {
             return Ok(None);
         }
-        let min: usize = self.chars[start..self.pos]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .unwrap_or(usize::MAX);
-        if self.peek() == Some('}') {
+        let min = parse_decimal_units(&self.units[start..self.pos]);
+        if self.peek_is('}') {
             self.pos += 1;
             return Ok(Some((min, Some(min))));
         }
-        if self.peek() != Some(',') {
+        if !self.peek_is(',') {
             return Ok(None);
         }
         self.pos += 1; // skip ','
-        if self.peek() == Some('}') {
+        if self.peek_is('}') {
             self.pos += 1;
             return Ok(Some((min, None)));
         }
         let max_start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        while self
+            .peek()
+            .is_some_and(|u| u < 128 && (u as u8).is_ascii_digit())
+        {
             self.pos += 1;
         }
-        if self.pos == max_start || self.peek() != Some('}') {
+        if self.pos == max_start || !self.peek_is('}') {
             return Ok(None);
         }
-        let max: usize = self.chars[max_start..self.pos]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .unwrap_or(usize::MAX);
+        let max = parse_decimal_units(&self.units[max_start..self.pos]);
         self.pos += 1; // skip '}'
         if max < min {
             return Err(JsError::syntax_error(
@@ -470,25 +571,25 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> JsResult<Node> {
-        let c = self.next().unwrap();
-        match c {
-            '^' => Ok(Node::AnchorStart),
-            '$' => Ok(Node::AnchorEnd),
-            '.' => Ok(Node::Dot),
-            '\\' => self.parse_escape(),
-            '[' => self.parse_char_class(),
-            '(' => self.parse_group(),
-            '*' | '+' | '?' => Err(JsError::syntax_error(format!(
+        let u = self.next().unwrap();
+        match char::from_u32(u) {
+            Some('^') => Ok(Node::AnchorStart),
+            Some('$') => Ok(Node::AnchorEnd),
+            Some('.') => Ok(Node::Dot),
+            Some('\\') => self.parse_escape(),
+            Some('[') => self.parse_char_class(),
+            Some('(') => self.parse_group(),
+            Some(c @ ('*' | '+' | '?')) => Err(JsError::syntax_error(format!(
                 "Nothing to repeat before '{c}'"
             ))),
-            other => Ok(Node::Literal(other)),
+            _ => Ok(Node::Literal(u)),
         }
     }
 
     fn parse_group(&mut self) -> JsResult<Node> {
-        if self.peek() == Some('?') {
+        if self.peek_is('?') {
             self.pos += 1;
-            match self.peek() {
+            match self.peek().and_then(char::from_u32) {
                 Some(':') => {
                     self.pos += 1;
                     let body = self.parse_alt()?;
@@ -519,7 +620,7 @@ impl Parser {
                 }
                 Some('<') => {
                     self.pos += 1;
-                    match self.peek() {
+                    match self.peek().and_then(char::from_u32) {
                         Some('=') => {
                             self.pos += 1;
                             let body = self.parse_alt()?;
@@ -565,7 +666,7 @@ impl Parser {
                     let mut mods = prev_mods;
                     let mut setting = true;
                     let mut seen_colon = false;
-                    while let Some(mc) = self.peek() {
+                    while let Some(mc) = self.peek().and_then(char::from_u32) {
                         match mc {
                             'i' => {
                                 self.pos += 1;
@@ -628,21 +729,21 @@ impl Parser {
     }
 
     fn parse_group_name(&mut self) -> JsResult<String> {
-        let mut name = String::new();
-        while let Some(c) = self.next() {
-            if c == '>' {
-                if name.is_empty() {
+        let mut units = Vec::new();
+        while let Some(u) = self.next() {
+            if u == '>' as u32 {
+                if units.is_empty() {
                     return Err(JsError::syntax_error("Empty capture group name"));
                 }
-                return Ok(name);
+                return Ok(self.units_to_string(&units));
             }
-            name.push(c);
+            units.push(u);
         }
         Err(JsError::syntax_error("Unterminated capture group name"))
     }
 
     fn expect_char(&mut self, expected: char) -> JsResult<()> {
-        if self.next() == Some(expected) {
+        if self.next() == Some(expected as u32) {
             Ok(())
         } else {
             Err(JsError::syntax_error(format!(
@@ -652,49 +753,49 @@ impl Parser {
     }
 
     fn parse_escape(&mut self) -> JsResult<Node> {
-        let Some(c) = self.next() else {
+        let Some(u) = self.next() else {
             return Err(JsError::syntax_error("Trailing backslash in RegExp"));
         };
-        match c {
-            'b' => Ok(Node::WordBoundary(true)),
-            'B' => Ok(Node::WordBoundary(false)),
-            'd' => Ok(Node::Class {
+        match char::from_u32(u) {
+            Some('b') => Ok(Node::WordBoundary(true)),
+            Some('B') => Ok(Node::WordBoundary(false)),
+            Some('d') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'D' => Ok(Node::Class {
+            Some('D') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'w' => Ok(Node::Class {
+            Some('w') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'W' => Ok(Node::Class {
+            Some('W') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            's' => Ok(Node::Class {
+            Some('s') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'S' => Ok(Node::Class {
+            Some('S') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'p' | 'P' if self.peek() == Some('{') => {
+            Some(c @ ('p' | 'P')) if self.peek_is('{') => {
                 let prop = self.parse_braced_ident()?;
                 Ok(Node::Class {
                     negated: false,
@@ -706,14 +807,17 @@ impl Parser {
                     intersect: Vec::new(),
                 })
             }
-            'k' if self.peek() == Some('<') => {
+            Some('k') if self.peek_is('<') => {
                 self.pos += 1;
                 let name = self.parse_group_name()?;
                 Ok(Node::NamedBackref(name))
             }
-            '1'..='9' => {
+            Some(c @ '1'..='9') => {
                 let mut n = (c as u32 - '0' as u32) as usize;
-                while let Some(d @ '0'..='9') = self.peek() {
+                while let Some(d) = self.peek().and_then(char::from_u32) {
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
                     let next_n = n * 10 + (d as u32 - '0' as u32) as usize;
                     if next_n <= self.capture_count.max(99) {
                         self.pos += 1;
@@ -724,74 +828,87 @@ impl Parser {
                 }
                 Ok(Node::Backref(n))
             }
-            other => Ok(Node::Literal(self.decode_char_escape(other)?)),
+            _ => Ok(Node::Literal(self.decode_char_escape(u)?)),
         }
     }
 
-    fn decode_char_escape(&mut self, c: char) -> JsResult<char> {
-        match c {
-            'n' => Ok('\n'),
-            'r' => Ok('\r'),
-            't' => Ok('\t'),
-            'f' => Ok('\x0C'),
-            'v' => Ok('\x0B'),
-            '0' => Ok('\0'),
-            'c' => {
+    fn decode_char_escape(&mut self, u: u32) -> JsResult<u32> {
+        match char::from_u32(u) {
+            Some('n') => Ok('\n' as u32),
+            Some('r') => Ok('\r' as u32),
+            Some('t') => Ok('\t' as u32),
+            Some('f') => Ok('\x0C' as u32),
+            Some('v') => Ok('\x0B' as u32),
+            Some('0') => Ok(0),
+            Some('c') => {
                 if let Some(ch) = self.next() {
-                    Ok(((ch as u8) % 32) as char)
+                    Ok(((ch as u8) % 32) as u32)
                 } else {
-                    Ok('c')
+                    Ok('c' as u32)
                 }
             }
-            'x' => {
-                if let Some(ch) = self.try_read_hex(2) {
-                    Ok(ch)
-                } else {
-                    Ok('x')
-                }
-            }
-            'u' => {
-                if self.peek() == Some('{') {
+            Some('x') => Ok(self.try_read_hex(2).unwrap_or('x' as u32)),
+            Some('u') => {
+                if self.peek_is('{') && (self.flags.unicode || self.flags.unicode_sets) {
                     let hex = self.parse_braced_ident()?;
                     let cp = u32::from_str_radix(&hex, 16)
                         .map_err(|_| JsError::syntax_error("Invalid Unicode escape"))?;
-                    char::from_u32(cp)
-                        .ok_or_else(|| JsError::syntax_error("Invalid Unicode code point"))
-                } else if let Some(ch) = self.try_read_hex(4) {
-                    Ok(ch)
+                    if cp > 0x10_FFFF {
+                        return Err(JsError::syntax_error("Invalid Unicode code point"));
+                    }
+                    Ok(cp)
+                } else if let Some(val) = self.try_read_hex(4) {
+                    if (self.flags.unicode || self.flags.unicode_sets)
+                        && (0xD800..=0xDBFF).contains(&val)
+                        && self.units.get(self.pos) == Some(&('\\' as u32))
+                        && self.units.get(self.pos + 1) == Some(&('u' as u32))
+                    {
+                        let save = self.pos;
+                        self.pos += 2;
+                        if let Some(low) = self.try_read_hex(4)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            let cp = 0x10000 + (((val - 0xD800) << 10) | (low - 0xDC00));
+                            return Ok(cp);
+                        }
+                        self.pos = save;
+                    }
+                    Ok(val)
                 } else {
-                    Ok('u')
+                    Ok('u' as u32)
                 }
             }
-            other => Ok(other),
+            _ => Ok(u),
         }
     }
 
-    fn try_read_hex(&mut self, count: usize) -> Option<char> {
-        if self.pos + count > self.chars.len() {
+    fn try_read_hex(&mut self, count: usize) -> Option<u32> {
+        if self.pos + count > self.units.len() {
             return None;
         }
-        let s: String = self.chars[self.pos..self.pos + count].iter().collect();
-        let val = u32::from_str_radix(&s, 16).ok()?;
-        let ch = char::from_u32(val)?;
+        let mut val = 0u32;
+        for &u in &self.units[self.pos..self.pos + count] {
+            let d = char::from_u32(u)?.to_digit(16)?;
+            val = (val << 4) | d;
+        }
         self.pos += count;
-        Some(ch)
+        Some(val)
     }
 
     fn parse_braced_ident(&mut self) -> JsResult<String> {
         self.expect_char('{')?;
-        let mut s = String::new();
-        while let Some(c) = self.next() {
-            if c == '}' {
-                return Ok(s);
+        let mut units = Vec::new();
+        while let Some(u) = self.next() {
+            if u == '}' as u32 {
+                return Ok(self.units_to_string(&units));
             }
-            s.push(c);
+            units.push(u);
         }
         Err(JsError::syntax_error("Unterminated '{...}' escape"))
     }
 
     fn parse_char_class(&mut self) -> JsResult<Node> {
-        let negated = if self.peek() == Some('^') {
+        let negated = if self.peek_is('^') {
             self.pos += 1;
             true
         } else {
@@ -801,8 +918,8 @@ impl Parser {
         let mut subtract = Vec::new();
         let mut intersect = Vec::new();
         let mut mode = 0u8; // 0=normal, 1=subtract (--), 2=intersect (&&)
-        while let Some(c) = self.peek() {
-            if c == ']' {
+        while let Some(u) = self.peek() {
+            if u == ']' as u32 {
                 self.pos += 1;
                 return Ok(Node::Class {
                     negated,
@@ -811,21 +928,21 @@ impl Parser {
                     intersect,
                 });
             }
-            if self.flags.unicode_sets && self.pos + 1 < self.chars.len() {
-                let next_c = self.chars[self.pos + 1];
-                if c == '-' && next_c == '-' {
+            if self.flags.unicode_sets && self.pos + 1 < self.units.len() {
+                let next_u = self.units[self.pos + 1];
+                if u == '-' as u32 && next_u == '-' as u32 {
                     self.pos += 2;
                     mode = 1;
                     continue;
                 }
-                if c == '&' && next_c == '&' {
+                if u == '&' as u32 && next_u == '&' as u32 {
                     self.pos += 2;
                     mode = 2;
                     continue;
                 }
             }
             // Nested `[...]` inside `v`-flag character class
-            if self.flags.unicode_sets && c == '[' {
+            if self.flags.unicode_sets && u == '[' as u32 {
                 self.pos += 1;
                 if let Node::Class {
                     atoms: nested_atoms,
@@ -848,8 +965,11 @@ impl Parser {
                 _ => &mut atoms,
             };
             if let CharClassAtom::Single(lo) = atom
-                && self.peek() == Some('-')
-                && self.chars.get(self.pos + 1).is_some_and(|&nc| nc != ']')
+                && self.peek_is('-')
+                && self
+                    .units
+                    .get(self.pos + 1)
+                    .is_some_and(|&nu| nu != ']' as u32)
             {
                 self.pos += 1;
                 if let CharClassAtom::Single(hi) = self.parse_class_atom()? {
@@ -868,32 +988,32 @@ impl Parser {
     }
 
     fn parse_class_atom(&mut self) -> JsResult<CharClassAtom> {
-        let c = self.next().unwrap();
-        if c == '\\' {
-            let Some(ec) = self.next() else {
+        let u = self.next().unwrap();
+        if u == '\\' as u32 {
+            let Some(eu) = self.next() else {
                 return Err(JsError::syntax_error(
                     "Trailing backslash in character class",
                 ));
             };
-            match ec {
-                'd' => Ok(CharClassAtom::Digit(true)),
-                'D' => Ok(CharClassAtom::Digit(false)),
-                'w' => Ok(CharClassAtom::Word(true)),
-                'W' => Ok(CharClassAtom::Word(false)),
-                's' => Ok(CharClassAtom::Space(true)),
-                'S' => Ok(CharClassAtom::Space(false)),
-                'b' => Ok(CharClassAtom::Single('\x08')),
-                'p' | 'P' if self.peek() == Some('{') => {
+            match char::from_u32(eu) {
+                Some('d') => Ok(CharClassAtom::Digit(true)),
+                Some('D') => Ok(CharClassAtom::Digit(false)),
+                Some('w') => Ok(CharClassAtom::Word(true)),
+                Some('W') => Ok(CharClassAtom::Word(false)),
+                Some('s') => Ok(CharClassAtom::Space(true)),
+                Some('S') => Ok(CharClassAtom::Space(false)),
+                Some('b') => Ok(CharClassAtom::Single('\x08' as u32)),
+                Some(ec @ ('p' | 'P')) if self.peek_is('{') => {
                     let name = self.parse_braced_ident()?;
                     Ok(CharClassAtom::UnicodeProp {
                         name,
                         negated: ec == 'P',
                     })
                 }
-                other => Ok(CharClassAtom::Single(self.decode_char_escape(other)?)),
+                _ => Ok(CharClassAtom::Single(self.decode_char_escape(eu)?)),
             }
         } else {
-            Ok(CharClassAtom::Single(c))
+            Ok(CharClassAtom::Single(u))
         }
     }
 }
@@ -905,6 +1025,7 @@ impl Parser {
 #[derive(Clone, Copy)]
 enum InputChars<'a> {
     Ascii(&'a [u8]),
+    Utf16(&'a [u16]),
     Unicode(&'a [(usize, char)]),
 }
 
@@ -913,32 +1034,35 @@ impl<'a> InputChars<'a> {
     fn len(self) -> usize {
         match self {
             Self::Ascii(b) => b.len(),
+            Self::Utf16(u) => u.len(),
             Self::Unicode(v) => v.len(),
         }
     }
 
     #[inline(always)]
-    fn char_at(self, idx: usize) -> char {
+    fn unit_at(self, idx: usize) -> u32 {
         match self {
-            Self::Ascii(b) => b[idx] as char,
-            Self::Unicode(v) => v[idx].1,
+            Self::Ascii(b) => b[idx] as u32,
+            Self::Utf16(u) => u[idx] as u32,
+            Self::Unicode(v) => v[idx].1 as u32,
         }
     }
 
     #[inline(always)]
-    fn byte_at(self, idx: usize) -> usize {
+    fn u16_at(self, idx: usize) -> usize {
         match self {
-            Self::Ascii(_) => idx,
+            Self::Ascii(_) | Self::Utf16(_) => idx,
             Self::Unicode(v) => v[idx].0,
         }
     }
 
     #[inline]
-    fn byte_to_char(self, byte_off: usize) -> usize {
+    fn u16_to_idx(self, u16_off: usize) -> usize {
         match self {
-            Self::Ascii(b) => byte_off.min(b.len()),
+            Self::Ascii(b) => u16_off.min(b.len()),
+            Self::Utf16(u) => u16_off.min(u.len()),
             Self::Unicode(v) => v
-                .binary_search_by_key(&byte_off, |&(b, _)| b)
+                .binary_search_by_key(&u16_off, |&(u, _)| u)
                 .unwrap_or_else(|i| i),
         }
     }
@@ -1000,7 +1124,7 @@ impl Cont<'_, '_> {
 
 struct Matcher<'a> {
     chars: InputChars<'a>,
-    byte_len: usize,
+    u16_len: usize,
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
 }
@@ -1009,11 +1133,11 @@ impl<'a> Matcher<'a> {
     const MAX_STEPS: usize = 2_000_000;
 
     #[inline(always)]
-    fn char_to_byte(&self, ci: usize) -> usize {
+    fn idx_to_u16(&self, ci: usize) -> usize {
         if ci >= self.chars.len() {
-            self.byte_len
+            self.u16_len
         } else {
-            self.chars.byte_at(ci)
+            self.chars.u16_at(ci)
         }
     }
 
@@ -1055,7 +1179,7 @@ impl<'a> Matcher<'a> {
                 } else {
                     (*start_pos, pos)
                 };
-                caps[*index] = Some((self.char_to_byte(a), self.char_to_byte(b)));
+                caps[*index] = Some((self.idx_to_u16(a), self.idx_to_u16(b)));
                 if let Some(end) = self.run_cont(next, pos, caps, reverse) {
                     return Some(end);
                 }
@@ -1139,7 +1263,7 @@ impl<'a> Matcher<'a> {
             }
             Node::AnchorStart => {
                 let ok =
-                    pos == 0 || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
+                    pos == 0 || (mods.multiline && is_line_terminator(self.chars.unit_at(pos - 1)));
                 if ok {
                     self.run_cont(cont, pos, caps, reverse)
                 } else {
@@ -1148,7 +1272,7 @@ impl<'a> Matcher<'a> {
             }
             Node::AnchorEnd => {
                 let ok = pos == self.chars.len()
-                    || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
+                    || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
                 if ok {
                     self.run_cont(cont, pos, caps, reverse)
                 } else {
@@ -1156,8 +1280,8 @@ impl<'a> Matcher<'a> {
                 }
             }
             Node::WordBoundary(positive) => {
-                let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
-                let right_word = pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
+                let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
+                let right_word = pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
                 if (left_word != right_word) == *positive {
                     self.run_cont(cont, pos, caps, reverse)
                 } else {
@@ -1333,22 +1457,22 @@ impl<'a> Matcher<'a> {
                 }
                 Node::AnchorStart => {
                     let ok = pos == 0
-                        || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
+                        || (mods.multiline && is_line_terminator(self.chars.unit_at(pos - 1)));
                     if !ok {
                         return None;
                     }
                 }
                 Node::AnchorEnd => {
                     let ok = pos == self.chars.len()
-                        || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
+                        || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
                     if !ok {
                         return None;
                     }
                 }
                 Node::WordBoundary(positive) => {
-                    let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
+                    let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
                     let right_word =
-                        pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
+                        pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
                     if (left_word != right_word) != *positive {
                         return None;
                     }
@@ -1674,15 +1798,15 @@ impl<'a> Matcher<'a> {
     }
 
     #[inline(always)]
-    fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, char)> {
+    fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, u32)> {
         if reverse {
             if pos == 0 {
                 None
             } else {
-                Some((pos - 1, self.chars.char_at(pos - 1)))
+                Some((pos - 1, self.chars.unit_at(pos - 1)))
             }
         } else if pos < self.chars.len() {
-            Some((pos + 1, self.chars.char_at(pos)))
+            Some((pos + 1, self.chars.unit_at(pos)))
         } else {
             None
         }
@@ -1690,17 +1814,17 @@ impl<'a> Matcher<'a> {
 
     fn match_captured_slice(
         &self,
-        sb: usize,
-        eb: usize,
+        su: usize,
+        eu: usize,
         pos: usize,
         ignore_case: bool,
         reverse: bool,
     ) -> Option<usize> {
-        let start_ci = self.chars.byte_to_char(sb);
-        let end_ci = if eb >= self.byte_len {
+        let start_ci = self.chars.u16_to_idx(su);
+        let end_ci = if eu >= self.u16_len {
             self.chars.len()
         } else {
-            self.chars.byte_to_char(eb)
+            self.chars.u16_to_idx(eu)
         };
         let len = end_ci.saturating_sub(start_ci);
         if reverse {
@@ -1709,8 +1833,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars.char_at(pos - len + i),
-                    self.chars.char_at(start_ci + i),
+                    self.chars.unit_at(pos - len + i),
+                    self.chars.unit_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;
@@ -1723,8 +1847,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars.char_at(pos + i),
-                    self.chars.char_at(start_ci + i),
+                    self.chars.unit_at(pos + i),
+                    self.chars.unit_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;
@@ -1735,34 +1859,35 @@ impl<'a> Matcher<'a> {
     }
 }
 
-#[inline]
-fn chars_equal(a: char, b: char, ignore_case: bool) -> bool {
+#[inline(always)]
+fn chars_equal(a: u32, b: u32, ignore_case: bool) -> bool {
     if a == b {
         return true;
     }
     if ignore_case {
-        if a.is_ascii() && b.is_ascii() {
+        if a < 128 && b < 128 {
             return (a as u8).eq_ignore_ascii_case(&(b as u8));
         }
-        a.to_lowercase().eq(b.to_lowercase())
-    } else {
-        false
+        if let (Some(ca), Some(cb)) = (char::from_u32(a), char::from_u32(b)) {
+            return ca.to_lowercase().eq(cb.to_lowercase());
+        }
     }
+    false
 }
 
-#[inline]
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+#[inline(always)]
+fn is_line_terminator(c: u32) -> bool {
+    matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-#[inline]
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+#[inline(always)]
+fn is_word_char(c: u32) -> bool {
+    c < 128 && ((c as u8).is_ascii_alphanumeric() || c == b'_' as u32)
 }
 
 #[inline]
 fn eval_class(
-    ch: char,
+    ch: u32,
     negated: bool,
     atoms: &[CharClassAtom],
     subtract: &[CharClassAtom],
@@ -1779,25 +1904,33 @@ fn eval_class(
     matched ^ negated
 }
 
-fn match_atom(atom: &CharClassAtom, ch: char, ignore_case: bool) -> bool {
+fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
     match atom {
         CharClassAtom::Single(c) => chars_equal(ch, *c, ignore_case),
         CharClassAtom::Range(lo, hi) => {
             if ch >= *lo && ch <= *hi {
                 true
             } else if ignore_case {
-                let lc = ch.to_lowercase().next().unwrap_or(ch);
-                let uc = ch.to_uppercase().next().unwrap_or(ch);
-                (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                if ch < 128 {
+                    let lc = (ch as u8).to_ascii_lowercase() as u32;
+                    let uc = (ch as u8).to_ascii_uppercase() as u32;
+                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                } else if let Some(c) = char::from_u32(ch) {
+                    let lc = c.to_lowercase().next().unwrap_or(c) as u32;
+                    let uc = c.to_uppercase().next().unwrap_or(c) as u32;
+                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                } else {
+                    false
+                }
             } else {
                 false
             }
         }
-        CharClassAtom::Digit(pos) => ch.is_ascii_digit() == *pos,
+        CharClassAtom::Digit(pos) => (ch < 128 && (ch as u8).is_ascii_digit()) == *pos,
         CharClassAtom::Word(pos) => is_word_char(ch) == *pos,
-        CharClassAtom::Space(pos) => ch.is_whitespace() == *pos,
+        CharClassAtom::Space(pos) => char::from_u32(ch).is_some_and(char::is_whitespace) == *pos,
         CharClassAtom::UnicodeProp { name, negated } => {
-            let m = match_unicode_property(name, ch);
+            let m = char::from_u32(ch).is_some_and(|c| match_unicode_property(name, c));
             m ^ *negated
         }
     }
@@ -2031,42 +2164,17 @@ fn regexp_to_string(
     ))
 }
 
-fn utf16_offset_to_byte(s: &str, utf16_off: usize) -> Option<usize> {
-    if s.is_ascii() {
-        return (utf16_off <= s.len()).then_some(utf16_off);
-    }
-    let mut u16_pos = 0usize;
-    for (b_idx, ch) in s.char_indices() {
-        if u16_pos >= utf16_off {
-            return Some(b_idx);
-        }
-        u16_pos += ch.len_utf16();
-    }
-    if u16_pos == utf16_off {
-        Some(s.len())
-    } else {
-        None
-    }
-}
-
-fn byte_to_utf16_offset(s: &str, byte_off: usize) -> usize {
-    if s.is_ascii() {
-        return byte_off.min(s.len());
-    }
-    s[..byte_off.min(s.len())].encode_utf16().count()
-}
-
 fn build_match_array(
     heap: &mut Heap,
     compiled: &CompiledRegExp,
-    input: &str,
+    input: &Utf16Input<'_>,
     input_sid: sje_value::StrId,
     m: &RegExpMatch,
 ) -> JsValue {
     let mut elems = Vec::with_capacity(m.captures.len());
     for cap in &m.captures {
-        if let Some((sb, eb)) = *cap {
-            let sid = heap.alloc_string(input[sb..eb].to_owned());
+        if let Some((su, eu)) = *cap {
+            let sid = heap.alloc_string(input.slice(su, eu));
             elems.push(JsValue::from_str_id(sid));
         } else {
             elems.push(JsValue::UNDEFINED);
@@ -2078,11 +2186,7 @@ fn build_match_array(
     let k_index = heap.intern("index");
     let k_input = heap.intern("input");
     let k_groups = heap.intern("groups");
-    heap.set_object_prop(
-        extra,
-        k_index,
-        JsValue::from_number(byte_to_utf16_offset(input, m_start) as f64),
-    );
+    heap.set_object_prop(extra, k_index, JsValue::from_number(m_start as f64));
     heap.set_object_prop(extra, k_input, JsValue::from_str_id(input_sid));
 
     let groups_val = if compiled.named_groups.is_empty() {
@@ -2093,7 +2197,7 @@ fn build_match_array(
             let matched_val = ids
                 .iter()
                 .find_map(|&id| m.captures.get(id).copied().flatten())
-                .map(|(sb, eb)| JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned())))
+                .map(|(su, eu)| JsValue::from_str_id(heap.alloc_string(input.slice(su, eu))))
                 .unwrap_or(JsValue::UNDEFINED);
             let kn = heap.intern(name);
             heap.set_object_prop(gobj, kn, matched_val);
@@ -2105,10 +2209,10 @@ fn build_match_array(
     if compiled.flags.has_indices {
         let mut idx_elems = Vec::with_capacity(m.captures.len());
         for cap in &m.captures {
-            if let Some((sb, eb)) = *cap {
+            if let Some((su, eu)) = *cap {
                 let pair = heap.alloc_array(vec![
-                    JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
-                    JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                    JsValue::from_number(su as f64),
+                    JsValue::from_number(eu as f64),
                 ]);
                 idx_elems.push(JsValue::from_arr_id(pair));
             } else {
@@ -2122,10 +2226,10 @@ fn build_match_array(
                 let pair_v = ids
                     .iter()
                     .find_map(|&id| m.captures.get(id).copied().flatten())
-                    .map(|(sb, eb)| {
+                    .map(|(su, eu)| {
                         let pair = heap.alloc_array(vec![
-                            JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
-                            JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                            JsValue::from_number(su as f64),
+                            JsValue::from_number(eu as f64),
                         ]);
                         JsValue::from_arr_id(pair)
                     })
@@ -2150,7 +2254,7 @@ fn regexp_exec_internal(
     invoker: &mut dyn JsInvoker,
     re_oid: ObjId,
     compiled: &CompiledRegExp,
-    input: &str,
+    input: &Utf16Input<'_>,
     input_sid: sje_value::StrId,
 ) -> JsResult<Option<(RegExpMatch, JsValue)>> {
     let stateful = compiled.flags.global || compiled.flags.sticky;
@@ -2158,25 +2262,25 @@ fn regexp_exec_internal(
     let start_u16 = if stateful {
         let li = heap.get_object_prop(re_oid, k_last);
         let n = heap.to_number_checked(invoker, li)?;
-        if n < 0.0 || n.is_nan() { 0 } else { n as usize }
+        if n < 0.0 || n.is_nan() {
+            0
+        } else if n > input.len() as f64 {
+            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+            return Ok(None);
+        } else {
+            n as usize
+        }
     } else {
         0
     };
-    let Some(start_b) = utf16_offset_to_byte(input, start_u16) else {
-        if stateful {
-            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
-        }
-        return Ok(None);
-    };
-    let Some(m) = compiled.exec_at(input, start_b) else {
+    let Some(m) = compiled.exec_at_input(input, start_u16) else {
         if stateful {
             heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
         }
         return Ok(None);
     };
     if stateful {
-        let end_b = m.captures[0].map(|(_, e)| e).unwrap_or(start_b);
-        let end_u16 = byte_to_utf16_offset(input, end_b);
+        let end_u16 = m.captures[0].map(|(_, e)| e).unwrap_or(start_u16);
         heap.set_object_prop(re_oid, k_last, JsValue::from_number(end_u16 as f64));
     }
     let arr = build_match_array(heap, compiled, input, input_sid, &m);
@@ -2202,7 +2306,8 @@ fn regexp_exec(
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let input_sid = heap.to_string_checked(invoker, arg)?;
     let input = heap.get_str(input_sid).to_owned();
-    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+    let u16_input = Utf16Input::new(&input);
+    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)? {
         Some((_, arr)) => Ok(arr),
         None => Ok(JsValue::NULL),
     }
@@ -2218,17 +2323,21 @@ fn regexp_test(
     Ok(JsValue::from_bool(!res.is_null()))
 }
 
-fn advance_string_index(s: &str, u16_pos: usize, unicode: bool) -> usize {
+fn advance_string_index(input: &Utf16Input<'_>, index: usize, unicode: bool) -> usize {
     if !unicode {
-        return u16_pos + 1;
+        return index + 1;
     }
-    let Some(b) = utf16_offset_to_byte(s, u16_pos) else {
-        return u16_pos + 1;
-    };
-    match s[b..].chars().next() {
-        Some(c) => u16_pos + c.len_utf16(),
-        None => u16_pos + 1,
+    if index + 1 >= input.len() {
+        return index + 1;
     }
+    if let Some(ref units) = input.units {
+        let first = units[index];
+        let second = units[index + 1];
+        if (0xD800..=0xDBFF).contains(&first) && (0xDC00..=0xDFFF).contains(&second) {
+            return index + 2;
+        }
+    }
+    index + 1
 }
 
 pub fn regexp_sym_match(
@@ -2250,8 +2359,10 @@ pub fn regexp_sym_match(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     if !compiled.flags.global {
-        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
+        {
             Some((_, arr)) => Ok(arr),
             None => Ok(JsValue::NULL),
         };
@@ -2261,14 +2372,14 @@ pub fn regexp_sym_match(
     let mut results = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
     {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        let matched = JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned()));
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        let matched = JsValue::from_str_id(heap.alloc_string(u16_input.slice(su, eu)));
         results.push(matched);
-        if sb == eb {
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -2293,6 +2404,7 @@ pub fn regexp_sym_match_all(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
     let k_last = heap.intern("lastIndex");
     if let Some(src_oid) = this_val.as_obj_id() {
@@ -2302,16 +2414,16 @@ pub fn regexp_sym_match_all(
     let mut matches = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, arr)) =
-        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &u16_input, input_sid)?
     {
         matches.push(arr);
         if !compiled.flags.global {
             break;
         }
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        if sb == eb {
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -2339,8 +2451,8 @@ pub fn regexp_sym_search(
     let input = heap.get_str(input_sid).to_owned();
     match compiled.exec_at(&input, 0) {
         Some(m) => {
-            let sb = m.captures[0].map(|(s, _)| s).unwrap_or(0);
-            Ok(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64))
+            let su = m.captures[0].map(|(s, _)| s).unwrap_or(0);
+            Ok(JsValue::from_number(su as f64))
         }
         None => Ok(JsValue::from_i32(-1)),
     }
@@ -2365,6 +2477,7 @@ pub fn regexp_sym_replace(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let is_fn = heap.is_callable_val(repl_val);
     let repl_str = if is_fn {
@@ -2382,16 +2495,16 @@ pub fn regexp_sym_replace(
     let mut matches = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
     {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
         matches.push(m);
         if !compiled.flags.global {
             break;
         }
-        if sb == eb {
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -2399,23 +2512,23 @@ pub fn regexp_sym_replace(
     let mut out = String::with_capacity(input.len());
     let mut last_end = 0usize;
     for m in matches {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        if sb < last_end {
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        if su < last_end {
             continue;
         }
-        out.push_str(&input[last_end..sb]);
+        u16_input.push_slice_to(last_end, su, &mut out);
         let replacement = if is_fn {
             let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
             for cap in &m.captures {
                 if let Some((cs, ce)) = *cap {
                     cb_args.push(JsValue::from_str_id(
-                        heap.alloc_string(input[cs..ce].to_owned()),
+                        heap.alloc_string(u16_input.slice(cs, ce)),
                     ));
                 } else {
                     cb_args.push(JsValue::UNDEFINED);
                 }
             }
-            cb_args.push(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64));
+            cb_args.push(JsValue::from_number(su as f64));
             cb_args.push(JsValue::from_str_id(input_sid));
             if !compiled.named_groups.is_empty() {
                 let gobj = heap.alloc_object_with_proto(None);
@@ -2424,7 +2537,7 @@ pub fn regexp_sym_replace(
                         .iter()
                         .find_map(|&id| m.captures.get(id).copied().flatten())
                         .map(|(cs, ce)| {
-                            JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned()))
+                            JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce)))
                         })
                         .unwrap_or(JsValue::UNDEFINED);
                     let kn = heap.intern(name);
@@ -2436,20 +2549,20 @@ pub fn regexp_sym_replace(
             let rsid = heap.to_string_checked(invoker, r)?;
             heap.get_str(rsid).to_owned()
         } else {
-            expand_replacement_template(&repl_str, &input, sb, eb, &m, &compiled.named_groups)
+            expand_replacement_template(&repl_str, &u16_input, su, eu, &m, &compiled.named_groups)
         };
         out.push_str(&replacement);
-        last_end = eb;
+        last_end = eu;
     }
-    out.push_str(&input[last_end..]);
+    u16_input.push_slice_to(last_end, u16_input.len(), &mut out);
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
 }
 
 fn expand_replacement_template(
     template: &str,
-    input: &str,
-    sb: usize,
-    eb: usize,
+    input: &Utf16Input<'_>,
+    su: usize,
+    eu: usize,
     m: &RegExpMatch,
     named_groups: &[(String, Vec<usize>)],
 ) -> String {
@@ -2465,17 +2578,17 @@ fn expand_replacement_template(
                     continue;
                 }
                 b'&' => {
-                    out.push_str(&input[sb..eb]);
+                    input.push_slice_to(su, eu, &mut out);
                     i += 2;
                     continue;
                 }
                 b'`' => {
-                    out.push_str(&input[..sb]);
+                    input.push_slice_to(0, su, &mut out);
                     i += 2;
                     continue;
                 }
                 b'\'' => {
-                    out.push_str(&input[eb..]);
+                    input.push_slice_to(eu, input.len(), &mut out);
                     i += 2;
                     continue;
                 }
@@ -2492,7 +2605,7 @@ fn expand_replacement_template(
                     }
                     if idx > 0 && idx < m.captures.len() {
                         if let Some((cs, ce)) = m.captures[idx] {
-                            out.push_str(&input[cs..ce]);
+                            input.push_slice_to(cs, ce, &mut out);
                         }
                         i += step;
                         continue;
@@ -2506,7 +2619,7 @@ fn expand_replacement_template(
                                 .iter()
                                 .find_map(|&id| m.captures.get(id).copied().flatten())
                         {
-                            out.push_str(&input[cs..ce]);
+                            input.push_slice_to(cs, ce, &mut out);
                         }
                         i = i + 2 + close + 1;
                         continue;
@@ -2536,6 +2649,7 @@ pub fn regexp_sym_split(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let limit = match args.get(1).copied() {
         None => u32::MAX as usize,
         Some(v) if v.is_undefined() => u32::MAX as usize,
@@ -2544,34 +2658,36 @@ pub fn regexp_sym_split(
     if limit == 0 {
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    let input_len = u16_input.len();
     let mut parts = Vec::new();
     let mut last_end = 0usize;
     let mut search_from = 0usize;
     let mut non_sticky = (*compiled).clone();
     non_sticky.flags.sticky = false;
 
-    while search_from <= input.len() {
-        let Some(m) = non_sticky.exec_at(&input, search_from) else {
+    while search_from <= input_len {
+        let Some(m) = non_sticky.exec_at_input(&u16_input, search_from) else {
             break;
         };
-        let (sb, eb) = m.captures[0].unwrap_or((search_from, search_from));
-        if sb == eb && eb == last_end {
-            // Advance by one char to avoid empty split at start.
-            if let Some(c) = input[search_from..].chars().next() {
-                search_from += c.len_utf8();
+        let (su, eu) = m.captures[0].unwrap_or((search_from, search_from));
+        if su == eu && eu == last_end {
+            // Advance by one code unit / code point to avoid empty split at start.
+            if search_from < input_len {
+                search_from = advance_string_index(&u16_input, search_from, full_unicode);
                 continue;
             } else {
                 break;
             }
         }
-        let seg = JsValue::from_str_id(heap.alloc_string(input[last_end..sb].to_owned()));
+        let seg = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, su)));
         parts.push(seg);
         if parts.len() >= limit {
             return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
         }
         for cap in m.captures.iter().skip(1) {
             let v = match *cap {
-                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned())),
+                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce))),
                 None => JsValue::UNDEFINED,
             };
             parts.push(v);
@@ -2579,17 +2695,17 @@ pub fn regexp_sym_split(
                 return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
             }
         }
-        last_end = eb;
-        search_from = eb;
-        if sb == eb {
-            if let Some(c) = input[search_from..].chars().next() {
-                search_from += c.len_utf8();
+        last_end = eu;
+        search_from = eu;
+        if su == eu {
+            if search_from < input_len {
+                search_from = advance_string_index(&u16_input, search_from, full_unicode);
             } else {
                 break;
             }
         }
     }
-    let tail = JsValue::from_str_id(heap.alloc_string(input[last_end..].to_owned()));
+    let tail = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, input_len)));
     parts.push(tail);
     Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
 }
