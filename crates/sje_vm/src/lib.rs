@@ -785,6 +785,17 @@ mod tests {
             "const sab = new SharedArrayBuffer(8); const ia = new Int32Array(sab); const ia2 = new Int32Array(sab, 4); const order = []; const w1 = Atomics.waitAsync(ia, 0, 0); const w2 = Atomics.waitAsync(ia, 0, 0); const w3 = Atomics.waitAsync(ia, 1, 0); w1.value.then(v => order.push('1:' + v)); w2.value.then(v => order.push('2:' + v)); w3.value.then(v => order.push('3:' + v)); Atomics.notify(ia, 0, 1); Atomics.notify(ia2, 0, 1); Atomics.notify(ia, 0, 1); Promise.all([w1.value, w2.value, w3.value]).then(() => console.log(order.join(',')));",
         );
         assert_eq!(out, "1:ok,3:ok,2:ok");
+
+        let out = run_js(
+            "const a = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(a, 0, 0, 1).value.then(v => console.log(v)); const end = Date.now() + 10; while (Date.now() < end) {}",
+        );
+        assert_eq!(out, "timed-out");
+
+        let out = run_esm(
+            "const a = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(a, 0, 0, 1).value.then(v => console.log(v)); const end = Date.now() + 10; while (Date.now() < end) {}",
+            &[],
+        );
+        assert_eq!(out, "timed-out");
     }
 
     #[test]

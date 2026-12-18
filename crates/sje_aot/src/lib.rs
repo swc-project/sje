@@ -84,7 +84,7 @@ impl AotEngine {
                 .last_error
                 .unwrap_or_else(|| JsError::error("Unknown native exception")))
         } else {
-            if !heap.microtasks.is_empty() {
+            if heap.has_pending_microtask_work() {
                 heap.drain_microtasks(vm)?;
             }
             Ok(JsValue::from_raw_bits(raw))

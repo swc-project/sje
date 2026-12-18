@@ -211,7 +211,7 @@ impl Vm {
             deps: dep_keys,
         });
         self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        if !heap.microtasks.is_empty() {
+        if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
         }
         Ok(ns)
@@ -548,7 +548,7 @@ impl Vm {
     pub fn run(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
         let global_this = JsValue::from_obj_id(heap.global_obj);
         let res = self.call_proto(heap, 0, None, global_this, &[], None)?;
-        if !heap.microtasks.is_empty() {
+        if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
         }
         Ok(res)

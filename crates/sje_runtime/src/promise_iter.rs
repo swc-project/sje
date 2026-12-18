@@ -433,6 +433,13 @@ impl Heap {
         }
     }
 
+    /// Returns `true` if queued microtasks or pending `Atomics.waitAsync` waiters
+    /// require checkpoint processing.
+    #[inline]
+    pub fn has_pending_microtask_work(&self) -> bool {
+        !self.microtasks.is_empty() || !self.atomic_waiters.is_empty()
+    }
+
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
         self.sweep_expired_atomic_waiters();
