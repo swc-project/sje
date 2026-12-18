@@ -581,6 +581,7 @@ pub struct Heap {
     pub well_known: WellKnownStrings,
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
+    pub object_ctor: Option<ObjId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
 
@@ -816,6 +817,7 @@ impl Heap {
                 typed_array_protos,
                 date_proto,
             },
+            object_ctor: None,
             global_obj,
             globals: FxHashMap::default(),
             array_methods: FxHashMap::default(),
@@ -2392,6 +2394,9 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        if let Some(oid) = self.object_ctor {
+            worklist.push(JsValue::from_obj_id(oid));
+        }
         let mut frame = self.native_roots;
         while !frame.is_null() {
             // SAFETY: Native code links a frame only while the frame is live and

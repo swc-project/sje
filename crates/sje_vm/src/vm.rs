@@ -2994,7 +2994,30 @@ impl JsInvoker for Vm {
             if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
+            if new_target != target && Some(oid) == heap.object_ctor {
+                let proto_key = heap.well_known.prototype;
+                let proto_obj = heap
+                    .get_property_invoker(self, new_target, proto_key)?
+                    .as_obj_id()
+                    .unwrap_or(heap.protos.object_proto);
+                return Ok(JsValue::from_obj_id(
+                    heap.alloc_object_with_proto(Some(proto_obj)),
+                ));
+            }
         }
-        self.invoke(heap, target, JsValue::UNDEFINED, args)
+        let inst = self.invoke(heap, target, JsValue::UNDEFINED, args)?;
+        if new_target != target
+            && let Some(inst_oid) = inst.as_obj_id()
+            && !heap.is_proxy_obj(inst_oid)
+        {
+            let proto_key = heap.well_known.prototype;
+            if let Some(pid) = heap
+                .get_property_invoker(self, new_target, proto_key)?
+                .as_obj_id()
+            {
+                heap.get_object_mut(inst_oid).prototype = Some(pid);
+            }
+        }
+        Ok(inst)
     }
 }

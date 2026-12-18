@@ -737,6 +737,26 @@ mod tests {
             "const rev = Proxy.revocable({}, {}).revoke; const errs = []; for (const fn of [() => Reflect.construct((() => {}).bind(null), []), () => Reflect.construct(rev, []), () => Reflect.construct(Uint8Array.from, [[]])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\n[errs.join(','), Reflect.construct(Error, ['boom']).message, Reflect.construct(Uint8Array, [3]).length].join('|');",
         );
         assert_eq!(out, "TypeError,TypeError,TypeError|boom|3");
+
+        let out = run_js(
+            "function N() {}\nObject.getPrototypeOf(Reflect.construct(Object, [], N)) === N.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const existing = {}; function N() {} const o = Reflect.construct(Object, [existing], N);\n[o !== existing, Object.getPrototypeOf(o) === N.prototype, Object.getPrototypeOf(existing) === Object.prototype, Reflect.construct(Object, [existing]) === existing].join(',');",
+        );
+        assert_eq!(out, "true,true,true,true");
+
+        let out = run_js(
+            "const N = new Proxy(function () {}, { get() { return 42; } });\nObject.getPrototypeOf(Reflect.construct(Object, [], N)) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function N() {} const e = Reflect.construct(Error, ['boom'], N); const ta = Reflect.construct(Uint8Array, [2], N);\n[Object.getPrototypeOf(e) === N.prototype, e.message, Object.getPrototypeOf(ta) === N.prototype, ta.length].join(',');",
+        );
+        assert_eq!(out, "true,boom,true,2");
     }
 
     fn run_js_with_gc(src: &str) -> String {

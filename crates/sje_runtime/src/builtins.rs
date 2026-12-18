@@ -347,6 +347,7 @@ fn install_object(heap: &mut Heap) {
     let call_fn = heap.register_native_fn("Object", 1, builtin_object_ctor);
     let call_key = heap.intern("__call__");
     heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.object_ctor = Some(obj);
     heap.set_global("Object", JsValue::from_obj_id(obj));
 }
 
