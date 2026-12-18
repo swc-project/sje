@@ -509,6 +509,14 @@ mod tests {
             "const a = new Uint8Array([1]); a['01'] = 7; a['+0'] = 8; let side = 0; a['-1'] = { valueOf() { side++; return 9; } }; a['1.5'] = 2; a['-0'] = 3; a['NaN'] = 4; ['0' in a, '01' in a, '+0' in a, '-1' in a, '1.5' in a, '-0' in a, 'NaN' in a, a[0], a['01'], a['+0'], a['-1'], a['1.5'], side].join(',');",
         );
         assert_eq!(out, "true,true,true,false,false,false,false,1,7,8,,,1");
+
+        let out = run_js(
+            "const a = new Uint8Array([7, 8]); a.x = 9; const assigned = Object.assign({}, a); const spread = { ...a }; const forIn = []; for (const k in a) forIn.push(k); const descs = Object.getOwnPropertyDescriptors(a); [Object.keys(a).join(','), Object.values(a).join(','), Object.entries(a).map(e => e.join(':')).join(','), Reflect.ownKeys(a).join(','), Object.getOwnPropertyNames(a).join(','), assigned[0], assigned[1], assigned.x, spread[0], spread[1], forIn.join(','), descs[0].value, JSON.stringify(a), Object.hasOwn(a, '0')].join('|');",
+        );
+        assert_eq!(
+            out,
+            "0,1,x|7,8,9|0:7,1:8,x:9|0,1,x|0,1,x|7|8|9|7|8|0,1,x|7|{\"0\":7,\"1\":8,\"x\":9}|true"
+        );
     }
 
     #[test]

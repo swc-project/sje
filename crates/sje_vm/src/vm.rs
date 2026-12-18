@@ -1422,9 +1422,10 @@ impl Vm {
                         self.regs[base + obj as usize].as_obj_id(),
                         self.regs[base + src as usize].as_obj_id(),
                     ) {
-                        let keys = heap.object_own_keys(src_oid);
+                        let src_val = self.regs[base + src as usize];
+                        let keys = heap.object_own_keys_mut(src_oid);
                         for k in keys {
-                            let v = heap.get_object_prop(src_oid, k);
+                            let v = heap.get_property_invoker(self, src_val, k)?;
                             heap.set_object_prop(dst_oid, k, v);
                         }
                     }
@@ -1489,7 +1490,7 @@ impl Vm {
                 Instr::ObjectKeys { dst, obj } => {
                     let target = self.regs[base + obj as usize];
                     let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-                        heap.object_own_keys(oid)
+                        heap.object_own_keys_mut(oid)
                             .into_iter()
                             .map(JsValue::from_str_id)
                             .collect()

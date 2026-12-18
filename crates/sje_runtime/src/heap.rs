@@ -1853,11 +1853,21 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
-        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
-            dict.contains_key(&key)
-        } else {
-            self.shapes.lookup_slot(obj.shape_id, key).is_some()
+        if let Some(rare) = obj.rare() {
+            if matches!(
+                rare.exotic.as_ref(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
+            {
+                return self
+                    .typed_array_len_checked(obj_id)
+                    .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
+            }
+            if let Some(dict) = rare.dict.as_ref() {
+                return dict.contains_key(&key);
+            }
         }
+        self.shapes.lookup_slot(obj.shape_id, key).is_some()
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -2035,6 +2045,46 @@ impl Heap {
         all.into_iter()
             .filter(|&k| attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable))
             .collect()
+    }
+
+    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable),
+    /// prepending integer indices `"0"..len` for `TypedArray` objects.
+    pub fn object_own_all_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        let ta_len = if matches!(
+            self.get_object(obj_id).exotic(),
+            Some(crate::exotic::ExoticObject::TypedArray(_))
+        ) {
+            self.typed_array_len(obj_id)
+        } else {
+            return self.object_own_all_keys(obj_id);
+        };
+        let ordinary = self.object_own_all_keys(obj_id);
+        let mut out = Vec::with_capacity(ta_len + ordinary.len());
+        for i in 0..ta_len {
+            out.push(self.alloc_string(i.to_string()));
+        }
+        out.extend(ordinary);
+        out
+    }
+
+    /// Returns own enumerable string keys of `obj_id`, prepending integer
+    /// indices `"0"..len` for `TypedArray` objects.
+    pub fn object_own_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        let ta_len = if matches!(
+            self.get_object(obj_id).exotic(),
+            Some(crate::exotic::ExoticObject::TypedArray(_))
+        ) {
+            self.typed_array_len(obj_id)
+        } else {
+            return self.object_own_keys(obj_id);
+        };
+        let ordinary = self.object_own_keys(obj_id);
+        let mut out = Vec::with_capacity(ta_len + ordinary.len());
+        for i in 0..ta_len {
+            out.push(self.alloc_string(i.to_string()));
+        }
+        out.extend(ordinary);
+        out
     }
 
     /// Ensures `target` has an underlying `ObjId` for private field storage.
