@@ -71,7 +71,11 @@ mod tests {
 
         let o1 = heap.alloc_object();
         heap.set_object_prop(o1, kx, JsValue::from_i32(10));
+        let shape_x = heap.get_object(o1).shape_id;
         heap.set_object_prop(o1, ky, JsValue::from_i32(20));
+        let shape_xy = heap.get_object(o1).shape_id;
+        assert_eq!(heap.shapes.lookup_transition(shape_x, ky), Some(shape_xy));
+        assert_eq!(heap.shapes.lookup_transition(shape_x, kx), None);
 
         let o2 = heap.alloc_object();
         heap.set_object_prop(o2, kx, JsValue::from_i32(30));
@@ -92,6 +96,91 @@ mod tests {
 
         heap.set_object_prop_ic(o2, ky, JsValue::from_i32(99), &mut ic);
         assert_eq!(heap.get_object_prop(o2, ky), JsValue::from_i32(99));
+
+        // Transition past the 8-key small-shape linear scan threshold and verify slot lookups.
+        let wide = heap.alloc_object();
+        let mut keys = Vec::new();
+        for i in 0..12 {
+            let k = heap.intern(&format!("k{i}"));
+            keys.push(k);
+            heap.set_object_prop(wide, k, JsValue::from_i32(i));
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            assert_eq!(
+                heap.shapes.lookup_slot(heap.get_object(wide).shape_id, k),
+                Some(i as u32)
+            );
+            assert_eq!(heap.get_object_prop(wide, k), JsValue::from_i32(i as i32));
+        }
+
+        // Branching transitions from a single shape spill inline transitions into the map
+        // while keeping repeated transitions consistent across objects.
+        let ka = heap.intern("branch_a");
+        let kb = heap.intern("branch_b");
+        let kc = heap.intern("branch_c");
+        let kd = heap.intern("branch_d");
+        let mut branch_shapes = Vec::new();
+        for &k in &[ka, kb, kc, kd] {
+            let obj = heap.alloc_object();
+            heap.set_object_prop(obj, k, JsValue::from_i32(1));
+            branch_shapes.push(heap.get_object(obj).shape_id);
+        }
+        for (&k, &expected_shape) in [ka, kb, kc, kd].iter().zip(branch_shapes.iter()) {
+            assert_eq!(
+                heap.shapes.lookup_transition(ShapeTable::EMPTY_SHAPE_ID, k),
+                Some(expected_shape)
+            );
+            let obj = heap.alloc_object();
+            heap.set_object_prop(obj, k, JsValue::from_i32(2));
+            assert_eq!(heap.get_object(obj).shape_id, expected_shape);
+            assert_eq!(heap.get_object_prop(obj, k), JsValue::from_i32(2));
+        }
+
+        // Error objects remain fast-shape until integrity/rare-data flags are set.
+        let err_obj = heap.alloc_object();
+        heap.get_object_mut(err_obj).is_error = true;
+        assert!(heap.get_object(err_obj).is_fast_shape());
+
+        // Fast-shape prototype set check must respect frozen/readonly ancestors and shadowing.
+        let grand = heap.alloc_object();
+        let kp = heap.intern("ro");
+        heap.set_object_prop(grand, kp, JsValue::from_i32(1));
+        heap.object_freeze(grand);
+        assert!(!heap.get_object(grand).is_fast_shape());
+
+        let child = heap.alloc_object_with_proto(Some(grand));
+        assert!(heap.get_object(child).is_fast_shape());
+        let mut ro_ic = ShapeIc::new();
+        heap.set_property_ic(
+            JsValue::from_obj_id(child),
+            kp,
+            JsValue::from_i32(9),
+            &mut ro_ic,
+        )
+        .unwrap();
+        assert!(!heap.has_own_object_prop(child, kp));
+        assert_eq!(heap.get_object_prop(child, kp), JsValue::from_i32(1));
+
+        // Intermediate prototype with a writable data property shadows the frozen ancestor.
+        let mid = heap.alloc_object_with_proto(Some(grand));
+        heap.create_data_property_str(
+            &mut NoopInvoker,
+            JsValue::from_obj_id(mid),
+            kp,
+            JsValue::from_i32(2),
+        )
+        .unwrap();
+        let leaf = heap.alloc_object_with_proto(Some(mid));
+        let mut leaf_ic = ShapeIc::new();
+        heap.set_property_ic(
+            JsValue::from_obj_id(leaf),
+            kp,
+            JsValue::from_i32(7),
+            &mut leaf_ic,
+        )
+        .unwrap();
+        assert!(heap.has_own_object_prop(leaf, kp));
+        assert_eq!(heap.get_object_prop(leaf, kp), JsValue::from_i32(7));
     }
 
     #[test]
@@ -209,8 +298,8 @@ mod tests {
         let acc_key = heap.intern("acc");
         heap.set_object_symbol_prop(holder, sym, JsValue::from_str_id(sym_val));
         {
-            let rare = heap.get_object_mut(holder).rare_mut();
-            rare.attrs.get_or_insert_default().insert(
+            let obj = heap.get_object_mut(holder);
+            obj.attrs_mut().insert(
                 PropKey::Str(acc_key),
                 PropAttrs {
                     kind: PropKind::Accessor {
@@ -221,11 +310,11 @@ mod tests {
                     configurable: true,
                 },
             );
-            rare.private_fields
+            obj.rare_mut()
+                .private_fields
                 .get_or_insert_default()
                 .insert(1, PrivateSlot::Data(JsValue::from_str_id(priv_val)));
-            rare.dict
-                .get_or_insert_default()
+            obj.dict_mut_or_insert()
                 .insert(dict_key, JsValue::from_str_id(dict_val));
         }
         weak_map_set(&mut heap, wm, live_key, JsValue::from_obj_id(holder));

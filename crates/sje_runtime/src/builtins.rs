@@ -4113,7 +4113,7 @@ fn object_is_extensible(
         if heap.is_proxy_obj(oid) {
             heap.proxy_is_extensible(invoker, oid)?
         } else {
-            heap.get_object(oid).extensible
+            heap.get_object(oid).is_extensible()
         }
     } else if let Some(aid) = target.as_arr_id() {
         !heap.array_is_frozen(aid)
@@ -4283,7 +4283,7 @@ fn object_set_prototype_of(
             }
             return Ok(target);
         }
-        if !heap.get_object(oid).extensible {
+        if !heap.get_object(oid).is_extensible() {
             return Err(JsError::type_error(
                 "Cannot set prototype of non-extensible object",
             ));

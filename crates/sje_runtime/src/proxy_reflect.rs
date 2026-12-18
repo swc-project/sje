@@ -292,7 +292,7 @@ impl Heap {
             if self.is_proxy_obj(toid) {
                 return self.proxy_is_extensible(invoker, toid);
             }
-            return Ok(self.get_object(toid).extensible);
+            return Ok(self.get_object(toid).is_extensible());
         }
         Ok(true)
     }
@@ -409,7 +409,7 @@ impl Heap {
         if obj.prototype == new_proto {
             return Ok(true);
         }
-        if !obj.extensible || obj.sealed || obj.frozen {
+        if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Ok(false);
         }
         // Cycle check
@@ -858,7 +858,7 @@ fn reflect_set(
     }
     if let Some(oid) = target.as_obj_id() {
         let obj = heap.get_object(oid);
-        if obj.frozen {
+        if obj.is_frozen() {
             return Ok(JsValue::FALSE);
         }
         if let Some(attrs) = heap.get_own_prop_attrs(oid, key) {
@@ -874,7 +874,7 @@ fn reflect_set(
                 }
                 PropKind::Data { writable: true } => {}
             }
-        } else if !obj.extensible || obj.sealed {
+        } else if !obj.is_extensible() || obj.is_sealed() {
             return Ok(JsValue::FALSE);
         }
     }
@@ -970,7 +970,7 @@ fn reflect_is_extensible(
         if heap.is_proxy_obj(oid) {
             heap.proxy_is_extensible(invoker, oid)?
         } else {
-            heap.get_object(oid).extensible
+            heap.get_object(oid).is_extensible()
         }
     } else {
         true

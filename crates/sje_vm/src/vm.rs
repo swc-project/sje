@@ -4206,7 +4206,7 @@ fn try_populate_transition_store(
     let to_shape = obj.shape_id;
     if to_shape == from_shape
         || !obj.is_fast_shape()
-        || heap.shapes.get(from_shape).transitions.get(&key_id) != Some(&to_shape)
+        || heap.shapes.lookup_transition(from_shape, key_id) != Some(to_shape)
     {
         return;
     }
