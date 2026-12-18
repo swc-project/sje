@@ -21,14 +21,50 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
 #[inline(always)]
 fn is_ascii_simd<S: Simd>(simd: S, bytes: &[u8]) -> bool {
     let lanes = S::u8s::LEN;
-    let hi = S::u8s::splat(simd, 0x80);
-    let zero = S::u8s::splat(simd, 0);
-    let mut chunks = bytes.chunks_exact(lanes);
-    for chunk in &mut chunks {
-        let v = S::u8s::from_slice(simd, chunk);
-        if (v & hi).simd_ne(zero).any_true() {
+    let quad = lanes * 4;
+    let zero_u8 = S::u8s::splat(simd, 0);
+    let zero_i8 = S::i8s::splat(simd, 0);
+    let mut blocks = bytes.chunks_exact(quad * 16);
+    for block in &mut blocks {
+        let mut acc0 = zero_u8;
+        let mut acc1 = zero_u8;
+        let mut acc2 = zero_u8;
+        let mut acc3 = zero_u8;
+        for chunk in block.chunks_exact(quad) {
+            acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+            acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+        }
+        if ((acc0 | acc1) | (acc2 | acc3))
+            .cast_signed()
+            .simd_lt(zero_i8)
+            .any_true()
+        {
             return false;
         }
+    }
+    let mut acc0 = zero_u8;
+    let mut acc1 = zero_u8;
+    let mut acc2 = zero_u8;
+    let mut acc3 = zero_u8;
+    let mut quad_chunks = blocks.remainder().chunks_exact(quad);
+    for chunk in &mut quad_chunks {
+        acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+        acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+        acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+        acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+    }
+    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
+    for chunk in &mut chunks {
+        acc0 |= S::u8s::from_slice(simd, chunk);
+    }
+    if ((acc0 | acc1) | (acc2 | acc3))
+        .cast_signed()
+        .simd_lt(zero_i8)
+        .any_true()
+    {
+        return false;
     }
     chunks.remainder().iter().all(|&b| b < 0x80)
 }
@@ -45,14 +81,38 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 #[inline(always)]
 fn find_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> Option<usize> {
     let lanes = S::u8s::LEN;
+    let quad = lanes * 4;
     let target = S::u8s::splat(simd, needle);
     let mut offset = 0;
-    let mut chunks = haystack.chunks_exact(lanes);
+    let mut quad_chunks = haystack.chunks_exact(quad);
+    for chunk in &mut quad_chunks {
+        let m0 = S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
+        let m1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
+        let m2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
+        let m3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]).simd_eq(target);
+        if ((m0 | m1) | (m2 | m3)).any_true() {
+            let b0 = m0.to_bitmask();
+            if b0 != 0 {
+                return Some(offset + b0.trailing_zeros() as usize);
+            }
+            let b1 = m1.to_bitmask();
+            if b1 != 0 {
+                return Some(offset + lanes + b1.trailing_zeros() as usize);
+            }
+            let b2 = m2.to_bitmask();
+            if b2 != 0 {
+                return Some(offset + lanes * 2 + b2.trailing_zeros() as usize);
+            }
+            let b3 = m3.to_bitmask();
+            return Some(offset + lanes * 3 + b3.trailing_zeros() as usize);
+        }
+        offset += quad;
+    }
+    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
     for chunk in &mut chunks {
-        let v = S::u8s::from_slice(simd, chunk);
-        let bits = v.simd_eq(target).to_bitmask();
-        if bits != 0 {
-            return Some(offset + bits.trailing_zeros() as usize);
+        let m = S::u8s::from_slice(simd, chunk).simd_eq(target);
+        if m.any_true() {
+            return Some(offset + m.to_bitmask().trailing_zeros() as usize);
         }
         offset += lanes;
     }
@@ -85,30 +145,89 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[inline(always)]
+fn verify_needle_candidates<S: Simd>(
+    haystack: &[u8],
+    needle: &[u8],
+    base: usize,
+    mask: S::mask8s,
+) -> Option<usize> {
+    let mut bits = mask.to_bitmask();
+    if bits == 0 {
+        return None;
+    }
+    let nlen = needle.len();
+    while bits != 0 {
+        let cand = base + bits.trailing_zeros() as usize;
+        if nlen == 2
+            || (haystack[cand + nlen - 2] == needle[nlen - 2]
+                && haystack[cand + 1..cand + nlen - 2] == needle[1..nlen - 2])
+        {
+            return Some(cand);
+        }
+        bits &= bits - 1;
+    }
+    None
+}
+
+#[inline(always)]
 fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let lanes = S::u8s::LEN;
+    let quad = lanes * 4;
     let nlen = needle.len();
-    let max_start = haystack.len() - nlen;
+    let num_starts = haystack.len() - nlen + 1;
     let first = S::u8s::splat(simd, needle[0]);
     let last = S::u8s::splat(simd, needle[nlen - 1]);
-    let mid = &needle[1..nlen - 1];
+
+    let first_slice = &haystack[..num_starts];
+    let last_slice = &haystack[nlen - 1..];
 
     let mut pos = 0;
-    while pos + lanes <= max_start + 1 {
-        let v_first = S::u8s::from_slice(simd, &haystack[pos..pos + lanes]);
-        let v_last = S::u8s::from_slice(simd, &haystack[pos + nlen - 1..pos + nlen - 1 + lanes]);
-        let mut bits = (v_first.simd_eq(first) & v_last.simd_eq(last)).to_bitmask();
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let cand = pos + tz;
-            if &haystack[cand + 1..cand + nlen - 1] == mid {
-                return Some(cand);
+    let mut f_quads = first_slice.chunks_exact(quad);
+    let mut l_quads = last_slice.chunks_exact(quad);
+    for (fc, lc) in (&mut f_quads).zip(&mut l_quads) {
+        let m0 = S::u8s::from_slice(simd, &fc[..lanes]).simd_eq(first)
+            & S::u8s::from_slice(simd, &lc[..lanes]).simd_eq(last);
+        let m1 = S::u8s::from_slice(simd, &fc[lanes..lanes * 2]).simd_eq(first)
+            & S::u8s::from_slice(simd, &lc[lanes..lanes * 2]).simd_eq(last);
+        let m2 = S::u8s::from_slice(simd, &fc[lanes * 2..lanes * 3]).simd_eq(first)
+            & S::u8s::from_slice(simd, &lc[lanes * 2..lanes * 3]).simd_eq(last);
+        let m3 = S::u8s::from_slice(simd, &fc[lanes * 3..]).simd_eq(first)
+            & S::u8s::from_slice(simd, &lc[lanes * 3..]).simd_eq(last);
+        if ((m0 | m1) | (m2 | m3)).any_true() {
+            if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m0) {
+                return Some(found);
             }
-            bits &= bits - 1;
+            if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos + lanes, m1) {
+                return Some(found);
+            }
+            if let Some(found) =
+                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 2, m2)
+            {
+                return Some(found);
+            }
+            if let Some(found) =
+                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 3, m3)
+            {
+                return Some(found);
+            }
+        }
+        pos += quad;
+    }
+
+    let mut f_chunks = f_quads.remainder().chunks_exact(lanes);
+    let mut l_chunks = l_quads.remainder().chunks_exact(lanes);
+    for (fc, lc) in (&mut f_chunks).zip(&mut l_chunks) {
+        let m = S::u8s::from_slice(simd, fc).simd_eq(first)
+            & S::u8s::from_slice(simd, lc).simd_eq(last);
+        if m.any_true()
+            && let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m)
+        {
+            return Some(found);
         }
         pos += lanes;
     }
-    while pos <= max_start {
+
+    while pos < num_starts {
         if &haystack[pos..pos + nlen] == needle {
             return Some(pos);
         }
@@ -129,12 +248,45 @@ pub fn count_byte(haystack: &[u8], needle: u8) -> usize {
 #[inline(always)]
 fn count_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> usize {
     let lanes = S::u8s::LEN;
+    let quad = lanes * 4;
     let target = S::u8s::splat(simd, needle);
+    let zero = S::u8s::splat(simd, 0);
     let mut count = 0usize;
-    let mut chunks = haystack.chunks_exact(lanes);
-    for chunk in &mut chunks {
-        let v = S::u8s::from_slice(simd, chunk);
-        count += v.simd_eq(target).to_bitmask().count_ones() as usize;
+
+    // Each u8 lane of acc0..acc3 accumulates at most 255 matches per block.
+    // Pairwise widening into u16 yields <= 510 per lane; summing all 4 gives
+    // <= 2040 per lane, so even 32 u16 lanes (512-bit SIMD) sum to <= 65_280 <= u16::MAX.
+    let quad_bytes = haystack.len() - (haystack.len() % quad);
+    let (quad_part, tail) = haystack.split_at(quad_bytes);
+    for block in quad_part.chunks(quad * 255) {
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let mut acc2 = zero;
+        let mut acc3 = zero;
+        for chunk in block.chunks_exact(quad) {
+            let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
+            let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+            acc0 -= v0.simd_eq(target).to_vector().cast_unsigned();
+            acc1 -= v1.simd_eq(target).to_vector().cast_unsigned();
+            acc2 -= v2.simd_eq(target).to_vector().cast_unsigned();
+            acc3 -= v3.simd_eq(target).to_vector().cast_unsigned();
+        }
+        let sum16 = (acc0.pairwise_widening_add() + acc1.pairwise_widening_add())
+            + (acc2.pairwise_widening_add() + acc3.pairwise_widening_add());
+        count += sum16.reduce_sum() as usize;
+    }
+
+    // Remaining < 4 single vectors plus scalar tail.
+    let mut chunks = tail.chunks_exact(lanes);
+    if tail.len() >= lanes {
+        let mut acc = zero;
+        for chunk in &mut chunks {
+            let v = S::u8s::from_slice(simd, chunk);
+            acc -= v.simd_eq(target).to_vector().cast_unsigned();
+        }
+        count += acc.pairwise_widening_add().reduce_sum() as usize;
     }
     count += chunks.remainder().iter().filter(|&&b| b == needle).count();
     count
@@ -142,13 +294,10 @@ fn count_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> usize {
 
 /// Converts ASCII uppercase bytes (`A..=Z`) to lowercase in bulk.
 pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; input.len()];
     if input.len() < 16 {
-        for (dst, &b) in out.iter_mut().zip(input) {
-            *dst = b.to_ascii_lowercase();
-        }
-        return out;
+        return input.iter().map(u8::to_ascii_lowercase).collect();
     }
+    let mut out = vec![0u8; input.len()];
     dispatch!(level(), simd => to_ascii_lowercase_simd(simd, input, &mut out));
     out
 }
@@ -156,16 +305,56 @@ pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
 #[inline(always)]
 fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
     let lanes = S::u8s::LEN;
-    let lo = S::u8s::splat(simd, b'A');
-    let hi = S::u8s::splat(simd, b'Z');
+    let quad = lanes * 4;
+    let bias = S::u8s::splat(simd, 128u8.wrapping_sub(b'A'));
+    let limit = S::i8s::splat(simd, -128 + 26);
     let delta = S::u8s::splat(simd, 0x20);
-    let mut in_chunks = input.chunks_exact(lanes);
-    let mut out_chunks = out.chunks_exact_mut(lanes);
+
+    let mut in_quads = input.chunks_exact(quad);
+    let mut out_quads = out.chunks_exact_mut(quad);
+    for (src, dst) in (&mut in_quads).zip(&mut out_quads) {
+        let v0 = S::u8s::from_slice(simd, &src[..lanes]);
+        let v1 = S::u8s::from_slice(simd, &src[lanes..lanes * 2]);
+        let v2 = S::u8s::from_slice(simd, &src[lanes * 2..lanes * 3]);
+        let v3 = S::u8s::from_slice(simd, &src[lanes * 3..]);
+
+        let m0 = (v0 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m1 = (v1 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m2 = (v2 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m3 = (v3 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+
+        (v0 | (m0 & delta)).store_slice(&mut dst[..lanes]);
+        (v1 | (m1 & delta)).store_slice(&mut dst[lanes..lanes * 2]);
+        (v2 | (m2 & delta)).store_slice(&mut dst[lanes * 2..lanes * 3]);
+        (v3 | (m3 & delta)).store_slice(&mut dst[lanes * 3..]);
+    }
+
+    let mut in_chunks = in_quads.remainder().chunks_exact(lanes);
+    let mut out_chunks = out_quads.into_remainder().chunks_exact_mut(lanes);
     for (src, dst) in (&mut in_chunks).zip(&mut out_chunks) {
         let v = S::u8s::from_slice(simd, src);
-        let is_upper = v.simd_ge(lo) & v.simd_le(hi);
-        let lowered = is_upper.select(v | delta, v);
-        lowered.store_slice(dst);
+        let m = (v + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        (v | (m & delta)).store_slice(dst);
     }
     for (dst, &b) in out_chunks
         .into_remainder()
@@ -178,13 +367,10 @@ fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
 
 /// Converts ASCII lowercase bytes (`a..=z`) to uppercase in bulk.
 pub fn to_ascii_uppercase(input: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; input.len()];
     if input.len() < 16 {
-        for (dst, &b) in out.iter_mut().zip(input) {
-            *dst = b.to_ascii_uppercase();
-        }
-        return out;
+        return input.iter().map(u8::to_ascii_uppercase).collect();
     }
+    let mut out = vec![0u8; input.len()];
     dispatch!(level(), simd => to_ascii_uppercase_simd(simd, input, &mut out));
     out
 }
@@ -192,16 +378,56 @@ pub fn to_ascii_uppercase(input: &[u8]) -> Vec<u8> {
 #[inline(always)]
 fn to_ascii_uppercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
     let lanes = S::u8s::LEN;
-    let lo = S::u8s::splat(simd, b'a');
-    let hi = S::u8s::splat(simd, b'z');
-    let mask = S::u8s::splat(simd, !0x20u8);
-    let mut in_chunks = input.chunks_exact(lanes);
-    let mut out_chunks = out.chunks_exact_mut(lanes);
+    let quad = lanes * 4;
+    let bias = S::u8s::splat(simd, 128u8.wrapping_sub(b'a'));
+    let limit = S::i8s::splat(simd, -128 + 26);
+    let delta = S::u8s::splat(simd, 0x20);
+
+    let mut in_quads = input.chunks_exact(quad);
+    let mut out_quads = out.chunks_exact_mut(quad);
+    for (src, dst) in (&mut in_quads).zip(&mut out_quads) {
+        let v0 = S::u8s::from_slice(simd, &src[..lanes]);
+        let v1 = S::u8s::from_slice(simd, &src[lanes..lanes * 2]);
+        let v2 = S::u8s::from_slice(simd, &src[lanes * 2..lanes * 3]);
+        let v3 = S::u8s::from_slice(simd, &src[lanes * 3..]);
+
+        let m0 = (v0 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m1 = (v1 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m2 = (v2 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        let m3 = (v3 + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+
+        (v0 ^ (m0 & delta)).store_slice(&mut dst[..lanes]);
+        (v1 ^ (m1 & delta)).store_slice(&mut dst[lanes..lanes * 2]);
+        (v2 ^ (m2 & delta)).store_slice(&mut dst[lanes * 2..lanes * 3]);
+        (v3 ^ (m3 & delta)).store_slice(&mut dst[lanes * 3..]);
+    }
+
+    let mut in_chunks = in_quads.remainder().chunks_exact(lanes);
+    let mut out_chunks = out_quads.into_remainder().chunks_exact_mut(lanes);
     for (src, dst) in (&mut in_chunks).zip(&mut out_chunks) {
         let v = S::u8s::from_slice(simd, src);
-        let is_lower = v.simd_ge(lo) & v.simd_le(hi);
-        let uppered = is_lower.select(v & mask, v);
-        uppered.store_slice(dst);
+        let m = (v + bias)
+            .cast_signed()
+            .simd_lt(limit)
+            .to_vector()
+            .cast_unsigned();
+        (v ^ (m & delta)).store_slice(dst);
     }
     for (dst, &b) in out_chunks
         .into_remainder()
@@ -225,10 +451,26 @@ pub fn needs_json_escape(input: &[u8]) -> bool {
 #[inline(always)]
 fn needs_json_escape_simd<S: Simd>(simd: S, input: &[u8]) -> bool {
     let lanes = S::u8s::LEN;
+    let quad = lanes * 4;
     let ctrl = S::u8s::splat(simd, 0x20);
     let quote = S::u8s::splat(simd, b'"');
     let slash = S::u8s::splat(simd, b'\\');
-    let mut chunks = input.chunks_exact(lanes);
+    let mut quad_chunks = input.chunks_exact(quad);
+    for chunk in &mut quad_chunks {
+        let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
+        let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+        let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+        let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+        let has_ctrl = v0.min(v1).min(v2.min(v3)).simd_lt(ctrl);
+        let eq_q =
+            (v0.simd_eq(quote) | v1.simd_eq(quote)) | (v2.simd_eq(quote) | v3.simd_eq(quote));
+        let eq_s =
+            (v0.simd_eq(slash) | v1.simd_eq(slash)) | (v2.simd_eq(slash) | v3.simd_eq(slash));
+        if (has_ctrl | eq_q | eq_s).any_true() {
+            return true;
+        }
+    }
+    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
     for chunk in &mut chunks {
         let v = S::u8s::from_slice(simd, chunk);
         let hit = v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(slash);

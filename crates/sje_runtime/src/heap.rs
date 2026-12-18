@@ -274,6 +274,7 @@ const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
 pub struct JsObject {
     pub shape_id: u32,
     flags: u8,
+    pub is_error: bool,
     pub prototype: Option<ObjId>,
     pub slots: Vec<JsValue>,
     pub rare: Option<Box<ObjectRareData>>,
@@ -285,6 +286,7 @@ impl JsObject {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
             flags: 0,
+            is_error: false,
             prototype,
             slots: Vec::new(),
             rare: None,
@@ -296,6 +298,7 @@ impl JsObject {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
             flags: 0,
+            is_error: false,
             prototype,
             slots: Vec::with_capacity(cap),
             rare: None,
@@ -703,6 +706,8 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every mutation to `globals`.
+    pub globals_version: u64,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -739,6 +744,10 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
+    pub(crate) active_array_joins: Vec<ArrId>,
+    /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
+    pub(crate) error_to_string_depth: u32,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
@@ -943,6 +952,7 @@ impl Heap {
             },
             global_obj,
             globals: FxHashMap::default(),
+            globals_version: 1,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -964,8 +974,32 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            active_array_joins: Vec::new(),
+            error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
+    }
+
+    /// Pushes a temporary GC root and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_root(&mut self, val: JsValue) -> usize {
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(val);
+        mark
+    }
+
+    /// Pushes multiple temporary GC roots and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_roots(&mut self, vals: &[JsValue]) -> usize {
+        let mark = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(vals);
+        mark
+    }
+
+    /// Restores the temporary GC root stack to `mark`.
+    #[inline]
+    pub fn truncate_gc_roots(&mut self, mark: usize) {
+        self.temp_roots.truncate(mark);
     }
 
     /// Returns the address of the head of the native GC root frame list.
@@ -986,6 +1020,12 @@ impl Heap {
     /// Returns captured console output lines if capture is enabled.
     pub fn captured_output(&self) -> &[String] {
         self.captured_output.as_deref().unwrap_or(&[])
+    }
+
+    /// Looks up an already-interned string without allocating.
+    #[inline]
+    pub(crate) fn lookup_intern(&self, s: &str) -> Option<StrId> {
+        self.intern_map.get(s).copied()
     }
 
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
@@ -1371,6 +1411,7 @@ impl Heap {
     ) -> JsValue {
         let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
         let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
+        self.get_object_mut(obj).is_error = true;
         let k_name = self.well_known.name;
         let k_msg = self.well_known.message;
         let k_err = self.intern("error");
@@ -1441,6 +1482,7 @@ impl Heap {
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
         self.set_object_prop(self.global_obj, key, value);
     }
 
@@ -1448,6 +1490,7 @@ impl Heap {
     #[inline]
     pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
     }
 
     /// Gets a global binding by interned key.
@@ -2961,7 +3004,11 @@ impl Heap {
         }
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {
-                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                Some(
+                    ExoticObject::PromiseResolver { .. }
+                    | ExoticObject::BoundNative { .. }
+                    | ExoticObject::BoundFunction(_),
+                ) => {
                     return true;
                 }
                 Some(ExoticObject::Proxy(p)) => {
@@ -3324,6 +3371,11 @@ impl Heap {
                                     }
                                     ExoticObject::BoundNative { state, .. } => {
                                         worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::BoundFunction(bf) => {
+                                        worklist.push(bf.target);
+                                        worklist.push(bf.bound_this);
+                                        worklist.extend_from_slice(&bf.bound_args);
                                     }
                                     ExoticObject::RegExp(_) => {}
                                     ExoticObject::Proxy(p) => {

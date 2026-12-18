@@ -18,9 +18,9 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 
 pub use error::{JsError, JsResult};
 pub use exotic::{
-    AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, IterKind,
-    IteratorHelperState, Microtask, ModuleNamespaceState, PromiseReaction, PromiseState,
-    PromiseStatus,
+    AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
+    GeneratorStatus, IterKind, IteratorHelperState, Microtask, ModuleNamespaceState,
+    PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
@@ -71,7 +71,11 @@ mod tests {
 
         let o1 = heap.alloc_object();
         heap.set_object_prop(o1, kx, JsValue::from_i32(10));
+        let shape_x = heap.get_object(o1).shape_id;
         heap.set_object_prop(o1, ky, JsValue::from_i32(20));
+        let shape_xy = heap.get_object(o1).shape_id;
+        assert_eq!(heap.shapes.lookup_transition(shape_x, ky), Some(shape_xy));
+        assert_eq!(heap.shapes.lookup_transition(shape_x, kx), None);
 
         let o2 = heap.alloc_object();
         heap.set_object_prop(o2, kx, JsValue::from_i32(30));
@@ -122,11 +126,20 @@ mod tests {
             branch_shapes.push(heap.get_object(obj).shape_id);
         }
         for (&k, &expected_shape) in [ka, kb, kc, kd].iter().zip(branch_shapes.iter()) {
+            assert_eq!(
+                heap.shapes.lookup_transition(ShapeTable::EMPTY_SHAPE_ID, k),
+                Some(expected_shape)
+            );
             let obj = heap.alloc_object();
             heap.set_object_prop(obj, k, JsValue::from_i32(2));
             assert_eq!(heap.get_object(obj).shape_id, expected_shape);
             assert_eq!(heap.get_object_prop(obj, k), JsValue::from_i32(2));
         }
+
+        // Error objects remain fast-shape until integrity/rare-data flags are set.
+        let err_obj = heap.alloc_object();
+        heap.get_object_mut(err_obj).is_error = true;
+        assert!(heap.get_object(err_obj).is_fast_shape());
 
         // Fast-shape prototype set check must respect frozen/readonly ancestors and shadowing.
         let grand = heap.alloc_object();
@@ -424,5 +437,91 @@ mod tests {
             _ => panic!("expected WeakRef"),
         }
         assert!(weak_map_get(&heap, wm, dead_key).is_none());
+    }
+
+    #[test]
+    fn array_hole_inherited_property() {
+        let mut heap = Heap::new();
+        let arr = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::EMPTY]));
+        assert!(!heap.has_property(arr, JsValue::from_i32(0)).unwrap());
+        assert_eq!(
+            heap.get_element(arr, JsValue::from_i32(0)).unwrap(),
+            JsValue::UNDEFINED
+        );
+
+        let k0 = heap.intern("0");
+        heap.set_object_prop(heap.protos.array_proto, k0, JsValue::from_i32(42));
+        assert!(heap.has_property(arr, JsValue::from_i32(0)).unwrap());
+        assert_eq!(
+            heap.get_element(arr, JsValue::from_i32(0)).unwrap(),
+            JsValue::from_i32(42)
+        );
+
+        struct ReceiverInvoker;
+        impl JsInvoker for ReceiverInvoker {
+            fn invoke(
+                &mut self,
+                _heap: &mut Heap,
+                _callee: JsValue,
+                this_val: JsValue,
+                _args: &[JsValue],
+            ) -> JsResult<JsValue> {
+                Ok(this_val)
+            }
+        }
+        let getter =
+            JsValue::from_native_fn_id(heap.register_native_fn("get", 0, |_, _, t, _| Ok(t)));
+        let k1 = heap.intern("1");
+        heap.object_define_accessor(heap.protos.array_proto, PropKey::Str(k1), getter, false);
+        let hole_aid = heap.alloc_array(vec![JsValue::EMPTY, JsValue::EMPTY]);
+        let hole_arr = JsValue::from_arr_id(hole_aid);
+        let mut inv = ReceiverInvoker;
+        assert_eq!(
+            heap.get_element_invoker(&mut inv, hole_arr, JsValue::from_i32(1))
+                .unwrap(),
+            hole_arr
+        );
+        assert_eq!(
+            heap.get_prop_key_invoker(&mut inv, hole_arr, PropKey::Str(k1))
+                .unwrap(),
+            hole_arr
+        );
+
+        let extra = heap.alloc_object();
+        heap.object_define_accessor(extra, PropKey::Str(k0), getter, false);
+        heap.get_array_mut(hole_aid).extra_props = Some(extra);
+        assert_eq!(
+            heap.get_element_invoker(&mut inv, hole_arr, JsValue::from_i32(0))
+                .unwrap(),
+            hole_arr
+        );
+        assert_eq!(
+            heap.get_prop_key_invoker(&mut inv, hole_arr, PropKey::Str(k0))
+                .unwrap(),
+            hole_arr
+        );
+    }
+
+    #[test]
+    fn cyclic_value_to_string_guards_stack() {
+        let mut heap = Heap::new();
+        let err_oid = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+        heap.get_object_mut(err_oid).is_error = true;
+        let err_val = JsValue::from_obj_id(err_oid);
+        let k_name = heap.well_known.name;
+        let k_msg = heap.well_known.message;
+        let err_name = JsValue::from_str_id(heap.well_known.error);
+        heap.set_object_prop(err_oid, k_name, err_name);
+        heap.set_object_prop(err_oid, k_msg, err_val);
+        assert_eq!(heap.value_to_string(err_val), "Error: [object Error]");
+
+        heap.set_object_prop(err_oid, k_name, err_val);
+        heap.set_object_prop(err_oid, k_msg, JsValue::UNDEFINED);
+        assert_eq!(heap.value_to_string(err_val), "[object Error]");
+
+        let arr_id = heap.alloc_array(vec![JsValue::UNDEFINED]);
+        let arr_val = JsValue::from_arr_id(arr_id);
+        heap.get_array_mut(arr_id).elements[0] = arr_val;
+        assert_eq!(heap.value_to_string(arr_val), "");
     }
 }

@@ -111,6 +111,25 @@ impl ShapeTable {
         shape.key_to_slot.get(&key).copied()
     }
 
+    /// Looks up an existing outgoing transition from `shape_id` for `key` without creating one.
+    #[inline]
+    pub fn lookup_transition(&self, shape_id: u32, key: StrId) -> Option<u32> {
+        let shape = &self.shapes[shape_id as usize];
+        let inline_len = shape.inline_transitions_len as usize;
+        if inline_len > 0 {
+            if shape.inline_transitions[0].0 == key {
+                return Some(shape.inline_transitions[0].1);
+            }
+            if inline_len > 1 && shape.inline_transitions[1].0 == key {
+                return Some(shape.inline_transitions[1].1);
+            }
+        }
+        if !shape.transitions.is_empty() {
+            return shape.transitions.get(&key).copied();
+        }
+        None
+    }
+
     /// Transitions `shape_id` by appending `key`, returning `(new_shape_id, slot_index)`.
     /// Returns `None` if adding `key` exceeds `MAX_SHAPE_PROPERTIES`.
     #[inline]
