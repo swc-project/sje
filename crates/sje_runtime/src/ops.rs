@@ -1141,6 +1141,52 @@ impl Heap {
         self.get_prop_key_invoker(invoker, target, PropKey::Str(key))
     }
 
+    /// Copies own enumerable string and symbol properties from `src_val` onto
+    /// `dst_oid` per ECMA-262 `CopyDataProperties`, snapshotting all own keys
+    /// first and rechecking each key's current own descriptor and enumerability
+    /// before reading its value.
+    pub fn copy_data_properties(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        dst_oid: ObjId,
+        src_val: JsValue,
+    ) -> JsResult<()> {
+        let Some(src_oid) = src_val.as_obj_id() else {
+            return Ok(());
+        };
+        let keys = self.object_own_all_keys_mut(src_oid);
+        let syms = self.object_own_symbols(src_oid);
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(JsValue::from_obj_id(dst_oid));
+        self.temp_roots.push(src_val);
+        for &k in &keys {
+            self.temp_roots.push(JsValue::from_str_id(k));
+        }
+        let res = (|| -> JsResult<()> {
+            for k in keys {
+                if self
+                    .get_own_prop_attrs(src_oid, PropKey::Str(k))
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let v = self.get_property_invoker(invoker, src_val, k)?;
+                    self.set_object_prop(dst_oid, k, v);
+                }
+            }
+            for s in syms {
+                if self
+                    .get_own_prop_attrs(src_oid, PropKey::Sym(s))
+                    .is_some_and(|a| a.enumerable)
+                {
+                    let v = self.get_prop_key_invoker(invoker, src_val, PropKey::Sym(s))?;
+                    self.set_object_symbol_prop(dst_oid, s, v);
+                }
+            }
+            Ok(())
+        })();
+        self.temp_roots.truncate(root_len);
+        res
+    }
+
     /// Unified property read for string or symbol keys with accessor getter support.
     pub fn get_prop_key_invoker(
         &mut self,
@@ -1421,9 +1467,9 @@ impl Heap {
                 self.get_object(obj_id).exotic(),
                 Some(crate::exotic::ExoticObject::TypedArray(_))
             )
-            && let Ok(idx) = self.get_str(key).parse::<usize>()
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
         {
-            return self.typed_array_set_elem(invoker, obj_id, idx, value);
+            return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
@@ -1690,9 +1736,13 @@ impl Heap {
             if matches!(
                 self.get_object(oid).exotic(),
                 Some(crate::exotic::ExoticObject::TypedArray(_))
-            ) && let Ok(idx) = self.get_str(key_id).parse::<usize>()
+            ) && let Some(num) =
+                crate::binary::canonical_numeric_index_string(self.get_str(key_id))
             {
-                return Ok(idx < self.typed_array_len(oid));
+                let Some(len) = self.typed_array_len_checked(oid) else {
+                    return Ok(false);
+                };
+                return Ok(crate::binary::valid_integer_index(num, len).is_some());
             }
             return Ok(self.has_object_prop(oid, key_id));
         }
@@ -1744,6 +1794,17 @@ impl Heap {
         }
         let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let Some(num) =
+                crate::binary::canonical_numeric_index_string(self.get_str(key_id))
+            {
+                let Some(len) = self.typed_array_len_checked(oid) else {
+                    return true;
+                };
+                return crate::binary::valid_integer_index(num, len).is_none();
+            }
             return self.delete_object_prop(oid, key_id);
         }
         true

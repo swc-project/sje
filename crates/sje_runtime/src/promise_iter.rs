@@ -425,9 +425,47 @@ impl Heap {
         Ok(p)
     }
 
+    /// Settles any `Atomics.waitAsync` waiters whose deadline has expired with `"timed-out"`.
+    pub fn sweep_expired_atomic_waiters(&mut self) {
+        if self.atomic_waiters.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut expired = Vec::new();
+        self.atomic_waiters.retain(|w| {
+            if w.deadline.is_some_and(|d| d <= now) {
+                expired.push(w.promise);
+                false
+            } else {
+                true
+            }
+        });
+        if !expired.is_empty() {
+            let timed_out = JsValue::from_str_id(self.intern("timed-out"));
+            for p in expired {
+                self.fulfill_promise_direct(p, timed_out);
+            }
+        }
+    }
+
+    /// Returns `true` if queued microtasks or pending `Atomics.waitAsync` waiters
+    /// require checkpoint processing.
+    #[inline]
+    pub fn has_pending_microtask_work(&self) -> bool {
+        !self.microtasks.is_empty() || !self.atomic_waiters.is_empty()
+    }
+
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
-        while let Some(task) = self.microtasks.pop_front() {
+        self.sweep_expired_atomic_waiters();
+        loop {
+            let Some(task) = self.microtasks.pop_front() else {
+                self.sweep_expired_atomic_waiters();
+                if self.microtasks.is_empty() {
+                    break;
+                }
+                continue;
+            };
             let root_mark = self.root_microtask(&task);
             let res = self.run_microtask(invoker, task);
             self.truncate_gc_roots(root_mark);
@@ -816,7 +854,7 @@ impl Heap {
         {
             match self.get_object(oid).exotic() {
                 Some(ExoticObject::ArrayIterator { .. }) => {
-                    return Ok(self.step_array_iterator(oid));
+                    return self.step_array_iterator(oid);
                 }
                 Some(ExoticObject::StringIterator { .. }) => {
                     return Ok(self.step_string_iterator(oid));
@@ -921,15 +959,53 @@ impl Heap {
         Ok(out)
     }
 
-    fn step_array_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+    fn step_array_iterator(&mut self, oid: ObjId) -> JsResult<(JsValue, bool)> {
         let (target, idx, kind) = match self.get_object(oid).exotic() {
             Some(ExoticObject::ArrayIterator {
                 target,
                 index,
                 kind,
             }) => (*target, *index, *kind),
-            _ => return (JsValue::UNDEFINED, true),
+            _ => return Ok((JsValue::UNDEFINED, true)),
         };
+        if target.is_undefined() {
+            return Ok((JsValue::UNDEFINED, true));
+        }
+        if let Some(toid) = target.as_obj_id()
+            && matches!(
+                self.get_object(toid).exotic(),
+                Some(ExoticObject::TypedArray(_))
+            )
+        {
+            let Some(len) = self.typed_array_len_checked(toid) else {
+                return Err(JsError::type_error(
+                    "TypedArray buffer is detached or out of bounds",
+                ));
+            };
+            if idx >= len {
+                if let Some(ExoticObject::ArrayIterator { target, .. }) =
+                    self.get_object_mut(oid).exotic_mut()
+                {
+                    *target = JsValue::UNDEFINED;
+                }
+                return Ok((JsValue::UNDEFINED, true));
+            }
+            if let Some(ExoticObject::ArrayIterator { index, .. }) =
+                self.get_object_mut(oid).exotic_mut()
+            {
+                *index = idx + 1;
+            }
+            let val = match kind {
+                IterKind::Keys => JsValue::from_number(idx as f64),
+                IterKind::Values => self.typed_array_get_elem(toid, idx),
+                IterKind::Entries => {
+                    let elem = self.typed_array_get_elem(toid, idx);
+                    let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+                    JsValue::from_arr_id(pair)
+                }
+            };
+            return Ok((val, false));
+        }
         let (len, elem) = if let Some(aid) = target.as_arr_id() {
             let elems = &self.get_array(aid).elements;
             if idx < elems.len() {
@@ -950,7 +1026,12 @@ impl Heap {
             (0, JsValue::UNDEFINED)
         };
         if idx >= len {
-            return (JsValue::UNDEFINED, true);
+            if let Some(ExoticObject::ArrayIterator { target, .. }) =
+                self.get_object_mut(oid).exotic_mut()
+            {
+                *target = JsValue::UNDEFINED;
+            }
+            return Ok((JsValue::UNDEFINED, true));
         }
         if let Some(ExoticObject::ArrayIterator { index, .. }) =
             self.get_object_mut(oid).exotic_mut()
@@ -965,7 +1046,7 @@ impl Heap {
                 JsValue::from_arr_id(pair)
             }
         };
-        (val, false)
+        Ok((val, false))
     }
 
     fn step_string_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
@@ -1429,7 +1510,7 @@ fn builtin_iter_next(
         ));
     };
     let (val, done) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid),
+        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid)?,
         Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
         Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
         Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),
