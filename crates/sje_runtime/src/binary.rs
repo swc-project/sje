@@ -1654,15 +1654,22 @@ fn try_collect_iterable(
     if !iter.is_object_like() {
         return Err(JsError::type_error("Iterator result is not an object"));
     }
-    let mut out = Vec::new();
-    loop {
-        let (val, done) = heap.iterator_step(invoker, iter)?;
-        if done {
-            break;
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(iter);
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let mut out = Vec::new();
+        loop {
+            let (val, done) = heap.iterator_step(invoker, iter)?;
+            if done {
+                break;
+            }
+            heap.temp_roots.push(val);
+            out.push(val);
         }
-        out.push(val);
-    }
-    Ok(Some(out))
+        Ok(out)
+    })();
+    heap.temp_roots.truncate(root_len);
+    res.map(Some)
 }
 
 fn length_of_array_like(
@@ -1792,12 +1799,19 @@ fn ta_ctor_dispatch(
     // Overload 3: new TypedArray(iterable or array-like)
     if first.is_object_like() {
         if let Some(items) = try_collect_iterable(heap, invoker, first)? {
-            let buf = heap.alloc_array_buffer(items.len() * elem_sz, None, false)?;
-            let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
-            for (i, v) in items.into_iter().enumerate() {
-                heap.typed_array_set_elem(invoker, dst, i, v)?;
-            }
-            return Ok(JsValue::from_obj_id(dst));
+            let root_len = heap.temp_roots.len();
+            heap.temp_roots.extend_from_slice(&items);
+            let res = (|| -> JsResult<ObjId> {
+                let buf = heap.alloc_array_buffer(items.len() * elem_sz, None, false)?;
+                let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+                heap.temp_roots.push(JsValue::from_obj_id(dst));
+                for (i, v) in items.into_iter().enumerate() {
+                    heap.typed_array_set_elem(invoker, dst, i, v)?;
+                }
+                Ok(dst)
+            })();
+            heap.temp_roots.truncate(root_len);
+            return Ok(JsValue::from_obj_id(res?));
         }
         let len = length_of_array_like(heap, invoker, first)?;
         let byte_len = len
@@ -1805,10 +1819,17 @@ fn ta_ctor_dispatch(
             .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
         let buf = heap.alloc_array_buffer(byte_len, None, false)?;
         let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
-        for i in 0..len {
-            let v = heap.get_element_invoker(invoker, first, JsValue::from_number(i as f64))?;
-            heap.typed_array_set_elem(invoker, dst, i, v)?;
-        }
+        let root_len = heap.temp_roots.len();
+        heap.temp_roots.push(JsValue::from_obj_id(dst));
+        let res = (|| -> JsResult<()> {
+            for i in 0..len {
+                let v = heap.get_element_invoker(invoker, first, JsValue::from_number(i as f64))?;
+                heap.typed_array_set_elem(invoker, dst, i, v)?;
+            }
+            Ok(())
+        })();
+        heap.temp_roots.truncate(root_len);
+        res?;
         return Ok(JsValue::from_obj_id(dst));
     }
 
@@ -1850,17 +1871,24 @@ fn ta_static_from(
         ));
     }
     if let Some(items) = try_collect_iterable(heap, invoker, src)? {
-        let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
-        let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
-        for (i, item) in items.into_iter().enumerate() {
-            let mapped = if let Some(cb) = map_fn {
-                invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
-            } else {
-                item
-            };
-            heap.typed_array_set_elem(invoker, dst, i, mapped)?;
-        }
-        return Ok(JsValue::from_obj_id(dst));
+        let root_len = heap.temp_roots.len();
+        heap.temp_roots.extend_from_slice(&items);
+        let res = (|| -> JsResult<ObjId> {
+            let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
+            let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+            heap.temp_roots.push(JsValue::from_obj_id(dst));
+            for (i, item) in items.into_iter().enumerate() {
+                let mapped = if let Some(cb) = map_fn {
+                    invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
+                } else {
+                    item
+                };
+                heap.typed_array_set_elem(invoker, dst, i, mapped)?;
+            }
+            Ok(dst)
+        })();
+        heap.temp_roots.truncate(root_len);
+        return Ok(JsValue::from_obj_id(res?));
     }
     let len = length_of_array_like(heap, invoker, src)?;
     let byte_len = len
@@ -1868,15 +1896,22 @@ fn ta_static_from(
         .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
     let buf = heap.alloc_array_buffer(byte_len, None, false)?;
     let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
-    for i in 0..len {
-        let item = heap.get_element_invoker(invoker, src, JsValue::from_number(i as f64))?;
-        let mapped = if let Some(cb) = map_fn {
-            invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
-        } else {
-            item
-        };
-        heap.typed_array_set_elem(invoker, dst, i, mapped)?;
-    }
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(JsValue::from_obj_id(dst));
+    let res = (|| -> JsResult<()> {
+        for i in 0..len {
+            let item = heap.get_element_invoker(invoker, src, JsValue::from_number(i as f64))?;
+            let mapped = if let Some(cb) = map_fn {
+                invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_number(i as f64)])?
+            } else {
+                item
+            };
+            heap.typed_array_set_elem(invoker, dst, i, mapped)?;
+        }
+        Ok(())
+    })();
+    heap.temp_roots.truncate(root_len);
+    res?;
     Ok(JsValue::from_obj_id(dst))
 }
 
@@ -1893,9 +1928,16 @@ fn ta_static_of(
     let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
     let buf = heap.alloc_array_buffer(args.len() * kind.elem_size(), None, false)?;
     let dst = heap.alloc_typed_array(kind, buf, 0, Some(args.len()));
-    for (i, &v) in args.iter().enumerate() {
-        heap.typed_array_set_elem(invoker, dst, i, v)?;
-    }
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(JsValue::from_obj_id(dst));
+    let res = (|| -> JsResult<()> {
+        for (i, &v) in args.iter().enumerate() {
+            heap.typed_array_set_elem(invoker, dst, i, v)?;
+        }
+        Ok(())
+    })();
+    heap.temp_roots.truncate(root_len);
+    res?;
     Ok(JsValue::from_obj_id(dst))
 }
 

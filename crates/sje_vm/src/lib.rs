@@ -1042,6 +1042,27 @@ mod tests {
             &[],
         );
         assert_eq!(out, "timed-out");
+
+        let (out, gc_runs) = run_js_gc(
+            "Uint8Array.from([{ valueOf() { return 1; } }, { valueOf() { return 2; } }], (v, i) => { for (let j = 0; j < 200; j++) ({}); return +v + i; }).join(',');",
+            64,
+        );
+        assert!(gc_runs > 0);
+        assert_eq!(out, "1,3");
+
+        let (out, gc_runs) = run_js_gc(
+            "Uint8Array.from({ length: 2, get 0() { for (let j = 0; j < 200; j++) ({}); return 4; }, get 1() { for (let j = 0; j < 200; j++) ({}); return 5; } }, v => { for (let j = 0; j < 200; j++) ({}); return v * 2; }).join(',');",
+            64,
+        );
+        assert!(gc_runs > 0);
+        assert_eq!(out, "8,10");
+
+        let (out, gc_runs) = run_js_gc(
+            "new Uint8Array({ length: 2, get 0() { for (let j = 0; j < 200; j++) ({}); return 6; }, get 1() { for (let j = 0; j < 200; j++) ({}); return 7; } }).join(',');",
+            64,
+        );
+        assert!(gc_runs > 0);
+        assert_eq!(out, "6,7");
     }
 
     #[test]
