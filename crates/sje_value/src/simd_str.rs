@@ -292,6 +292,51 @@ fn count_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> usize {
     count
 }
 
+/// Calls `f` with the byte index of each occurrence of `needle` in `haystack`,
+/// in ascending order. Iteration stops early when `f` returns `false`.
+#[inline]
+pub fn for_each_byte(haystack: &[u8], needle: u8, mut f: impl FnMut(usize) -> bool) {
+    if haystack.len() < 16 {
+        for (i, &b) in haystack.iter().enumerate() {
+            if b == needle && !f(i) {
+                return;
+            }
+        }
+        return;
+    }
+    dispatch!(level(), simd => for_each_byte_simd(simd, haystack, needle, &mut f));
+}
+
+#[inline(always)]
+fn for_each_byte_simd<S: Simd>(
+    simd: S,
+    haystack: &[u8],
+    needle: u8,
+    mut f: impl FnMut(usize) -> bool,
+) {
+    let lanes = S::u8s::LEN;
+    let target = S::u8s::splat(simd, needle);
+    let mut offset = 0;
+    let mut chunks = haystack.chunks_exact(lanes);
+    for chunk in &mut chunks {
+        let v = S::u8s::from_slice(simd, chunk);
+        let mut bits = v.simd_eq(target).to_bitmask();
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            if !f(offset + tz) {
+                return;
+            }
+            bits &= bits - 1;
+        }
+        offset += lanes;
+    }
+    for (i, &b) in chunks.remainder().iter().enumerate() {
+        if b == needle && !f(offset + i) {
+            return;
+        }
+    }
+}
+
 /// Converts ASCII uppercase bytes (`A..=Z`) to lowercase in bulk.
 pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
     if input.len() < 16 {

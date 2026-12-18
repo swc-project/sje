@@ -986,6 +986,205 @@ impl Heap {
         })
     }
 
+    /// Allocates a runtime string from a borrowed slice, checking the intern table
+    /// before allocating when `s.len() <= 16`.
+    #[inline]
+    pub fn alloc_str(&mut self, s: &str) -> StrId {
+        if s.is_empty() {
+            return self.well_known.empty;
+        }
+        if s.len() <= 16 {
+            if let Some(&id) = self.intern_map.get(s) {
+                return id;
+            }
+            let owned = s.to_owned();
+            let id = self.alloc_string_raw(JsString::new(owned.clone(), true));
+            self.intern_map.insert(owned, id);
+            return id;
+        }
+        self.alloc_string_raw(JsString::new(s.to_owned(), false))
+    }
+
+    /// Allocates a runtime string from a borrowed slice when ASCII status is already known,
+    /// checking the intern table before allocating when `s.len() <= 16`.
+    #[inline]
+    pub fn alloc_str_with_ascii(&mut self, s: &str, is_ascii: bool) -> StrId {
+        if s.is_empty() {
+            return self.well_known.empty;
+        }
+        if s.len() <= 16 {
+            if let Some(&id) = self.intern_map.get(s) {
+                return id;
+            }
+            let owned = s.to_owned();
+            let hash = hash_bytes(owned.as_bytes());
+            let id = self.alloc_string_raw(JsString {
+                data: owned.clone(),
+                is_ascii,
+                hash,
+                interned: true,
+            });
+            self.intern_map.insert(owned, id);
+            return id;
+        }
+        let owned = s.to_owned();
+        let hash = hash_bytes(owned.as_bytes());
+        self.alloc_string_raw(JsString {
+            data: owned,
+            is_ascii,
+            hash,
+            interned: false,
+        })
+    }
+
+    /// Splits a heap string by a single-byte ASCII delimiter without cloning the haystack.
+    pub fn split_string_by_ascii_byte(
+        &mut self,
+        hay_id: StrId,
+        delim: u8,
+        limit: usize,
+    ) -> Vec<JsValue> {
+        debug_assert!(delim < 0x80);
+        debug_assert!(limit > 0);
+        if limit == 1 {
+            let first = {
+                let hay = self.get_string(hay_id);
+                simd_str::find_byte(hay.data.as_bytes(), delim).map(|pos| (pos, hay.is_ascii))
+            };
+            return match first {
+                None => vec![JsValue::from_str_id(hay_id)],
+                Some((0, _)) => vec![JsValue::from_str_id(self.well_known.empty)],
+                Some((pos, src_is_ascii)) => {
+                    let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+                    let part = &hay_js_str.data[..pos];
+                    let id = if src_is_ascii {
+                        self.alloc_str_with_ascii(part, true)
+                    } else {
+                        self.alloc_str(part)
+                    };
+                    self.strings[hay_id.index()] = Some(hay_js_str);
+                    vec![JsValue::from_str_id(id)]
+                }
+            };
+        }
+
+        let (initial_cap, reserve_strings) = {
+            let hay = self.get_string(hay_id);
+            let bytes = hay.data.as_bytes();
+            if limit > 256 {
+                let delim_count = simd_str::count_byte(bytes, delim);
+                if delim_count == 0 {
+                    return vec![JsValue::from_str_id(hay_id)];
+                }
+                let part_count = delim_count.saturating_add(1).min(limit);
+                let reserve = if bytes.len() > part_count.saturating_mul(16) {
+                    part_count.saturating_sub(self.free_strings.len())
+                } else {
+                    0
+                };
+                (part_count, reserve)
+            } else {
+                (limit.min(bytes.len() + 1), 0)
+            }
+        };
+        if reserve_strings > 0 {
+            self.strings.reserve(reserve_strings);
+        }
+
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let src_is_ascii = hay_js_str.is_ascii;
+        let hay = hay_js_str.data.as_str();
+        let mut parts = Vec::with_capacity(initial_cap);
+        let mut start = 0usize;
+        let mut found_any = false;
+
+        simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+            found_any = true;
+            let part = &hay[start..pos];
+            let id = if src_is_ascii {
+                self.alloc_str_with_ascii(part, true)
+            } else {
+                self.alloc_str(part)
+            };
+            parts.push(JsValue::from_str_id(id));
+            start = pos + 1;
+            parts.len() < limit
+        });
+
+        if !found_any {
+            self.strings[hay_id.index()] = Some(hay_js_str);
+            parts.push(JsValue::from_str_id(hay_id));
+            return parts;
+        }
+
+        if parts.len() < limit {
+            let tail = &hay[start..];
+            let id = if src_is_ascii {
+                self.alloc_str_with_ascii(tail, true)
+            } else {
+                self.alloc_str(tail)
+            };
+            parts.push(JsValue::from_str_id(id));
+        }
+
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
+    }
+
+    /// Splits a heap string into individual character strings without cloning the haystack.
+    pub fn split_string_chars(&mut self, hay_id: StrId, limit: usize) -> Vec<JsValue> {
+        debug_assert!(limit > 0);
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let hay = hay_js_str.data.as_str();
+        if hay.is_empty() {
+            self.strings[hay_id.index()] = Some(hay_js_str);
+            return Vec::new();
+        }
+        let parts = if hay_js_str.is_ascii {
+            let count = hay.len().min(limit);
+            let mut parts = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = self.alloc_str_with_ascii(&hay[i..i + 1], true);
+                parts.push(JsValue::from_str_id(id));
+            }
+            parts
+        } else {
+            let mut parts = Vec::new();
+            let mut buf = [0u8; 4];
+            for ch in hay.chars().take(limit) {
+                let s = ch.encode_utf8(&mut buf);
+                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
+                parts.push(JsValue::from_str_id(id));
+            }
+            parts
+        };
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
+    }
+
+    /// Splits a heap string by a non-empty string separator without cloning the haystack.
+    pub fn split_string_by_str(&mut self, hay_id: StrId, sep: &str, limit: usize) -> Vec<JsValue> {
+        debug_assert!(!sep.is_empty());
+        debug_assert!(limit > 0);
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let src_is_ascii = hay_js_str.is_ascii;
+        let hay = hay_js_str.data.as_str();
+        let parts = hay
+            .split(sep)
+            .take(limit)
+            .map(|part| {
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(part, true)
+                } else {
+                    self.alloc_str(part)
+                };
+                JsValue::from_str_id(id)
+            })
+            .collect();
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
+    }
+
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
         self.alloc_since_gc += 1;

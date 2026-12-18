@@ -4,7 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed};
-use sje_value::{JsValue, simd_str};
+use sje_value::{JsValue, StrId, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
@@ -2141,12 +2141,20 @@ fn string_split(
     let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !sep_val.is_undefined() && !sep_val.is_null() {
         let sym_split = heap.well_known_symbols.split;
-        let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
-        if heap.is_callable_val(splitter) {
-            return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
+        let needs_symbol_lookup = !sep_val.is_string()
+            || heap.has_object_symbol_prop(heap.protos.string_proto, sym_split);
+        if needs_symbol_lookup {
+            let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
+            if heap.is_callable_val(splitter) {
+                return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
+            }
         }
     }
-    let s = require_string(heap, this_val)?;
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
     let limit = if limit_val.is_undefined() {
         usize::MAX
     } else {
@@ -2156,21 +2164,51 @@ fn string_split(
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
     if sep_val.is_undefined() {
-        let id = heap.alloc_string(s);
+        let id = if let Some(hay_id) = this_val.as_str_id() {
+            hay_id
+        } else {
+            let s = heap.value_to_string(this_val);
+            heap.alloc_string(s)
+        };
         return Ok(JsValue::from_arr_id(
             heap.alloc_array(vec![JsValue::from_str_id(id)]),
         ));
     }
+    if let (Some(hay_id), Some(sep_id)) = (this_val.as_str_id(), sep_val.as_str_id()) {
+        let sep_bytes = heap.get_string(sep_id).data.as_bytes();
+        let parts = if sep_bytes.is_empty() {
+            heap.split_string_chars(hay_id, limit)
+        } else if sep_bytes.len() == 1 && sep_bytes[0] < 0x80 {
+            let delim = sep_bytes[0];
+            heap.split_string_by_ascii_byte(hay_id, delim, limit)
+        } else if hay_id == sep_id {
+            let empty = JsValue::from_str_id(heap.well_known.empty);
+            if limit == 1 {
+                vec![empty]
+            } else {
+                vec![empty, empty]
+            }
+        } else {
+            let sep = heap.get_string(sep_id).data.clone();
+            heap.split_string_by_str(hay_id, &sep, limit)
+        };
+        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+    }
+    let s = heap.value_to_string(this_val);
     let sep = heap.value_to_string(sep_val);
     let parts: Vec<JsValue> = if sep.is_empty() {
+        let mut buf = [0u8; 4];
         s.chars()
             .take(limit)
-            .map(|c| JsValue::from_str_id(heap.alloc_string(c.to_string())))
+            .map(|c| {
+                let ch = c.encode_utf8(&mut buf);
+                JsValue::from_str_id(heap.alloc_str_with_ascii(ch, c.is_ascii()))
+            })
             .collect()
     } else {
         s.split(&sep)
             .take(limit)
-            .map(|part| JsValue::from_str_id(heap.alloc_string(part.to_owned())))
+            .map(|part| JsValue::from_str_id(heap.alloc_str(part)))
             .collect()
     };
     Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
@@ -2744,6 +2782,59 @@ fn array_concat(
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
 }
 
+#[inline]
+fn i32_decimal_len(n: i32) -> usize {
+    let (neg, v) = if n < 0 {
+        (1usize, n.unsigned_abs())
+    } else {
+        (0usize, n as u32)
+    };
+    let digits = if v < 10 {
+        1
+    } else if v < 100 {
+        2
+    } else if v < 1_000 {
+        3
+    } else if v < 10_000 {
+        4
+    } else if v < 100_000 {
+        5
+    } else if v < 1_000_000 {
+        6
+    } else if v < 10_000_000 {
+        7
+    } else if v < 100_000_000 {
+        8
+    } else if v < 1_000_000_000 {
+        9
+    } else {
+        10
+    };
+    neg + digits
+}
+
+#[inline]
+fn fmt_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut idx = buf.len();
+    if v == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while v != 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            idx -= 1;
+            buf[idx] = b'-';
+        }
+    }
+    core::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits")
+}
+
 fn array_join(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2751,33 +2842,147 @@ fn array_join(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
-    let root_mark = heap.temp_roots_mark();
-    heap.push_temp_root(this_val);
+    enum JoinSep {
+        Comma,
+        Str(StrId),
+    }
+
     let len = heap.get_array(aid).elements.len();
     let sep = match args.first().copied() {
-        Some(v) if !v.is_undefined() => {
-            let sid_res = heap.to_string_checked(invoker, v);
-            let sid = match sid_res {
-                Ok(sid) => sid,
-                Err(err) => {
-                    heap.truncate_temp_roots(root_mark);
-                    return Err(err);
-                }
-            };
-            heap.get_str(sid).to_owned()
+        None => JoinSep::Comma,
+        Some(v) if v.is_undefined() => JoinSep::Comma,
+        Some(v) => {
+            if let Some(sid) = v.as_str_id() {
+                JoinSep::Str(sid)
+            } else {
+                let root_mark = heap.temp_roots_mark();
+                heap.push_temp_root(this_val);
+                let sid_res = heap.to_string_checked(invoker, v);
+                heap.truncate_temp_roots(root_mark);
+                JoinSep::Str(sid_res?)
+            }
         }
-        _ => ",".to_owned(),
     };
     if heap.active_array_joins.contains(&aid) {
-        heap.truncate_temp_roots(root_mark);
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
+    if len == 0 {
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
+    }
+    if len == 1
+        && let Some(el) = heap.get_array(aid).elements.first().copied()
+    {
+        if el.is_nullish() {
+            return Ok(JsValue::from_str_id(heap.well_known.empty));
+        }
+        if let Some(sid) = el.as_str_id() {
+            return Ok(JsValue::from_str_id(sid));
+        }
+        if let Some(b) = el.as_bool() {
+            return Ok(JsValue::from_str_id(if b {
+                heap.well_known.true_str
+            } else {
+                heap.well_known.false_str
+            }));
+        }
+        if let Some(i) = el.as_i32() {
+            let mut buf = [0u8; 12];
+            let s = fmt_i32_buf(i, &mut buf);
+            return Ok(JsValue::from_str_id(heap.alloc_str_with_ascii(s, true)));
+        }
+        if el.as_f64_only().is_some() || el.is_bigint() {
+            let s = heap.value_to_string(el);
+            return Ok(JsValue::from_str_id(heap.alloc_string_with_ascii(s, true)));
+        }
+    }
+
+    if len >= 2 {
+        let (sep_str, sep_is_ascii) = match sep {
+            JoinSep::Comma => (",", true),
+            JoinSep::Str(sid) => {
+                let js_str = heap.get_string(sid);
+                (js_str.data.as_str(), js_str.is_ascii)
+            }
+        };
+        let elems = &heap.get_array(aid).elements;
+        if elems.len() >= len {
+            let slice = &elems[..len];
+            let mut total_len = sep_str.len().saturating_mul(len - 1);
+            let mut all_ascii = sep_is_ascii;
+            let mut has_other = false;
+            let mut fast_ok = true;
+            for &el in slice {
+                if let Some(sid) = el.as_str_id() {
+                    let js_str = heap.get_string(sid);
+                    total_len = total_len.saturating_add(js_str.data.len());
+                    all_ascii &= js_str.is_ascii;
+                } else if let Some(i) = el.as_i32() {
+                    total_len = total_len.saturating_add(i32_decimal_len(i));
+                } else if el.is_nullish() {
+                    // Nullish elements contribute an empty string.
+                } else if let Some(b) = el.as_bool() {
+                    total_len = total_len.saturating_add(if b { 4 } else { 5 });
+                } else if el.as_f64_only().is_some() || el.is_bigint() {
+                    has_other = true;
+                    total_len = total_len.saturating_add(16);
+                } else {
+                    fast_ok = false;
+                    break;
+                }
+            }
+            if fast_ok {
+                if !has_other && total_len == 0 {
+                    return Ok(JsValue::from_str_id(heap.well_known.empty));
+                }
+
+                let mut out = String::with_capacity(total_len);
+                let mut i32_buf = [0u8; 12];
+                let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
+                    if let Some(sid) = el.as_str_id() {
+                        out.push_str(&heap.get_string(sid).data);
+                    } else if let Some(i) = el.as_i32() {
+                        out.push_str(fmt_i32_buf(i, i32_buf));
+                    } else if el.is_nullish() {
+                        // Nullish elements contribute an empty string.
+                    } else if let Some(b) = el.as_bool() {
+                        out.push_str(if b { "true" } else { "false" });
+                    } else {
+                        let tmp = heap.value_to_string(el);
+                        out.push_str(&tmp);
+                    }
+                };
+
+                push_elem(&mut out, &mut i32_buf, slice[0]);
+                if sep_str.is_empty() {
+                    for &el in &slice[1..] {
+                        push_elem(&mut out, &mut i32_buf, el);
+                    }
+                } else {
+                    for &el in &slice[1..] {
+                        out.push_str(sep_str);
+                        push_elem(&mut out, &mut i32_buf, el);
+                    }
+                }
+
+                return Ok(JsValue::from_str_id(
+                    heap.alloc_string_with_ascii(out, all_ascii),
+                ));
+            }
+        }
+    }
+
+    let sep_owned = match sep {
+        JoinSep::Comma => ",".to_owned(),
+        JoinSep::Str(sid) => heap.get_str(sid).to_owned(),
+    };
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(this_val);
     heap.active_array_joins.push(aid);
     let res = (|| -> JsResult<String> {
         let mut out = String::new();
         for idx in 0..len {
             if idx > 0 {
-                out.push_str(&sep);
+                out.push_str(&sep_owned);
             }
             let el =
                 heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
