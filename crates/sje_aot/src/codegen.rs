@@ -93,6 +93,8 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::SetProp { .. }
             | Instr::GetElem { .. }
             | Instr::SetElem { .. }
+            | Instr::DefineOwnProp { .. }
+            | Instr::DefineDataProp { .. }
             | Instr::DeleteElem { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
@@ -292,12 +294,15 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
+            | Instr::GetTemplateObject { .. }
+            | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }
@@ -307,6 +312,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::GetWithVar { .. }
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
+            | Instr::MakeSuppressedError { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
@@ -429,6 +435,8 @@ struct HelperIds {
     set_prop: ClFuncId,
     get_elem: ClFuncId,
     set_elem: ClFuncId,
+    define_own_prop: ClFuncId,
+    define_data_prop: ClFuncId,
     delete_elem: ClFuncId,
     object_keys: ClFuncId,
     set_proto: ClFuncId,
@@ -515,7 +523,12 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
             &[ptr_ty, i64t, i64t],
             Some(i64t),
         )?,
-        object_spread: decl(module, "sje_rt_object_spread", &[ptr_ty, i64t, i64t], None)?,
+        object_spread: decl(
+            module,
+            "sje_rt_object_spread",
+            &[ptr_ty, i64t, i64t],
+            Some(i64t),
+        )?,
         get_prop: decl(
             module,
             "sje_rt_get_prop",
@@ -532,6 +545,18 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
         set_elem: decl(
             module,
             "sje_rt_set_elem",
+            &[ptr_ty, i64t, i64t, i64t],
+            Some(i64t),
+        )?,
+        define_own_prop: decl(
+            module,
+            "sje_rt_define_own_prop",
+            &[ptr_ty, i64t, i32t, i64t],
+            Some(i64t),
+        )?,
+        define_data_prop: decl(
+            module,
+            "sje_rt_define_data_prop",
             &[ptr_ty, i64t, i64t, i64t],
             Some(i64t),
         )?,
@@ -1043,6 +1068,8 @@ fn lower_function<M: Module>(
     let h_set_prop = cl_module.declare_func_in_func(helpers.set_prop, b.func);
     let h_get_elem = cl_module.declare_func_in_func(helpers.get_elem, b.func);
     let h_set_elem = cl_module.declare_func_in_func(helpers.set_elem, b.func);
+    let h_define_own_prop = cl_module.declare_func_in_func(helpers.define_own_prop, b.func);
+    let h_define_data_prop = cl_module.declare_func_in_func(helpers.define_data_prop, b.func);
     let h_delete_elem = cl_module.declare_func_in_func(helpers.delete_elem, b.func);
     let h_object_keys = cl_module.declare_func_in_func(helpers.object_keys, b.func);
     let h_set_proto = cl_module.declare_func_in_func(helpers.set_proto, b.func);
@@ -1657,7 +1684,9 @@ fn lower_function<M: Module>(
             Instr::ObjectSpread { obj, src } => {
                 let o = b.use_var(vars[obj as usize]);
                 let s = b.use_var(vars[src as usize]);
-                b.ins().call(h_object_spread, &[ctx_val, o, s]);
+                let call = b.ins().call(h_object_spread, &[ctx_val, o, s]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
             }
             Instr::GetProp { dst, obj, key, ic } => {
                 let o = b.use_var(vars[obj as usize]);
@@ -1728,6 +1757,24 @@ fn lower_function<M: Module>(
                     h_set_elem,
                     exc_block,
                 );
+            }
+            Instr::DefineOwnProp { obj, key, val } => {
+                let o = b.use_var(vars[obj as usize]);
+                let k = b.ins().iconst(types::I32, i64::from(key));
+                let v = b.use_var(vars[val as usize]);
+                roots.spill(&mut b);
+                let call = b.ins().call(h_define_own_prop, &[ctx_val, o, k, v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+            }
+            Instr::DefineDataProp { obj, key, val } => {
+                let o = b.use_var(vars[obj as usize]);
+                let k = b.use_var(vars[key as usize]);
+                let v = b.use_var(vars[val as usize]);
+                roots.spill(&mut b);
+                let call = b.ins().call(h_define_data_prop, &[ctx_val, o, k, v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
             }
             Instr::DeleteElem { dst, obj, key } => {
                 let o = b.use_var(vars[obj as usize]);
@@ -1899,12 +1946,15 @@ fn lower_function<M: Module>(
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
+            | Instr::GetTemplateObject { .. }
+            | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }
@@ -1914,6 +1964,7 @@ fn lower_function<M: Module>(
             | Instr::GetWithVar { .. }
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
+            | Instr::MakeSuppressedError { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }

@@ -699,7 +699,7 @@ impl Heap {
     pub fn ordinary_own_keys(&mut self, target: JsValue) -> JsResult<Vec<PropKey>> {
         let mut keys = Vec::new();
         if let Some(oid) = target.as_obj_id() {
-            for s in self.object_own_all_keys(oid) {
+            for s in self.object_own_all_keys_mut(oid) {
                 keys.push(PropKey::Str(s));
             }
             for sym in self.object_own_symbols(oid) {
@@ -1036,22 +1036,23 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
-        if let PropKey::Str(s) = key
+        if let PropKey::Str(k) = key
             && matches!(
                 self.get_object(oid).exotic(),
                 Some(ExoticObject::TypedArray(_))
             )
-            && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
+            && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(k))
         {
-            return Ok(
-                match numeric_idx.filter(|&idx| idx < self.typed_array_len(oid)) {
-                    Some(idx) => {
-                        let val = self.typed_array_get_elem(oid, idx);
-                        JsValue::from_obj_id(self.alloc_data_descriptor_obj(val, true, true, true))
-                    }
-                    None => JsValue::UNDEFINED,
-                },
-            );
+            let Some(len) = self.typed_array_len_checked(oid) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let Some(idx) = crate::binary::valid_integer_index(num, len) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let val = self.typed_array_get_elem(oid, idx);
+            return Ok(JsValue::from_obj_id(
+                self.alloc_data_descriptor_obj(val, true, true, true),
+            ));
         }
         let Some(attrs) = self.get_own_prop_attrs(oid, key) else {
             return Ok(JsValue::UNDEFINED);
@@ -1144,41 +1145,17 @@ impl Heap {
             ));
         }
         if let Some(oid) = target.as_obj_id() {
-            if let PropKey::Str(s) = key
-                && matches!(
-                    self.get_object(oid).exotic(),
-                    Some(ExoticObject::TypedArray(_))
-                )
-                && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
-            {
-                let Some(idx) = numeric_idx else {
-                    return Ok(false);
-                };
-                if idx >= self.typed_array_len(oid)
-                    || is_accessor
-                    || configurable == Some(false)
-                    || enumerable == Some(false)
-                    || writable == Some(false)
-                {
-                    return Ok(false);
-                }
-                if let Some(v) = value {
-                    self.typed_array_set_elem(invoker, oid, idx, v)?;
-                }
-                return Ok(true);
-            }
-            return Ok(self
-                .object_define_own_property(
-                    oid,
-                    key,
-                    value,
-                    writable,
-                    get,
-                    set,
-                    enumerable,
-                    configurable,
-                )
-                .is_ok());
+            return self.object_define_own_property_invoker(
+                invoker,
+                oid,
+                key,
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            );
         }
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(s) = key {
@@ -1212,6 +1189,9 @@ impl Heap {
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let arr = self.get_array(aid);
+                    if arr.frozen {
+                        return Ok(false);
+                    }
                     let exists = idx < arr.elements.len();
                     if !exists && !arr.length_writable {
                         return Ok(false);
@@ -1286,6 +1266,9 @@ impl Heap {
                     self.sync_array_view(aid);
                     return Ok(true);
                 }
+            }
+            if self.get_array(aid).frozen {
+                return Ok(false);
             }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,

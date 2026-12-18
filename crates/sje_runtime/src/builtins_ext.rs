@@ -957,6 +957,9 @@ fn array_copy_within(
         .map(|n| clamp_idx(n, len))
         .unwrap_or(len);
     let count = end.saturating_sub(from).min(len.saturating_sub(to));
+    if h.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
+    }
     if h.get_array(aid).extra_props.is_some() {
         if from < to && to < from + count {
             for offset in (0..count).rev() {
@@ -2443,7 +2446,7 @@ fn serialize_json_prop(
                         })
                         .collect()
                 } else {
-                    heap.object_own_keys(oid)
+                    heap.object_own_keys_mut(oid)
                 };
                 ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
             }

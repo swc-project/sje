@@ -50,11 +50,15 @@ impl AotContext {
         unsafe { &mut *self.vm }
     }
 
-    /// Synchronizes cached slab base pointers after any operation that may grow
-    /// `Heap::fast_arrays` or `Heap::fast_objects`.
+    /// Synchronizes cached slab and prepared-module base pointers after any
+    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`, or
+    /// `Vm::prepared` (for example via `eval` or `Function`).
     #[inline(always)]
     pub(crate) unsafe fn refresh_views(&mut self) {
         let heap = unsafe { &*self.heap };
+        let vm = unsafe { &*self.vm };
+        self.consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
+        self.str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
     }
@@ -111,6 +115,14 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sje_rt_set_prop", sje_rt_set_prop as *const u8),
         ("sje_rt_get_elem", sje_rt_get_elem as *const u8),
         ("sje_rt_set_elem", sje_rt_set_elem as *const u8),
+        (
+            "sje_rt_define_own_prop",
+            sje_rt_define_own_prop as *const u8,
+        ),
+        (
+            "sje_rt_define_data_prop",
+            sje_rt_define_data_prop as *const u8,
+        ),
         ("sje_rt_delete_elem", sje_rt_delete_elem as *const u8),
         ("sje_rt_object_keys", sje_rt_object_keys as *const u8),
         ("sje_rt_set_proto", sje_rt_set_proto as *const u8),
@@ -542,17 +554,18 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
     }
 }
 
-unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) {
+unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
-        if let (Some(dst_oid), Some(src_oid)) = (v(obj).as_obj_id(), v(src).as_obj_id()) {
-            let keys = heap.object_own_keys(src_oid);
-            for k in keys {
-                let val = heap.get_object_prop(src_oid, k);
-                heap.set_object_prop(dst_oid, k, val);
-            }
-        }
+        let vm = (*ctx).vm();
+        let res = if let Some(dst_oid) = v(obj).as_obj_id() {
+            heap.copy_data_properties(vm, dst_oid, v(src))
+                .map(|()| JsValue::UNDEFINED)
+        } else {
+            Ok(JsValue::UNDEFINED)
+        };
         (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
@@ -619,6 +632,42 @@ unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, v
     }
 }
 
+unsafe extern "C" fn sje_rt_define_own_prop(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    val: u64,
+) -> u64 {
+    unsafe {
+        let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .create_data_property_str(vm, v(obj), key, v(val))
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_define_data_prop(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    val: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .to_prop_key_invoker(vm, v(key))
+            .and_then(|pk| heap.create_data_property(vm, v(obj), pk, v(val)))
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
 unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -636,7 +685,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
         let heap = (*ctx).heap();
         let target = v(obj);
         let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-            heap.object_own_keys(oid)
+            heap.object_own_keys_mut(oid)
                 .into_iter()
                 .map(JsValue::from_str_id)
                 .collect()
@@ -747,6 +796,7 @@ unsafe extern "C" fn sje_rt_call_method(
             }
             Err(e) => {
                 vm.prepared.ics[proto_id as usize][ic_idx as usize] = ic;
+                (*ctx).refresh_views();
                 (*ctx).last_error = Some(e);
                 return EXCEPTION_SENTINEL;
             }

@@ -84,7 +84,7 @@ impl AotEngine {
                 .last_error
                 .unwrap_or_else(|| JsError::error("Unknown native exception")))
         } else {
-            if !heap.microtasks.is_empty() {
+            if heap.has_pending_microtask_work() {
                 heap.drain_microtasks(vm)?;
             }
             Ok(JsValue::from_raw_bits(raw))
@@ -145,6 +145,17 @@ mod tests {
         (out_vm, out_aot)
     }
 
+    fn run_aot_native_err(src: &str) -> (bool, Vec<String>) {
+        let m = compile_source(src, "parity.js").unwrap();
+        let engine = AotEngine::compile(&m).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut h = Heap::new();
+        h.enable_output_capture();
+        let mut vm = Vm::new(m, &mut h);
+        let is_err = engine.execute(&mut vm, &mut h).is_err();
+        (is_err, h.captured_output().to_vec())
+    }
+
     #[test]
     fn vm_and_aot_parity() {
         let (vm, aot) = run_both(
@@ -194,6 +205,15 @@ mod tests {
         assert_eq!(vm, "21,101,bigint");
         assert_eq!(vm, aot);
 
+        // Object literal data properties replace prior accessors and remain AOT-eligible
+        let lit_src = "let hits = 0; const k = 'y'; const o = { get x() { return 1; }, set x(v) { hits++; }, x: 2, set y(v) { hits++; }, [k]: 3 }; [o.x, o.y, hits].join(',');";
+        let lit_mod = compile_source(lit_src, "lit.js").unwrap();
+        let lit_eng = AotEngine::compile(&lit_mod).unwrap();
+        assert!(lit_eng.entry_ptr.is_some());
+        let (vm, aot) = run_both(lit_src);
+        assert_eq!(vm, "2,3,0");
+        assert_eq!(vm, aot);
+
         // Layer 2 syntax, classes, private fields, optional chaining, and try/finally parity
         let (vm, aot) = run_both(
             "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",
@@ -239,6 +259,37 @@ mod tests {
             "const d = new Date('2026-06-15T00:00:00Z'); const s = new Set([1, 2]).union(new Set([2, 3])); [d.getUTCFullYear(), Math.sumPrecise([1e20, 1, -1e20]), [...s].join(','), JSON.stringify({ n: JSON.rawJSON('99') })].join('|');",
         );
         assert_eq!(vm, "2026|1|1,2,3|{\"n\":99}");
+        assert_eq!(vm, aot);
+
+        // Object spread getter exception aborts AOT execution without running later side effects
+        let (is_err, output) = run_aot_native_err(
+            "const o = { get x() { throw new Error('boom'); } }; const copy = { ...o }; console.log('after'); copy;",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { delete this.b; return 1; }, b: 2 }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "let bRead = false; const s = { get a() { Object.defineProperty(this, 'b', { enumerable: false }); return 1; }, get b() { bRead = true; return 2; } }; [Object.keys({ ...s }).join(','), bRead].join('|');",
+        );
+        assert_eq!(vm, "a|false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { Object.defineProperty(this, 'b', { enumerable: true }); return 1; } }; Object.defineProperty(s, 'b', { value: 2, enumerable: false, configurable: true }); const c = { ...s }; [Object.keys(c).join(','), c.b].join('|');",
+        );
+        assert_eq!(vm, "a,b|2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { this.added = 9; return 1; } }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
         assert_eq!(vm, aot);
     }
 
@@ -329,6 +380,21 @@ mod tests {
             1,
             &loop_mod.functions[1]
         ));
+    }
+
+    #[test]
+    fn dynamic_eval_refreshes_aot_views() {
+        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += eval('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
+        let module = compile_source(src, "eval_refresh.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        assert_eq!(heap.value_to_string(val), "2262|after-eval|2");
+
+        let (vm_out, aot_out) = run_both(src);
+        assert_eq!(vm_out, aot_out);
     }
 
     fn run_native_aot(src: &str) -> JsResult<JsValue> {

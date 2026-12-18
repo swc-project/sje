@@ -99,8 +99,8 @@ struct ModFlags {
 
 #[derive(Clone, Debug)]
 enum CharClassAtom {
-    Single(char),
-    Range(char, char),
+    Single(u32),
+    Range(u32, u32),
     Digit(bool), // true = \d, false = \D
     Word(bool),  // true = \w, false = \W
     Space(bool), // true = \s, false = \S
@@ -108,9 +108,19 @@ enum CharClassAtom {
 }
 
 #[derive(Clone, Debug)]
+struct QuantNode {
+    body: Box<Node>,
+    min: usize,
+    max: Option<usize>,
+    greedy: bool,
+    capture_range: (usize, usize),
+    deterministic: bool,
+}
+
+#[derive(Clone, Debug)]
 enum Node {
     Empty,
-    Literal(char),
+    Literal(u32),
     Dot,
     Class {
         negated: bool,
@@ -128,13 +138,7 @@ enum Node {
         body: Box<Node>,
         mods: Option<ModFlags>,
     },
-    Quant {
-        body: Box<Node>,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        capture_range: (usize, usize),
-    },
+    Quant(QuantNode),
     Backref(usize),
     NamedBackref(String),
     Lookahead {
@@ -163,7 +167,7 @@ pub struct CompiledRegExp {
 /// Result of a single RegExp match execution.
 #[derive(Clone, Debug)]
 pub struct RegExpMatch {
-    /// Byte offsets `(start, end)` in the UTF-8 input string for group 0 (full match) and 1..=N.
+    /// UTF-16 code-unit offsets `(start, end)` in the input string for group 0 (full match) and 1..=N.
     pub captures: Vec<Option<(usize, usize)>>,
 }
 
@@ -173,12 +177,106 @@ pub struct RegExpState {
     pub compiled: Arc<CompiledRegExp>,
 }
 
+/// Cached ASCII/UTF-16 view of a JS string for zero-overhead ASCII slicing and safe UTF-16 slicing.
+struct Utf16Input<'a> {
+    raw: &'a str,
+    is_ascii: bool,
+    units: Option<Vec<u16>>,
+}
+
+impl<'a> Utf16Input<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        let is_ascii = simd_str::is_ascii(raw.as_bytes());
+        let units = if is_ascii {
+            None
+        } else {
+            Some(raw.encode_utf16().collect())
+        };
+        Self {
+            raw,
+            is_ascii,
+            units,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match &self.units {
+            None => self.raw.len(),
+            Some(u) => u.len(),
+        }
+    }
+
+    #[inline]
+    fn slice(&self, start: usize, end: usize) -> String {
+        match &self.units {
+            None => self.raw[start..end].to_owned(),
+            Some(u) => String::from_utf16_lossy(&u[start..end]),
+        }
+    }
+}
+
+/// Accumulates replacement output while preserving raw UTF-16 code units until assembly completes.
+enum ReplaceOutput {
+    Ascii(String),
+    Utf16(Vec<u16>),
+}
+
+impl ReplaceOutput {
+    #[inline]
+    fn for_input(input: &Utf16Input<'_>) -> Self {
+        if input.is_ascii {
+            Self::Ascii(String::with_capacity(input.raw.len()))
+        } else {
+            Self::Utf16(Vec::with_capacity(input.len()))
+        }
+    }
+
+    #[inline]
+    fn push_input_slice(&mut self, input: &Utf16Input<'_>, start: usize, end: usize) {
+        match (self, &input.units) {
+            (Self::Ascii(out), None) => out.push_str(&input.raw[start..end]),
+            (Self::Utf16(out), Some(u)) => out.extend_from_slice(&u[start..end]),
+            (Self::Utf16(out), None) => out.extend(input.raw[start..end].encode_utf16()),
+            (Self::Ascii(out), Some(u)) => out.push_str(&String::from_utf16_lossy(&u[start..end])),
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Ascii(out) => out.push_str(s),
+            Self::Utf16(out) => out.extend(s.encode_utf16()),
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        match self {
+            Self::Ascii(out) => out.push(ch),
+            Self::Utf16(out) => {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
+        }
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Ascii(out) => out,
+            Self::Utf16(units) => String::from_utf16_lossy(&units),
+        }
+    }
+}
+
 impl CompiledRegExp {
     pub fn compile(pattern: &str, flags_str: &str) -> JsResult<Self> {
         let flags = RegExpFlags::parse(flags_str)?;
         let mut parser = Parser::new(pattern, flags);
         let root = parser.parse_alt()?;
-        if parser.pos < parser.chars.len() {
+        if parser.pos < parser.units.len() {
             return Err(JsError::syntax_error("Unmatched ')' in regular expression"));
         }
         let ascii_prefix = if !flags.ignore_case && !flags.sticky {
@@ -200,21 +298,40 @@ impl CompiledRegExp {
         })
     }
 
-    /// Executes the compiled RegExp on `input` starting at UTF-8 byte offset `start_byte`.
-    pub fn exec_at(&self, input: &str, start_byte: usize) -> Option<RegExpMatch> {
-        let is_ascii = simd_str::is_ascii(input.as_bytes());
+    /// Executes the compiled RegExp on `input` starting at UTF-16 code-unit offset `start_u16`.
+    pub fn exec_at(&self, input: &str, start_u16: usize) -> Option<RegExpMatch> {
+        let u16_input = Utf16Input::new(input);
+        self.exec_at_input(&u16_input, start_u16)
+    }
+
+    fn exec_at_input(&self, input: &Utf16Input<'_>, start_u16: usize) -> Option<RegExpMatch> {
         let unicode_buf;
-        let chars = if is_ascii {
-            InputChars::Ascii(input.as_bytes())
+        let (chars, u16_len) = if input.is_ascii {
+            (InputChars::Ascii(input.raw.as_bytes()), input.raw.len())
+        } else if self.flags.unicode || self.flags.unicode_sets {
+            let mut u16_pos = 0usize;
+            unicode_buf = input
+                .raw
+                .chars()
+                .map(|c| {
+                    let off = u16_pos;
+                    u16_pos += c.len_utf16();
+                    (off, c)
+                })
+                .collect::<Vec<(usize, char)>>();
+            (InputChars::Unicode(&unicode_buf), u16_pos)
         } else {
-            unicode_buf = input.char_indices().collect::<Vec<(usize, char)>>();
-            InputChars::Unicode(&unicode_buf)
+            let units = input.units.as_deref().unwrap();
+            (InputChars::Utf16(units), units.len())
         };
+        if start_u16 > u16_len {
+            return None;
+        }
         let char_len = chars.len();
-        let start_char = if start_byte >= input.len() {
+        let start_char = if start_u16 == u16_len {
             char_len
         } else {
-            chars.byte_to_char(start_byte)
+            chars.u16_to_idx(start_u16)
         };
 
         let mods = ModFlags {
@@ -226,20 +343,28 @@ impl CompiledRegExp {
         let mut caps = vec![None; self.num_captures + 1];
 
         if self.flags.sticky {
-            return self.match_from(chars, input.len(), start_char, mods, &mut caps);
+            let actual_u16 = if start_char >= char_len {
+                u16_len
+            } else {
+                chars.u16_at(start_char)
+            };
+            if actual_u16 != start_u16 {
+                return None;
+            }
+            return self.match_from(chars, u16_len, start_char, mods, &mut caps);
         }
 
         // SIMD ASCII prefix fast-forward when applicable.
         if let Some(ref prefix) = self.ascii_prefix
             && !prefix.is_empty()
-            && is_ascii
+            && input.is_ascii
         {
-            let bytes = input.as_bytes();
-            let mut bpos = start_byte;
+            let bytes = input.raw.as_bytes();
+            let mut bpos = start_u16;
             while bpos <= bytes.len() {
                 let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
                 let cand = bpos + rel;
-                if let Some(m) = self.match_from(chars, input.len(), cand, mods, &mut caps) {
+                if let Some(m) = self.match_from(chars, u16_len, cand, mods, &mut caps) {
                     return Some(m);
                 }
                 bpos = cand + 1;
@@ -248,7 +373,7 @@ impl CompiledRegExp {
         }
 
         for pos in start_char..=char_len {
-            if let Some(m) = self.match_from(chars, input.len(), pos, mods, &mut caps) {
+            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps) {
                 return Some(m);
             }
         }
@@ -258,7 +383,7 @@ impl CompiledRegExp {
     fn match_from(
         &self,
         chars: InputChars<'_>,
-        byte_len: usize,
+        u16_len: usize,
         start_char: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
@@ -266,14 +391,14 @@ impl CompiledRegExp {
         caps.fill(None);
         let mut matcher = Matcher {
             chars,
-            byte_len,
+            u16_len,
             named_groups: &self.named_groups,
             steps: 0,
         };
-        let end_char = matcher.eval(&self.root, start_char, mods, caps, false)?;
-        let start_b = matcher.char_to_byte(start_char);
-        let end_b = matcher.char_to_byte(end_char);
-        caps[0] = Some((start_b, end_b));
+        let end_char = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)?;
+        let start_u = matcher.idx_to_u16(start_char);
+        let end_u = matcher.idx_to_u16(end_char);
+        caps[0] = Some((start_u, end_u));
         Some(RegExpMatch {
             captures: std::mem::take(caps),
         })
@@ -282,12 +407,12 @@ impl CompiledRegExp {
 
 fn extract_ascii_prefix(node: &Node) -> Option<Vec<u8>> {
     match node {
-        Node::Literal(c) if c.is_ascii() => Some(vec![*c as u8]),
+        Node::Literal(c) if *c < 128 => Some(vec![*c as u8]),
         Node::Seq(items) => {
             let mut out = Vec::new();
             for item in items {
                 if let Node::Literal(c) = item
-                    && c.is_ascii()
+                    && *c < 128
                 {
                     out.push(*c as u8);
                 } else {
@@ -307,38 +432,72 @@ fn extract_ascii_prefix(node: &Node) -> Option<Vec<u8>> {
 // Recursive-Descent RegExp Parser
 // ============================================================================
 
+fn parse_decimal_units(units: &[u32]) -> usize {
+    let mut val = 0usize;
+    for &u in units {
+        val = val
+            .saturating_mul(10)
+            .saturating_add((u - '0' as u32) as usize);
+    }
+    val
+}
+
 struct Parser {
-    chars: Vec<char>,
+    units: Vec<u32>,
     pos: usize,
     flags: RegExpFlags,
+    active_mods: ModFlags,
     capture_count: usize,
     named_groups: Vec<(String, Vec<usize>)>,
 }
 
 impl Parser {
     fn new(pattern: &str, flags: RegExpFlags) -> Self {
+        let units = if flags.unicode || flags.unicode_sets {
+            pattern.chars().map(u32::from).collect()
+        } else {
+            pattern.encode_utf16().map(u32::from).collect()
+        };
         Self {
-            chars: pattern.chars().collect(),
+            units,
             pos: 0,
             flags,
+            active_mods: ModFlags {
+                ignore_case: flags.ignore_case,
+                multiline: flags.multiline,
+                dot_all: flags.dot_all,
+            },
             capture_count: 0,
             named_groups: Vec::new(),
         }
     }
 
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+    fn peek(&self) -> Option<u32> {
+        self.units.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<char> {
-        let c = self.chars.get(self.pos).copied()?;
+    fn peek_is(&self, ch: char) -> bool {
+        self.peek() == Some(ch as u32)
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        let u = self.units.get(self.pos).copied()?;
         self.pos += 1;
-        Some(c)
+        Some(u)
+    }
+
+    fn units_to_string(&self, units: &[u32]) -> String {
+        if self.flags.unicode || self.flags.unicode_sets {
+            units.iter().filter_map(|&u| char::from_u32(u)).collect()
+        } else {
+            let u16s: Vec<u16> = units.iter().map(|&u| u as u16).collect();
+            String::from_utf16_lossy(&u16s)
+        }
     }
 
     fn parse_alt(&mut self) -> JsResult<Node> {
         let mut branches = vec![self.parse_seq()?];
-        while self.peek() == Some('|') {
+        while self.peek_is('|') {
             self.pos += 1;
             branches.push(self.parse_seq()?);
         }
@@ -351,8 +510,8 @@ impl Parser {
 
     fn parse_seq(&mut self) -> JsResult<Node> {
         let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == ')' || c == '|' {
+        while let Some(u) = self.peek() {
+            if u == ')' as u32 || u == '|' as u32 {
                 break;
             }
             let cap_before = self.capture_count;
@@ -371,23 +530,23 @@ impl Parser {
     }
 
     fn parse_quantifier(&mut self, atom: Node, capture_range: (usize, usize)) -> JsResult<Node> {
-        let Some(c) = self.peek() else {
+        let Some(u) = self.peek() else {
             return Ok(atom);
         };
-        let (min, max) = match c {
-            '*' => {
+        let (min, max) = match char::from_u32(u) {
+            Some('*') => {
                 self.pos += 1;
                 (0, None)
             }
-            '+' => {
+            Some('+') => {
                 self.pos += 1;
                 (1, None)
             }
-            '?' => {
+            Some('?') => {
                 self.pos += 1;
                 (0, Some(1))
             }
-            '{' => {
+            Some('{') => {
                 let save = self.pos;
                 if let Some((mn, mx)) = self.try_parse_brace_quant()? {
                     (mn, mx)
@@ -398,59 +557,59 @@ impl Parser {
             }
             _ => return Ok(atom),
         };
-        let greedy = if self.peek() == Some('?') {
+        let greedy = if self.peek_is('?') {
             self.pos += 1;
             false
         } else {
             true
         };
-        Ok(Node::Quant {
+        let deterministic = is_deterministic(&atom);
+        Ok(Node::Quant(QuantNode {
             body: Box::new(atom),
             min,
             max,
             greedy,
             capture_range,
-        })
+            deterministic,
+        }))
     }
 
     fn try_parse_brace_quant(&mut self) -> JsResult<Option<(usize, Option<usize>)>> {
         self.pos += 1; // skip '{'
         let start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        while self
+            .peek()
+            .is_some_and(|u| u < 128 && (u as u8).is_ascii_digit())
+        {
             self.pos += 1;
         }
         if self.pos == start {
             return Ok(None);
         }
-        let min: usize = self.chars[start..self.pos]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .unwrap_or(usize::MAX);
-        if self.peek() == Some('}') {
+        let min = parse_decimal_units(&self.units[start..self.pos]);
+        if self.peek_is('}') {
             self.pos += 1;
             return Ok(Some((min, Some(min))));
         }
-        if self.peek() != Some(',') {
+        if !self.peek_is(',') {
             return Ok(None);
         }
         self.pos += 1; // skip ','
-        if self.peek() == Some('}') {
+        if self.peek_is('}') {
             self.pos += 1;
             return Ok(Some((min, None)));
         }
         let max_start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        while self
+            .peek()
+            .is_some_and(|u| u < 128 && (u as u8).is_ascii_digit())
+        {
             self.pos += 1;
         }
-        if self.pos == max_start || self.peek() != Some('}') {
+        if self.pos == max_start || !self.peek_is('}') {
             return Ok(None);
         }
-        let max: usize = self.chars[max_start..self.pos]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .unwrap_or(usize::MAX);
+        let max = parse_decimal_units(&self.units[max_start..self.pos]);
         self.pos += 1; // skip '}'
         if max < min {
             return Err(JsError::syntax_error(
@@ -461,25 +620,25 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> JsResult<Node> {
-        let c = self.next().unwrap();
-        match c {
-            '^' => Ok(Node::AnchorStart),
-            '$' => Ok(Node::AnchorEnd),
-            '.' => Ok(Node::Dot),
-            '\\' => self.parse_escape(),
-            '[' => self.parse_char_class(),
-            '(' => self.parse_group(),
-            '*' | '+' | '?' => Err(JsError::syntax_error(format!(
+        let u = self.next().unwrap();
+        match char::from_u32(u) {
+            Some('^') => Ok(Node::AnchorStart),
+            Some('$') => Ok(Node::AnchorEnd),
+            Some('.') => Ok(Node::Dot),
+            Some('\\') => self.parse_escape(),
+            Some('[') => self.parse_char_class(),
+            Some('(') => self.parse_group(),
+            Some(c @ ('*' | '+' | '?')) => Err(JsError::syntax_error(format!(
                 "Nothing to repeat before '{c}'"
             ))),
-            other => Ok(Node::Literal(other)),
+            _ => Ok(Node::Literal(u)),
         }
     }
 
     fn parse_group(&mut self) -> JsResult<Node> {
-        if self.peek() == Some('?') {
+        if self.peek_is('?') {
             self.pos += 1;
-            match self.peek() {
+            match self.peek().and_then(char::from_u32) {
                 Some(':') => {
                     self.pos += 1;
                     let body = self.parse_alt()?;
@@ -510,7 +669,7 @@ impl Parser {
                 }
                 Some('<') => {
                     self.pos += 1;
-                    match self.peek() {
+                    match self.peek().and_then(char::from_u32) {
                         Some('=') => {
                             self.pos += 1;
                             let body = self.parse_alt()?;
@@ -552,13 +711,11 @@ impl Parser {
                 }
                 // ES2025 inline modifier groups: `(?ims-ims:...)`
                 Some('i' | 'm' | 's' | '-') => {
-                    let mut mods = ModFlags {
-                        ignore_case: self.flags.ignore_case,
-                        multiline: self.flags.multiline,
-                        dot_all: self.flags.dot_all,
-                    };
+                    let prev_mods = self.active_mods;
+                    let mut mods = prev_mods;
                     let mut setting = true;
-                    while let Some(mc) = self.peek() {
+                    let mut seen_colon = false;
+                    while let Some(mc) = self.peek().and_then(char::from_u32) {
                         match mc {
                             'i' => {
                                 self.pos += 1;
@@ -578,6 +735,7 @@ impl Parser {
                             }
                             ':' => {
                                 self.pos += 1;
+                                seen_colon = true;
                                 break;
                             }
                             _ => {
@@ -587,7 +745,15 @@ impl Parser {
                             }
                         }
                     }
-                    let body = self.parse_alt()?;
+                    if !seen_colon {
+                        return Err(JsError::syntax_error(
+                            "Invalid inline modifier group in regular expression",
+                        ));
+                    }
+                    self.active_mods = mods;
+                    let body = self.parse_alt();
+                    self.active_mods = prev_mods;
+                    let body = body?;
                     self.expect_char(')')?;
                     return Ok(Node::Group {
                         index: None,
@@ -612,21 +778,21 @@ impl Parser {
     }
 
     fn parse_group_name(&mut self) -> JsResult<String> {
-        let mut name = String::new();
-        while let Some(c) = self.next() {
-            if c == '>' {
-                if name.is_empty() {
+        let mut units = Vec::new();
+        while let Some(u) = self.next() {
+            if u == '>' as u32 {
+                if units.is_empty() {
                     return Err(JsError::syntax_error("Empty capture group name"));
                 }
-                return Ok(name);
+                return Ok(self.units_to_string(&units));
             }
-            name.push(c);
+            units.push(u);
         }
         Err(JsError::syntax_error("Unterminated capture group name"))
     }
 
     fn expect_char(&mut self, expected: char) -> JsResult<()> {
-        if self.next() == Some(expected) {
+        if self.next() == Some(expected as u32) {
             Ok(())
         } else {
             Err(JsError::syntax_error(format!(
@@ -636,49 +802,49 @@ impl Parser {
     }
 
     fn parse_escape(&mut self) -> JsResult<Node> {
-        let Some(c) = self.next() else {
+        let Some(u) = self.next() else {
             return Err(JsError::syntax_error("Trailing backslash in RegExp"));
         };
-        match c {
-            'b' => Ok(Node::WordBoundary(true)),
-            'B' => Ok(Node::WordBoundary(false)),
-            'd' => Ok(Node::Class {
+        match char::from_u32(u) {
+            Some('b') => Ok(Node::WordBoundary(true)),
+            Some('B') => Ok(Node::WordBoundary(false)),
+            Some('d') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'D' => Ok(Node::Class {
+            Some('D') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'w' => Ok(Node::Class {
+            Some('w') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'W' => Ok(Node::Class {
+            Some('W') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            's' => Ok(Node::Class {
+            Some('s') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(true)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'S' => Ok(Node::Class {
+            Some('S') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(false)],
                 subtract: Vec::new(),
                 intersect: Vec::new(),
             }),
-            'p' | 'P' if self.peek() == Some('{') => {
+            Some(c @ ('p' | 'P')) if self.peek_is('{') => {
                 let prop = self.parse_braced_ident()?;
                 Ok(Node::Class {
                     negated: false,
@@ -690,14 +856,17 @@ impl Parser {
                     intersect: Vec::new(),
                 })
             }
-            'k' if self.peek() == Some('<') => {
+            Some('k') if self.peek_is('<') => {
                 self.pos += 1;
                 let name = self.parse_group_name()?;
                 Ok(Node::NamedBackref(name))
             }
-            '1'..='9' => {
+            Some(c @ '1'..='9') => {
                 let mut n = (c as u32 - '0' as u32) as usize;
-                while let Some(d @ '0'..='9') = self.peek() {
+                while let Some(d) = self.peek().and_then(char::from_u32) {
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
                     let next_n = n * 10 + (d as u32 - '0' as u32) as usize;
                     if next_n <= self.capture_count.max(99) {
                         self.pos += 1;
@@ -708,74 +877,87 @@ impl Parser {
                 }
                 Ok(Node::Backref(n))
             }
-            other => Ok(Node::Literal(self.decode_char_escape(other)?)),
+            _ => Ok(Node::Literal(self.decode_char_escape(u)?)),
         }
     }
 
-    fn decode_char_escape(&mut self, c: char) -> JsResult<char> {
-        match c {
-            'n' => Ok('\n'),
-            'r' => Ok('\r'),
-            't' => Ok('\t'),
-            'f' => Ok('\x0C'),
-            'v' => Ok('\x0B'),
-            '0' => Ok('\0'),
-            'c' => {
+    fn decode_char_escape(&mut self, u: u32) -> JsResult<u32> {
+        match char::from_u32(u) {
+            Some('n') => Ok('\n' as u32),
+            Some('r') => Ok('\r' as u32),
+            Some('t') => Ok('\t' as u32),
+            Some('f') => Ok('\x0C' as u32),
+            Some('v') => Ok('\x0B' as u32),
+            Some('0') => Ok(0),
+            Some('c') => {
                 if let Some(ch) = self.next() {
-                    Ok(((ch as u8) % 32) as char)
+                    Ok(((ch as u8) % 32) as u32)
                 } else {
-                    Ok('c')
+                    Ok('c' as u32)
                 }
             }
-            'x' => {
-                if let Some(ch) = self.try_read_hex(2) {
-                    Ok(ch)
-                } else {
-                    Ok('x')
-                }
-            }
-            'u' => {
-                if self.peek() == Some('{') {
+            Some('x') => Ok(self.try_read_hex(2).unwrap_or('x' as u32)),
+            Some('u') => {
+                if self.peek_is('{') && (self.flags.unicode || self.flags.unicode_sets) {
                     let hex = self.parse_braced_ident()?;
                     let cp = u32::from_str_radix(&hex, 16)
                         .map_err(|_| JsError::syntax_error("Invalid Unicode escape"))?;
-                    char::from_u32(cp)
-                        .ok_or_else(|| JsError::syntax_error("Invalid Unicode code point"))
-                } else if let Some(ch) = self.try_read_hex(4) {
-                    Ok(ch)
+                    if cp > 0x10_FFFF {
+                        return Err(JsError::syntax_error("Invalid Unicode code point"));
+                    }
+                    Ok(cp)
+                } else if let Some(val) = self.try_read_hex(4) {
+                    if (self.flags.unicode || self.flags.unicode_sets)
+                        && (0xD800..=0xDBFF).contains(&val)
+                        && self.units.get(self.pos) == Some(&('\\' as u32))
+                        && self.units.get(self.pos + 1) == Some(&('u' as u32))
+                    {
+                        let save = self.pos;
+                        self.pos += 2;
+                        if let Some(low) = self.try_read_hex(4)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            let cp = 0x10000 + (((val - 0xD800) << 10) | (low - 0xDC00));
+                            return Ok(cp);
+                        }
+                        self.pos = save;
+                    }
+                    Ok(val)
                 } else {
-                    Ok('u')
+                    Ok('u' as u32)
                 }
             }
-            other => Ok(other),
+            _ => Ok(u),
         }
     }
 
-    fn try_read_hex(&mut self, count: usize) -> Option<char> {
-        if self.pos + count > self.chars.len() {
+    fn try_read_hex(&mut self, count: usize) -> Option<u32> {
+        if self.pos + count > self.units.len() {
             return None;
         }
-        let s: String = self.chars[self.pos..self.pos + count].iter().collect();
-        let val = u32::from_str_radix(&s, 16).ok()?;
-        let ch = char::from_u32(val)?;
+        let mut val = 0u32;
+        for &u in &self.units[self.pos..self.pos + count] {
+            let d = char::from_u32(u)?.to_digit(16)?;
+            val = (val << 4) | d;
+        }
         self.pos += count;
-        Some(ch)
+        Some(val)
     }
 
     fn parse_braced_ident(&mut self) -> JsResult<String> {
         self.expect_char('{')?;
-        let mut s = String::new();
-        while let Some(c) = self.next() {
-            if c == '}' {
-                return Ok(s);
+        let mut units = Vec::new();
+        while let Some(u) = self.next() {
+            if u == '}' as u32 {
+                return Ok(self.units_to_string(&units));
             }
-            s.push(c);
+            units.push(u);
         }
         Err(JsError::syntax_error("Unterminated '{...}' escape"))
     }
 
     fn parse_char_class(&mut self) -> JsResult<Node> {
-        let negated = if self.peek() == Some('^') {
+        let negated = if self.peek_is('^') {
             self.pos += 1;
             true
         } else {
@@ -785,8 +967,8 @@ impl Parser {
         let mut subtract = Vec::new();
         let mut intersect = Vec::new();
         let mut mode = 0u8; // 0=normal, 1=subtract (--), 2=intersect (&&)
-        while let Some(c) = self.peek() {
-            if c == ']' {
+        while let Some(u) = self.peek() {
+            if u == ']' as u32 {
                 self.pos += 1;
                 return Ok(Node::Class {
                     negated,
@@ -795,21 +977,21 @@ impl Parser {
                     intersect,
                 });
             }
-            if self.flags.unicode_sets && self.pos + 1 < self.chars.len() {
-                let next_c = self.chars[self.pos + 1];
-                if c == '-' && next_c == '-' {
+            if self.flags.unicode_sets && self.pos + 1 < self.units.len() {
+                let next_u = self.units[self.pos + 1];
+                if u == '-' as u32 && next_u == '-' as u32 {
                     self.pos += 2;
                     mode = 1;
                     continue;
                 }
-                if c == '&' && next_c == '&' {
+                if u == '&' as u32 && next_u == '&' as u32 {
                     self.pos += 2;
                     mode = 2;
                     continue;
                 }
             }
             // Nested `[...]` inside `v`-flag character class
-            if self.flags.unicode_sets && c == '[' {
+            if self.flags.unicode_sets && u == '[' as u32 {
                 self.pos += 1;
                 if let Node::Class {
                     atoms: nested_atoms,
@@ -832,8 +1014,11 @@ impl Parser {
                 _ => &mut atoms,
             };
             if let CharClassAtom::Single(lo) = atom
-                && self.peek() == Some('-')
-                && self.chars.get(self.pos + 1).is_some_and(|&nc| nc != ']')
+                && self.peek_is('-')
+                && self
+                    .units
+                    .get(self.pos + 1)
+                    .is_some_and(|&nu| nu != ']' as u32)
             {
                 self.pos += 1;
                 if let CharClassAtom::Single(hi) = self.parse_class_atom()? {
@@ -852,32 +1037,32 @@ impl Parser {
     }
 
     fn parse_class_atom(&mut self) -> JsResult<CharClassAtom> {
-        let c = self.next().unwrap();
-        if c == '\\' {
-            let Some(ec) = self.next() else {
+        let u = self.next().unwrap();
+        if u == '\\' as u32 {
+            let Some(eu) = self.next() else {
                 return Err(JsError::syntax_error(
                     "Trailing backslash in character class",
                 ));
             };
-            match ec {
-                'd' => Ok(CharClassAtom::Digit(true)),
-                'D' => Ok(CharClassAtom::Digit(false)),
-                'w' => Ok(CharClassAtom::Word(true)),
-                'W' => Ok(CharClassAtom::Word(false)),
-                's' => Ok(CharClassAtom::Space(true)),
-                'S' => Ok(CharClassAtom::Space(false)),
-                'b' => Ok(CharClassAtom::Single('\x08')),
-                'p' | 'P' if self.peek() == Some('{') => {
+            match char::from_u32(eu) {
+                Some('d') => Ok(CharClassAtom::Digit(true)),
+                Some('D') => Ok(CharClassAtom::Digit(false)),
+                Some('w') => Ok(CharClassAtom::Word(true)),
+                Some('W') => Ok(CharClassAtom::Word(false)),
+                Some('s') => Ok(CharClassAtom::Space(true)),
+                Some('S') => Ok(CharClassAtom::Space(false)),
+                Some('b') => Ok(CharClassAtom::Single('\x08' as u32)),
+                Some(ec @ ('p' | 'P')) if self.peek_is('{') => {
                     let name = self.parse_braced_ident()?;
                     Ok(CharClassAtom::UnicodeProp {
                         name,
                         negated: ec == 'P',
                     })
                 }
-                other => Ok(CharClassAtom::Single(self.decode_char_escape(other)?)),
+                _ => Ok(CharClassAtom::Single(self.decode_char_escape(eu)?)),
             }
         } else {
-            Ok(CharClassAtom::Single(c))
+            Ok(CharClassAtom::Single(u))
         }
     }
 }
@@ -889,6 +1074,7 @@ impl Parser {
 #[derive(Clone, Copy)]
 enum InputChars<'a> {
     Ascii(&'a [u8]),
+    Utf16(&'a [u16]),
     Unicode(&'a [(usize, char)]),
 }
 
@@ -897,40 +1083,232 @@ impl<'a> InputChars<'a> {
     fn len(self) -> usize {
         match self {
             Self::Ascii(b) => b.len(),
+            Self::Utf16(u) => u.len(),
             Self::Unicode(v) => v.len(),
         }
     }
 
     #[inline(always)]
-    fn char_at(self, idx: usize) -> char {
+    fn unit_at(self, idx: usize) -> u32 {
         match self {
-            Self::Ascii(b) => b[idx] as char,
-            Self::Unicode(v) => v[idx].1,
+            Self::Ascii(b) => b[idx] as u32,
+            Self::Utf16(u) => u[idx] as u32,
+            Self::Unicode(v) => v[idx].1 as u32,
         }
     }
 
     #[inline(always)]
-    fn byte_at(self, idx: usize) -> usize {
+    fn u16_at(self, idx: usize) -> usize {
         match self {
-            Self::Ascii(_) => idx,
+            Self::Ascii(_) | Self::Utf16(_) => idx,
             Self::Unicode(v) => v[idx].0,
         }
     }
 
     #[inline]
-    fn byte_to_char(self, byte_off: usize) -> usize {
+    fn u16_to_idx(self, u16_off: usize) -> usize {
         match self {
-            Self::Ascii(b) => byte_off.min(b.len()),
+            Self::Ascii(b) => u16_off.min(b.len()),
+            Self::Utf16(u) => u16_off.min(u.len()),
             Self::Unicode(v) => v
-                .binary_search_by_key(&byte_off, |&(b, _)| b)
+                .binary_search_by_key(&u16_off, |&(u, _)| u)
                 .unwrap_or_else(|i| i),
         }
     }
 }
 
+fn is_deterministic(node: &Node) -> bool {
+    match node {
+        Node::Empty
+        | Node::Literal(_)
+        | Node::Dot
+        | Node::Class { .. }
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBoundary(_)
+        | Node::Backref(_)
+        | Node::NamedBackref(_)
+        // Lookarounds are atomic in ECMA-262 and never backtrack internally.
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. } => true,
+        Node::Seq(items) => items.iter().all(is_deterministic),
+        Node::Group { body, .. } => is_deterministic(body),
+        Node::Alt(_) | Node::Quant(_) => false,
+    }
+}
+
+/// Stack-allocated continuation chain for backtracking across groups and alternations.
+#[derive(Clone, Copy)]
+enum Cont<'a, 'b> {
+    Done,
+    Seq {
+        items: &'a [Node],
+        mods: ModFlags,
+        next: &'b Cont<'a, 'b>,
+    },
+    CloseGroup {
+        index: usize,
+        start_pos: usize,
+        next: &'b Cont<'a, 'b>,
+    },
+}
+
+/// Explicit heap-allocated continuation frame for bounded-stack quantified backtracking.
+#[derive(Clone, Copy)]
+enum ContFrame<'ast> {
+    Seq {
+        items: &'ast [Node],
+        mods: ModFlags,
+    },
+    CloseGroup {
+        index: usize,
+        start_pos: usize,
+    },
+    QuantStep {
+        quant: &'ast QuantNode,
+        count: usize,
+        prev_pos: usize,
+        mods: ModFlags,
+    },
+}
+
+enum ContUndo<'ast> {
+    Pushed,
+    Popped(ContFrame<'ast>),
+}
+
+enum Choice<'ast> {
+    Alt {
+        branches: &'ast [Node],
+        pos: usize,
+        mods: ModFlags,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+    QuantExit {
+        pos: usize,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+    QuantMore {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
+}
+
+enum BacktrackAction<'ast> {
+    Eval {
+        node: &'ast Node,
+        pos: usize,
+        mods: ModFlags,
+    },
+    EvalSeq {
+        items: &'ast [Node],
+        pos: usize,
+        mods: ModFlags,
+    },
+    Continue {
+        pos: usize,
+    },
+    QuantDecide {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+    },
+    QuantIter {
+        quant: &'ast QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+    },
+    Backtrack,
+}
+
+#[inline(always)]
+fn set_cap(
+    caps: &mut [Option<(usize, usize)>],
+    cap_trail: &mut Vec<(usize, Option<(usize, usize)>)>,
+    idx: usize,
+    val: Option<(usize, usize)>,
+) {
+    let prev = caps[idx];
+    if prev != val {
+        cap_trail.push((idx, prev));
+        caps[idx] = val;
+    }
+}
+
+#[inline(always)]
+fn unwind_caps(
+    caps: &mut [Option<(usize, usize)>],
+    cap_trail: &mut Vec<(usize, Option<(usize, usize)>)>,
+    target_len: usize,
+) {
+    while cap_trail.len() > target_len {
+        let (idx, prev) = cap_trail.pop().unwrap();
+        caps[idx] = prev;
+    }
+}
+
+#[inline(always)]
+fn push_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    has_choices: bool,
+    frame: ContFrame<'ast>,
+) {
+    cont_stack.push(frame);
+    if has_choices {
+        cont_trail.push(ContUndo::Pushed);
+    }
+}
+
+#[inline(always)]
+fn pop_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    has_choices: bool,
+) -> Option<ContFrame<'ast>> {
+    let frame = cont_stack.pop()?;
+    if has_choices {
+        cont_trail.push(ContUndo::Popped(frame));
+    }
+    Some(frame)
+}
+
+#[inline(always)]
+fn unwind_cont<'ast>(
+    cont_stack: &mut Vec<ContFrame<'ast>>,
+    cont_trail: &mut Vec<ContUndo<'ast>>,
+    target_len: usize,
+) {
+    while cont_trail.len() > target_len {
+        match cont_trail.pop().unwrap() {
+            ContUndo::Pushed => {
+                cont_stack.pop();
+            }
+            ContUndo::Popped(frame) => {
+                cont_stack.push(frame);
+            }
+        }
+    }
+}
+
+impl Cont<'_, '_> {
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+}
+
 struct Matcher<'a> {
     chars: InputChars<'a>,
-    byte_len: usize,
+    u16_len: usize,
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
 }
@@ -939,32 +1317,81 @@ impl<'a> Matcher<'a> {
     const MAX_STEPS: usize = 2_000_000;
 
     #[inline(always)]
-    fn char_to_byte(&self, ci: usize) -> usize {
+    fn idx_to_u16(&self, ci: usize) -> usize {
         if ci >= self.chars.len() {
-            self.byte_len
+            self.u16_len
         } else {
-            self.chars.byte_at(ci)
+            self.chars.u16_at(ci)
         }
     }
 
-    fn eval(
+    #[inline]
+    fn find_named_capture(
+        &self,
+        name: &str,
+        caps: &[Option<(usize, usize)>],
+    ) -> Option<(usize, usize)> {
+        self.named_groups
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, ids)| ids.iter().find_map(|&id| caps.get(id).copied().flatten()))
+    }
+
+    #[inline]
+    fn run_cont<'ast>(
         &mut self,
-        node: &Node,
+        cont: &Cont<'ast, '_>,
+        pos: usize,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+    ) -> Option<usize> {
+        match cont {
+            Cont::Done => Some(pos),
+            Cont::Seq {
+                items,
+                mods: seq_mods,
+                next,
+            } => self.eval_seq(items, pos, *seq_mods, caps, reverse, next),
+            Cont::CloseGroup {
+                index,
+                start_pos,
+                next,
+            } => {
+                let prev = caps[*index];
+                let (a, b) = if reverse {
+                    (pos, *start_pos)
+                } else {
+                    (*start_pos, pos)
+                };
+                caps[*index] = Some((self.idx_to_u16(a), self.idx_to_u16(b)));
+                if let Some(end) = self.run_cont(next, pos, caps, reverse) {
+                    return Some(end);
+                }
+                caps[*index] = prev;
+                None
+            }
+        }
+    }
+
+    fn eval<'ast>(
+        &mut self,
+        node: &'ast Node,
         pos: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
+        cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
         self.steps += 1;
         if self.steps > Self::MAX_STEPS {
             return None;
         }
         match node {
-            Node::Empty => Some(pos),
+            Node::Empty => self.run_cont(cont, pos, caps, reverse),
             Node::Literal(target) => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
                 if chars_equal(ch, *target, mods.ignore_case) {
-                    Some(next_pos)
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
@@ -972,7 +1399,7 @@ impl<'a> Matcher<'a> {
             Node::Dot => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
                 if mods.dot_all || !is_line_terminator(ch) {
-                    Some(next_pos)
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
@@ -984,53 +1411,45 @@ impl<'a> Matcher<'a> {
                 intersect,
             } => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
-                let mut matched = atoms.iter().any(|a| match_atom(a, ch, mods.ignore_case));
-                if !subtract.is_empty()
-                    && subtract.iter().any(|a| match_atom(a, ch, mods.ignore_case))
-                {
-                    matched = false;
-                }
-                if !intersect.is_empty()
-                    && !intersect
-                        .iter()
-                        .any(|a| match_atom(a, ch, mods.ignore_case))
-                {
-                    matched = false;
-                }
-                if matched ^ *negated {
-                    Some(next_pos)
+                if eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
             }
             Node::AnchorStart => {
                 let ok =
-                    pos == 0 || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
-                ok.then_some(pos)
-            }
-            Node::AnchorEnd => {
-                let ok = pos == self.chars.len()
-                    || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
-                ok.then_some(pos)
-            }
-            Node::WordBoundary(positive) => {
-                let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
-                let right_word = pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
-                let is_boundary = left_word != right_word;
-                if is_boundary == *positive {
-                    Some(pos)
+                    pos == 0 || (mods.multiline && is_line_terminator(self.chars.unit_at(pos - 1)));
+                if ok {
+                    self.run_cont(cont, pos, caps, reverse)
                 } else {
                     None
                 }
             }
-            Node::Seq(items) => self.eval_seq(items, 0, pos, mods, caps, reverse),
+            Node::AnchorEnd => {
+                let ok = pos == self.chars.len()
+                    || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
+                if ok {
+                    self.run_cont(cont, pos, caps, reverse)
+                } else {
+                    None
+                }
+            }
+            Node::WordBoundary(positive) => {
+                let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
+                let right_word = pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                if (left_word != right_word) == *positive {
+                    self.run_cont(cont, pos, caps, reverse)
+                } else {
+                    None
+                }
+            }
+            Node::Seq(items) => self.eval_seq(items, pos, mods, caps, reverse, cont),
             Node::Alt(branches) => {
-                let saved = caps.clone();
                 for br in branches {
-                    if let Some(end) = self.eval(br, pos, mods, caps, reverse) {
+                    if let Some(end) = self.eval(br, pos, mods, caps, reverse, cont) {
                         return Some(end);
                     }
-                    *caps = saved.clone();
                 }
                 None
             }
@@ -1040,209 +1459,300 @@ impl<'a> Matcher<'a> {
                 mods: gmods,
             } => {
                 let eff_mods = gmods.unwrap_or(mods);
-                let saved = caps.clone();
-                if let Some(end) = self.eval(body, pos, eff_mods, caps, reverse) {
-                    if let Some(idx) = *index {
-                        let (a, b) = if reverse { (end, pos) } else { (pos, end) };
-                        caps[idx] = Some((self.char_to_byte(a), self.char_to_byte(b)));
-                    }
-                    Some(end)
+                if let Some(idx) = *index {
+                    let close_cont = Cont::CloseGroup {
+                        index: idx,
+                        start_pos: pos,
+                        next: cont,
+                    };
+                    self.eval(body, pos, eff_mods, caps, reverse, &close_cont)
                 } else {
-                    *caps = saved;
-                    None
+                    self.eval(body, pos, eff_mods, caps, reverse, cont)
                 }
             }
-            Node::Quant {
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-            } => {
-                // Standalone quantifier without continuation (end of branch)
-                self.eval_quant_tail(
-                    body,
-                    *min,
-                    *max,
-                    *greedy,
-                    *capture_range,
-                    &[],
-                    pos,
-                    mods,
-                    caps,
-                    reverse,
-                )
-            }
+            Node::Quant(quant) => self.eval_quant(quant, pos, mods, caps, reverse, cont),
             Node::Backref(idx) => {
-                let Some(Some((sb, eb))) = caps.get(*idx).copied() else {
+                let next_pos = if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
+                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                } else {
                     // Per ECMA-262, unmatched capturing group backreference matches empty string.
-                    return Some(pos);
+                    pos
                 };
-                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
+                self.run_cont(cont, next_pos, caps, reverse)
             }
             Node::NamedBackref(name) => {
-                let found =
-                    self.named_groups
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .and_then(|(_, ids)| {
-                            ids.iter().find_map(|&id| caps.get(id).copied().flatten())
-                        });
-                let Some((sb, eb)) = found else {
-                    return Some(pos);
+                let next_pos = if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                } else {
+                    pos
                 };
-                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
+                self.run_cont(cont, next_pos, caps, reverse)
             }
             Node::Lookahead { body, positive } => {
-                let saved = caps.clone();
-                let ok = self.eval(body, pos, mods, caps, false).is_some();
-                if ok == *positive {
-                    if !positive {
-                        *caps = saved;
-                    }
-                    Some(pos)
+                let saved = if caps.len() > 1 {
+                    Some(caps.clone())
                 } else {
-                    *caps = saved;
+                    None
+                };
+                let ok = self
+                    .eval(body, pos, mods, caps, false, &Cont::Done)
+                    .is_some();
+                if ok == *positive {
+                    if !*positive && let Some(ref sc) = saved {
+                        caps.clone_from(sc);
+                    }
+                    if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
+                        return Some(end);
+                    }
+                    if *positive && let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                } else {
+                    if let Some(sc) = saved {
+                        *caps = sc;
+                    }
                     None
                 }
             }
             Node::Lookbehind { body, positive } => {
-                let saved = caps.clone();
-                let ok = self.eval(body, pos, mods, caps, true).is_some();
-                if ok == *positive {
-                    if !positive {
-                        *caps = saved;
-                    }
-                    Some(pos)
+                let saved = if caps.len() > 1 {
+                    Some(caps.clone())
                 } else {
-                    *caps = saved;
+                    None
+                };
+                let ok = self
+                    .eval(body, pos, mods, caps, true, &Cont::Done)
+                    .is_some();
+                if ok == *positive {
+                    if !*positive && let Some(ref sc) = saved {
+                        caps.clone_from(sc);
+                    }
+                    if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
+                        return Some(end);
+                    }
+                    if *positive && let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                } else {
+                    if let Some(sc) = saved {
+                        *caps = sc;
+                    }
                     None
                 }
             }
         }
     }
 
-    fn eval_seq(
+    fn eval_seq<'ast>(
         &mut self,
-        items: &[Node],
-        idx: usize,
-        pos: usize,
+        items: &'ast [Node],
+        mut pos: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
+        cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
-        if idx >= items.len() {
-            return Some(pos);
-        }
-        let actual_idx = if reverse { items.len() - 1 - idx } else { idx };
-        let rest_slice = if reverse {
-            &items[..actual_idx]
-        } else {
-            &items[actual_idx + 1..]
-        };
-        let node = &items[actual_idx];
+        let len = items.len();
+        for idx in 0..len {
+            let actual_idx = if reverse { len - 1 - idx } else { idx };
+            let rest = if reverse {
+                &items[..actual_idx]
+            } else {
+                &items[actual_idx + 1..]
+            };
+            let node = &items[actual_idx];
 
-        match node {
-            Node::Quant {
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-            } => self.eval_quant_tail(
-                body,
-                *min,
-                *max,
-                *greedy,
-                *capture_range,
-                rest_slice,
-                pos,
-                mods,
-                caps,
-                reverse,
-            ),
-            Node::Alt(branches) => {
-                let saved = caps.clone();
-                for br in branches {
-                    if let Some(mid) = self.eval(br, pos, mods, caps, reverse)
-                        && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                    {
-                        return Some(end);
+            match node {
+                Node::Empty => {}
+                Node::Literal(target) => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !chars_equal(ch, *target, mods.ignore_case) {
+                        return None;
                     }
-                    *caps = saved.clone();
+                    pos = next_pos;
                 }
-                None
-            }
-            Node::Group {
-                index,
-                body,
-                mods: gmods,
-            } => {
-                let eff_mods = gmods.unwrap_or(mods);
-                if let Node::Alt(branches) = body.as_ref() {
-                    let saved = caps.clone();
-                    for br in branches {
-                        if let Some(mid) = self.eval(br, pos, eff_mods, caps, reverse) {
-                            if let Some(gi) = *index {
-                                let (a, b) = if reverse { (mid, pos) } else { (pos, mid) };
-                                caps[gi] = Some((self.char_to_byte(a), self.char_to_byte(b)));
-                            }
-                            if let Some(end) =
-                                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                            {
-                                return Some(end);
-                            }
-                        }
-                        *caps = saved.clone();
+                Node::Dot => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !mods.dot_all && is_line_terminator(ch) {
+                        return None;
                     }
-                    return None;
+                    pos = next_pos;
                 }
-                let saved = caps.clone();
-                if let Some(mid) = self.eval(node, pos, mods, caps, reverse)
-                    && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                {
-                    return Some(end);
+                Node::Class {
+                    negated,
+                    atoms,
+                    subtract,
+                    intersect,
+                } => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                        return None;
+                    }
+                    pos = next_pos;
                 }
-                *caps = saved;
-                None
-            }
-            _ => {
-                let mid = self.eval(node, pos, mods, caps, reverse)?;
-                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
+                Node::AnchorStart => {
+                    let ok = pos == 0
+                        || (mods.multiline && is_line_terminator(self.chars.unit_at(pos - 1)));
+                    if !ok {
+                        return None;
+                    }
+                }
+                Node::AnchorEnd => {
+                    let ok = pos == self.chars.len()
+                        || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
+                    if !ok {
+                        return None;
+                    }
+                }
+                Node::WordBoundary(positive) => {
+                    let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
+                    let right_word =
+                        pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                    if (left_word != right_word) != *positive {
+                        return None;
+                    }
+                }
+                Node::Backref(cap_idx) => {
+                    if let Some(Some((sb, eb))) = caps.get(*cap_idx).copied() {
+                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                    }
+                }
+                Node::NamedBackref(name) => {
+                    if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                    }
+                }
+                _ => {
+                    if rest.is_empty() {
+                        return self.eval(node, pos, mods, caps, reverse, cont);
+                    }
+                    let next_cont = Cont::Seq {
+                        items: rest,
+                        mods,
+                        next: cont,
+                    };
+                    return self.eval(node, pos, mods, caps, reverse, &next_cont);
+                }
             }
         }
+        self.run_cont(cont, pos, caps, reverse)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_quant_tail(
+    fn eval_quant<'ast>(
         &mut self,
-        body: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        capture_range: (usize, usize),
-        rest: &[Node],
+        quant: &'ast QuantNode,
         pos: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
+        cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
-        let limit = max.unwrap_or(usize::MAX);
+        let body = &quant.body;
+        let min = quant.min;
+        let greedy = quant.greedy;
+        let capture_range = quant.capture_range;
+        let limit = quant.max.unwrap_or(usize::MAX);
 
-        // Zero-allocation fast path when the quantified body contains no capturing groups.
-        if capture_range.0 > capture_range.1 {
-            if !greedy {
+        if quant.deterministic {
+            // Zero-allocation fast path when the quantified body is deterministic and capture-free.
+            if capture_range.0 > capture_range.1 {
+                if !greedy {
+                    let saved_caps = if caps.len() > 1 && !cont.is_done() {
+                        Some(caps.clone())
+                    } else {
+                        None
+                    };
+                    let mut cur_pos = pos;
+                    for count in 0..=limit {
+                        if count >= min {
+                            if let Some(end) = self.run_cont(cont, cur_pos, caps, reverse) {
+                                return Some(end);
+                            }
+                            if let Some(ref sc) = saved_caps {
+                                caps.clone_from(sc);
+                            }
+                        }
+                        if count == limit {
+                            break;
+                        }
+                        let Some(next_pos) =
+                            self.eval(body, cur_pos, mods, caps, reverse, &Cont::Done)
+                        else {
+                            break;
+                        };
+                        if next_pos == cur_pos && count + 1 > min {
+                            break;
+                        }
+                        cur_pos = next_pos;
+                    }
+                    return None;
+                }
+                let mut positions: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+                positions.push(pos);
                 let mut cur_pos = pos;
-                for count in 0..=limit {
-                    if count >= min
-                        && let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, caps, reverse)
-                    {
+                let mut count = 0usize;
+                while count < limit {
+                    let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse, &Cont::Done)
+                    else {
+                        break;
+                    };
+                    count += 1;
+                    if next_pos == cur_pos && count > min {
+                        break;
+                    }
+                    cur_pos = next_pos;
+                    positions.push(cur_pos);
+                }
+                if positions.len() - 1 < min {
+                    return None;
+                }
+                if cont.is_done() {
+                    return Some(*positions.last().unwrap());
+                }
+                let saved_caps = if caps.len() > 1 {
+                    Some(caps.clone())
+                } else {
+                    None
+                };
+                for &st_pos in positions[min..].iter().rev() {
+                    if let Some(end) = self.run_cont(cont, st_pos, caps, reverse) {
                         return Some(end);
+                    }
+                    if let Some(ref sc) = saved_caps {
+                        caps.clone_from(sc);
+                    }
+                }
+                return None;
+            }
+
+            // Iterative path when the body is deterministic but contains capturing groups.
+            let mut states = vec![(pos, caps.clone())];
+            let mut cur_pos = pos;
+            let mut cur_caps = caps.clone();
+
+            if !greedy {
+                for count in 0..=limit {
+                    if count >= min {
+                        let mut try_caps = cur_caps.clone();
+                        if let Some(end) = self.run_cont(cont, cur_pos, &mut try_caps, reverse) {
+                            *caps = try_caps;
+                            return Some(end);
+                        }
                     }
                     if count == limit {
                         break;
                     }
-                    let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                    for ci in capture_range.0..=capture_range.1 {
+                        if ci < cur_caps.len() {
+                            cur_caps[ci] = None;
+                        }
+                    }
+                    let Some(next_pos) =
+                        self.eval(body, cur_pos, mods, &mut cur_caps, reverse, &Cont::Done)
+                    else {
                         break;
                     };
                     if next_pos == cur_pos && count + 1 > min {
@@ -1252,12 +1762,18 @@ impl<'a> Matcher<'a> {
                 }
                 return None;
             }
-            let mut positions: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
-            positions.push(pos);
-            let mut cur_pos = pos;
+
             let mut count = 0usize;
             while count < limit {
-                let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                let mut next_caps = cur_caps.clone();
+                for ci in capture_range.0..=capture_range.1 {
+                    if ci < next_caps.len() {
+                        next_caps[ci] = None;
+                    }
+                }
+                let Some(next_pos) =
+                    self.eval(body, cur_pos, mods, &mut next_caps, reverse, &Cont::Done)
+                else {
                     break;
                 };
                 count += 1;
@@ -1265,109 +1781,587 @@ impl<'a> Matcher<'a> {
                     break;
                 }
                 cur_pos = next_pos;
-                positions.push(cur_pos);
+                cur_caps = next_caps;
+                states.push((cur_pos, cur_caps.clone()));
             }
-            if positions.len() - 1 < min {
+
+            if states.len() - 1 < min {
                 return None;
             }
-            if rest.is_empty() {
-                return Some(*positions.last().unwrap());
-            }
-            let saved_caps = if caps.len() > 1 {
-                Some(caps.clone())
-            } else {
-                None
-            };
-            for &st_pos in positions[min..].iter().rev() {
-                if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, caps, reverse) {
+            for (st_pos, st_caps) in states.into_iter().skip(min).rev() {
+                let mut try_caps = st_caps;
+                if let Some(end) = self.run_cont(cont, st_pos, &mut try_caps, reverse) {
+                    *caps = try_caps;
                     return Some(end);
                 }
-                if let Some(ref sc) = saved_caps {
-                    caps.clone_from(sc);
-                }
             }
             return None;
         }
 
-        let mut states = vec![(pos, caps.clone())];
-        let mut cur_pos = pos;
-        let mut cur_caps = caps.clone();
+        // Bounded-stack iterative backtracking path when `body` contains alternations or quantifiers.
+        self.eval_quant_iterative(quant, pos, mods, caps, reverse, cont)
+    }
 
-        if !greedy {
-            // Lazy quantifier: try matching `rest` as soon as `count >= min`.
-            for count in 0..=limit {
-                if count >= min {
-                    let mut try_caps = cur_caps.clone();
-                    if let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, &mut try_caps, reverse)
+    fn eval_quant_iterative<'ast>(
+        &mut self,
+        root_quant: &'ast QuantNode,
+        start_pos: usize,
+        start_mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+        outer_cont: &Cont<'ast, '_>,
+    ) -> Option<usize> {
+        let mut cont_stack: Vec<ContFrame<'ast>> = Vec::new();
+        let mut cont_trail: Vec<ContUndo<'ast>> = Vec::new();
+        let mut cap_trail: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        let mut choices: Vec<Choice<'ast>> = Vec::new();
+
+        let mut action = BacktrackAction::QuantDecide {
+            quant: root_quant,
+            count: 0,
+            pos: start_pos,
+            mods: start_mods,
+        };
+
+        loop {
+            match action {
+                BacktrackAction::QuantDecide {
+                    quant,
+                    count,
+                    pos,
+                    mods,
+                } => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    let limit = quant.max.unwrap_or(usize::MAX);
+                    if count < quant.min {
+                        action = BacktrackAction::QuantIter {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                        };
+                    } else if count == limit {
+                        action = BacktrackAction::Continue { pos };
+                    } else if quant.greedy {
+                        choices.push(Choice::QuantExit {
+                            pos,
+                            cont_trail_len: cont_trail.len(),
+                            cap_trail_len: cap_trail.len(),
+                        });
+                        action = BacktrackAction::QuantIter {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                        };
+                    } else {
+                        choices.push(Choice::QuantMore {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                            cont_trail_len: cont_trail.len(),
+                            cap_trail_len: cap_trail.len(),
+                        });
+                        action = BacktrackAction::Continue { pos };
+                    }
+                }
+                BacktrackAction::QuantIter {
+                    quant,
+                    count,
+                    pos,
+                    mods,
+                } => {
+                    if quant.capture_range.0 <= quant.capture_range.1
+                        && quant.capture_range.1 < caps.len()
                     {
-                        *caps = try_caps;
-                        return Some(end);
+                        for ci in quant.capture_range.0..=quant.capture_range.1 {
+                            set_cap(caps, &mut cap_trail, ci, None);
+                        }
+                    }
+                    push_cont(
+                        &mut cont_stack,
+                        &mut cont_trail,
+                        !choices.is_empty(),
+                        ContFrame::QuantStep {
+                            quant,
+                            count: count + 1,
+                            prev_pos: pos,
+                            mods,
+                        },
+                    );
+                    action = BacktrackAction::Eval {
+                        node: &quant.body,
+                        pos,
+                        mods,
+                    };
+                }
+                BacktrackAction::Eval { node, pos, mods } => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    match node {
+                        Node::Empty => {
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Node::Literal(target) => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && chars_equal(ch, *target, mods.ignore_case)
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::Dot => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && (mods.dot_all || !is_line_terminator(ch))
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::Class {
+                            negated,
+                            atoms,
+                            subtract,
+                            intersect,
+                        } => {
+                            if let Some((next_pos, ch)) = self.step_char(pos, reverse)
+                                && eval_class(
+                                    ch,
+                                    *negated,
+                                    atoms,
+                                    subtract,
+                                    intersect,
+                                    mods.ignore_case,
+                                )
+                            {
+                                action = BacktrackAction::Continue { pos: next_pos };
+                            } else {
+                                action = BacktrackAction::Backtrack;
+                            }
+                        }
+                        Node::AnchorStart => {
+                            let ok = pos == 0
+                                || (mods.multiline
+                                    && is_line_terminator(self.chars.unit_at(pos - 1)));
+                            action = if ok {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::AnchorEnd => {
+                            let ok = pos == self.chars.len()
+                                || (mods.multiline && is_line_terminator(self.chars.unit_at(pos)));
+                            action = if ok {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::WordBoundary(positive) => {
+                            let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
+                            let right_word =
+                                pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                            action = if (left_word != right_word) == *positive {
+                                BacktrackAction::Continue { pos }
+                            } else {
+                                BacktrackAction::Backtrack
+                            };
+                        }
+                        Node::Seq(items) => {
+                            action = BacktrackAction::EvalSeq { items, pos, mods };
+                        }
+                        Node::Alt(branches) => match branches.split_first() {
+                            None => action = BacktrackAction::Backtrack,
+                            Some((first, rest)) => {
+                                if !rest.is_empty() {
+                                    choices.push(Choice::Alt {
+                                        branches: rest,
+                                        pos,
+                                        mods,
+                                        cont_trail_len: cont_trail.len(),
+                                        cap_trail_len: cap_trail.len(),
+                                    });
+                                }
+                                action = BacktrackAction::Eval {
+                                    node: first,
+                                    pos,
+                                    mods,
+                                };
+                            }
+                        },
+                        Node::Group {
+                            index,
+                            body,
+                            mods: gmods,
+                        } => {
+                            let eff_mods = gmods.unwrap_or(mods);
+                            if let Some(idx) = *index {
+                                push_cont(
+                                    &mut cont_stack,
+                                    &mut cont_trail,
+                                    !choices.is_empty(),
+                                    ContFrame::CloseGroup {
+                                        index: idx,
+                                        start_pos: pos,
+                                    },
+                                );
+                            }
+                            action = BacktrackAction::Eval {
+                                node: body,
+                                pos,
+                                mods: eff_mods,
+                            };
+                        }
+                        Node::Quant(quant) => {
+                            action = BacktrackAction::QuantDecide {
+                                quant,
+                                count: 0,
+                                pos,
+                                mods,
+                            };
+                        }
+                        Node::Backref(idx) => {
+                            if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
+                                if let Some(next_pos) = self.match_captured_slice(
+                                    sb,
+                                    eb,
+                                    pos,
+                                    mods.ignore_case,
+                                    reverse,
+                                ) {
+                                    action = BacktrackAction::Continue { pos: next_pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            } else {
+                                action = BacktrackAction::Continue { pos };
+                            }
+                        }
+                        Node::NamedBackref(name) => {
+                            if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                                if let Some(next_pos) = self.match_captured_slice(
+                                    sb,
+                                    eb,
+                                    pos,
+                                    mods.ignore_case,
+                                    reverse,
+                                ) {
+                                    action = BacktrackAction::Continue { pos: next_pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            } else {
+                                action = BacktrackAction::Continue { pos };
+                            }
+                        }
+                        Node::Lookahead { body, positive }
+                        | Node::Lookbehind { body, positive } => {
+                            let is_behind = matches!(node, Node::Lookbehind { .. });
+                            if caps.len() <= 1 {
+                                let ok = self
+                                    .eval(body, pos, mods, caps, is_behind, &Cont::Done)
+                                    .is_some();
+                                action = if ok == *positive {
+                                    BacktrackAction::Continue { pos }
+                                } else {
+                                    BacktrackAction::Backtrack
+                                };
+                            } else {
+                                let mut la_caps = caps.clone();
+                                let ok = self
+                                    .eval(body, pos, mods, &mut la_caps, is_behind, &Cont::Done)
+                                    .is_some();
+                                if ok == *positive {
+                                    if *positive {
+                                        for (ci, &new_val) in la_caps.iter().enumerate() {
+                                            set_cap(caps, &mut cap_trail, ci, new_val);
+                                        }
+                                    }
+                                    action = BacktrackAction::Continue { pos };
+                                } else {
+                                    action = BacktrackAction::Backtrack;
+                                }
+                            }
+                        }
                     }
                 }
-                if count == limit {
-                    break;
+                BacktrackAction::EvalSeq { items, pos, mods } => {
+                    let len = items.len();
+                    let mut cur_pos = pos;
+                    let mut next_action = BacktrackAction::Continue { pos: cur_pos };
+                    for idx in 0..len {
+                        let actual_idx = if reverse { len - 1 - idx } else { idx };
+                        let rest = if reverse {
+                            &items[..actual_idx]
+                        } else {
+                            &items[actual_idx + 1..]
+                        };
+                        let item = &items[actual_idx];
+                        match item {
+                            Node::Empty => {}
+                            Node::Literal(target) => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && chars_equal(ch, *target, mods.ignore_case)
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Dot => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && (mods.dot_all || !is_line_terminator(ch))
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Class {
+                                negated,
+                                atoms,
+                                subtract,
+                                intersect,
+                            } => {
+                                if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
+                                    && eval_class(
+                                        ch,
+                                        *negated,
+                                        atoms,
+                                        subtract,
+                                        intersect,
+                                        mods.ignore_case,
+                                    )
+                                {
+                                    cur_pos = next_pos;
+                                } else {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::AnchorStart => {
+                                let ok = cur_pos == 0
+                                    || (mods.multiline
+                                        && is_line_terminator(self.chars.unit_at(cur_pos - 1)));
+                                if !ok {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::AnchorEnd => {
+                                let ok = cur_pos == self.chars.len()
+                                    || (mods.multiline
+                                        && is_line_terminator(self.chars.unit_at(cur_pos)));
+                                if !ok {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::WordBoundary(positive) => {
+                                let left_word =
+                                    cur_pos > 0 && is_word_char(self.chars.unit_at(cur_pos - 1));
+                                let right_word = cur_pos < self.chars.len()
+                                    && is_word_char(self.chars.unit_at(cur_pos));
+                                if (left_word != right_word) != *positive {
+                                    next_action = BacktrackAction::Backtrack;
+                                    break;
+                                }
+                            }
+                            Node::Backref(cap_idx) => {
+                                if let Some(Some((sb, eb))) = caps.get(*cap_idx).copied() {
+                                    if let Some(next_pos) = self.match_captured_slice(
+                                        sb,
+                                        eb,
+                                        cur_pos,
+                                        mods.ignore_case,
+                                        reverse,
+                                    ) {
+                                        cur_pos = next_pos;
+                                    } else {
+                                        next_action = BacktrackAction::Backtrack;
+                                        break;
+                                    }
+                                }
+                            }
+                            Node::NamedBackref(name) => {
+                                if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                                    if let Some(next_pos) = self.match_captured_slice(
+                                        sb,
+                                        eb,
+                                        cur_pos,
+                                        mods.ignore_case,
+                                        reverse,
+                                    ) {
+                                        cur_pos = next_pos;
+                                    } else {
+                                        next_action = BacktrackAction::Backtrack;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                if !rest.is_empty() {
+                                    push_cont(
+                                        &mut cont_stack,
+                                        &mut cont_trail,
+                                        !choices.is_empty(),
+                                        ContFrame::Seq { items: rest, mods },
+                                    );
+                                }
+                                next_action = BacktrackAction::Eval {
+                                    node: item,
+                                    pos: cur_pos,
+                                    mods,
+                                };
+                                break;
+                            }
+                        }
+                        next_action = BacktrackAction::Continue { pos: cur_pos };
+                    }
+                    action = next_action;
                 }
-                for ci in capture_range.0..=capture_range.1 {
-                    if ci < cur_caps.len() {
-                        cur_caps[ci] = None;
+                BacktrackAction::Continue { pos } => {
+                    match pop_cont(&mut cont_stack, &mut cont_trail, !choices.is_empty()) {
+                        None => {
+                            if outer_cont.is_done() {
+                                return Some(pos);
+                            }
+                            let saved_caps = if caps.len() > 1 {
+                                Some(caps.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(end) = self.run_cont(outer_cont, pos, caps, reverse) {
+                                return Some(end);
+                            }
+                            if let Some(sc) = saved_caps {
+                                *caps = sc;
+                            }
+                            action = BacktrackAction::Backtrack;
+                        }
+                        Some(ContFrame::Seq { items, mods }) => {
+                            action = BacktrackAction::EvalSeq { items, pos, mods };
+                        }
+                        Some(ContFrame::CloseGroup { index, start_pos }) => {
+                            let (a, b) = if reverse {
+                                (pos, start_pos)
+                            } else {
+                                (start_pos, pos)
+                            };
+                            let val = Some((self.idx_to_u16(a), self.idx_to_u16(b)));
+                            set_cap(caps, &mut cap_trail, index, val);
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Some(ContFrame::QuantStep {
+                            quant,
+                            count,
+                            prev_pos,
+                            mods,
+                        }) => {
+                            if count > quant.min && pos == prev_pos {
+                                action = BacktrackAction::Backtrack;
+                            } else {
+                                action = BacktrackAction::QuantDecide {
+                                    quant,
+                                    count,
+                                    pos,
+                                    mods,
+                                };
+                            }
+                        }
                     }
                 }
-                let Some(next_pos) = self.eval(body, cur_pos, mods, &mut cur_caps, reverse) else {
-                    break;
-                };
-                if next_pos == cur_pos && count + 1 > min {
-                    break;
+                BacktrackAction::Backtrack => {
+                    self.steps += 1;
+                    if self.steps > Self::MAX_STEPS {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    }
+                    let Some(choice) = choices.pop() else {
+                        unwind_caps(caps, &mut cap_trail, 0);
+                        return None;
+                    };
+                    match choice {
+                        Choice::Alt {
+                            branches,
+                            pos,
+                            mods,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            let (first, rest) = branches.split_first().unwrap();
+                            if !rest.is_empty() {
+                                choices.push(Choice::Alt {
+                                    branches: rest,
+                                    pos,
+                                    mods,
+                                    cont_trail_len,
+                                    cap_trail_len,
+                                });
+                            }
+                            action = BacktrackAction::Eval {
+                                node: first,
+                                pos,
+                                mods,
+                            };
+                        }
+                        Choice::QuantExit {
+                            pos,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            action = BacktrackAction::Continue { pos };
+                        }
+                        Choice::QuantMore {
+                            quant,
+                            count,
+                            pos,
+                            mods,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            action = BacktrackAction::QuantIter {
+                                quant,
+                                count,
+                                pos,
+                                mods,
+                            };
+                        }
+                    }
                 }
-                cur_pos = next_pos;
-            }
-            return None;
-        }
-
-        // Greedy quantifier: expand up to `limit`, then backtrack from longest match.
-        let mut count = 0usize;
-        while count < limit {
-            let mut next_caps = cur_caps.clone();
-            for ci in capture_range.0..=capture_range.1 {
-                if ci < next_caps.len() {
-                    next_caps[ci] = None;
-                }
-            }
-            let Some(next_pos) = self.eval(body, cur_pos, mods, &mut next_caps, reverse) else {
-                break;
-            };
-            count += 1;
-            if next_pos == cur_pos && count > min {
-                // Zero-width repetition past `min`: prevent infinite loop per ECMA-262.
-                break;
-            }
-            cur_pos = next_pos;
-            cur_caps = next_caps;
-            states.push((cur_pos, cur_caps.clone()));
-        }
-
-        if states.len() - 1 < min {
-            return None;
-        }
-        for (st_pos, st_caps) in states.into_iter().skip(min).rev() {
-            let mut try_caps = st_caps;
-            if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, &mut try_caps, reverse) {
-                *caps = try_caps;
-                return Some(end);
             }
         }
-        None
     }
 
     #[inline(always)]
-    fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, char)> {
+    fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, u32)> {
         if reverse {
             if pos == 0 {
                 None
             } else {
-                Some((pos - 1, self.chars.char_at(pos - 1)))
+                Some((pos - 1, self.chars.unit_at(pos - 1)))
             }
         } else if pos < self.chars.len() {
-            Some((pos + 1, self.chars.char_at(pos)))
+            Some((pos + 1, self.chars.unit_at(pos)))
         } else {
             None
         }
@@ -1375,17 +2369,17 @@ impl<'a> Matcher<'a> {
 
     fn match_captured_slice(
         &self,
-        sb: usize,
-        eb: usize,
+        su: usize,
+        eu: usize,
         pos: usize,
         ignore_case: bool,
         reverse: bool,
     ) -> Option<usize> {
-        let start_ci = self.chars.byte_to_char(sb);
-        let end_ci = if eb >= self.byte_len {
+        let start_ci = self.chars.u16_to_idx(su);
+        let end_ci = if eu >= self.u16_len {
             self.chars.len()
         } else {
-            self.chars.byte_to_char(eb)
+            self.chars.u16_to_idx(eu)
         };
         let len = end_ci.saturating_sub(start_ci);
         if reverse {
@@ -1394,8 +2388,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars.char_at(pos - len + i),
-                    self.chars.char_at(start_ci + i),
+                    self.chars.unit_at(pos - len + i),
+                    self.chars.unit_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;
@@ -1408,8 +2402,8 @@ impl<'a> Matcher<'a> {
             }
             for i in 0..len {
                 if !chars_equal(
-                    self.chars.char_at(pos + i),
-                    self.chars.char_at(start_ci + i),
+                    self.chars.unit_at(pos + i),
+                    self.chars.unit_at(start_ci + i),
                     ignore_case,
                 ) {
                     return None;
@@ -1420,50 +2414,78 @@ impl<'a> Matcher<'a> {
     }
 }
 
-#[inline]
-fn chars_equal(a: char, b: char, ignore_case: bool) -> bool {
+#[inline(always)]
+fn chars_equal(a: u32, b: u32, ignore_case: bool) -> bool {
     if a == b {
         return true;
     }
     if ignore_case {
-        if a.is_ascii() && b.is_ascii() {
+        if a < 128 && b < 128 {
             return (a as u8).eq_ignore_ascii_case(&(b as u8));
         }
-        a.to_lowercase().eq(b.to_lowercase())
-    } else {
-        false
+        if let (Some(ca), Some(cb)) = (char::from_u32(a), char::from_u32(b)) {
+            return ca.to_lowercase().eq(cb.to_lowercase());
+        }
     }
+    false
+}
+
+#[inline(always)]
+fn is_line_terminator(c: u32) -> bool {
+    matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
+#[inline(always)]
+fn is_word_char(c: u32) -> bool {
+    c < 128 && ((c as u8).is_ascii_alphanumeric() || c == b'_' as u32)
 }
 
 #[inline]
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+fn eval_class(
+    ch: u32,
+    negated: bool,
+    atoms: &[CharClassAtom],
+    subtract: &[CharClassAtom],
+    intersect: &[CharClassAtom],
+    ignore_case: bool,
+) -> bool {
+    let mut matched = atoms.iter().any(|a| match_atom(a, ch, ignore_case));
+    if !subtract.is_empty() && subtract.iter().any(|a| match_atom(a, ch, ignore_case)) {
+        matched = false;
+    }
+    if !intersect.is_empty() && !intersect.iter().any(|a| match_atom(a, ch, ignore_case)) {
+        matched = false;
+    }
+    matched ^ negated
 }
 
-#[inline]
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn match_atom(atom: &CharClassAtom, ch: char, ignore_case: bool) -> bool {
+fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
     match atom {
         CharClassAtom::Single(c) => chars_equal(ch, *c, ignore_case),
         CharClassAtom::Range(lo, hi) => {
             if ch >= *lo && ch <= *hi {
                 true
             } else if ignore_case {
-                let lc = ch.to_lowercase().next().unwrap_or(ch);
-                let uc = ch.to_uppercase().next().unwrap_or(ch);
-                (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                if ch < 128 {
+                    let lc = (ch as u8).to_ascii_lowercase() as u32;
+                    let uc = (ch as u8).to_ascii_uppercase() as u32;
+                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                } else if let Some(c) = char::from_u32(ch) {
+                    let lc = c.to_lowercase().next().unwrap_or(c) as u32;
+                    let uc = c.to_uppercase().next().unwrap_or(c) as u32;
+                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+                } else {
+                    false
+                }
             } else {
                 false
             }
         }
-        CharClassAtom::Digit(pos) => ch.is_ascii_digit() == *pos,
+        CharClassAtom::Digit(pos) => (ch < 128 && (ch as u8).is_ascii_digit()) == *pos,
         CharClassAtom::Word(pos) => is_word_char(ch) == *pos,
-        CharClassAtom::Space(pos) => ch.is_whitespace() == *pos,
+        CharClassAtom::Space(pos) => char::from_u32(ch).is_some_and(char::is_whitespace) == *pos,
         CharClassAtom::UnicodeProp { name, negated } => {
-            let m = match_unicode_property(name, ch);
+            let m = char::from_u32(ch).is_some_and(|c| match_unicode_property(name, c));
             m ^ *negated
         }
     }
@@ -1697,42 +2719,17 @@ fn regexp_to_string(
     ))
 }
 
-fn utf16_offset_to_byte(s: &str, utf16_off: usize) -> Option<usize> {
-    if s.is_ascii() {
-        return (utf16_off <= s.len()).then_some(utf16_off);
-    }
-    let mut u16_pos = 0usize;
-    for (b_idx, ch) in s.char_indices() {
-        if u16_pos >= utf16_off {
-            return Some(b_idx);
-        }
-        u16_pos += ch.len_utf16();
-    }
-    if u16_pos == utf16_off {
-        Some(s.len())
-    } else {
-        None
-    }
-}
-
-fn byte_to_utf16_offset(s: &str, byte_off: usize) -> usize {
-    if s.is_ascii() {
-        return byte_off.min(s.len());
-    }
-    s[..byte_off.min(s.len())].encode_utf16().count()
-}
-
 fn build_match_array(
     heap: &mut Heap,
     compiled: &CompiledRegExp,
-    input: &str,
+    input: &Utf16Input<'_>,
     input_sid: sje_value::StrId,
     m: &RegExpMatch,
 ) -> JsValue {
     let mut elems = Vec::with_capacity(m.captures.len());
     for cap in &m.captures {
-        if let Some((sb, eb)) = *cap {
-            let sid = heap.alloc_string(input[sb..eb].to_owned());
+        if let Some((su, eu)) = *cap {
+            let sid = heap.alloc_string(input.slice(su, eu));
             elems.push(JsValue::from_str_id(sid));
         } else {
             elems.push(JsValue::UNDEFINED);
@@ -1744,11 +2741,7 @@ fn build_match_array(
     let k_index = heap.intern("index");
     let k_input = heap.intern("input");
     let k_groups = heap.intern("groups");
-    heap.set_object_prop(
-        extra,
-        k_index,
-        JsValue::from_number(byte_to_utf16_offset(input, m_start) as f64),
-    );
+    heap.set_object_prop(extra, k_index, JsValue::from_number(m_start as f64));
     heap.set_object_prop(extra, k_input, JsValue::from_str_id(input_sid));
 
     let groups_val = if compiled.named_groups.is_empty() {
@@ -1759,7 +2752,7 @@ fn build_match_array(
             let matched_val = ids
                 .iter()
                 .find_map(|&id| m.captures.get(id).copied().flatten())
-                .map(|(sb, eb)| JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned())))
+                .map(|(su, eu)| JsValue::from_str_id(heap.alloc_string(input.slice(su, eu))))
                 .unwrap_or(JsValue::UNDEFINED);
             let kn = heap.intern(name);
             heap.set_object_prop(gobj, kn, matched_val);
@@ -1771,10 +2764,10 @@ fn build_match_array(
     if compiled.flags.has_indices {
         let mut idx_elems = Vec::with_capacity(m.captures.len());
         for cap in &m.captures {
-            if let Some((sb, eb)) = *cap {
+            if let Some((su, eu)) = *cap {
                 let pair = heap.alloc_array(vec![
-                    JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
-                    JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                    JsValue::from_number(su as f64),
+                    JsValue::from_number(eu as f64),
                 ]);
                 idx_elems.push(JsValue::from_arr_id(pair));
             } else {
@@ -1788,10 +2781,10 @@ fn build_match_array(
                 let pair_v = ids
                     .iter()
                     .find_map(|&id| m.captures.get(id).copied().flatten())
-                    .map(|(sb, eb)| {
+                    .map(|(su, eu)| {
                         let pair = heap.alloc_array(vec![
-                            JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
-                            JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                            JsValue::from_number(su as f64),
+                            JsValue::from_number(eu as f64),
                         ]);
                         JsValue::from_arr_id(pair)
                     })
@@ -1811,38 +2804,47 @@ fn build_match_array(
     JsValue::from_arr_id(arr_id)
 }
 
+#[inline]
+fn to_length(n: f64) -> u64 {
+    const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= MAX_SAFE_INTEGER as f64 {
+        MAX_SAFE_INTEGER
+    } else {
+        n.trunc() as u64
+    }
+}
+
 fn regexp_exec_internal(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     re_oid: ObjId,
     compiled: &CompiledRegExp,
-    input: &str,
+    input: &Utf16Input<'_>,
     input_sid: sje_value::StrId,
 ) -> JsResult<Option<(RegExpMatch, JsValue)>> {
     let stateful = compiled.flags.global || compiled.flags.sticky;
     let k_last = heap.intern("lastIndex");
     let start_u16 = if stateful {
         let li = heap.get_object_prop(re_oid, k_last);
-        let n = heap.to_number_checked(invoker, li)?;
-        if n < 0.0 || n.is_nan() { 0 } else { n as usize }
+        let len = to_length(heap.to_number_checked(invoker, li)?);
+        if len > input.len() as u64 {
+            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+            return Ok(None);
+        }
+        len as usize
     } else {
         0
     };
-    let Some(start_b) = utf16_offset_to_byte(input, start_u16) else {
-        if stateful {
-            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
-        }
-        return Ok(None);
-    };
-    let Some(m) = compiled.exec_at(input, start_b) else {
+    let Some(m) = compiled.exec_at_input(input, start_u16) else {
         if stateful {
             heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
         }
         return Ok(None);
     };
     if stateful {
-        let end_b = m.captures[0].map(|(_, e)| e).unwrap_or(start_b);
-        let end_u16 = byte_to_utf16_offset(input, end_b);
+        let end_u16 = m.captures[0].map(|(_, e)| e).unwrap_or(start_u16);
         heap.set_object_prop(re_oid, k_last, JsValue::from_number(end_u16 as f64));
     }
     let arr = build_match_array(heap, compiled, input, input_sid, &m);
@@ -1868,7 +2870,8 @@ fn regexp_exec(
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let input_sid = heap.to_string_checked(invoker, arg)?;
     let input = heap.get_str(input_sid).to_owned();
-    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+    let u16_input = Utf16Input::new(&input);
+    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)? {
         Some((_, arr)) => Ok(arr),
         None => Ok(JsValue::NULL),
     }
@@ -1884,17 +2887,21 @@ fn regexp_test(
     Ok(JsValue::from_bool(!res.is_null()))
 }
 
-fn advance_string_index(s: &str, u16_pos: usize, unicode: bool) -> usize {
+fn advance_string_index(input: &Utf16Input<'_>, index: usize, unicode: bool) -> usize {
     if !unicode {
-        return u16_pos + 1;
+        return index + 1;
     }
-    let Some(b) = utf16_offset_to_byte(s, u16_pos) else {
-        return u16_pos + 1;
-    };
-    match s[b..].chars().next() {
-        Some(c) => u16_pos + c.len_utf16(),
-        None => u16_pos + 1,
+    if index + 1 >= input.len() {
+        return index + 1;
     }
+    if let Some(ref units) = input.units {
+        let first = units[index];
+        let second = units[index + 1];
+        if (0xD800..=0xDBFF).contains(&first) && (0xDC00..=0xDFFF).contains(&second) {
+            return index + 2;
+        }
+    }
+    index + 1
 }
 
 pub fn regexp_sym_match(
@@ -1916,8 +2923,10 @@ pub fn regexp_sym_match(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     if !compiled.flags.global {
-        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
+        {
             Some((_, arr)) => Ok(arr),
             None => Ok(JsValue::NULL),
         };
@@ -1927,14 +2936,14 @@ pub fn regexp_sym_match(
     let mut results = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
     {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        let matched = JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned()));
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        let matched = JsValue::from_str_id(heap.alloc_string(u16_input.slice(su, eu)));
         results.push(matched);
-        if sb == eb {
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -1959,6 +2968,7 @@ pub fn regexp_sym_match_all(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
     let k_last = heap.intern("lastIndex");
     if let Some(src_oid) = this_val.as_obj_id() {
@@ -1968,16 +2978,16 @@ pub fn regexp_sym_match_all(
     let mut matches = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, arr)) =
-        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &u16_input, input_sid)?
     {
         matches.push(arr);
         if !compiled.flags.global {
             break;
         }
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        if sb == eb {
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -2005,8 +3015,8 @@ pub fn regexp_sym_search(
     let input = heap.get_str(input_sid).to_owned();
     match compiled.exec_at(&input, 0) {
         Some(m) => {
-            let sb = m.captures[0].map(|(s, _)| s).unwrap_or(0);
-            Ok(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64))
+            let su = m.captures[0].map(|(s, _)| s).unwrap_or(0);
+            Ok(JsValue::from_number(su as f64))
         }
         None => Ok(JsValue::from_i32(-1)),
     }
@@ -2031,6 +3041,7 @@ pub fn regexp_sym_replace(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let is_fn = heap.is_callable_val(repl_val);
     let repl_str = if is_fn {
@@ -2048,40 +3059,44 @@ pub fn regexp_sym_replace(
     let mut matches = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
     {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
         matches.push(m);
         if !compiled.flags.global {
             break;
         }
-        if sb == eb {
+        if su == eu {
             let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&input, cur, full_unicode);
+            let next = advance_string_index(&u16_input, cur, full_unicode);
             heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
         }
     }
 
-    let mut out = String::with_capacity(input.len());
+    if matches.is_empty() {
+        return Ok(JsValue::from_str_id(input_sid));
+    }
+
+    let mut out = ReplaceOutput::for_input(&u16_input);
     let mut last_end = 0usize;
     for m in matches {
-        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
-        if sb < last_end {
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        if su < last_end {
             continue;
         }
-        out.push_str(&input[last_end..sb]);
-        let replacement = if is_fn {
+        out.push_input_slice(&u16_input, last_end, su);
+        if is_fn {
             let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
             for cap in &m.captures {
                 if let Some((cs, ce)) = *cap {
                     cb_args.push(JsValue::from_str_id(
-                        heap.alloc_string(input[cs..ce].to_owned()),
+                        heap.alloc_string(u16_input.slice(cs, ce)),
                     ));
                 } else {
                     cb_args.push(JsValue::UNDEFINED);
                 }
             }
-            cb_args.push(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64));
+            cb_args.push(JsValue::from_number(su as f64));
             cb_args.push(JsValue::from_str_id(input_sid));
             if !compiled.named_groups.is_empty() {
                 let gobj = heap.alloc_object_with_proto(None);
@@ -2090,7 +3105,7 @@ pub fn regexp_sym_replace(
                         .iter()
                         .find_map(|&id| m.captures.get(id).copied().flatten())
                         .map(|(cs, ce)| {
-                            JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned()))
+                            JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce)))
                         })
                         .unwrap_or(JsValue::UNDEFINED);
                     let kn = heap.intern(name);
@@ -2100,48 +3115,55 @@ pub fn regexp_sym_replace(
             }
             let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
             let rsid = heap.to_string_checked(invoker, r)?;
-            heap.get_str(rsid).to_owned()
+            out.push_str(heap.get_str(rsid));
         } else {
-            expand_replacement_template(&repl_str, &input, sb, eb, &m, &compiled.named_groups)
-        };
-        out.push_str(&replacement);
-        last_end = eb;
+            expand_replacement_template(
+                &repl_str,
+                &u16_input,
+                su,
+                eu,
+                &m,
+                &compiled.named_groups,
+                &mut out,
+            );
+        }
+        last_end = eu;
     }
-    out.push_str(&input[last_end..]);
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    out.push_input_slice(&u16_input, last_end, u16_input.len());
+    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
 }
 
 fn expand_replacement_template(
     template: &str,
-    input: &str,
-    sb: usize,
-    eb: usize,
+    input: &Utf16Input<'_>,
+    su: usize,
+    eu: usize,
     m: &RegExpMatch,
     named_groups: &[(String, Vec<usize>)],
-) -> String {
+    out: &mut ReplaceOutput,
+) {
     let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             match bytes[i + 1] {
                 b'$' => {
-                    out.push('$');
+                    out.push_char('$');
                     i += 2;
                     continue;
                 }
                 b'&' => {
-                    out.push_str(&input[sb..eb]);
+                    out.push_input_slice(input, su, eu);
                     i += 2;
                     continue;
                 }
                 b'`' => {
-                    out.push_str(&input[..sb]);
+                    out.push_input_slice(input, 0, su);
                     i += 2;
                     continue;
                 }
                 b'\'' => {
-                    out.push_str(&input[eb..]);
+                    out.push_input_slice(input, eu, input.len());
                     i += 2;
                     continue;
                 }
@@ -2158,7 +3180,7 @@ fn expand_replacement_template(
                     }
                     if idx > 0 && idx < m.captures.len() {
                         if let Some((cs, ce)) = m.captures[idx] {
-                            out.push_str(&input[cs..ce]);
+                            out.push_input_slice(input, cs, ce);
                         }
                         i += step;
                         continue;
@@ -2172,7 +3194,7 @@ fn expand_replacement_template(
                                 .iter()
                                 .find_map(|&id| m.captures.get(id).copied().flatten())
                         {
-                            out.push_str(&input[cs..ce]);
+                            out.push_input_slice(input, cs, ce);
                         }
                         i = i + 2 + close + 1;
                         continue;
@@ -2182,10 +3204,9 @@ fn expand_replacement_template(
             }
         }
         let ch = template[i..].chars().next().unwrap();
-        out.push(ch);
+        out.push_char(ch);
         i += ch.len_utf8();
     }
-    out
 }
 
 pub fn regexp_sym_split(
@@ -2202,6 +3223,7 @@ pub fn regexp_sym_split(
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let input = heap.get_str(input_sid).to_owned();
+    let u16_input = Utf16Input::new(&input);
     let limit = match args.get(1).copied() {
         None => u32::MAX as usize,
         Some(v) if v.is_undefined() => u32::MAX as usize,
@@ -2210,34 +3232,45 @@ pub fn regexp_sym_split(
     if limit == 0 {
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
-    let mut parts = Vec::new();
-    let mut last_end = 0usize;
-    let mut search_from = 0usize;
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    let input_len = u16_input.len();
     let mut non_sticky = (*compiled).clone();
     non_sticky.flags.sticky = false;
 
-    while search_from <= input.len() {
-        let Some(m) = non_sticky.exec_at(&input, search_from) else {
+    if input_len == 0 {
+        let parts = if non_sticky.exec_at_input(&u16_input, 0).is_some() {
+            Vec::new()
+        } else {
+            vec![JsValue::from_str_id(heap.well_known.empty)]
+        };
+        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+    }
+
+    let mut parts = Vec::new();
+    let mut last_end = 0usize;
+    let mut search_from = 0usize;
+
+    while search_from < input_len {
+        let Some(m) = non_sticky.exec_at_input(&u16_input, search_from) else {
             break;
         };
-        let (sb, eb) = m.captures[0].unwrap_or((search_from, search_from));
-        if sb == eb && eb == last_end {
-            // Advance by one char to avoid empty split at start.
-            if let Some(c) = input[search_from..].chars().next() {
-                search_from += c.len_utf8();
-                continue;
-            } else {
-                break;
-            }
+        let (su, eu) = m.captures[0].unwrap_or((search_from, search_from));
+        if su == input_len && eu == input_len {
+            break;
         }
-        let seg = JsValue::from_str_id(heap.alloc_string(input[last_end..sb].to_owned()));
+        if su == eu && eu == last_end {
+            // Advance by one code unit / code point to avoid empty split at `last_end`.
+            search_from = advance_string_index(&u16_input, search_from, full_unicode);
+            continue;
+        }
+        let seg = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, su)));
         parts.push(seg);
         if parts.len() >= limit {
             return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
         }
         for cap in m.captures.iter().skip(1) {
             let v = match *cap {
-                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned())),
+                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce))),
                 None => JsValue::UNDEFINED,
             };
             parts.push(v);
@@ -2245,17 +3278,13 @@ pub fn regexp_sym_split(
                 return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
             }
         }
-        last_end = eb;
-        search_from = eb;
-        if sb == eb {
-            if let Some(c) = input[search_from..].chars().next() {
-                search_from += c.len_utf8();
-            } else {
-                break;
-            }
+        last_end = eu;
+        search_from = eu;
+        if su == eu {
+            search_from = advance_string_index(&u16_input, search_from, full_unicode);
         }
     }
-    let tail = JsValue::from_str_id(heap.alloc_string(input[last_end..].to_owned()));
+    let tail = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, input_len)));
     parts.push(tail);
     Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
 }

@@ -353,6 +353,20 @@ pub enum Instr {
         key: u16,
         val: u16,
     },
+    DefineOwnProp {
+        obj: u16,
+        key: u32,
+        val: u16,
+    },
+    DefineDataProp {
+        obj: u16,
+        key: u16,
+        val: u16,
+    },
+    ToPropKey {
+        dst: u16,
+        src: u16,
+    },
     DeleteElem {
         dst: u16,
         obj: u16,
@@ -374,6 +388,10 @@ pub enum Instr {
     },
     FreezeObject {
         obj: u16,
+    },
+    GetTemplateObject {
+        dst: u16,
+        site_id: u32,
     },
     SetHomeObject {
         func: u16,
@@ -400,8 +418,12 @@ pub enum Instr {
         dst: u16,
         key: u16,
     },
+    AllocPrivateBrand {
+        dst: u16,
+    },
     DefinePrivate {
         obj: u16,
+        brand: u16,
         slot_id: u32,
         val: u16,
         kind: u8,
@@ -409,16 +431,19 @@ pub enum Instr {
     GetPrivate {
         dst: u16,
         obj: u16,
+        brand: u16,
         slot_id: u32,
     },
     SetPrivate {
         obj: u16,
+        brand: u16,
         slot_id: u32,
         val: u16,
     },
     HasPrivate {
         dst: u16,
         obj: u16,
+        brand: u16,
         slot_id: u32,
     },
     PushWith {
@@ -428,16 +453,23 @@ pub enum Instr {
     GetWithVar {
         dst: u16,
         name: u32,
+        limit: u16,
         has_lexical: bool,
     },
     SetWithVar {
         handled: u16,
         name: u32,
         src: u16,
+        limit: u16,
     },
     Dispose {
         reg: u16,
         is_async: bool,
+    },
+    MakeSuppressedError {
+        dst: u16,
+        error: u16,
+        suppressed: u16,
     },
     ThrowTypeError {
         msg: u32,
@@ -604,6 +636,8 @@ pub struct CompiledModule {
     pub constants: Vec<ConstValue>,
     /// Function prototypes (`functions[0]` is always the top-level entry).
     pub functions: Vec<FunctionProto>,
+    /// Tagged template literal sites (`(cooked_str_ids, raw_str_ids)`).
+    pub template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     /// Static ES module dependencies in source order (empty for scripts).
     pub module_deps: Vec<ModuleDep>,
 }
