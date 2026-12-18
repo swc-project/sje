@@ -3108,22 +3108,29 @@ fn atomics_compare_exchange(
     let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
     let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let replacement = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
-    let old = heap.typed_array_get_elem(oid, idx);
-    let matches = if kind.is_bigint() {
-        let a = heap.to_bigint_checked(invoker, old)?;
-        let e = heap.to_bigint_checked(invoker, expected)?;
-        if kind == TypedArrayKind::BigInt64 {
-            bigint_to_i64_wrap(&a) == bigint_to_i64_wrap(&e)
-        } else {
-            bigint_to_u64_wrap(&a) == bigint_to_u64_wrap(&e)
-        }
-    } else {
-        let a = f64_to_i32_wrap(heap.to_number(old));
-        let e = f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?);
-        a == e
+    let expected_bytes = encode_ta_elem(heap, invoker, kind, expected)?;
+    let replacement_bytes = encode_ta_elem(heap, invoker, kind, replacement)?;
+    let Some(cur_len) = heap.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
     };
-    if matches {
-        heap.typed_array_set_elem(invoker, oid, idx, replacement)?;
+    if idx >= cur_len {
+        return Err(JsError::range_error("Atomics index out of bounds"));
+    }
+    let old = heap.typed_array_get_elem(oid, idx);
+    let (buf_oid, byte_offset) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let sz = kind.elem_size();
+    let off = byte_offset + idx * sz;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf_oid).exotic_mut()
+        && !ab.detached
+        && off + sz <= ab.data.len()
+        && ab.data[off..off + sz] == expected_bytes[..sz]
+    {
+        ab.data[off..off + sz].copy_from_slice(&replacement_bytes[..sz]);
     }
     Ok(old)
 }

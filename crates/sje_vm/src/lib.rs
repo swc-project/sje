@@ -527,6 +527,11 @@ mod tests {
             "const a = new Int32Array([1]); const old = Atomics.add(a, 0, { valueOf() { a[0] = 10; return 2; } }); const bi = new BigInt64Array([1n]); const oldBi = Atomics.add(bi, 0, { valueOf() { bi[0] = 10n; return 2n; } }); [old, a[0], oldBi, bi[0]].join(',');",
         );
         assert_eq!(out, "10,12,10,12");
+
+        let out = run_js(
+            "const u8 = new Uint8Array([1]); const r1 = Atomics.compareExchange(u8, 0, 257, 9); const i16 = new Int16Array([-1]); const r2 = Atomics.compareExchange(i16, 0, 65535, 42); let calls = 0; const r3 = Atomics.compareExchange(u8, 0, 2, { valueOf() { calls++; return 5; } }); [r1, u8[0], r2, i16[0], r3, calls].join(',');",
+        );
+        assert_eq!(out, "1,9,-1,42,9,1");
     }
 
     #[test]
