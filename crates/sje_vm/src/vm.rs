@@ -5114,7 +5114,7 @@ impl VmIc {
             Self::OwnSlot { shape_id, slot } => {
                 let obj = heap.get_object(oid);
                 if obj.shape_id == shape_id && obj.is_fast_shape() {
-                    Some(obj.slots[slot as usize])
+                    Some(obj.get_slot(slot as usize))
                 } else {
                     None
                 }
@@ -5141,7 +5141,7 @@ impl VmIc {
             {
                 let proto = heap.get_object(proto_oid);
                 if proto.shape_id == proto_shape && proto.is_fast_shape() {
-                    return Some(proto.slots[proto_slot as usize]);
+                    return Some(proto.get_slot(proto_slot as usize));
                 }
             }
         }
@@ -5185,7 +5185,7 @@ impl VmIc {
             Self::OwnSlot { shape_id, slot } => {
                 let obj = heap.get_object_mut(oid);
                 if obj.shape_id == shape_id && obj.is_fast_shape() {
-                    obj.slots[slot as usize] = value;
+                    obj.set_slot(slot as usize, value);
                     true
                 } else {
                     false
@@ -5208,17 +5208,24 @@ impl VmIc {
         } = *self
             && proto_set_version == heap.proto_set_version
         {
+            let idx = oid.index();
             let obj = heap.get_object_mut(oid);
             if obj.shape_id == from_shape && obj.prototype == expected_proto && obj.is_fast_shape()
             {
                 obj.shape_id = to_shape;
-                obj.slots.push(value);
-                let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
-                heap.fast_objects[oid.index()] = FastObjectView {
-                    slots: slots_ptr,
-                    shape_id: to_shape,
-                    flags: 0,
-                };
+                if obj.try_push_inline_slot(value) {
+                    let expected_slots = obj.slots_ptr_u64();
+                    debug_assert_eq!(heap.fast_objects[idx].slots, expected_slots);
+                    debug_assert_eq!(heap.fast_objects[idx].flags, 0);
+                    heap.fast_objects[idx].shape_id = to_shape;
+                } else {
+                    let slots_ptr = heap.push_object_slot_slow(oid, value);
+                    heap.fast_objects[idx] = FastObjectView {
+                        slots: slots_ptr,
+                        shape_id: to_shape,
+                        flags: 0,
+                    };
+                }
                 return true;
             }
         }

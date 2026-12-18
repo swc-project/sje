@@ -921,4 +921,193 @@ mod tests {
         heap.get_array_mut(arr_id).elements[0] = arr_val;
         assert_eq!(heap.value_to_string(arr_val), "");
     }
+
+    #[test]
+    fn object_slot_pool_inline_spill_and_capacity() {
+        let mut heap = Heap::new();
+        let keys: Vec<StrId> = ["p0", "p1", "p2", "p3", "p4", "p5"]
+            .into_iter()
+            .map(|k| heap.intern(k))
+            .collect();
+
+        // 0..=4 properties stay in the fixed-address inline block without rare data.
+        let obj = heap.alloc_object();
+        let initial_ptr = heap.fast_objects[obj.index()].slots;
+        assert!(heap.get_object(obj).is_inline_slots());
+        assert!(heap.get_object(obj).rare().is_none());
+        assert_eq!(heap.get_object(obj).slots().len(), 0);
+        assert_eq!(initial_ptr, heap.get_object(obj).slots_ptr_u64());
+
+        for (i, &k) in keys[..4].iter().enumerate() {
+            heap.define_fast_shape_prop(obj, k, JsValue::from_i32(i as i32 * 10));
+            assert!(heap.get_object(obj).is_inline_slots());
+            assert!(heap.get_object(obj).rare().is_none());
+            assert_eq!(heap.fast_objects[obj.index()].slots, initial_ptr);
+            assert_eq!(
+                heap.fast_objects[obj.index()].shape_id,
+                heap.get_object(obj).shape_id
+            );
+            assert_eq!(heap.fast_objects[obj.index()].flags, 0);
+        }
+
+        // 5th property spills to `rare.overflow_slots`, recycles the inline block, and updates FastObjectView.
+        let (_, _, free_before_spill) = heap.slot_pool_stats();
+        heap.define_fast_shape_prop(obj, keys[4], JsValue::from_i32(40));
+        let (_, _, free_after_spill) = heap.slot_pool_stats();
+        assert!(!heap.get_object(obj).is_inline_slots());
+        assert_eq!(free_after_spill, free_before_spill + 1);
+        assert_ne!(heap.fast_objects[obj.index()].slots, initial_ptr);
+        assert_eq!(
+            heap.fast_objects[obj.index()].slots,
+            heap.get_object(obj).slots_ptr_u64()
+        );
+        assert_eq!(heap.fast_objects[obj.index()].flags, 0);
+
+        heap.set_object_prop(obj, keys[5], JsValue::from_i32(50));
+        for (i, &k) in keys.iter().enumerate() {
+            assert_eq!(
+                heap.get_object_prop(obj, k),
+                JsValue::from_i32(i as i32 * 10)
+            );
+        }
+        assert_eq!(
+            heap.fast_objects[obj.index()].slots,
+            heap.get_object(obj).slots_ptr_u64()
+        );
+
+        // Pre-sized capacity <= 4 uses the inline pool; > 4 allocates overflow directly.
+        let small = heap.alloc_object_with_capacity(4);
+        assert!(heap.get_object(small).is_inline_slots());
+        let large = heap.alloc_object_with_capacity(6);
+        assert!(!heap.get_object(large).is_inline_slots());
+        for (i, &k) in keys.iter().enumerate() {
+            heap.define_fast_shape_prop(large, k, JsValue::from_i32(100 + i as i32));
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            assert_eq!(
+                heap.get_object_prop(large, k),
+                JsValue::from_i32(100 + i as i32)
+            );
+        }
+        assert_eq!(
+            heap.fast_objects[large.index()].slots,
+            heap.get_object(large).slots_ptr_u64()
+        );
+    }
+
+    #[test]
+    fn object_slot_pool_pointer_stability_across_growth() {
+        let mut heap = Heap::new();
+        let kx = heap.intern("x");
+        let ky = heap.intern("y");
+
+        let anchor = heap.alloc_object();
+        heap.set_object_prop(anchor, kx, JsValue::from_i32(11));
+        heap.set_object_prop(anchor, ky, JsValue::from_i32(22));
+        let saved_ptr = heap.fast_objects[anchor.index()].slots;
+        let initial_objects_cap = heap.objects.capacity();
+
+        // Allocate > 2 chunks worth of objects to grow both `Heap::objects` and `slot_pool.chunks`.
+        let mut created = Vec::with_capacity(2500);
+        for i in 0..2500 {
+            let oid = heap.alloc_object();
+            heap.define_fast_shape_prop(oid, kx, JsValue::from_i32(i));
+            heap.define_fast_shape_prop(oid, ky, JsValue::from_i32(i * 2));
+            created.push(oid);
+        }
+        let (chunks, _, _) = heap.slot_pool_stats();
+        assert!(chunks >= 3);
+        assert!(heap.objects.capacity() > initial_objects_cap);
+        assert_eq!(heap.fast_objects[anchor.index()].slots, saved_ptr);
+
+        // Mutating `anchor` via `set_object_prop` writes through the exact same fixed-address block.
+        heap.set_object_prop(anchor, kx, JsValue::from_i32(99));
+        // SAFETY: `saved_ptr` points into a fixed-address chunk owned by `heap` that stays live.
+        unsafe {
+            assert_eq!(*saved_ptr, JsValue::from_i32(99).raw_bits());
+            assert_eq!(*saved_ptr.add(1), JsValue::from_i32(22).raw_bits());
+        }
+        assert_eq!(
+            heap.get_object_prop(created[2499], ky),
+            JsValue::from_i32(4998)
+        );
+    }
+
+    #[test]
+    fn object_slot_pool_delete_and_gc_recycling() {
+        let mut heap = Heap::new();
+        let keys: Vec<StrId> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|k| heap.intern(k))
+            .collect();
+
+        // Property deletion converts to dictionary mode, recycles the inline block, and marks view slow.
+        let dict_obj = heap.alloc_object();
+        heap.set_object_prop(dict_obj, keys[0], JsValue::from_i32(1));
+        heap.set_object_prop(dict_obj, keys[1], JsValue::from_i32(2));
+        let (_, _, free_before_del) = heap.slot_pool_stats();
+        assert!(heap.delete_object_prop(dict_obj, keys[0]));
+        let (_, _, free_after_del) = heap.slot_pool_stats();
+        assert!(!heap.get_object(dict_obj).is_inline_slots());
+        assert_eq!(free_after_del, free_before_del + 1);
+        assert_ne!(heap.fast_objects[dict_obj.index()].flags, 0);
+        assert_eq!(heap.get_object_prop(dict_obj, keys[0]), JsValue::UNDEFINED);
+        assert_eq!(
+            heap.get_object_prop(dict_obj, keys[1]),
+            JsValue::from_i32(2)
+        );
+
+        // GC must trace heap refs in both inline-block and spilled-Vec objects.
+        let inline_holder = heap.alloc_object();
+        let inline_str = heap.alloc_string("gc-inline-slot-live".to_string());
+        heap.set_object_prop(inline_holder, keys[0], JsValue::from_str_id(inline_str));
+
+        let spilled_holder = heap.alloc_object();
+        let spilled_str = heap.alloc_string("gc-spilled-slot-live".to_string());
+        for (i, &k) in keys[..4].iter().enumerate() {
+            heap.set_object_prop(spilled_holder, k, JsValue::from_i32(i as i32));
+        }
+        heap.set_object_prop(spilled_holder, keys[4], JsValue::from_str_id(spilled_str));
+        assert!(!heap.get_object(spilled_holder).is_inline_slots());
+
+        // Allocate dead inline objects and confirm GC sweeps and recycles their blocks.
+        let mut dead_ptrs = Vec::new();
+        for i in 0..32 {
+            let dead = heap.alloc_object();
+            heap.set_object_prop(dead, keys[0], JsValue::from_i32(1000 + i));
+            heap.set_object_prop(dead, keys[1], JsValue::from_i32(2000 + i));
+            dead_ptrs.push(heap.fast_objects[dead.index()].slots);
+        }
+        let (_, next_before_gc, free_before_gc) = heap.slot_pool_stats();
+
+        heap.collect_garbage(&[
+            JsValue::from_obj_id(dict_obj),
+            JsValue::from_obj_id(inline_holder),
+            JsValue::from_obj_id(spilled_holder),
+        ]);
+        let (_, next_after_gc, free_after_gc) = heap.slot_pool_stats();
+        assert_eq!(next_after_gc, next_before_gc);
+        assert!(free_after_gc >= free_before_gc + 32);
+
+        // Recycled blocks must have stale slots cleared to `undefined`.
+        for &ptr in &dead_ptrs {
+            // SAFETY: Fixed-address chunk remains owned by `heap`.
+            unsafe {
+                assert_eq!(*ptr, JsValue::UNDEFINED.raw_bits());
+                assert_eq!(*ptr.add(1), JsValue::UNDEFINED.raw_bits());
+            }
+        }
+
+        // Reallocating 32 objects reuses recycled blocks without advancing `next_block`.
+        for _ in 0..32 {
+            let reused = heap.alloc_object();
+            assert!(heap.get_object(reused).is_inline_slots());
+            assert_eq!(heap.get_object(reused).slots().len(), 0);
+        }
+        let (_, next_after_reuse, _) = heap.slot_pool_stats();
+        assert_eq!(next_after_reuse, next_after_gc);
+
+        assert_eq!(heap.get_str(inline_str), "gc-inline-slot-live");
+        assert_eq!(heap.get_str(spilled_str), "gc-spilled-slot-live");
+    }
 }
