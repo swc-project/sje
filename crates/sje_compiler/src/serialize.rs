@@ -3228,85 +3228,87 @@ mod tests {
         );
     }
 
+    fn module_header_prefix() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes
+    }
+
+    fn module_with_string_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(raw);
+        bytes
+    }
+
+    fn module_with_const_tag(tag: u8) -> Vec<u8> {
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(tag);
+        bytes
+    }
+
+    fn module_with_single_function_code(code_len: u32, code_bytes: &[u8]) -> Vec<u8> {
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // strings
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // constants
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
+        bytes.extend_from_slice(&[0u8; FUNC_HEADER_BYTES]); // fixed header
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // captured_params
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // upvalues
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // handlers
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // return_handlers
+        bytes.extend_from_slice(&code_len.to_le_bytes());
+        bytes.extend_from_slice(code_bytes);
+        bytes
+    }
+
+    fn decode_rejection(bytes: &[u8]) -> (Result<(), DecodeErr>, bool) {
+        (
+            decode_module_inner(bytes).map(|_| ()),
+            decode_module(bytes).is_err(),
+        )
+    }
+
     #[test]
     fn rejects_corrupt_and_truncated_inputs() {
-        assert_eq!(
-            decode_module(b"XXXX\x01\x00\x00\x00").unwrap_err(),
-            "invalid .sjec magic header"
-        );
+        let res = decode_rejection(b"XXXX\x01\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        assert_eq!(
-            decode_module(b"SJEC\x02\x00\x00\x00").unwrap_err(),
-            "unsupported .sjec format version 2"
-        );
+        let res = decode_rejection(b"SJEC\x02\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(2)), true));
 
-        assert_eq!(
-            decode_module(b"SJE").unwrap_err(),
-            "unexpected EOF in .sjec stream"
-        );
+        let res = decode_rejection(b"SJE");
+        assert_eq!(res, (Err(DecodeErr::Eof), true));
 
-        assert_eq!(
-            decode_module(b"SJEC\x01\x00").unwrap_err(),
-            "unexpected EOF in .sjec stream"
-        );
+        let res = decode_rejection(b"SJEC\x01\x00");
+        assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Invalid UTF-8 in string pool
-        let mut bad_utf8 = Vec::new();
-        bad_utf8.extend_from_slice(MAGIC);
-        bad_utf8.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
-        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
-        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
-        assert_eq!(
-            decode_module(&bad_utf8).unwrap_err(),
-            "invalid UTF-8 in .sjec string pool"
-        );
+        let res = decode_rejection(&module_with_string_bytes(&[0xff, 0xfe]));
+        assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
 
         // Unknown constant tag
-        let mut bad_const = Vec::new();
-        bad_const.extend_from_slice(MAGIC);
-        bad_const.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        bad_const.extend_from_slice(&0u32.to_le_bytes());
-        bad_const.extend_from_slice(&1u32.to_le_bytes());
-        bad_const.push(99);
-        assert_eq!(
-            decode_module(&bad_const).unwrap_err(),
-            "unknown constant tag 99"
-        );
+        let res = decode_rejection(&module_with_const_tag(99));
+        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(99)), true));
 
         // Huge corrupt code_len must return EOF without OOMing
-        let mut huge_code = Vec::new();
-        huge_code.extend_from_slice(MAGIC);
-        huge_code.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // strings
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // constants
-        huge_code.extend_from_slice(&1u32.to_le_bytes()); // 1 function
-        huge_code.extend_from_slice(&[0u8; FUNC_HEADER_BYTES]); // fixed header
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // captured_params
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // upvalues
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // handlers
-        huge_code.extend_from_slice(&0u32.to_le_bytes()); // return_handlers
-        huge_code.extend_from_slice(&u32::MAX.to_le_bytes()); // corrupt code_len
-        assert_eq!(
-            decode_module(&huge_code).unwrap_err(),
-            "unexpected EOF in .sjec stream"
-        );
+        let res = decode_rejection(&module_with_single_function_code(u32::MAX, &[]));
+        assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcode
-        let mut bad_op = huge_code[..huge_code.len() - 4].to_vec();
-        bad_op.extend_from_slice(&1u32.to_le_bytes()); // code_len = 1
-        bad_op.push(250);
-        assert_eq!(
-            decode_module(&bad_op).unwrap_err(),
-            "unknown instruction opcode 250"
-        );
+        let res = decode_rejection(&module_with_single_function_code(1, &[250]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
 
         // Every prefix truncation of a valid module returns Err without panicking
         let valid = encode_module(
             &compile_source("function f(x) { return x + 1; }\nf(2);", "t.js").unwrap(),
         );
         for cut in 0..valid.len() {
-            assert!(decode_module(&valid[..cut]).is_err());
+            assert_eq!(decode_rejection(&valid[..cut]), (Err(DecodeErr::Eof), true));
         }
     }
 }
