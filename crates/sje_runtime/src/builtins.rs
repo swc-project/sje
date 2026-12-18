@@ -43,6 +43,7 @@ pub fn install_builtins(heap: &mut Heap) {
     install_errors(heap);
     install_function_methods(heap);
     install_disposable_stacks(heap);
+    crate::promise_iter::install_promise_and_iter_builtins(heap);
 }
 
 fn register_global_fn(heap: &mut Heap, name: &str, arity: u16, func: NativeFn) {
@@ -2299,30 +2300,23 @@ fn array_from(
 ) -> JsResult<JsValue> {
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
-    let mut items = if let Some(aid) = src.as_arr_id() {
-        heap.get_array(aid).elements.clone()
-    } else if let Some(sid) = src.as_str_id() {
-        let chars: Vec<String> = heap.get_str(sid).chars().map(|c| c.to_string()).collect();
-        chars
-            .into_iter()
-            .map(|c| JsValue::from_str_id(heap.alloc_string(c)))
-            .collect()
-    } else if let Some(set_id) = src.as_set_id() {
-        heap.get_set(set_id)
-            .entries
-            .iter()
-            .flatten()
-            .copied()
-            .collect()
+    let mut items = if src.is_array() || src.is_string() || src.is_set() || src.is_map() {
+        heap.collect_iterable(invoker, src)?
     } else if let Some(oid) = src.as_obj_id() {
-        let len_val = heap.get_object_prop(oid, heap.well_known.length);
-        let len = heap.to_uint32_val(len_val) as usize;
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let v = heap.get_element(src, JsValue::from_i32(i as i32))?;
-            out.push(v);
+        let sym_iter = heap.well_known_symbols.iterator;
+        let has_iter = heap.has_object_symbol_prop(oid, sym_iter);
+        if has_iter {
+            heap.collect_iterable(invoker, src)?
+        } else {
+            let len_val = heap.get_object_prop(oid, heap.well_known.length);
+            let len = heap.to_uint32_val(len_val) as usize;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = heap.get_element(src, JsValue::from_i32(i as i32))?;
+                out.push(v);
+            }
+            out
         }
-        out
     } else {
         Vec::new()
     };
@@ -3768,28 +3762,31 @@ fn builtin_json_stringify(
 
 fn builtin_map_ctor(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mid = heap.alloc_map();
-    if let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) {
-        let pairs = heap.get_array(aid).elements.clone();
+    if let Some(&src) = args.first()
+        && !src.is_undefined()
+        && !src.is_null()
+    {
+        let pairs = heap.collect_iterable(invoker, src)?;
         for pair in pairs {
-            if let Some(pid) = pair.as_arr_id() {
-                let elems = heap.get_array(pid).elements.clone();
-                let k = elems.first().copied().unwrap_or(JsValue::UNDEFINED);
-                let v = elems.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                let ck = heap.to_collection_key(k);
-                let map = heap.get_map_mut(mid);
-                if let Some(&slot) = map.index.get(&ck) {
-                    map.entries[slot] = Some((k, v));
-                } else {
-                    let slot = map.entries.len();
-                    map.entries.push(Some((k, v)));
-                    map.index.insert(ck, slot);
-                    map.len += 1;
-                }
+            if !pair.is_object_like() {
+                return Err(JsError::type_error("Iterator value is not an entry object"));
+            }
+            let k = heap.get_element_invoker(invoker, pair, JsValue::from_i32(0))?;
+            let v = heap.get_element_invoker(invoker, pair, JsValue::from_i32(1))?;
+            let ck = heap.to_collection_key(k);
+            let map = heap.get_map_mut(mid);
+            if let Some(&slot) = map.index.get(&ck) {
+                map.entries[slot] = Some((k, v));
+            } else {
+                let slot = map.entries.len();
+                map.entries.push(Some((k, v)));
+                map.index.insert(ck, slot);
+                map.len += 1;
             }
         }
     }
@@ -3967,13 +3964,16 @@ fn map_entries(
 
 fn builtin_set_ctor(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let sid = heap.alloc_set();
-    if let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) {
-        let items = heap.get_array(aid).elements.clone();
+    if let Some(&src) = args.first()
+        && !src.is_undefined()
+        && !src.is_null()
+    {
+        let items = heap.collect_iterable(invoker, src)?;
         for item in items {
             let ck = heap.to_collection_key(item);
             let set = heap.get_set_mut(sid);

@@ -81,6 +81,9 @@ impl AotEngine {
                 .last_error
                 .unwrap_or_else(|| JsError::error("Unknown native exception")))
         } else {
+            if !heap.microtasks.is_empty() {
+                heap.drain_microtasks(vm)?;
+            }
             Ok(JsValue::from_raw_bits(raw))
         }
     }
@@ -193,6 +196,13 @@ mod tests {
             "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",
         );
         assert_eq!(vm, "5,,undefined");
+        assert_eq!(vm, aot);
+
+        // Layer 3 iterators, generators, Promise, and async/await parity
+        let (vm, aot) = run_both(
+            "function* g() { yield 1; yield 2; yield 3; }\nasync function run() { const s = Iterator.from(g()).map(x => x * 10).reduce((a, b) => a + b, 0); return await Promise.resolve(s); }\nrun().then(v => console.log(v));",
+        );
+        assert_eq!(vm, "60");
         assert_eq!(vm, aot);
     }
 

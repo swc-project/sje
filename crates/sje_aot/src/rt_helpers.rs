@@ -341,8 +341,14 @@ unsafe extern "C" fn sje_rt_to_boolean(ctx: *mut AotContext, a: u64) -> u64 {
 
 unsafe extern "C" fn sje_rt_typeof(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
-        let tag = v(a).typeof_str();
-        JsValue::from_str_id((*ctx).heap().intern(tag)).raw_bits()
+        let heap = (*ctx).heap();
+        let val = v(a);
+        let tag = if heap.is_callable_val(val) {
+            "function"
+        } else {
+            val.typeof_str()
+        };
+        JsValue::from_str_id(heap.intern(tag)).raw_bits()
     }
 }
 
@@ -435,32 +441,15 @@ unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64)
 unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u64) {
     unsafe {
         let heap = (*ctx).heap();
-        if let Some(dst_aid) = v(arr).as_arr_id() {
-            let src_val = v(src);
-            if let Some(src_aid) = src_val.as_arr_id() {
-                let items = heap.get_array(src_aid).elements.clone();
-                heap.get_array_mut(dst_aid)
-                    .elements
-                    .extend_from_slice(&items);
-            } else if let Some(sid) = src_val.as_str_id() {
-                let chars: Vec<String> = heap.get_str(sid).chars().map(|c| c.to_string()).collect();
-                for c in chars {
-                    let sv = JsValue::from_str_id(heap.alloc_string(c));
-                    heap.get_array_mut(dst_aid).elements.push(sv);
-                }
-            } else if let Some(set_id) = src_val.as_set_id() {
-                let items: Vec<JsValue> = heap
-                    .get_set(set_id)
-                    .entries
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                heap.get_array_mut(dst_aid)
-                    .elements
-                    .extend_from_slice(&items);
-            }
+        let vm = (*ctx).vm();
+        if let Some(dst_aid) = v(arr).as_arr_id()
+            && let Ok(items) = heap.collect_iterable(vm, v(src))
+        {
+            heap.get_array_mut(dst_aid)
+                .elements
+                .extend_from_slice(&items);
             heap.sync_array_view(dst_aid);
+            (*ctx).refresh_views();
         }
     }
 }

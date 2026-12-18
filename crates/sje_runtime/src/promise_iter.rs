@@ -1,0 +1,2427 @@
+//! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
+//! Promises, AggregateError, and FIFO microtask queue.
+
+use sje_value::{JsValue, MapId, ObjId, SetId, StrId};
+
+use crate::{
+    error::{JsError, JsResult},
+    exotic::{
+        ExoticObject, GeneratorResumeKind, IterKind, IteratorHelperState, Microtask,
+        PromiseReaction, PromiseState, PromiseStatus,
+    },
+    heap::{Heap, JsInvoker},
+};
+
+/// Creates an `{ value, done }` IteratorResult object.
+pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue {
+    let obj = heap.alloc_object_with_capacity(2);
+    let k_val = heap.intern("value");
+    let k_done = heap.intern("done");
+    heap.set_object_prop(obj, k_val, value);
+    heap.set_object_prop(obj, k_done, JsValue::from_bool(done));
+    JsValue::from_obj_id(obj)
+}
+
+/// Converts a `JsError` into the JavaScript error value to pass to rejection / catch handlers.
+pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
+    match err {
+        JsError::Thrown(v) => v,
+        JsError::Runtime { kind, message } => {
+            let k = heap.intern(kind);
+            let m = heap.alloc_string(message);
+            let id = heap.alloc_error(k, m);
+            JsValue::from_err_id(id)
+        }
+    }
+}
+
+/// Installs `Promise`, `AggregateError`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
+/// `AsyncGenerator.prototype`, and `[Symbol.iterator]` on built-in prototypes.
+pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
+    // --- Iterator.prototype & AsyncIterator.prototype ---
+    let iter_proto = heap.protos.iterator_proto;
+    let sym_iter = heap.well_known_symbols.iterator;
+    let self_fn = heap.register_native_fn("[Symbol.iterator]", 0, return_this);
+    heap.set_object_symbol_prop(iter_proto, sym_iter, JsValue::from_native_fn_id(self_fn));
+
+    install_method(heap, iter_proto, "map", 1, iter_helper_map);
+    install_method(heap, iter_proto, "filter", 1, iter_helper_filter);
+    install_method(heap, iter_proto, "take", 1, iter_helper_take);
+    install_method(heap, iter_proto, "drop", 1, iter_helper_drop);
+    install_method(heap, iter_proto, "flatMap", 1, iter_helper_flat_map);
+    install_method(heap, iter_proto, "reduce", 1, iter_helper_reduce);
+    install_method(heap, iter_proto, "toArray", 0, iter_helper_to_array);
+    install_method(heap, iter_proto, "forEach", 1, iter_helper_for_each);
+    install_method(heap, iter_proto, "some", 1, iter_helper_some);
+    install_method(heap, iter_proto, "every", 1, iter_helper_every);
+    install_method(heap, iter_proto, "find", 1, iter_helper_find);
+    install_method(heap, iter_proto, "next", 0, builtin_iter_next);
+    install_method(heap, iter_proto, "return", 1, builtin_iter_return);
+
+    // Iterator global object with Iterator.from
+    let iter_ctor = heap.alloc_object();
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(iter_ctor, proto_key, JsValue::from_obj_id(iter_proto));
+    install_method(heap, iter_ctor, "from", 1, iterator_from);
+    heap.set_global("Iterator", JsValue::from_obj_id(iter_ctor));
+
+    // AsyncIterator.prototype
+    let async_iter_proto = heap.protos.async_iterator_proto;
+    let sym_async_iter = heap.well_known_symbols.async_iterator;
+    let async_self_fn = heap.register_native_fn("[Symbol.asyncIterator]", 0, return_this);
+    heap.set_object_symbol_prop(
+        async_iter_proto,
+        sym_async_iter,
+        JsValue::from_native_fn_id(async_self_fn),
+    );
+
+    // Generator.prototype (inherits from Iterator.prototype)
+    let gen_proto = heap.protos.generator_proto;
+    install_method(heap, gen_proto, "next", 1, generator_next);
+    install_method(heap, gen_proto, "return", 1, generator_return);
+    install_method(heap, gen_proto, "throw", 1, generator_throw);
+
+    // AsyncGenerator.prototype (inherits from AsyncIterator.prototype)
+    let agen_proto = heap.protos.async_generator_proto;
+    install_method(heap, agen_proto, "next", 1, async_generator_next);
+    install_method(heap, agen_proto, "return", 1, async_generator_return);
+    install_method(heap, agen_proto, "throw", 1, async_generator_throw);
+
+    // Built-in collection iterators on prototypes & fast method tables
+    let arr_values = heap.register_native_fn("values", 0, array_values);
+    let arr_keys = heap.register_native_fn("keys", 0, array_keys);
+    let arr_entries = heap.register_native_fn("entries", 0, array_entries);
+    let k_values = heap.intern("values");
+    let k_keys = heap.intern("keys");
+    let k_entries = heap.intern("entries");
+    heap.array_methods.insert(k_values, arr_values);
+    heap.array_methods.insert(k_keys, arr_keys);
+    heap.array_methods.insert(k_entries, arr_entries);
+    let arr_proto = heap.protos.array_proto;
+    heap.set_object_prop(arr_proto, k_values, JsValue::from_native_fn_id(arr_values));
+    heap.set_object_prop(arr_proto, k_keys, JsValue::from_native_fn_id(arr_keys));
+    heap.set_object_prop(
+        arr_proto,
+        k_entries,
+        JsValue::from_native_fn_id(arr_entries),
+    );
+    heap.set_object_symbol_prop(arr_proto, sym_iter, JsValue::from_native_fn_id(arr_values));
+
+    let str_iter = heap.register_native_fn("[Symbol.iterator]", 0, string_iterator);
+    let str_proto = heap.protos.string_proto;
+    heap.set_object_symbol_prop(str_proto, sym_iter, JsValue::from_native_fn_id(str_iter));
+
+    let map_entries = heap.register_native_fn("entries", 0, map_entries_iter);
+    let map_keys = heap.register_native_fn("keys", 0, map_keys_iter);
+    let map_values = heap.register_native_fn("values", 0, map_values_iter);
+    heap.map_methods.insert(k_entries, map_entries);
+    heap.map_methods.insert(k_keys, map_keys);
+    heap.map_methods.insert(k_values, map_values);
+    let map_proto = heap.protos.map_proto;
+    heap.set_object_prop(
+        map_proto,
+        k_entries,
+        JsValue::from_native_fn_id(map_entries),
+    );
+    heap.set_object_prop(map_proto, k_keys, JsValue::from_native_fn_id(map_keys));
+    heap.set_object_prop(map_proto, k_values, JsValue::from_native_fn_id(map_values));
+    heap.set_object_symbol_prop(map_proto, sym_iter, JsValue::from_native_fn_id(map_entries));
+
+    let set_values = heap.register_native_fn("values", 0, set_values_iter);
+    let set_entries = heap.register_native_fn("entries", 0, set_entries_iter);
+    heap.set_methods.insert(k_values, set_values);
+    heap.set_methods.insert(k_keys, set_values);
+    heap.set_methods.insert(k_entries, set_entries);
+    let set_proto = heap.protos.set_proto;
+    heap.set_object_prop(set_proto, k_values, JsValue::from_native_fn_id(set_values));
+    heap.set_object_prop(set_proto, k_keys, JsValue::from_native_fn_id(set_values));
+    heap.set_object_prop(
+        set_proto,
+        k_entries,
+        JsValue::from_native_fn_id(set_entries),
+    );
+    heap.set_object_symbol_prop(set_proto, sym_iter, JsValue::from_native_fn_id(set_values));
+
+    // --- Promise & Promise.prototype ---
+    let promise_proto = heap.protos.promise_proto;
+    install_method(heap, promise_proto, "then", 2, promise_proto_then);
+    install_method(heap, promise_proto, "catch", 1, promise_proto_catch);
+    install_method(heap, promise_proto, "finally", 1, promise_proto_finally);
+    let sym_tag = heap.well_known_symbols.to_string_tag;
+    let promise_tag = JsValue::from_str_id(heap.intern("Promise"));
+    heap.set_object_symbol_prop(promise_proto, sym_tag, promise_tag);
+
+    let promise_ctor = heap.alloc_object();
+    heap.set_object_prop(promise_ctor, proto_key, JsValue::from_obj_id(promise_proto));
+    let call_key = heap.intern("__call__");
+    let ctor_fn = heap.register_native_fn("Promise", 1, promise_ctor_fn);
+    heap.set_object_prop(promise_ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    install_method(heap, promise_ctor, "resolve", 1, promise_static_resolve);
+    install_method(heap, promise_ctor, "reject", 1, promise_static_reject);
+    install_method(heap, promise_ctor, "all", 1, promise_static_all);
+    install_method(
+        heap,
+        promise_ctor,
+        "allSettled",
+        1,
+        promise_static_all_settled,
+    );
+    install_method(heap, promise_ctor, "race", 1, promise_static_race);
+    install_method(heap, promise_ctor, "any", 1, promise_static_any);
+    install_method(
+        heap,
+        promise_ctor,
+        "withResolvers",
+        0,
+        promise_static_with_resolvers,
+    );
+    install_method(heap, promise_ctor, "try", 1, promise_static_try);
+    let k_ctor = heap.well_known.constructor;
+    heap.set_object_prop(promise_proto, k_ctor, JsValue::from_obj_id(promise_ctor));
+    heap.set_global("Promise", JsValue::from_obj_id(promise_ctor));
+
+    // --- AggregateError ---
+    let agg_fn = heap.register_native_fn("AggregateError", 2, aggregate_error_ctor);
+    heap.set_global("AggregateError", JsValue::from_native_fn_id(agg_fn));
+
+    // --- queueMicrotask ---
+    let qm_fn = heap.register_native_fn("queueMicrotask", 1, builtin_queue_microtask);
+    heap.set_global("queueMicrotask", JsValue::from_native_fn_id(qm_fn));
+}
+
+fn install_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    name: &str,
+    arity: u16,
+    func: crate::heap::NativeFn,
+) {
+    let key = heap.intern(name);
+    let fid = heap.register_native_fn(name, arity, func);
+    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+}
+
+fn return_this(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(this_val)
+}
+
+// ============================================================================
+// Core Promise Runtime & Microtask Queue
+// ============================================================================
+
+impl Heap {
+    /// Allocates a new pending `Promise` exotic object.
+    pub fn alloc_promise(&mut self) -> ObjId {
+        let proto = self.protos.promise_proto;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::Promise(Box::new(PromiseState::pending())),
+        )
+    }
+
+    /// Creates a `(resolve, reject)` pair of callable exotic resolver objects for `promise_id`.
+    pub fn create_promise_resolvers(&mut self, promise_id: ObjId) -> (JsValue, JsValue) {
+        let flag = self.alloc_object();
+        let k_done = self.intern("done");
+        self.set_object_prop(flag, k_done, JsValue::FALSE);
+        let call_key = self.intern("__call__");
+        let res_fn = self.register_native_fn("resolve", 1, promise_resolver_invoke);
+        let rej_fn = self.register_native_fn("reject", 1, promise_resolver_invoke);
+
+        let res_obj = self.alloc_exotic_object(
+            Some(self.protos.function_proto),
+            ExoticObject::PromiseResolver {
+                promise_id,
+                is_reject: false,
+                already_resolved: flag,
+            },
+        );
+        self.set_object_prop(res_obj, call_key, JsValue::from_native_fn_id(res_fn));
+
+        let rej_obj = self.alloc_exotic_object(
+            Some(self.protos.function_proto),
+            ExoticObject::PromiseResolver {
+                promise_id,
+                is_reject: true,
+                already_resolved: flag,
+            },
+        );
+        self.set_object_prop(rej_obj, call_key, JsValue::from_native_fn_id(rej_fn));
+
+        (JsValue::from_obj_id(res_obj), JsValue::from_obj_id(rej_obj))
+    }
+
+    /// Returns `true` if `val` is a `Promise` exotic object.
+    #[inline]
+    pub fn is_promise(&self, val: JsValue) -> bool {
+        val.as_obj_id().is_some_and(|oid| {
+            matches!(
+                self.get_object(oid).exotic(),
+                Some(ExoticObject::Promise(_))
+            )
+        })
+    }
+
+    /// Resolves `promise_id` with `value`, unwrapping native promises and thenables per ECMA-262.
+    pub fn resolve_promise(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        promise_id: ObjId,
+        value: JsValue,
+    ) -> JsResult<()> {
+        if value == JsValue::from_obj_id(promise_id) {
+            let err = JsError::type_error("Chaining cycle detected for promise");
+            let err_val = error_to_js_value(self, err);
+            self.reject_promise(promise_id, err_val);
+            return Ok(());
+        }
+
+        // Fast path: resolving with another native Promise.
+        if let Some(other_oid) = value.as_obj_id()
+            && matches!(
+                self.get_object(other_oid).exotic(),
+                Some(ExoticObject::Promise(_))
+            )
+        {
+            let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
+            let dummy = self.alloc_promise();
+            self.attach_promise_reaction(
+                other_oid,
+                PromiseReaction::Then {
+                    on_fulfilled: Some(res_fn),
+                    on_rejected: Some(rej_fn),
+                    target_promise: dummy,
+                },
+            );
+            return Ok(());
+        }
+
+        // Generic thenable check for non-Promise objects.
+        if value.is_object_like() {
+            let k_then = self.intern("then");
+            match self.get_property_invoker(invoker, value, k_then) {
+                Ok(then_fn) if self.is_callable_val(then_fn) => {
+                    let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
+                    self.microtasks.push_back(Microtask::Invoke {
+                        callee: then_fn,
+                        this_val: value,
+                        args: vec![res_fn, rej_fn],
+                    });
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let err_val = error_to_js_value(self, e);
+                    self.reject_promise(promise_id, err_val);
+                    return Ok(());
+                }
+            }
+        }
+
+        self.fulfill_promise_direct(promise_id, value);
+        Ok(())
+    }
+
+    /// Directly fulfills a pending `promise_id` with non-thenable `value` and schedules reactions.
+    pub fn fulfill_promise_direct(&mut self, promise_id: ObjId, value: JsValue) {
+        let reactions = {
+            let Some(ExoticObject::Promise(p)) = self.get_object_mut(promise_id).exotic_mut()
+            else {
+                return;
+            };
+            if !matches!(p.status, PromiseStatus::Pending) {
+                return;
+            }
+            p.status = PromiseStatus::Fulfilled(value);
+            std::mem::take(&mut p.reactions)
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::PromiseReaction {
+                promise_id,
+                reaction,
+            });
+        }
+    }
+
+    /// Rejects a pending `promise_id` with `reason` and schedules reactions.
+    pub fn reject_promise(&mut self, promise_id: ObjId, reason: JsValue) {
+        let reactions = {
+            let Some(ExoticObject::Promise(p)) = self.get_object_mut(promise_id).exotic_mut()
+            else {
+                return;
+            };
+            if !matches!(p.status, PromiseStatus::Pending) {
+                return;
+            }
+            p.status = PromiseStatus::Rejected(reason);
+            std::mem::take(&mut p.reactions)
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::PromiseReaction {
+                promise_id,
+                reaction,
+            });
+        }
+    }
+
+    /// Attaches a reaction to `promise_id`, enqueueing immediately if already settled.
+    pub fn attach_promise_reaction(&mut self, promise_id: ObjId, reaction: PromiseReaction) {
+        let is_pending = {
+            let Some(ExoticObject::Promise(p)) = self.get_object_mut(promise_id).exotic_mut()
+            else {
+                return;
+            };
+            p.handled = true;
+            if matches!(p.status, PromiseStatus::Pending) {
+                p.reactions.push(reaction);
+                return;
+            }
+            false
+        };
+        if !is_pending {
+            self.microtasks.push_back(Microtask::PromiseReaction {
+                promise_id,
+                reaction,
+            });
+        }
+    }
+
+    /// Wraps `val` in a resolved Promise (`Promise.resolve(val)` semantics).
+    pub fn promise_resolve_value(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<ObjId> {
+        if let Some(oid) = val.as_obj_id()
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(ExoticObject::Promise(_))
+            )
+        {
+            return Ok(oid);
+        }
+        let p = self.alloc_promise();
+        self.resolve_promise(invoker, p, val)?;
+        Ok(p)
+    }
+
+    /// Drains all queued microtasks in strict FIFO order.
+    pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
+        while let Some(task) = self.microtasks.pop_front() {
+            match task {
+                Microtask::Invoke {
+                    callee,
+                    this_val,
+                    args,
+                } => {
+                    // For thenable calls (`then(resolve, reject)`), synchronous throw rejects via args[1].
+                    if let Err(e) = invoker.invoke(self, callee, this_val, &args)
+                        && args.len() >= 2
+                        && self.is_callable_val(args[1])
+                    {
+                        let ev = error_to_js_value(self, e);
+                        let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                    }
+                }
+                Microtask::PromiseReaction {
+                    promise_id,
+                    reaction,
+                } => {
+                    let status = match self.get_object(promise_id).exotic() {
+                        Some(ExoticObject::Promise(p)) => p.status,
+                        _ => continue,
+                    };
+                    match reaction {
+                        PromiseReaction::Then {
+                            on_fulfilled,
+                            on_rejected,
+                            target_promise,
+                        } => match status {
+                            PromiseStatus::Fulfilled(val) => {
+                                if let Some(handler) = on_fulfilled {
+                                    match invoker.invoke(self, handler, JsValue::UNDEFINED, &[val])
+                                    {
+                                        Ok(res) => {
+                                            self.resolve_promise(invoker, target_promise, res)?
+                                        }
+                                        Err(e) => {
+                                            let ev = error_to_js_value(self, e);
+                                            self.reject_promise(target_promise, ev);
+                                        }
+                                    }
+                                } else {
+                                    self.resolve_promise(invoker, target_promise, val)?;
+                                }
+                            }
+                            PromiseStatus::Rejected(reason) => {
+                                if let Some(handler) = on_rejected {
+                                    match invoker.invoke(
+                                        self,
+                                        handler,
+                                        JsValue::UNDEFINED,
+                                        &[reason],
+                                    ) {
+                                        Ok(res) => {
+                                            self.resolve_promise(invoker, target_promise, res)?
+                                        }
+                                        Err(e) => {
+                                            let ev = error_to_js_value(self, e);
+                                            self.reject_promise(target_promise, ev);
+                                        }
+                                    }
+                                } else {
+                                    self.reject_promise(target_promise, reason);
+                                }
+                            }
+                            PromiseStatus::Pending => {}
+                        },
+                        PromiseReaction::ResumeAsync {
+                            gen_obj,
+                            promise_id: target_promise,
+                        } => match status {
+                            PromiseStatus::Fulfilled(val) => {
+                                invoker.resume_async(self, gen_obj, target_promise, val, false)?;
+                            }
+                            PromiseStatus::Rejected(reason) => {
+                                invoker.resume_async(
+                                    self,
+                                    gen_obj,
+                                    target_promise,
+                                    reason,
+                                    true,
+                                )?;
+                            }
+                            PromiseStatus::Pending => {}
+                        },
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Core Iteration Protocol Helpers
+    // ========================================================================
+
+    /// Allocates an array/array-like iterator.
+    pub fn alloc_array_iterator(&mut self, target: JsValue, kind: IterKind) -> ObjId {
+        let proto = self.protos.iterator_proto;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::ArrayIterator {
+                target,
+                index: 0,
+                kind,
+            },
+        )
+    }
+
+    /// Allocates a Unicode code-point string iterator.
+    pub fn alloc_string_iterator(&mut self, target: StrId) -> ObjId {
+        let proto = self.protos.iterator_proto;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::StringIterator {
+                target,
+                byte_offset: 0,
+            },
+        )
+    }
+
+    /// Allocates a Map iterator.
+    pub fn alloc_map_iterator(&mut self, target: MapId, kind: IterKind) -> ObjId {
+        let proto = self.protos.iterator_proto;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::MapIterator {
+                target,
+                index: 0,
+                kind,
+            },
+        )
+    }
+
+    /// Allocates a Set iterator.
+    pub fn alloc_set_iterator(&mut self, target: SetId, kind: IterKind) -> ObjId {
+        let proto = self.protos.iterator_proto;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::SetIterator {
+                target,
+                index: 0,
+                kind,
+            },
+        )
+    }
+
+    /// Obtains an iterator for `iterable` per ECMA-262 `GetIterator`.
+    pub fn get_iterator(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        is_async: bool,
+    ) -> JsResult<JsValue> {
+        if is_async {
+            let sym_async = self.well_known_symbols.async_iterator;
+            let async_method = self.get_symbol_method(invoker, iterable, sym_async)?;
+            if !async_method.is_undefined() && !async_method.is_null() {
+                if !self.is_callable_val(async_method) {
+                    return Err(JsError::type_error("@@asyncIterator is not a function"));
+                }
+                let iter = invoker.invoke(self, async_method, iterable, &[])?;
+                if !iter.is_object_like() {
+                    return Err(JsError::type_error("Async iterator must be an object"));
+                }
+                return Ok(iter);
+            }
+            // Fall back to sync iterator when @@asyncIterator is absent.
+        }
+
+        // Fast paths for built-in iterables when not overridden.
+        if let Some(aid) = iterable.as_arr_id() {
+            let custom = self.get_array(aid).extra_props.and_then(|e| {
+                let s = self.well_known_symbols.iterator;
+                self.has_own_object_symbol_prop(e, s)
+                    .then(|| self.get_object_symbol_prop(e, s))
+            });
+            if custom.is_none() {
+                let it = self.alloc_array_iterator(iterable, IterKind::Values);
+                return Ok(JsValue::from_obj_id(it));
+            }
+        } else if let Some(sid) = iterable.as_str_id() {
+            let it = self.alloc_string_iterator(sid);
+            return Ok(JsValue::from_obj_id(it));
+        } else if let Some(mid) = iterable.as_map_id() {
+            let it = self.alloc_map_iterator(mid, IterKind::Entries);
+            return Ok(JsValue::from_obj_id(it));
+        } else if let Some(set_id) = iterable.as_set_id() {
+            let it = self.alloc_set_iterator(set_id, IterKind::Values);
+            return Ok(JsValue::from_obj_id(it));
+        }
+
+        let sym_iter = self.well_known_symbols.iterator;
+        let method = self.get_symbol_method(invoker, iterable, sym_iter)?;
+        if !self.is_callable_val(method) {
+            return Err(JsError::type_error("Value is not iterable"));
+        }
+        let iter = invoker.invoke(self, method, iterable, &[])?;
+        if !iter.is_object_like() {
+            return Err(JsError::type_error("Iterator result is not an object"));
+        }
+        Ok(iter)
+    }
+
+    fn get_symbol_method(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+        sym: sje_value::SymId,
+    ) -> JsResult<JsValue> {
+        self.get_prop_key_invoker(invoker, val, crate::heap::PropKey::Sym(sym))
+    }
+
+    /// Steps an iterator once, returning `(value, done)` without allocating an
+    /// intermediate `{ value, done }` object on built-in fast paths.
+    pub fn iterator_step(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+    ) -> JsResult<(JsValue, bool)> {
+        if let Some(oid) = iter.as_obj_id() {
+            match self.get_object(oid).exotic() {
+                Some(ExoticObject::ArrayIterator { .. }) => {
+                    return Ok(self.step_array_iterator(oid));
+                }
+                Some(ExoticObject::StringIterator { .. }) => {
+                    return Ok(self.step_string_iterator(oid));
+                }
+                Some(ExoticObject::MapIterator { .. }) => {
+                    return Ok(self.step_map_iterator(oid));
+                }
+                Some(ExoticObject::SetIterator { .. }) => {
+                    return Ok(self.step_set_iterator(oid));
+                }
+                Some(ExoticObject::IteratorHelper(_)) => {
+                    return self.step_iterator_helper(invoker, oid);
+                }
+                _ => {}
+            }
+        }
+        let k_next = self.intern("next");
+        let next_fn = self.get_property_invoker(invoker, iter, k_next)?;
+        if !self.is_callable_val(next_fn) {
+            return Err(JsError::type_error("Iterator next is not a function"));
+        }
+        let result = invoker.invoke(self, next_fn, iter, &[])?;
+        if !result.is_object_like() {
+            return Err(JsError::type_error("Iterator result is not an object"));
+        }
+        let k_done = self.intern("done");
+        let k_val = self.intern("value");
+        let done_val = self.get_property_invoker(invoker, result, k_done)?;
+        let done = self.to_boolean(done_val);
+        let value = self.get_property_invoker(invoker, result, k_val)?;
+        Ok((value, done))
+    }
+
+    /// Calls `iter.return()` when closing an iterator early (`break`, `return`, `throw`).
+    pub fn iterator_close(&mut self, invoker: &mut dyn JsInvoker, iter: JsValue) -> JsResult<()> {
+        if !iter.is_object_like() {
+            return Ok(());
+        }
+        // Built-in collection iterators have no custom close side effects.
+        if let Some(oid) = iter.as_obj_id()
+            && matches!(
+                self.get_object(oid).exotic(),
+                Some(
+                    ExoticObject::ArrayIterator { .. }
+                        | ExoticObject::StringIterator { .. }
+                        | ExoticObject::MapIterator { .. }
+                        | ExoticObject::SetIterator { .. }
+                )
+            )
+        {
+            return Ok(());
+        }
+        let k_ret = self.intern("return");
+        let ret_fn = self.get_property_invoker(invoker, iter, k_ret)?;
+        if ret_fn.is_undefined() || ret_fn.is_null() {
+            return Ok(());
+        }
+        if !self.is_callable_val(ret_fn) {
+            return Err(JsError::type_error("Iterator return is not a function"));
+        }
+        invoker.invoke(self, ret_fn, iter, &[])?;
+        Ok(())
+    }
+
+    /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
+    pub fn collect_iterable(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+    ) -> JsResult<Vec<JsValue>> {
+        // Fast path for plain arrays without custom @@iterator.
+        if let Some(aid) = iterable.as_arr_id() {
+            let has_custom = self.get_array(aid).extra_props.is_some_and(|e| {
+                let s = self.well_known_symbols.iterator;
+                self.has_own_object_symbol_prop(e, s)
+            });
+            if !has_custom {
+                return Ok(self.get_array(aid).elements.clone());
+            }
+        }
+        let iter = self.get_iterator(invoker, iterable, false)?;
+        let mut out = Vec::new();
+        loop {
+            let (val, done) = self.iterator_step(invoker, iter)?;
+            if done {
+                break;
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    fn step_array_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+        let (target, idx, kind) = match self.get_object(oid).exotic() {
+            Some(ExoticObject::ArrayIterator {
+                target,
+                index,
+                kind,
+            }) => (*target, *index, *kind),
+            _ => return (JsValue::UNDEFINED, true),
+        };
+        let (len, elem) = if let Some(aid) = target.as_arr_id() {
+            let elems = &self.get_array(aid).elements;
+            if idx < elems.len() {
+                (elems.len(), elems[idx])
+            } else {
+                (elems.len(), JsValue::UNDEFINED)
+            }
+        } else if let Some(toid) = target.as_obj_id() {
+            let k_len = self.well_known.length;
+            let len = self.to_number(self.get_object_prop(toid, k_len)) as usize;
+            if idx < len {
+                let k = self.alloc_string(idx.to_string());
+                (len, self.get_object_prop(toid, k))
+            } else {
+                (len, JsValue::UNDEFINED)
+            }
+        } else {
+            (0, JsValue::UNDEFINED)
+        };
+        if idx >= len {
+            return (JsValue::UNDEFINED, true);
+        }
+        if let Some(ExoticObject::ArrayIterator { index, .. }) =
+            self.get_object_mut(oid).exotic_mut()
+        {
+            *index = idx + 1;
+        }
+        let val = match kind {
+            IterKind::Values => elem,
+            IterKind::Keys => JsValue::from_number(idx as f64),
+            IterKind::Entries => {
+                let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+                JsValue::from_arr_id(pair)
+            }
+        };
+        (val, false)
+    }
+
+    fn step_string_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+        let (sid, offset) = match self.get_object(oid).exotic() {
+            Some(ExoticObject::StringIterator {
+                target,
+                byte_offset,
+            }) => (*target, *byte_offset),
+            _ => return (JsValue::UNDEFINED, true),
+        };
+        let ch = {
+            let s = self.get_str(sid);
+            if offset >= s.len() {
+                return (JsValue::UNDEFINED, true);
+            }
+            s[offset..].chars().next()
+        };
+        let Some(c) = ch else {
+            return (JsValue::UNDEFINED, true);
+        };
+        if let Some(ExoticObject::StringIterator { byte_offset, .. }) =
+            self.get_object_mut(oid).exotic_mut()
+        {
+            *byte_offset = offset + c.len_utf8();
+        }
+        let mut buf = [0u8; 4];
+        let cs = c.encode_utf8(&mut buf);
+        let id = self.alloc_string(cs.to_owned());
+        (JsValue::from_str_id(id), false)
+    }
+
+    fn step_map_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+        let (mid, mut idx, kind) = match self.get_object(oid).exotic() {
+            Some(ExoticObject::MapIterator {
+                target,
+                index,
+                kind,
+            }) => (*target, *index, *kind),
+            _ => return (JsValue::UNDEFINED, true),
+        };
+        let entry = {
+            let entries = &self.get_map(mid).entries;
+            let mut found = None;
+            while idx < entries.len() {
+                if let Some((k, v)) = entries[idx] {
+                    idx += 1;
+                    found = Some((k, v));
+                    break;
+                }
+                idx += 1;
+            }
+            found
+        };
+        if let Some(ExoticObject::MapIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
+        {
+            *index = idx;
+        }
+        let Some((k, v)) = entry else {
+            return (JsValue::UNDEFINED, true);
+        };
+        let val = match kind {
+            IterKind::Keys => k,
+            IterKind::Values => v,
+            IterKind::Entries => {
+                let pair = self.alloc_array(vec![k, v]);
+                JsValue::from_arr_id(pair)
+            }
+        };
+        (val, false)
+    }
+
+    fn step_set_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
+        let (set_id, mut idx, kind) = match self.get_object(oid).exotic() {
+            Some(ExoticObject::SetIterator {
+                target,
+                index,
+                kind,
+            }) => (*target, *index, *kind),
+            _ => return (JsValue::UNDEFINED, true),
+        };
+        let entry = {
+            let entries = &self.get_set(set_id).entries;
+            let mut found = None;
+            while idx < entries.len() {
+                if let Some(v) = entries[idx] {
+                    idx += 1;
+                    found = Some(v);
+                    break;
+                }
+                idx += 1;
+            }
+            found
+        };
+        if let Some(ExoticObject::SetIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
+        {
+            *index = idx;
+        }
+        let Some(v) = entry else {
+            return (JsValue::UNDEFINED, true);
+        };
+        let val = match kind {
+            IterKind::Keys | IterKind::Values => v,
+            IterKind::Entries => {
+                let pair = self.alloc_array(vec![v, v]);
+                JsValue::from_arr_id(pair)
+            }
+        };
+        (val, false)
+    }
+
+    fn step_iterator_helper(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+    ) -> JsResult<(JsValue, bool)> {
+        let state = match self.get_object(oid).exotic() {
+            Some(ExoticObject::IteratorHelper(h)) => (**h).clone(),
+            _ => return Ok((JsValue::UNDEFINED, true)),
+        };
+
+        match state {
+            IteratorHelperState::Wrap { inner, done } => {
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                let (v, d) = self.iterator_step(invoker, inner)?;
+                if d && let Some(ExoticObject::IteratorHelper(h)) =
+                    self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Wrap { done, .. } = h.as_mut()
+                {
+                    *done = true;
+                }
+                Ok((v, d))
+            }
+            IteratorHelperState::Map {
+                inner,
+                callback,
+                counter,
+                done,
+            } => {
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                let (v, d) = self.iterator_step(invoker, inner)?;
+                if d {
+                    if let Some(ExoticObject::IteratorHelper(h)) =
+                        self.get_object_mut(oid).exotic_mut()
+                        && let IteratorHelperState::Map { done, .. } = h.as_mut()
+                    {
+                        *done = true;
+                    }
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Map { counter: c, .. } = h.as_mut()
+                {
+                    *c = counter + 1;
+                }
+                let mapped = invoker.invoke(
+                    self,
+                    callback,
+                    JsValue::UNDEFINED,
+                    &[v, JsValue::from_number(counter as f64)],
+                )?;
+                Ok((mapped, false))
+            }
+            IteratorHelperState::Filter {
+                inner,
+                callback,
+                mut counter,
+                done,
+            } => {
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                loop {
+                    let (v, d) = self.iterator_step(invoker, inner)?;
+                    if d {
+                        if let Some(ExoticObject::IteratorHelper(h)) =
+                            self.get_object_mut(oid).exotic_mut()
+                            && let IteratorHelperState::Filter { done, .. } = h.as_mut()
+                        {
+                            *done = true;
+                        }
+                        return Ok((JsValue::UNDEFINED, true));
+                    }
+                    let idx = counter;
+                    counter += 1;
+                    if let Some(ExoticObject::IteratorHelper(h)) =
+                        self.get_object_mut(oid).exotic_mut()
+                        && let IteratorHelperState::Filter { counter: c, .. } = h.as_mut()
+                    {
+                        *c = counter;
+                    }
+                    let keep = invoker.invoke(
+                        self,
+                        callback,
+                        JsValue::UNDEFINED,
+                        &[v, JsValue::from_number(idx as f64)],
+                    )?;
+                    if self.to_boolean(keep) {
+                        return Ok((v, false));
+                    }
+                }
+            }
+            IteratorHelperState::Take {
+                inner,
+                remaining,
+                done,
+            } => {
+                if done || remaining == 0 {
+                    if !done {
+                        let _ = self.iterator_close(invoker, inner);
+                        if let Some(ExoticObject::IteratorHelper(h)) =
+                            self.get_object_mut(oid).exotic_mut()
+                            && let IteratorHelperState::Take { done, .. } = h.as_mut()
+                        {
+                            *done = true;
+                        }
+                    }
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                let (v, d) = self.iterator_step(invoker, inner)?;
+                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Take {
+                        remaining: r,
+                        done: dn,
+                        ..
+                    } = h.as_mut()
+                {
+                    if d {
+                        *dn = true;
+                    } else {
+                        *r = remaining - 1;
+                    }
+                }
+                Ok((v, d))
+            }
+            IteratorHelperState::Drop {
+                inner,
+                mut remaining,
+                done,
+            } => {
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                while remaining > 0 {
+                    let (_, d) = self.iterator_step(invoker, inner)?;
+                    remaining -= 1;
+                    if d {
+                        if let Some(ExoticObject::IteratorHelper(h)) =
+                            self.get_object_mut(oid).exotic_mut()
+                            && let IteratorHelperState::Drop {
+                                remaining: r,
+                                done: dn,
+                                ..
+                            } = h.as_mut()
+                        {
+                            *r = 0;
+                            *dn = true;
+                        }
+                        return Ok((JsValue::UNDEFINED, true));
+                    }
+                }
+                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Drop { remaining: r, .. } = h.as_mut()
+                {
+                    *r = 0;
+                }
+                let (v, d) = self.iterator_step(invoker, inner)?;
+                if d && let Some(ExoticObject::IteratorHelper(h)) =
+                    self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Drop { done: dn, .. } = h.as_mut()
+                {
+                    *dn = true;
+                }
+                Ok((v, d))
+            }
+            IteratorHelperState::FlatMap {
+                inner,
+                callback,
+                mut counter,
+                mut current_inner,
+                done,
+            } => {
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                loop {
+                    if let Some(ci) = current_inner {
+                        let (v, d) = self.iterator_step(invoker, ci)?;
+                        if !d {
+                            if let Some(ExoticObject::IteratorHelper(h)) =
+                                self.get_object_mut(oid).exotic_mut()
+                                && let IteratorHelperState::FlatMap {
+                                    counter: c,
+                                    current_inner: slot,
+                                    ..
+                                } = h.as_mut()
+                            {
+                                *c = counter;
+                                *slot = Some(ci);
+                            }
+                            return Ok((v, false));
+                        }
+                    }
+                    let (outer_v, outer_d) = self.iterator_step(invoker, inner)?;
+                    if outer_d {
+                        if let Some(ExoticObject::IteratorHelper(h)) =
+                            self.get_object_mut(oid).exotic_mut()
+                            && let IteratorHelperState::FlatMap {
+                                current_inner: slot,
+                                done: dn,
+                                ..
+                            } = h.as_mut()
+                        {
+                            *slot = None;
+                            *dn = true;
+                        }
+                        return Ok((JsValue::UNDEFINED, true));
+                    }
+                    let idx = counter;
+                    counter += 1;
+                    let mapped = invoker.invoke(
+                        self,
+                        callback,
+                        JsValue::UNDEFINED,
+                        &[outer_v, JsValue::from_number(idx as f64)],
+                    )?;
+                    current_inner = Some(self.get_iterator(invoker, mapped, false)?);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Native Built-in Callbacks: Iterators & Generators
+// ============================================================================
+
+fn array_values(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let it = heap.alloc_array_iterator(this_val, IterKind::Values);
+    Ok(JsValue::from_obj_id(it))
+}
+
+fn array_keys(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let it = heap.alloc_array_iterator(this_val, IterKind::Keys);
+    Ok(JsValue::from_obj_id(it))
+}
+
+fn array_entries(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let it = heap.alloc_array_iterator(this_val, IterKind::Entries);
+    Ok(JsValue::from_obj_id(it))
+}
+
+fn string_iterator(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = heap.to_string_checked(invoker, this_val)?;
+    let it = heap.alloc_string_iterator(sid);
+    Ok(JsValue::from_obj_id(it))
+}
+
+fn map_entries_iter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(mid) = this_val.as_map_id() else {
+        return Err(JsError::type_error("Map iterator requires a Map receiver"));
+    };
+    Ok(JsValue::from_obj_id(
+        heap.alloc_map_iterator(mid, IterKind::Entries),
+    ))
+}
+
+fn map_keys_iter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(mid) = this_val.as_map_id() else {
+        return Err(JsError::type_error("Map iterator requires a Map receiver"));
+    };
+    Ok(JsValue::from_obj_id(
+        heap.alloc_map_iterator(mid, IterKind::Keys),
+    ))
+}
+
+fn map_values_iter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(mid) = this_val.as_map_id() else {
+        return Err(JsError::type_error("Map iterator requires a Map receiver"));
+    };
+    Ok(JsValue::from_obj_id(
+        heap.alloc_map_iterator(mid, IterKind::Values),
+    ))
+}
+
+fn set_values_iter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = this_val.as_set_id() else {
+        return Err(JsError::type_error("Set iterator requires a Set receiver"));
+    };
+    Ok(JsValue::from_obj_id(
+        heap.alloc_set_iterator(sid, IterKind::Values),
+    ))
+}
+
+fn set_entries_iter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = this_val.as_set_id() else {
+        return Err(JsError::type_error("Set iterator requires a Set receiver"));
+    };
+    Ok(JsValue::from_obj_id(
+        heap.alloc_set_iterator(sid, IterKind::Entries),
+    ))
+}
+
+fn builtin_iter_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Iterator.prototype.next called on non-object",
+        ));
+    };
+    let (val, done) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(oid),
+        Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
+        Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
+        Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),
+        Some(ExoticObject::IteratorHelper(_)) => heap.step_iterator_helper(invoker, oid)?,
+        _ => return Err(JsError::type_error("Incompatible iterator receiver")),
+    };
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn builtin_iter_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(oid) = this_val.as_obj_id() {
+        let (ci_to_close, inner_to_close) = match heap.get_object_mut(oid).exotic_mut() {
+            Some(ExoticObject::IteratorHelper(h)) => match h.as_mut() {
+                IteratorHelperState::Map { inner, done, .. }
+                | IteratorHelperState::Filter { inner, done, .. }
+                | IteratorHelperState::Take { inner, done, .. }
+                | IteratorHelperState::Drop { inner, done, .. }
+                | IteratorHelperState::Wrap { inner, done } => {
+                    *done = true;
+                    (None, Some(*inner))
+                }
+                IteratorHelperState::FlatMap {
+                    inner,
+                    current_inner,
+                    done,
+                    ..
+                } => {
+                    *done = true;
+                    (current_inner.take(), Some(*inner))
+                }
+            },
+            _ => (None, None),
+        };
+        if let Some(c) = ci_to_close {
+            let _ = heap.iterator_close(invoker, c);
+        }
+        if let Some(inner) = inner_to_close {
+            heap.iterator_close(invoker, inner)?;
+        }
+    }
+    Ok(make_iter_result(heap, val, true))
+}
+
+fn iterator_from(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let iter = if arg.is_string() || arg.is_array() || arg.is_map() || arg.is_set() {
+        heap.get_iterator(invoker, arg, false)?
+    } else if arg.is_object_like() {
+        let sym = heap.well_known_symbols.iterator;
+        let method = heap.get_prop_key_invoker(invoker, arg, crate::heap::PropKey::Sym(sym))?;
+        if method.is_callable() {
+            invoker.invoke(heap, method, arg, &[])?
+        } else {
+            arg
+        }
+    } else {
+        return Err(JsError::type_error(
+            "Iterator.from requires an object or string",
+        ));
+    };
+    // If already inherits from Iterator.prototype, return directly.
+    if let Some(oid) = iter.as_obj_id() {
+        let mut cur = heap.get_object(oid).prototype;
+        while let Some(p) = cur {
+            if p == heap.protos.iterator_proto {
+                return Ok(iter);
+            }
+            cur = heap.get_object(p).prototype;
+        }
+    }
+    let proto = heap.protos.iterator_proto;
+    let wrapped = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Wrap {
+            inner: iter,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(wrapped))
+}
+
+fn iter_helper_map(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error(
+            "Iterator.prototype.map callback is not a function",
+        ));
+    }
+    let proto = heap.protos.iterator_proto;
+    let id = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Map {
+            inner: this_val,
+            callback: cb,
+            counter: 0,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(id))
+}
+
+fn iter_helper_filter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error(
+            "Iterator.prototype.filter predicate is not a function",
+        ));
+    }
+    let proto = heap.protos.iterator_proto;
+    let id = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Filter {
+            inner: this_val,
+            callback: cb,
+            counter: 0,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(id))
+}
+
+fn iter_helper_take(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if n.is_nan() || n < 0.0 {
+        return Err(JsError::range_error(
+            "Iterator.prototype.take limit must be >= 0",
+        ));
+    }
+    let remaining = if n.is_infinite() {
+        usize::MAX
+    } else {
+        n.trunc() as usize
+    };
+    let proto = heap.protos.iterator_proto;
+    let id = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Take {
+            inner: this_val,
+            remaining,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(id))
+}
+
+fn iter_helper_drop(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if n.is_nan() || n < 0.0 {
+        return Err(JsError::range_error(
+            "Iterator.prototype.drop limit must be >= 0",
+        ));
+    }
+    let remaining = if n.is_infinite() {
+        usize::MAX
+    } else {
+        n.trunc() as usize
+    };
+    let proto = heap.protos.iterator_proto;
+    let id = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Drop {
+            inner: this_val,
+            remaining,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(id))
+}
+
+fn iter_helper_flat_map(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error(
+            "Iterator.prototype.flatMap mapper is not a function",
+        ));
+    }
+    let proto = heap.protos.iterator_proto;
+    let id = heap.alloc_exotic_object(
+        Some(proto),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::FlatMap {
+            inner: this_val,
+            callback: cb,
+            counter: 0,
+            current_inner: None,
+            done: false,
+        })),
+    );
+    Ok(JsValue::from_obj_id(id))
+}
+
+fn iter_helper_to_array(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let mut out = Vec::new();
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            break;
+        }
+        out.push(v);
+    }
+    Ok(JsValue::from_arr_id(heap.alloc_array(out)))
+}
+
+fn iter_helper_for_each(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error("forEach callback is not a function"));
+    }
+    let mut idx = 0usize;
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            break;
+        }
+        if let Err(e) = invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[v, JsValue::from_number(idx as f64)],
+        ) {
+            let _ = heap.iterator_close(invoker, this_val);
+            return Err(e);
+        }
+        idx += 1;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn iter_helper_reduce(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error("reduce callback is not a function"));
+    }
+    let mut idx = 0usize;
+    let mut acc = if args.len() >= 2 {
+        args[1]
+    } else {
+        let (first, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            return Err(JsError::type_error(
+                "Reduce of empty iterator with no initial value",
+            ));
+        }
+        idx = 1;
+        first
+    };
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            break;
+        }
+        match invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[acc, v, JsValue::from_number(idx as f64)],
+        ) {
+            Ok(next) => acc = next,
+            Err(e) => {
+                let _ = heap.iterator_close(invoker, this_val);
+                return Err(e);
+            }
+        }
+        idx += 1;
+    }
+    Ok(acc)
+}
+
+fn iter_helper_some(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error("some predicate is not a function"));
+    }
+    let mut idx = 0usize;
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            return Ok(JsValue::FALSE);
+        }
+        match invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[v, JsValue::from_number(idx as f64)],
+        ) {
+            Ok(res) if heap.to_boolean(res) => {
+                heap.iterator_close(invoker, this_val)?;
+                return Ok(JsValue::TRUE);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = heap.iterator_close(invoker, this_val);
+                return Err(e);
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn iter_helper_every(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error("every predicate is not a function"));
+    }
+    let mut idx = 0usize;
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            return Ok(JsValue::TRUE);
+        }
+        match invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[v, JsValue::from_number(idx as f64)],
+        ) {
+            Ok(res) if !heap.to_boolean(res) => {
+                heap.iterator_close(invoker, this_val)?;
+                return Ok(JsValue::FALSE);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = heap.iterator_close(invoker, this_val);
+                return Err(e);
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn iter_helper_find(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_callable() {
+        return Err(JsError::type_error("find predicate is not a function"));
+    }
+    let mut idx = 0usize;
+    loop {
+        let (v, done) = heap.iterator_step(invoker, this_val)?;
+        if done {
+            return Ok(JsValue::UNDEFINED);
+        }
+        match invoker.invoke(
+            heap,
+            cb,
+            JsValue::UNDEFINED,
+            &[v, JsValue::from_number(idx as f64)],
+        ) {
+            Ok(res) if heap.to_boolean(res) => {
+                heap.iterator_close(invoker, this_val)?;
+                return Ok(v);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = heap.iterator_close(invoker, this_val);
+                return Err(e);
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn generator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Generator.prototype.next called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_generator(heap, oid, arg, GeneratorResumeKind::Next)
+}
+
+fn generator_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Generator.prototype.return called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_generator(heap, oid, arg, GeneratorResumeKind::Return)
+}
+
+fn generator_throw(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Generator.prototype.throw called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_generator(heap, oid, arg, GeneratorResumeKind::Throw)
+}
+
+fn async_generator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "AsyncGenerator.prototype.next called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_async_generator(heap, oid, arg, GeneratorResumeKind::Next)
+}
+
+fn async_generator_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "AsyncGenerator.prototype.return called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_async_generator(heap, oid, arg, GeneratorResumeKind::Return)
+}
+
+fn async_generator_throw(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "AsyncGenerator.prototype.throw called on non-generator",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    invoker.resume_async_generator(heap, oid, arg, GeneratorResumeKind::Throw)
+}
+
+// ============================================================================
+// Native Built-in Callbacks: Promise, AggregateError, queueMicrotask
+// ============================================================================
+
+fn promise_resolver_invoke(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    // Note: when called via `resolve(x)` from JS, `this_val` is the resolver object
+    // because `__call__` dispatch passes the callable object as `this_val` (wait — let's check!).
+    // Wait: if `Vm::dispatch_call_from_regs` passes `recv` (`UNDEFINED`) for `callee.is_obj_id()`,
+    // we also support invoking `ExoticObject::PromiseResolver` directly in `Vm`!
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let Some(ExoticObject::PromiseResolver {
+        promise_id,
+        is_reject,
+        already_resolved,
+    }) = heap.get_object(oid).exotic().cloned()
+    else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_done = heap.intern("done");
+    if heap.get_object_prop(already_resolved, k_done).as_bool() == Some(true) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    heap.set_object_prop(already_resolved, k_done, JsValue::TRUE);
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_reject {
+        heap.reject_promise(promise_id, val);
+    } else {
+        heap.resolve_promise(invoker, promise_id, val)?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Invokes a `PromiseResolver` exotic object directly (called by VM/invoker when calling an object).
+pub fn invoke_promise_resolver(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    resolver_oid: ObjId,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    promise_resolver_invoke(heap, invoker, JsValue::from_obj_id(resolver_oid), args)
+}
+
+fn promise_ctor_fn(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let executor = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(executor) {
+        return Err(JsError::type_error("Promise resolver is not a function"));
+    }
+    let promise_id = heap.alloc_promise();
+    let (res_fn, rej_fn) = heap.create_promise_resolvers(promise_id);
+    if let Err(e) = invoker.invoke(heap, executor, JsValue::UNDEFINED, &[res_fn, rej_fn]) {
+        let ev = error_to_js_value(heap, e);
+        let _ = invoker.invoke(heap, rej_fn, JsValue::UNDEFINED, &[ev]);
+    }
+    Ok(JsValue::from_obj_id(promise_id))
+}
+
+fn promise_proto_then(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(pid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Promise.prototype.then called on non-Promise",
+        ));
+    };
+    if !matches!(
+        heap.get_object(pid).exotic(),
+        Some(ExoticObject::Promise(_))
+    ) {
+        return Err(JsError::type_error(
+            "Promise.prototype.then called on non-Promise",
+        ));
+    }
+    let on_fulfilled = args.first().copied().filter(|&v| heap.is_callable_val(v));
+    let on_rejected = args.get(1).copied().filter(|&v| heap.is_callable_val(v));
+    let target_promise = heap.alloc_promise();
+    heap.attach_promise_reaction(
+        pid,
+        PromiseReaction::Then {
+            on_fulfilled,
+            on_rejected,
+            target_promise,
+        },
+    );
+    Ok(JsValue::from_obj_id(target_promise))
+}
+
+fn promise_proto_catch(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let on_rejected = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let k_then = heap.intern("then");
+    let then_fn = heap.get_property_invoker(invoker, this_val, k_then)?;
+    invoker.invoke(heap, then_fn, this_val, &[JsValue::UNDEFINED, on_rejected])
+}
+
+fn promise_proto_finally(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let on_finally = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(on_finally) {
+        return promise_proto_then(heap, invoker, this_val, &[on_finally, on_finally]);
+    }
+    let Some(pid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "Promise.prototype.finally called on non-Promise",
+        ));
+    };
+    let target = heap.alloc_promise();
+    let make_wrapper = |heap: &mut Heap, is_reject: bool| -> JsValue {
+        let state = heap.alloc_object();
+        let k_cb = heap.intern("__finally_cb__");
+        let k_rej = heap.intern("__finally_rej__");
+        heap.set_object_prop(state, k_cb, on_finally);
+        heap.set_object_prop(state, k_rej, JsValue::from_bool(is_reject));
+        let bound = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: promise_finally_wrapper,
+                state,
+            },
+        );
+        JsValue::from_obj_id(bound)
+    };
+    let on_f = make_wrapper(heap, false);
+    let on_r = make_wrapper(heap, true);
+    heap.attach_promise_reaction(
+        pid,
+        PromiseReaction::Then {
+            on_fulfilled: Some(on_f),
+            on_rejected: Some(on_r),
+            target_promise: target,
+        },
+    );
+    Ok(JsValue::from_obj_id(target))
+}
+
+fn promise_finally_wrapper(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_cb = heap.intern("__finally_cb__");
+    let k_rej = heap.intern("__finally_rej__");
+    let cb = heap.get_object_prop(oid, k_cb);
+    let is_rej = heap.get_object_prop(oid, k_rej).as_bool() == Some(true);
+    let orig = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let res = invoker.invoke(heap, cb, JsValue::UNDEFINED, &[])?;
+    let p = heap.promise_resolve_value(invoker, res)?;
+    let out = heap.alloc_promise();
+    // After `p` settles, pass through `orig` (or re-reject with `orig`).
+    let pass_state = heap.alloc_object();
+    let k_orig = heap.intern("__orig__");
+    heap.set_object_prop(pass_state, k_orig, orig);
+    heap.set_object_prop(pass_state, k_rej, JsValue::from_bool(is_rej));
+    let pass = heap.alloc_exotic_object(
+        Some(heap.protos.function_proto),
+        ExoticObject::BoundNative {
+            func: promise_finally_passthrough,
+            state: pass_state,
+        },
+    );
+    heap.attach_promise_reaction(
+        p,
+        PromiseReaction::Then {
+            on_fulfilled: Some(JsValue::from_obj_id(pass)),
+            on_rejected: None,
+            target_promise: out,
+        },
+    );
+    Ok(JsValue::from_obj_id(out))
+}
+
+fn promise_finally_passthrough(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_orig = heap.intern("__orig__");
+    let k_rej = heap.intern("__finally_rej__");
+    let orig = heap.get_object_prop(oid, k_orig);
+    let is_rej = heap.get_object_prop(oid, k_rej).as_bool() == Some(true);
+    if is_rej {
+        Err(JsError::Thrown(orig))
+    } else {
+        Ok(orig)
+    }
+}
+
+fn promise_static_resolve(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let pid = heap.promise_resolve_value(invoker, val)?;
+    Ok(JsValue::from_obj_id(pid))
+}
+
+fn promise_static_reject(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let reason = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let pid = heap.alloc_promise();
+    heap.reject_promise(pid, reason);
+    Ok(JsValue::from_obj_id(pid))
+}
+
+fn promise_static_with_resolvers(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let pid = heap.alloc_promise();
+    let (res, rej) = heap.create_promise_resolvers(pid);
+    let obj = heap.alloc_object_with_capacity(3);
+    let k_p = heap.intern("promise");
+    let k_res = heap.intern("resolve");
+    let k_rej = heap.intern("reject");
+    heap.set_object_prop(obj, k_p, JsValue::from_obj_id(pid));
+    heap.set_object_prop(obj, k_res, res);
+    heap.set_object_prop(obj, k_rej, rej);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn promise_static_try(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let pid = heap.alloc_promise();
+    match invoker.invoke(heap, func, JsValue::UNDEFINED, call_args) {
+        Ok(v) => heap.resolve_promise(invoker, pid, v)?,
+        Err(e) => {
+            let ev = error_to_js_value(heap, e);
+            heap.reject_promise(pid, ev);
+        }
+    }
+    Ok(JsValue::from_obj_id(pid))
+}
+
+fn promise_static_all(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let result_pid = heap.alloc_promise();
+    let items =
+        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+            Ok(v) => v,
+            Err(e) => {
+                let ev = error_to_js_value(heap, e);
+                heap.reject_promise(result_pid, ev);
+                return Ok(JsValue::from_obj_id(result_pid));
+            }
+        };
+    if items.is_empty() {
+        let arr = heap.alloc_array(Vec::new());
+        heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
+        return Ok(JsValue::from_obj_id(result_pid));
+    }
+
+    let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+    let state = heap.alloc_object();
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let k_idx = heap.intern("__idx__");
+    let k_state = heap.intern("__state__");
+    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
+    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+
+    let (_res, rej_fn) = heap.create_promise_resolvers(result_pid);
+    for (i, item) in items.into_iter().enumerate() {
+        let p = heap.promise_resolve_value(invoker, item)?;
+        let h_state = heap.alloc_object();
+        heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+        heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+        let handler = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: promise_all_step,
+                state: h_state,
+            },
+        );
+        let dummy = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            p,
+            PromiseReaction::Then {
+                on_fulfilled: Some(JsValue::from_obj_id(handler)),
+                on_rejected: Some(rej_fn),
+                target_promise: dummy,
+            },
+        );
+    }
+    Ok(JsValue::from_obj_id(result_pid))
+}
+
+fn promise_all_step(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_state = heap.intern("__state__");
+    let k_idx = heap.intern("__idx__");
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let Some(state) = heap.get_object_prop(oid, k_state).as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let idx = heap.to_number(heap.get_object_prop(oid, k_idx)) as usize;
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(aid) = heap.get_object_prop(state, k_arr).as_arr_id() {
+        if idx < heap.get_array(aid).elements.len() {
+            heap.get_array_mut(aid).elements[idx] = val;
+        }
+        let rem = (heap.to_number(heap.get_object_prop(state, k_rem)) as i32) - 1;
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(rem));
+        if rem == 0
+            && let Some(pid) = heap.get_object_prop(state, k_pid).as_obj_id()
+        {
+            heap.fulfill_promise_direct(pid, JsValue::from_arr_id(aid));
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn promise_static_all_settled(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let result_pid = heap.alloc_promise();
+    let items =
+        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+            Ok(v) => v,
+            Err(e) => {
+                let ev = error_to_js_value(heap, e);
+                heap.reject_promise(result_pid, ev);
+                return Ok(JsValue::from_obj_id(result_pid));
+            }
+        };
+    if items.is_empty() {
+        let arr = heap.alloc_array(Vec::new());
+        heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
+        return Ok(JsValue::from_obj_id(result_pid));
+    }
+
+    let results_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+    let state = heap.alloc_object();
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let k_idx = heap.intern("__idx__");
+    let k_state = heap.intern("__state__");
+    let k_rej = heap.intern("__is_rej__");
+    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(results_arr));
+    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+
+    for (i, item) in items.into_iter().enumerate() {
+        let p = heap.promise_resolve_value(invoker, item)?;
+        let make_h = |heap: &mut Heap, is_rej: bool| -> JsValue {
+            let h_state = heap.alloc_object();
+            heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+            heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+            heap.set_object_prop(h_state, k_rej, JsValue::from_bool(is_rej));
+            let bound = heap.alloc_exotic_object(
+                Some(heap.protos.function_proto),
+                ExoticObject::BoundNative {
+                    func: promise_all_settled_step,
+                    state: h_state,
+                },
+            );
+            JsValue::from_obj_id(bound)
+        };
+        let on_f = make_h(heap, false);
+        let on_r = make_h(heap, true);
+        let dummy = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            p,
+            PromiseReaction::Then {
+                on_fulfilled: Some(on_f),
+                on_rejected: Some(on_r),
+                target_promise: dummy,
+            },
+        );
+    }
+    Ok(JsValue::from_obj_id(result_pid))
+}
+
+fn promise_all_settled_step(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_state = heap.intern("__state__");
+    let k_idx = heap.intern("__idx__");
+    let k_rej = heap.intern("__is_rej__");
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let Some(state) = heap.get_object_prop(oid, k_state).as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let idx = heap.to_number(heap.get_object_prop(oid, k_idx)) as usize;
+    let is_rej = heap.get_object_prop(oid, k_rej).as_bool() == Some(true);
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    let entry = heap.alloc_object_with_capacity(2);
+    let k_status = heap.intern("status");
+    if is_rej {
+        let s = JsValue::from_str_id(heap.intern("rejected"));
+        let k_reason = heap.intern("reason");
+        heap.set_object_prop(entry, k_status, s);
+        heap.set_object_prop(entry, k_reason, val);
+    } else {
+        let s = JsValue::from_str_id(heap.intern("fulfilled"));
+        let k_value = heap.intern("value");
+        heap.set_object_prop(entry, k_status, s);
+        heap.set_object_prop(entry, k_value, val);
+    }
+
+    if let Some(aid) = heap.get_object_prop(state, k_arr).as_arr_id() {
+        if idx < heap.get_array(aid).elements.len() {
+            heap.get_array_mut(aid).elements[idx] = JsValue::from_obj_id(entry);
+        }
+        let rem = (heap.to_number(heap.get_object_prop(state, k_rem)) as i32) - 1;
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(rem));
+        if rem == 0
+            && let Some(pid) = heap.get_object_prop(state, k_pid).as_obj_id()
+        {
+            heap.fulfill_promise_direct(pid, JsValue::from_arr_id(aid));
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn promise_static_race(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let result_pid = heap.alloc_promise();
+    let items =
+        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+            Ok(v) => v,
+            Err(e) => {
+                let ev = error_to_js_value(heap, e);
+                heap.reject_promise(result_pid, ev);
+                return Ok(JsValue::from_obj_id(result_pid));
+            }
+        };
+    let (res_fn, rej_fn) = heap.create_promise_resolvers(result_pid);
+    for item in items {
+        let p = heap.promise_resolve_value(invoker, item)?;
+        let dummy = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            p,
+            PromiseReaction::Then {
+                on_fulfilled: Some(res_fn),
+                on_rejected: Some(rej_fn),
+                target_promise: dummy,
+            },
+        );
+    }
+    Ok(JsValue::from_obj_id(result_pid))
+}
+
+fn promise_static_any(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let result_pid = heap.alloc_promise();
+    let items =
+        match heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED)) {
+            Ok(v) => v,
+            Err(e) => {
+                let ev = error_to_js_value(heap, e);
+                heap.reject_promise(result_pid, ev);
+                return Ok(JsValue::from_obj_id(result_pid));
+            }
+        };
+    if items.is_empty() {
+        let empty = heap.alloc_array(Vec::new());
+        let agg = make_aggregate_error(
+            heap,
+            JsValue::from_arr_id(empty),
+            "All promises were rejected",
+        );
+        heap.reject_promise(result_pid, agg);
+        return Ok(JsValue::from_obj_id(result_pid));
+    }
+
+    let errors_arr = heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+    let state = heap.alloc_object();
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let k_idx = heap.intern("__idx__");
+    let k_state = heap.intern("__state__");
+    heap.set_object_prop(state, k_rem, JsValue::from_i32(items.len() as i32));
+    heap.set_object_prop(state, k_arr, JsValue::from_arr_id(errors_arr));
+    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
+
+    let (res_fn, _rej) = heap.create_promise_resolvers(result_pid);
+    for (i, item) in items.into_iter().enumerate() {
+        let p = heap.promise_resolve_value(invoker, item)?;
+        let h_state = heap.alloc_object();
+        heap.set_object_prop(h_state, k_state, JsValue::from_obj_id(state));
+        heap.set_object_prop(h_state, k_idx, JsValue::from_i32(i as i32));
+        let handler = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: promise_any_reject_step,
+                state: h_state,
+            },
+        );
+        let dummy = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            p,
+            PromiseReaction::Then {
+                on_fulfilled: Some(res_fn),
+                on_rejected: Some(JsValue::from_obj_id(handler)),
+                target_promise: dummy,
+            },
+        );
+    }
+    Ok(JsValue::from_obj_id(result_pid))
+}
+
+fn promise_any_reject_step(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_state = heap.intern("__state__");
+    let k_idx = heap.intern("__idx__");
+    let k_rem = heap.intern("__rem__");
+    let k_arr = heap.intern("__arr__");
+    let k_pid = heap.intern("__pid__");
+    let Some(state) = heap.get_object_prop(oid, k_state).as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let idx = heap.to_number(heap.get_object_prop(oid, k_idx)) as usize;
+    let reason = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(aid) = heap.get_object_prop(state, k_arr).as_arr_id() {
+        if idx < heap.get_array(aid).elements.len() {
+            heap.get_array_mut(aid).elements[idx] = reason;
+        }
+        let rem = (heap.to_number(heap.get_object_prop(state, k_rem)) as i32) - 1;
+        heap.set_object_prop(state, k_rem, JsValue::from_i32(rem));
+        if rem == 0
+            && let Some(pid) = heap.get_object_prop(state, k_pid).as_obj_id()
+        {
+            let agg = make_aggregate_error(
+                heap,
+                JsValue::from_arr_id(aid),
+                "All promises were rejected",
+            );
+            heap.reject_promise(pid, agg);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue {
+    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+    let k_name = heap.well_known.name;
+    let k_msg = heap.well_known.message;
+    let k_errors = heap.intern("errors");
+    let name_v = JsValue::from_str_id(heap.intern("AggregateError"));
+    let msg_v = JsValue::from_str_id(heap.alloc_string(msg.to_owned()));
+    heap.set_object_prop(obj, k_name, name_v);
+    heap.set_object_prop(obj, k_msg, msg_v);
+    heap.set_object_prop(obj, k_errors, errors);
+    JsValue::from_obj_id(obj)
+}
+
+fn aggregate_error_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let errors_vec =
+        heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let arr = heap.alloc_array(errors_vec);
+    let msg = args
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| heap.value_to_string(v))
+        .unwrap_or_default();
+    Ok(make_aggregate_error(heap, JsValue::from_arr_id(arr), &msg))
+}
+
+fn builtin_queue_microtask(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "queueMicrotask callback is not a function",
+        ));
+    }
+    heap.microtasks.push_back(Microtask::Invoke {
+        callee: cb,
+        this_val: JsValue::UNDEFINED,
+        args: Vec::new(),
+    });
+    Ok(JsValue::UNDEFINED)
+}

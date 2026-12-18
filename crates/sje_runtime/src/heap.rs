@@ -1,6 +1,6 @@
 //! Contiguous slab heap, string interner, closures, collections, and mark-and-sweep GC.
 
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -12,6 +12,10 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
+    exotic::{
+        ExoticObject, GeneratorResumeKind, IteratorHelperState, Microtask, PromiseReaction,
+        PromiseStatus,
+    },
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -30,6 +34,43 @@ pub trait JsInvoker {
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
+        ))
+    }
+
+    fn resume_generator(
+        &mut self,
+        _heap: &mut Heap,
+        _gen_obj: ObjId,
+        _val: JsValue,
+        _kind: GeneratorResumeKind,
+    ) -> JsResult<JsValue> {
+        Err(crate::JsError::type_error(
+            "generators require an active VM",
+        ))
+    }
+
+    fn resume_async(
+        &mut self,
+        _heap: &mut Heap,
+        _gen_obj: ObjId,
+        _promise_id: ObjId,
+        _val: JsValue,
+        _is_throw: bool,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "async functions require an active VM",
+        ))
+    }
+
+    fn resume_async_generator(
+        &mut self,
+        _heap: &mut Heap,
+        _gen_obj: ObjId,
+        _val: JsValue,
+        _kind: GeneratorResumeKind,
+    ) -> JsResult<JsValue> {
+        Err(crate::JsError::type_error(
+            "async generators require an active VM",
         ))
     }
 }
@@ -177,22 +218,33 @@ pub enum PrivateSlot {
     Accessor { get: JsValue, set: JsValue },
 }
 
+/// Lazily allocated side-table for rarely-used object state (dictionary properties,
+/// symbol properties, non-default descriptors, private fields, and exotic payloads).
+///
+/// Packing these behind one `Option<Box<ObjectRareData>>` shrinks [`JsObject`] to 48 bytes
+/// (fitting inside one 64-byte cache line) so plain object allocations and IC lookups stay fast.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectRareData {
+    pub dict: Option<FxHashMap<StrId, JsValue>>,
+    pub dict_order: Option<Vec<StrId>>,
+    pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
+    pub symbol_order: Option<Vec<SymId>>,
+    pub attrs: Option<FxHashMap<PropKey, PropAttrs>>,
+    pub private_fields: Option<FxHashMap<u32, PrivateSlot>>,
+    pub constructor_tag: Option<JsValue>,
+    pub exotic: Option<ExoticObject>,
+}
+
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 #[derive(Clone, Debug)]
 pub struct JsObject {
     pub shape_id: u32,
-    pub slots: Vec<JsValue>,
-    pub prototype: Option<ObjId>,
-    pub dict: Option<FxHashMap<StrId, JsValue>>,
-    pub dict_order: Option<Vec<StrId>>,
-    pub symbol_props: Option<Box<FxHashMap<SymId, JsValue>>>,
-    pub symbol_order: Option<Box<Vec<SymId>>>,
-    pub attrs: Option<Box<FxHashMap<PropKey, PropAttrs>>>,
-    pub private_fields: Option<Box<FxHashMap<u32, PrivateSlot>>>,
     pub extensible: bool,
     pub sealed: bool,
     pub frozen: bool,
-    pub constructor_tag: Option<JsValue>,
+    pub prototype: Option<ObjId>,
+    pub slots: Vec<JsValue>,
+    pub rare: Option<Box<ObjectRareData>>,
 }
 
 impl JsObject {
@@ -200,18 +252,12 @@ impl JsObject {
     pub fn new(prototype: Option<ObjId>) -> Self {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
-            slots: Vec::new(),
-            prototype,
-            dict: None,
-            dict_order: None,
-            symbol_props: None,
-            symbol_order: None,
-            attrs: None,
-            private_fields: None,
             extensible: true,
             sealed: false,
             frozen: false,
-            constructor_tag: None,
+            prototype,
+            slots: Vec::new(),
+            rare: None,
         }
     }
 
@@ -219,29 +265,46 @@ impl JsObject {
     pub fn with_capacity(prototype: Option<ObjId>, cap: usize) -> Self {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
-            slots: Vec::with_capacity(cap),
-            prototype,
-            dict: None,
-            dict_order: None,
-            symbol_props: None,
-            symbol_order: None,
-            attrs: None,
-            private_fields: None,
             extensible: true,
             sealed: false,
             frozen: false,
-            constructor_tag: None,
+            prototype,
+            slots: Vec::with_capacity(cap),
+            rare: None,
         }
+    }
+
+    #[inline(always)]
+    pub fn rare(&self) -> Option<&ObjectRareData> {
+        self.rare.as_deref()
+    }
+
+    #[inline(always)]
+    pub fn rare_mut(&mut self) -> &mut ObjectRareData {
+        self.rare
+            .get_or_insert_with(|| Box::new(ObjectRareData::default()))
+    }
+
+    #[inline(always)]
+    pub fn exotic(&self) -> Option<&ExoticObject> {
+        self.rare.as_deref().and_then(|r| r.exotic.as_ref())
+    }
+
+    #[inline(always)]
+    pub fn exotic_mut(&mut self) -> Option<&mut ExoticObject> {
+        self.rare.as_deref_mut().and_then(|r| r.exotic.as_mut())
     }
 
     /// Returns `true` when the object qualifies for inline shape-IC fast paths.
     #[inline(always)]
     pub fn is_fast_shape(&self) -> bool {
-        self.dict.is_none()
-            && !self.frozen
+        !self.frozen
             && !self.sealed
             && self.extensible
-            && self.attrs.is_none()
+            && self
+                .rare
+                .as_deref()
+                .is_none_or(|r| r.dict.is_none() && r.attrs.is_none() && r.exotic.is_none())
     }
 }
 
@@ -379,6 +442,11 @@ pub struct BuiltinPrototypes {
     pub map_proto: ObjId,
     pub set_proto: ObjId,
     pub error_proto: ObjId,
+    pub iterator_proto: ObjId,
+    pub async_iterator_proto: ObjId,
+    pub generator_proto: ObjId,
+    pub async_generator_proto: ObjId,
+    pub promise_proto: ObjId,
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -481,6 +549,8 @@ pub struct Heap {
 
     /// Next unique runtime brand ID for private class fields.
     pub next_private_brand: u32,
+    /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
+    pub microtasks: VecDeque<Microtask>,
 
     /// Optional captured stdout lines for testing.
     pub captured_output: Option<Vec<String>>,
@@ -579,6 +649,11 @@ impl Heap {
         let map_proto = alloc_proto(Some(object_proto));
         let set_proto = alloc_proto(Some(object_proto));
         let error_proto = alloc_proto(Some(object_proto));
+        let iterator_proto = alloc_proto(Some(object_proto));
+        let async_iterator_proto = alloc_proto(Some(object_proto));
+        let generator_proto = alloc_proto(Some(iterator_proto));
+        let async_generator_proto = alloc_proto(Some(async_iterator_proto));
+        let promise_proto = alloc_proto(Some(object_proto));
         let global_obj = alloc_proto(Some(object_proto));
 
         let mut symbols = Vec::with_capacity(32);
@@ -649,6 +724,11 @@ impl Heap {
                 map_proto,
                 set_proto,
                 error_proto,
+                iterator_proto,
+                async_iterator_proto,
+                generator_proto,
+                async_generator_proto,
+                promise_proto,
             },
             global_obj,
             globals: FxHashMap::default(),
@@ -662,6 +742,7 @@ impl Heap {
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
             next_private_brand: 1,
+            microtasks: VecDeque::new(),
             captured_output: None,
             timers: FxHashMap::default(),
             start_time: Instant::now(),
@@ -1170,7 +1251,7 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
-            if let Some(dict) = &obj.dict {
+            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
                 if let Some(&val) = dict.get(&key) {
                     return val;
                 }
@@ -1195,7 +1276,7 @@ impl Heap {
         let mut cur = Some(obj_id);
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
-            if let Some(sym_props) = &obj.symbol_props
+            if let Some(sym_props) = obj.rare().and_then(|r| r.symbol_props.as_ref())
                 && let Some(&val) = sym_props.get(&sym)
             {
                 return val;
@@ -1208,8 +1289,8 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own symbol property `sym`.
     pub fn has_own_object_symbol_prop(&self, obj_id: ObjId, sym: SymId) -> bool {
         self.get_object(obj_id)
-            .symbol_props
-            .as_ref()
+            .rare()
+            .and_then(|r| r.symbol_props.as_ref())
             .is_some_and(|m| m.contains_key(&sym))
     }
 
@@ -1233,27 +1314,31 @@ impl Heap {
             return false;
         }
         let exists = obj
-            .symbol_props
-            .as_ref()
+            .rare()
+            .and_then(|r| r.symbol_props.as_ref())
             .is_some_and(|m| m.contains_key(&sym));
         if !exists && (!obj.extensible || obj.sealed) {
             return false;
         }
-        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey)) {
+        if let Some(attrs) = obj
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
+            .and_then(|a| a.get(&pkey))
+        {
             match attrs.kind {
                 PropKind::Data { writable: false } => return false,
                 PropKind::Accessor { .. } => return false,
                 PropKind::Data { writable: true } => {}
             }
         }
-        let obj = self.get_object_mut(obj_id);
-        let map = obj
+        let rare = self.get_object_mut(obj_id).rare_mut();
+        let inserted = rare
             .symbol_props
-            .get_or_insert_with(|| Box::new(FxHashMap::default()));
-        let inserted = map.insert(sym, value).is_none();
+            .get_or_insert_with(FxHashMap::default)
+            .insert(sym, value)
+            .is_none();
         if inserted {
-            let order = obj.symbol_order.get_or_insert_with(|| Box::new(Vec::new()));
-            order.push(sym);
+            rare.symbol_order.get_or_insert_with(Vec::new).push(sym);
         }
         true
     }
@@ -1268,20 +1353,24 @@ impl Heap {
         if obj.frozen || obj.sealed {
             return false;
         }
-        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey))
+        if let Some(attrs) = obj
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
+            .and_then(|a| a.get(&pkey))
             && !attrs.configurable
         {
             return false;
         }
-        let obj = self.get_object_mut(obj_id);
-        if let Some(map) = &mut obj.symbol_props {
-            map.remove(&sym);
-        }
-        if let Some(order) = &mut obj.symbol_order {
-            order.retain(|&s| s != sym);
-        }
-        if let Some(attrs) = &mut obj.attrs {
-            attrs.remove(&pkey);
+        if let Some(rare) = self.get_object_mut(obj_id).rare.as_deref_mut() {
+            if let Some(map) = &mut rare.symbol_props {
+                map.remove(&sym);
+            }
+            if let Some(order) = &mut rare.symbol_order {
+                order.retain(|&s| s != sym);
+            }
+            if let Some(attrs) = &mut rare.attrs {
+                attrs.remove(&pkey);
+            }
         }
         true
     }
@@ -1289,8 +1378,8 @@ impl Heap {
     /// Returns own symbol keys of `obj_id` in insertion order.
     pub fn object_own_symbols(&self, obj_id: ObjId) -> Vec<SymId> {
         self.get_object(obj_id)
-            .symbol_order
-            .as_deref()
+            .rare()
+            .and_then(|r| r.symbol_order.as_ref())
             .cloned()
             .unwrap_or_default()
     }
@@ -1306,8 +1395,8 @@ impl Heap {
         }
         let obj = self.get_object(obj_id);
         let mut attrs = obj
-            .attrs
-            .as_ref()
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
             .and_then(|m| m.get(&key).copied())
             .unwrap_or_default();
         if obj.frozen {
@@ -1333,7 +1422,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found_val = match key {
                 PropKey::Str(s) => {
-                    if let Some(dict) = &obj.dict {
+                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
                         dict.get(&s).copied()
                     } else {
                         self.shapes
@@ -1341,7 +1430,10 @@ impl Heap {
                             .map(|slot| obj.slots[slot as usize])
                     }
                 }
-                PropKey::Sym(s) => obj.symbol_props.as_ref().and_then(|m| m.get(&s).copied()),
+                PropKey::Sym(s) => obj
+                    .rare()
+                    .and_then(|r| r.symbol_props.as_ref())
+                    .and_then(|m| m.get(&s).copied()),
             };
             if let Some(val) = found_val {
                 let attrs = self.get_own_prop_attrs(oid, key).unwrap_or_default();
@@ -1358,10 +1450,14 @@ impl Heap {
         match key {
             PropKey::Str(s) => {
                 let shape_id = self.get_object(obj_id).shape_id;
-                if self.get_object(obj_id).dict.is_some() {
-                    let obj = self.get_object_mut(obj_id);
-                    let inserted = obj.dict.as_mut().unwrap().insert(s, value).is_none();
-                    if inserted && let Some(order) = &mut obj.dict_order {
+                let has_dict = self
+                    .get_object(obj_id)
+                    .rare()
+                    .is_some_and(|r| r.dict.is_some());
+                if has_dict {
+                    let rare = self.get_object_mut(obj_id).rare_mut();
+                    let inserted = rare.dict.as_mut().unwrap().insert(s, value).is_none();
+                    if inserted && let Some(order) = &mut rare.dict_order {
                         order.push(s);
                     }
                 } else if let Some(slot) = self.shapes.lookup_slot(shape_id, s) {
@@ -1373,20 +1469,20 @@ impl Heap {
                     self.sync_object_view(obj_id);
                 } else {
                     self.convert_object_to_dict(obj_id);
-                    let obj = self.get_object_mut(obj_id);
-                    obj.dict.as_mut().unwrap().insert(s, value);
-                    obj.dict_order.as_mut().unwrap().push(s);
+                    let rare = self.get_object_mut(obj_id).rare_mut();
+                    rare.dict.as_mut().unwrap().insert(s, value);
+                    rare.dict_order.as_mut().unwrap().push(s);
                 }
             }
             PropKey::Sym(sym) => {
-                let obj = self.get_object_mut(obj_id);
-                let map = obj
+                let rare = self.get_object_mut(obj_id).rare_mut();
+                let inserted = rare
                     .symbol_props
-                    .get_or_insert_with(|| Box::new(FxHashMap::default()));
-                let inserted = map.insert(sym, value).is_none();
+                    .get_or_insert_with(FxHashMap::default)
+                    .insert(sym, value)
+                    .is_none();
                 if inserted {
-                    let order = obj.symbol_order.get_or_insert_with(|| Box::new(Vec::new()));
-                    order.push(sym);
+                    rare.symbol_order.get_or_insert_with(Vec::new).push(sym);
                 }
             }
         }
@@ -1403,8 +1499,8 @@ impl Heap {
     ) {
         let existing = self
             .get_object(obj_id)
-            .attrs
-            .as_ref()
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
             .and_then(|m| m.get(&key).copied());
         let (mut get, mut set) = match existing {
             Some(PropAttrs {
@@ -1424,9 +1520,10 @@ impl Heap {
             enumerable: true,
             configurable: true,
         };
-        let obj = self.get_object_mut(obj_id);
-        obj.attrs
-            .get_or_insert_with(|| Box::new(FxHashMap::default()))
+        self.get_object_mut(obj_id)
+            .rare_mut()
+            .attrs
+            .get_or_insert_with(FxHashMap::default)
             .insert(key, new_attrs);
         self.sync_object_view(obj_id);
     }
@@ -1551,9 +1648,10 @@ impl Heap {
                 enumerable: enumerable.unwrap_or(cur.enumerable),
                 configurable: configurable.unwrap_or(cur.configurable),
             };
-            let obj = self.get_object_mut(obj_id);
-            obj.attrs
-                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+            self.get_object_mut(obj_id)
+                .rare_mut()
+                .attrs
+                .get_or_insert_with(FxHashMap::default)
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
             return Ok(());
@@ -1585,10 +1683,16 @@ impl Heap {
             configurable: configurable.unwrap_or(false),
         };
         let is_default = new_attrs == PropAttrs::default();
-        if !is_default || self.get_object(obj_id).attrs.is_some() {
-            let obj = self.get_object_mut(obj_id);
-            obj.attrs
-                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+        if !is_default
+            || self
+                .get_object(obj_id)
+                .rare()
+                .is_some_and(|r| r.attrs.is_some())
+        {
+            self.get_object_mut(obj_id)
+                .rare_mut()
+                .attrs
+                .get_or_insert_with(FxHashMap::default)
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
         }
@@ -1600,7 +1704,7 @@ impl Heap {
         let obj = self.get_object(obj_id);
         match key {
             PropKey::Str(s) => {
-                if let Some(dict) = &obj.dict {
+                if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
                     dict.get(&s).copied()
                 } else {
                     self.shapes
@@ -1608,7 +1712,10 @@ impl Heap {
                         .map(|slot| obj.slots[slot as usize])
                 }
             }
-            PropKey::Sym(sym) => obj.symbol_props.as_ref().and_then(|m| m.get(&sym).copied()),
+            PropKey::Sym(sym) => obj
+                .rare()
+                .and_then(|r| r.symbol_props.as_ref())
+                .and_then(|m| m.get(&sym).copied()),
         }
     }
 
@@ -1690,7 +1797,7 @@ impl Heap {
     /// Returns `true` if `obj_id` has an own property named `key`.
     pub fn has_own_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let obj = self.get_object(obj_id);
-        if let Some(dict) = &obj.dict {
+        if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
             dict.contains_key(&key)
         } else {
             self.shapes.lookup_slot(obj.shape_id, key).is_some()
@@ -1748,19 +1855,22 @@ impl Heap {
             return;
         }
         if exists
-            && let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&PropKey::Str(key)))
+            && let Some(attrs) = obj
+                .rare()
+                .and_then(|r| r.attrs.as_ref())
+                .and_then(|a| a.get(&PropKey::Str(key)))
             && !matches!(attrs.kind, PropKind::Data { writable: true })
         {
             return;
         }
         let shape_id = obj.shape_id;
-        let is_dict = obj.dict.is_some();
+        let is_dict = obj.rare().is_some_and(|r| r.dict.is_some());
 
         if is_dict {
-            let obj = self.get_object_mut(obj_id);
-            let dict = obj.dict.as_mut().unwrap();
+            let rare = self.get_object_mut(obj_id).rare_mut();
+            let dict = rare.dict.as_mut().unwrap();
             let inserted = dict.insert(key, value).is_none();
-            if inserted && let Some(order) = &mut obj.dict_order {
+            if inserted && let Some(order) = &mut rare.dict_order {
                 order.push(key);
             }
             return;
@@ -1792,9 +1902,9 @@ impl Heap {
         }
 
         self.convert_object_to_dict(obj_id);
-        let obj = self.get_object_mut(obj_id);
-        obj.dict.as_mut().unwrap().insert(key, value);
-        obj.dict_order.as_mut().unwrap().push(key);
+        let rare = self.get_object_mut(obj_id).rare_mut();
+        rare.dict.as_mut().unwrap().insert(key, value);
+        rare.dict_order.as_mut().unwrap().push(key);
     }
 
     /// Deletes an own property on `obj_id`, converting to dictionary mode if needed.
@@ -1806,23 +1916,27 @@ impl Heap {
         if obj.frozen || obj.sealed {
             return false;
         }
-        if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&PropKey::Str(key)))
+        if let Some(attrs) = obj
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
+            .and_then(|a| a.get(&PropKey::Str(key)))
             && !attrs.configurable
         {
             return false;
         }
-        if obj.dict.is_none() {
+        if obj.rare().is_none_or(|r| r.dict.is_none()) {
             self.convert_object_to_dict(obj_id);
         }
-        let obj = self.get_object_mut(obj_id);
-        if let Some(dict) = &mut obj.dict
-            && dict.remove(&key).is_some()
-            && let Some(order) = &mut obj.dict_order
-        {
-            order.retain(|&k| k != key);
-        }
-        if let Some(attrs) = &mut obj.attrs {
-            attrs.remove(&PropKey::Str(key));
+        if let Some(rare) = self.get_object_mut(obj_id).rare.as_deref_mut() {
+            if let Some(dict) = &mut rare.dict
+                && dict.remove(&key).is_some()
+                && let Some(order) = &mut rare.dict_order
+            {
+                order.retain(|&k| k != key);
+            }
+            if let Some(attrs) = &mut rare.attrs {
+                attrs.remove(&PropKey::Str(key));
+            }
         }
         true
     }
@@ -1836,15 +1950,16 @@ impl Heap {
             dict.insert(k, v);
         }
         obj.slots.clear();
-        obj.dict = Some(dict);
-        obj.dict_order = Some(keys);
+        let rare = obj.rare_mut();
+        rare.dict = Some(dict);
+        rare.dict_order = Some(keys);
         self.sync_object_view(obj_id);
     }
 
     /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
-        if let Some(order) = &obj.dict_order {
+        if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
         } else {
             self.shapes.get(obj.shape_id).keys.clone()
@@ -1854,7 +1969,11 @@ impl Heap {
     /// Returns own enumerable string keys of `obj_id` in insertion order.
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
-        let Some(attrs) = &self.get_object(obj_id).attrs else {
+        let Some(attrs) = self
+            .get_object(obj_id)
+            .rare()
+            .and_then(|r| r.attrs.as_ref())
+        else {
             return all;
         };
         all.into_iter()
@@ -1906,8 +2025,9 @@ impl Heap {
         };
         let map = self
             .get_object_mut(oid)
+            .rare_mut()
             .private_fields
-            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            .get_or_insert_with(FxHashMap::default);
         if map.contains_key(&slot_id) {
             return Err(crate::error::JsError::type_error(
                 "Cannot declare same private member twice",
@@ -1932,8 +2052,9 @@ impl Heap {
         };
         let map = self
             .get_object_mut(oid)
+            .rare_mut()
             .private_fields
-            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            .get_or_insert_with(FxHashMap::default);
         let (mut get, mut set) = match map.get(&slot_id).copied() {
             Some(PrivateSlot::Accessor { get, set }) => (get, set),
             _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
@@ -1956,7 +2077,8 @@ impl Heap {
     ) -> JsResult<JsValue> {
         let slot = self
             .private_storage_obj(target, false)
-            .and_then(|oid| self.get_object(oid).private_fields.as_ref())
+            .and_then(|oid| self.get_object(oid).rare())
+            .and_then(|r| r.private_fields.as_ref())
             .and_then(|m| m.get(&slot_id).copied());
         match slot {
             Some(PrivateSlot::Data(v) | PrivateSlot::Method(v)) => Ok(v),
@@ -1990,12 +2112,13 @@ impl Heap {
         };
         let slot = self
             .get_object(oid)
-            .private_fields
-            .as_ref()
+            .rare()
+            .and_then(|r| r.private_fields.as_ref())
             .and_then(|m| m.get(&slot_id).copied());
         match slot {
             Some(PrivateSlot::Data(_)) => {
                 self.get_object_mut(oid)
+                    .rare_mut()
                     .private_fields
                     .as_mut()
                     .unwrap()
@@ -2030,8 +2153,37 @@ impl Heap {
         }
         Ok(self
             .private_storage_obj(target, false)
-            .and_then(|oid| self.get_object(oid).private_fields.as_ref())
+            .and_then(|oid| self.get_object(oid).rare())
+            .and_then(|r| r.private_fields.as_ref())
             .is_some_and(|m| m.contains_key(&slot_id)))
+    }
+
+    /// Allocates a new object carrying an [`ExoticObject`] payload.
+    pub fn alloc_exotic_object(&mut self, proto: Option<ObjId>, exotic: ExoticObject) -> ObjId {
+        let id = self.alloc_object_with_proto(proto);
+        self.get_object_mut(id).rare_mut().exotic = Some(exotic);
+        self.sync_object_view(id);
+        id
+    }
+
+    /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
+    /// exotic callable such as `PromiseResolver`/`BoundNative`, or object with `__call__`).
+    pub fn is_callable_val(&self, val: JsValue) -> bool {
+        if val.is_callable() {
+            return true;
+        }
+        if let Some(oid) = val.as_obj_id() {
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. })
+            ) {
+                return true;
+            }
+            if let Some(&call_key) = self.intern_map.get("__call__") {
+                return self.has_own_object_prop(oid, call_key);
+            }
+        }
+        false
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.
@@ -2088,6 +2240,53 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.error_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.iterator_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.async_iterator_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
+
+        for mt in &self.microtasks {
+            match mt {
+                Microtask::PromiseReaction {
+                    promise_id,
+                    reaction,
+                } => {
+                    worklist.push(JsValue::from_obj_id(*promise_id));
+                    match reaction {
+                        PromiseReaction::Then {
+                            on_fulfilled,
+                            on_rejected,
+                            target_promise,
+                        } => {
+                            if let Some(f) = on_fulfilled {
+                                worklist.push(*f);
+                            }
+                            if let Some(f) = on_rejected {
+                                worklist.push(*f);
+                            }
+                            worklist.push(JsValue::from_obj_id(*target_promise));
+                        }
+                        PromiseReaction::ResumeAsync {
+                            gen_obj,
+                            promise_id: p,
+                        } => {
+                            worklist.push(JsValue::from_obj_id(*gen_obj));
+                            worklist.push(JsValue::from_obj_id(*p));
+                        }
+                    }
+                }
+                Microtask::Invoke {
+                    callee,
+                    this_val,
+                    args,
+                } => {
+                    worklist.push(*callee);
+                    worklist.push(*this_val);
+                    worklist.extend(args.iter().copied());
+                }
+            }
+        }
 
         while let Some(val) = worklist.pop() {
             if !val.is_heap_ref() {
@@ -2105,36 +2304,147 @@ impl Heap {
                     if let Some(proto) = obj.prototype {
                         worklist.push(JsValue::from_obj_id(proto));
                     }
-                    if let Some(ctor) = obj.constructor_tag {
-                        worklist.push(ctor);
-                    }
                     worklist.extend(obj.slots.iter().copied());
-                    if let Some(dict) = &obj.dict {
-                        for (&k, &v) in dict {
-                            marked_strs.insert(k.0);
-                            worklist.push(v);
+                    if let Some(rare) = obj.rare() {
+                        if let Some(ctor) = rare.constructor_tag {
+                            worklist.push(ctor);
                         }
-                    }
-                    if let Some(sym_props) = &obj.symbol_props {
-                        for &v in sym_props.values() {
-                            worklist.push(v);
-                        }
-                    }
-                    if let Some(attrs) = &obj.attrs {
-                        for a in attrs.values() {
-                            if let PropKind::Accessor { get, set } = a.kind {
-                                worklist.push(get);
-                                worklist.push(set);
+                        if let Some(dict) = &rare.dict {
+                            for (&k, &v) in dict {
+                                marked_strs.insert(k.0);
+                                worklist.push(v);
                             }
                         }
-                    }
-                    if let Some(privs) = &obj.private_fields {
-                        for p in privs.values() {
-                            match *p {
-                                PrivateSlot::Data(v) | PrivateSlot::Method(v) => worklist.push(v),
-                                PrivateSlot::Accessor { get, set } => {
+                        if let Some(sym_props) = &rare.symbol_props {
+                            for &v in sym_props.values() {
+                                worklist.push(v);
+                            }
+                        }
+                        if let Some(attrs) = &rare.attrs {
+                            for a in attrs.values() {
+                                if let PropKind::Accessor { get, set } = a.kind {
                                     worklist.push(get);
                                     worklist.push(set);
+                                }
+                            }
+                        }
+                        if let Some(privs) = &rare.private_fields {
+                            for p in privs.values() {
+                                match *p {
+                                    PrivateSlot::Data(v) | PrivateSlot::Method(v) => {
+                                        worklist.push(v)
+                                    }
+                                    PrivateSlot::Accessor { get, set } => {
+                                        worklist.push(get);
+                                        worklist.push(set);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(exotic) = &rare.exotic {
+                            match exotic {
+                                ExoticObject::Generator(g) => {
+                                    if let Some(fid) = g.closure_id {
+                                        worklist.push(JsValue::from_func_id(fid));
+                                    }
+                                    worklist.push(g.this_val);
+                                    worklist.extend(g.regs.iter().copied());
+                                    for &uv in &g.local_cells {
+                                        if marked_upvals.insert(uv.0)
+                                            && let Some(cell) = &self.upvalues[uv.index()]
+                                        {
+                                            worklist.push(cell.value);
+                                        }
+                                    }
+                                    if let Some(ao) = g.arguments_obj {
+                                        worklist.push(JsValue::from_obj_id(ao));
+                                    }
+                                    if let Some(pp) = g.pending_promise {
+                                        worklist.push(JsValue::from_obj_id(pp));
+                                    }
+                                }
+                                ExoticObject::Promise(p) => {
+                                    match p.status {
+                                        PromiseStatus::Fulfilled(v)
+                                        | PromiseStatus::Rejected(v) => worklist.push(v),
+                                        PromiseStatus::Pending => {}
+                                    }
+                                    for r in &p.reactions {
+                                        match r {
+                                            PromiseReaction::Then {
+                                                on_fulfilled,
+                                                on_rejected,
+                                                target_promise,
+                                            } => {
+                                                if let Some(f) = on_fulfilled {
+                                                    worklist.push(*f);
+                                                }
+                                                if let Some(f) = on_rejected {
+                                                    worklist.push(*f);
+                                                }
+                                                worklist
+                                                    .push(JsValue::from_obj_id(*target_promise));
+                                            }
+                                            PromiseReaction::ResumeAsync {
+                                                gen_obj,
+                                                promise_id,
+                                            } => {
+                                                worklist.push(JsValue::from_obj_id(*gen_obj));
+                                                worklist.push(JsValue::from_obj_id(*promise_id));
+                                            }
+                                        }
+                                    }
+                                }
+                                ExoticObject::ArrayIterator { target, .. } => {
+                                    worklist.push(*target);
+                                }
+                                ExoticObject::StringIterator { target, .. } => {
+                                    marked_strs.insert(target.0);
+                                }
+                                ExoticObject::MapIterator { target, .. } => {
+                                    worklist.push(JsValue::from_map_id(*target));
+                                }
+                                ExoticObject::SetIterator { target, .. } => {
+                                    worklist.push(JsValue::from_set_id(*target));
+                                }
+                                ExoticObject::IteratorHelper(h) => match h.as_ref() {
+                                    IteratorHelperState::Map {
+                                        inner, callback, ..
+                                    }
+                                    | IteratorHelperState::Filter {
+                                        inner, callback, ..
+                                    } => {
+                                        worklist.push(*inner);
+                                        worklist.push(*callback);
+                                    }
+                                    IteratorHelperState::Take { inner, .. }
+                                    | IteratorHelperState::Drop { inner, .. }
+                                    | IteratorHelperState::Wrap { inner, .. } => {
+                                        worklist.push(*inner);
+                                    }
+                                    IteratorHelperState::FlatMap {
+                                        inner,
+                                        callback,
+                                        current_inner,
+                                        ..
+                                    } => {
+                                        worklist.push(*inner);
+                                        worklist.push(*callback);
+                                        if let Some(ci) = current_inner {
+                                            worklist.push(*ci);
+                                        }
+                                    }
+                                },
+                                ExoticObject::PromiseResolver {
+                                    promise_id,
+                                    already_resolved,
+                                    ..
+                                } => {
+                                    worklist.push(JsValue::from_obj_id(*promise_id));
+                                    worklist.push(JsValue::from_obj_id(*already_resolved));
+                                }
+                                ExoticObject::BoundNative { state, .. } => {
+                                    worklist.push(JsValue::from_obj_id(*state));
                                 }
                             }
                         }

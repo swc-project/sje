@@ -101,6 +101,7 @@ struct LoopContext {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
+    iter_close: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -114,6 +115,8 @@ struct FunctionBuilder<B> {
     arity: u16,
     has_rest: bool,
     is_arrow: bool,
+    is_generator: bool,
+    is_async: bool,
     uses_arguments: bool,
     is_top_level: bool,
     code: Vec<Instr>,
@@ -143,6 +146,8 @@ impl<B> FunctionBuilder<B> {
             arity,
             has_rest,
             is_arrow,
+            is_generator: false,
+            is_async: false,
             uses_arguments: false,
             is_top_level,
             code: Vec::with_capacity(64),
@@ -268,6 +273,8 @@ impl<B> FunctionBuilder<B> {
             arity: self.arity,
             has_rest: self.has_rest,
             is_arrow: self.is_arrow,
+            is_generator: self.is_generator,
+            is_async: self.is_async,
             uses_arguments: self.uses_arguments,
             num_regs: self.max_regs,
             num_local_cells: self.num_local_cells,
@@ -420,7 +427,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         .uses(sym_id)
                         .iter()
                         .all(|&r| !self.semantic.reference(r).flags.is_write());
-                    if never_reassigned {
+                    if never_reassigned && !func.generator(self.ast) && !func.r#async(self.ast) {
                         self.known_functions.insert(sym_id, proto_id);
                         self.known_functions_by_name
                             .insert(name.clone(), (sym_id, proto_id));
@@ -767,6 +774,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             break_jumps: Vec::new(),
                             continue_jumps: Vec::new(),
                             is_switch: true,
+                            iter_close: None,
                         });
                         self.compile_stmt(body)?;
                         let ctx = self.cur_mut().loops.pop().unwrap();
@@ -791,6 +799,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
+                    let iters_to_close: Vec<u16> = self.cur().loops[idx..]
+                        .iter()
+                        .rev()
+                        .filter_map(|l| l.iter_close)
+                        .collect();
+                    for ir in iters_to_close {
+                        self.cur_mut().emit(Instr::IterClose { iter: ir });
+                    }
                     self.emit_enclosing_finallies(idx + 1)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
@@ -831,6 +847,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.compile_expr_into(arg, dst)?;
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
+                }
+                let iters_to_close: Vec<u16> = self
+                    .cur()
+                    .loops
+                    .iter()
+                    .rev()
+                    .filter_map(|l| l.iter_close)
+                    .collect();
+                for ir in iters_to_close {
+                    self.cur_mut().emit(Instr::IterClose { iter: ir });
                 }
                 self.emit_active_disposals_above(0);
                 self.emit_enclosing_finallies(0)?;
@@ -1117,44 +1143,77 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     .iter()
                     .map(|id| self.ast.get_node_in_sub_range(id))
                     .collect();
-                for (i, elem) in elements.iter().enumerate() {
+                let save_outer = self.cur().next_reg;
+                let iter_reg = self.cur_mut().alloc_reg();
+                let done_reg = self.cur_mut().alloc_reg();
+                let item_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::GetIterator {
+                    dst: iter_reg,
+                    src: val_reg,
+                    is_async: false,
+                });
+                self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
+                for elem in &elements {
+                    let skip_step = self.cur_mut().emit(Instr::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut().emit(Instr::IterStep {
+                        dst_val: item_reg,
+                        dst_done: done_reg,
+                        iter: iter_reg,
+                    });
+                    let after_step = self.cur_mut().emit(Instr::Jump { target: 0 });
+                    let done_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(skip_step, done_pc);
+                    self.cur_mut().emit(Instr::LoadUndef { dst: item_reg });
+                    let bind_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(after_step, bind_pc);
                     if let Some(sub_pat) = elem {
-                        let save = self.cur().next_reg;
-                        let idx_reg = self.cur_mut().alloc_reg();
-                        let item_reg = self.cur_mut().alloc_reg();
-                        self.cur_mut().emit(Instr::LoadInt {
-                            dst: idx_reg,
-                            imm: i as i32,
-                        });
-                        self.cur_mut().emit(Instr::GetElem {
-                            dst: item_reg,
-                            obj: val_reg,
-                            key: idx_reg,
-                        });
                         self.bind_pattern(*sub_pat, item_reg, is_global_top, declare)?;
-                        self.cur_mut().next_reg = save;
                     }
                 }
                 if let Some(rest) = arr_pat.rest(self.ast) {
-                    let save = self.cur().next_reg;
-                    let arg_reg = self.cur_mut().alloc_reg();
                     let rest_reg = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::LoadInt {
-                        dst: arg_reg,
-                        imm: elements.len() as i32,
-                    });
-                    let slice_key = self.intern_str("slice");
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::CallMethod {
+                    self.cur_mut().emit(Instr::NewArray {
                         dst: rest_reg,
-                        obj: val_reg,
-                        key: slice_key,
-                        args_start: arg_reg,
-                        argc: 1,
-                        ic,
+                        start: 0,
+                        count: 0,
                     });
+                    let rest_loop = self.cur().current_pc();
+                    let exit_rest = self.cur_mut().emit(Instr::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut().emit(Instr::IterStep {
+                        dst_val: item_reg,
+                        dst_done: done_reg,
+                        iter: iter_reg,
+                    });
+                    let exit_rest2 = self.cur_mut().emit(Instr::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut().emit(Instr::ArrayPush {
+                        arr: rest_reg,
+                        val: item_reg,
+                    });
+                    self.cur_mut().emit(Instr::Jump { target: rest_loop });
+                    let rest_end = self.cur().current_pc();
+                    self.cur_mut().patch_jump(exit_rest, rest_end);
+                    self.cur_mut().patch_jump(exit_rest2, rest_end);
                     self.bind_pattern(rest.argument(self.ast), rest_reg, is_global_top, declare)?;
-                    self.cur_mut().next_reg = save;
+                } else {
+                    let skip_close = self.cur_mut().emit(Instr::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+                    let close_end = self.cur().current_pc();
+                    self.cur_mut().patch_jump(skip_close, close_end);
+                }
+                if !declare {
+                    self.cur_mut().next_reg = save_outer;
                 }
                 Ok(())
             }
@@ -1217,6 +1276,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            iter_close: None,
         });
 
         let save = self.cur().next_reg;
@@ -1254,6 +1314,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            iter_close: None,
         });
 
         self.compile_stmt(dw.body(self.ast))?;
@@ -1328,6 +1389,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            iter_close: None,
         });
 
         self.compile_stmt(f.body(self.ast))?;
@@ -1364,38 +1426,77 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         fof: ForOfStatement<B>,
         label: Option<String>,
     ) -> Result<(), CompileError> {
+        let is_await = fof.r#await(self.ast);
         self.enter_scope();
+        let src_reg = self.cur_mut().alloc_reg();
         let iter_reg = self.cur_mut().alloc_reg();
-        let idx_reg = self.cur_mut().alloc_reg();
-        let len_reg = self.cur_mut().alloc_reg();
         let item_reg = self.cur_mut().alloc_reg();
+        let done_reg = self.cur_mut().alloc_reg();
 
-        self.compile_expr_into(fof.right(self.ast), iter_reg)?;
-        self.cur_mut().emit(Instr::LoadInt {
-            dst: idx_reg,
-            imm: 0,
-        });
-        let len_key = self.intern_str("length");
-        let ic = self.cur_mut().alloc_ic();
-        self.cur_mut().emit(Instr::GetProp {
-            dst: len_reg,
-            obj: iter_reg,
-            key: len_key,
-            ic,
+        self.compile_expr_into(fof.right(self.ast), src_reg)?;
+        self.cur_mut().emit(Instr::GetIterator {
+            dst: iter_reg,
+            src: src_reg,
+            is_async: is_await,
         });
 
         let test_pc = self.cur().current_pc();
-        let exit_jump = self.cur_mut().emit(Instr::LtJumpFalse {
-            lhs: idx_reg,
-            rhs: len_reg,
-            target: 0,
-        });
-        self.cur_mut().emit(Instr::GetElem {
-            dst: item_reg,
-            obj: iter_reg,
-            key: idx_reg,
-        });
+        let exit_jump = if is_await {
+            let next_res_reg = self.cur_mut().alloc_reg();
+            let awaited_reg = self.cur_mut().alloc_reg();
+            let next_key = self.intern_str("next");
+            let ic_next = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::CallMethod {
+                dst: next_res_reg,
+                obj: iter_reg,
+                key: next_key,
+                args_start: 0,
+                argc: 0,
+                ic: ic_next,
+            });
+            self.cur_mut().emit(Instr::Await {
+                dst: awaited_reg,
+                val: next_res_reg,
+            });
+            let done_key = self.intern_str("done");
+            let ic_done = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: done_reg,
+                obj: awaited_reg,
+                key: done_key,
+                ic: ic_done,
+            });
+            let ej = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
+            });
+            let val_key = self.intern_str("value");
+            let ic_val = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: item_reg,
+                obj: awaited_reg,
+                key: val_key,
+                ic: ic_val,
+            });
+            // If sync iterator fell back inside `for await...of`, awaiting the value unwraps promises too.
+            self.cur_mut().emit(Instr::Await {
+                dst: item_reg,
+                val: item_reg,
+            });
+            ej
+        } else {
+            self.cur_mut().emit(Instr::IterStep {
+                dst_val: item_reg,
+                dst_done: done_reg,
+                iter: iter_reg,
+            });
+            self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: done_reg,
+                target: 0,
+            })
+        };
 
+        let body_try_start = self.cur().current_pc();
         self.bind_for_left(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
@@ -1403,12 +1504,27 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            iter_close: (!is_await).then_some(iter_reg),
         });
         self.compile_stmt(fof.body(self.ast))?;
+        let body_try_end = self.cur().current_pc();
 
         let update_pc = self.cur().current_pc();
-        self.cur_mut().emit(Instr::Inc { reg: idx_reg });
         self.cur_mut().emit(Instr::Jump { target: test_pc });
+
+        // Close sync iterator if loop body throws an uncaught exception.
+        if !is_await {
+            let err_reg = self.cur_mut().alloc_reg();
+            let catch_pc = self.cur().current_pc();
+            self.cur_mut().handlers.push(ExceptionHandler {
+                try_start: body_try_start,
+                try_end: body_try_end,
+                catch_pc,
+                catch_reg: err_reg,
+            });
+            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+            self.cur_mut().emit(Instr::Throw { val: err_reg });
+        }
 
         let loop_end = self.cur().current_pc();
         self.cur_mut().patch_jump(exit_jump, loop_end);
@@ -1472,6 +1588,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            iter_close: None,
         });
         self.compile_stmt(fin.body(self.ast))?;
 
@@ -1556,6 +1673,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            iter_close: None,
         });
 
         let mut case_pcs = vec![0u32; cases.len()];
@@ -1710,6 +1828,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let name_str = self.intern_str(&name);
 
         let params = func.params(self.ast);
+        let is_generator = func.generator(self.ast);
+        let is_async = func.r#async(self.ast);
         self.compile_callable_body(
             proto_id,
             name_str,
@@ -1717,6 +1837,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             func.body(self.ast),
             None,
             is_arrow,
+            is_generator,
+            is_async,
         )?;
         Ok(proto_id)
     }
@@ -1729,17 +1851,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.functions.push(None);
         let name_str = self.intern_str("<arrow>");
         let params = arrow.params(self.ast);
+        let is_async = arrow.r#async(self.ast);
         match self.ast.arrow_function_body_data(arrow.body(self.ast)) {
             ArrowFunctionBodyData::FunctionBody(body) => {
-                self.compile_callable_body(proto_id, name_str, params, body, None, true)?;
+                self.compile_callable_body(
+                    proto_id, name_str, params, body, None, true, false, is_async,
+                )?;
             }
             ArrowFunctionBodyData::Expr(expr) => {
-                self.compile_callable_body_expr(proto_id, name_str, params, expr, true)?;
+                self.compile_callable_body_expr(proto_id, name_str, params, expr, true, is_async)?;
             }
         }
         Ok(proto_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_callable_body(
         &mut self,
         proto_id: u32,
@@ -1748,6 +1874,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         body: FunctionBody<B>,
         _expr_body: Option<Expr<B>>,
         is_arrow: bool,
+        is_generator: bool,
+        is_async: bool,
     ) -> Result<(), CompileError> {
         let items: Vec<FormalParameterItem<B>> = params
             .items(self.ast)
@@ -1758,7 +1886,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
-        let builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        let mut builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        builder.is_generator = is_generator;
+        builder.is_async = is_async;
         self.fn_stack.push(builder);
 
         self.bind_formal_params(&items, rest)?;
@@ -1948,6 +2078,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         params: FormalParameters<B>,
         expr: Expr<B>,
         is_arrow: bool,
+        is_async: bool,
     ) -> Result<(), CompileError> {
         let items: Vec<FormalParameterItem<B>> = params
             .items(self.ast)
@@ -1958,7 +2089,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
-        let builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        let mut builder = FunctionBuilder::new(name_str, arity, has_rest, is_arrow, false);
+        builder.is_async = is_async;
         self.fn_stack.push(builder);
 
         self.bind_formal_params(&items, rest)?;
@@ -2843,6 +2975,93 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             ExprData::Class(cls) => {
                 self.compile_class_into(cls, dst, false)?;
+                Ok(())
+            }
+            ExprData::YieldExpression(ye) => {
+                let save = self.cur().next_reg;
+                if ye.delegate(self.ast) {
+                    // `yield* expr`: delegate to inner iterator, forwarding received values.
+                    let src_reg = self.cur_mut().alloc_reg();
+                    let iter_reg = self.cur_mut().alloc_reg();
+                    let sent_reg = self.cur_mut().alloc_reg();
+                    let step_reg = self.cur_mut().alloc_reg();
+                    let done_reg = self.cur_mut().alloc_reg();
+                    let val_reg = self.cur_mut().alloc_reg();
+                    if let Some(arg) = ye.argument(self.ast) {
+                        self.compile_expr_into(arg, src_reg)?;
+                    } else {
+                        self.cur_mut().emit(Instr::LoadUndef { dst: src_reg });
+                    }
+                    let is_async = self.cur().is_async;
+                    self.cur_mut().emit(Instr::GetIterator {
+                        dst: iter_reg,
+                        src: src_reg,
+                        is_async,
+                    });
+                    self.cur_mut().emit(Instr::LoadUndef { dst: sent_reg });
+                    let loop_pc = self.cur().current_pc();
+                    let next_key = self.intern_str("next");
+                    let ic_next = self.cur_mut().alloc_ic();
+                    self.cur_mut().emit(Instr::CallMethod {
+                        dst: step_reg,
+                        obj: iter_reg,
+                        key: next_key,
+                        args_start: sent_reg,
+                        argc: 1,
+                        ic: ic_next,
+                    });
+                    if is_async {
+                        self.cur_mut().emit(Instr::Await {
+                            dst: step_reg,
+                            val: step_reg,
+                        });
+                    }
+                    let done_key = self.intern_str("done");
+                    let ic_done = self.cur_mut().alloc_ic();
+                    self.cur_mut().emit(Instr::GetProp {
+                        dst: done_reg,
+                        obj: step_reg,
+                        key: done_key,
+                        ic: ic_done,
+                    });
+                    let val_key = self.intern_str("value");
+                    let ic_val = self.cur_mut().alloc_ic();
+                    self.cur_mut().emit(Instr::GetProp {
+                        dst: val_reg,
+                        obj: step_reg,
+                        key: val_key,
+                        ic: ic_val,
+                    });
+                    let exit_jp = self.cur_mut().emit(Instr::JumpIfTrue {
+                        cond: done_reg,
+                        target: 0,
+                    });
+                    self.cur_mut().emit(Instr::Yield {
+                        dst: sent_reg,
+                        val: val_reg,
+                    });
+                    self.cur_mut().emit(Instr::Jump { target: loop_pc });
+                    let end_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(exit_jp, end_pc);
+                    self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                } else {
+                    let val_reg = self.cur_mut().alloc_reg();
+                    if let Some(arg) = ye.argument(self.ast) {
+                        self.compile_expr_into(arg, val_reg)?;
+                    } else {
+                        self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
+                    }
+                    self.cur_mut().emit(Instr::Yield { dst, val: val_reg });
+                }
+                self.cur_mut().next_reg = save;
+                Ok(())
+            }
+            ExprData::AwaitExpression(ae) => {
+                let save = self.cur().next_reg;
+                let val_reg = self.cur_mut().alloc_reg();
+                self.compile_expr_into(ae.argument(self.ast), val_reg)?;
+                self.cur_mut().emit(Instr::Await { dst, val: val_reg });
+                self.cur_mut().next_reg = save;
                 Ok(())
             }
             _ => Err(CompileError {

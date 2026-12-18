@@ -54,6 +54,8 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
         || !proto.upvalues.is_empty()
         || proto.has_rest
         || proto.uses_arguments
+        || proto.is_generator
+        || proto.is_async
         || proto.arity > MAX_DIRECT_ARITY
     {
         return false;
@@ -86,7 +88,12 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::ThrowTypeError { .. }
-            | Instr::CallWithThis { .. } => return false,
+            | Instr::CallWithThis { .. }
+            | Instr::GetIterator { .. }
+            | Instr::IterStep { .. }
+            | Instr::IterClose { .. }
+            | Instr::Yield { .. }
+            | Instr::Await { .. } => return false,
             _ => {}
         }
     }
@@ -1586,7 +1593,12 @@ fn lower_function<M: Module>(
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::ThrowTypeError { .. }
-            | Instr::CallWithThis { .. } => {
+            | Instr::CallWithThis { .. }
+            | Instr::GetIterator { .. }
+            | Instr::IterStep { .. }
+            | Instr::IterClose { .. }
+            | Instr::Yield { .. }
+            | Instr::Await { .. } => {
                 unreachable!("VM-only instructions excluded by is_native_eligible")
             }
             Instr::Nop => {}

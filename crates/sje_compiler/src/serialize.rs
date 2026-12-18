@@ -114,6 +114,8 @@ fn encode_function(out: &mut Vec<u8>, f: &FunctionProto) {
     write_u16(out, f.arity);
     out.push(f.has_rest as u8);
     out.push(f.is_arrow as u8);
+    out.push(f.is_generator as u8);
+    out.push(f.is_async as u8);
     out.push(f.uses_arguments as u8);
     write_u16(out, f.num_regs);
     write_u16(out, f.num_local_cells);
@@ -150,6 +152,8 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
     let arity = cur.read_u16()?;
     let has_rest = cur.read_u8()? != 0;
     let is_arrow = cur.read_u8()? != 0;
+    let is_generator = cur.read_u8()? != 0;
+    let is_async = cur.read_u8()? != 0;
     let uses_arguments = cur.read_u8()? != 0;
     let num_regs = cur.read_u16()?;
     let num_local_cells = cur.read_u16()?;
@@ -192,6 +196,8 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, String> {
         arity,
         has_rest,
         is_arrow,
+        is_generator,
+        is_async,
         uses_arguments,
         num_regs,
         num_local_cells,
@@ -582,6 +588,23 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             out.push(72);
             write_u16(out, val);
         }
+        Instr::GetIterator { dst, src, is_async } => {
+            out.push(98);
+            write_u16(out, dst);
+            write_u16(out, src);
+            out.push(is_async as u8);
+        }
+        Instr::IterStep {
+            dst_val,
+            dst_done,
+            iter,
+        } => write_rrr(out, 99, dst_val, dst_done, iter),
+        Instr::IterClose { iter } => {
+            out.push(100);
+            write_u16(out, iter);
+        }
+        Instr::Yield { dst, val } => write_rr(out, 101, dst, val),
+        Instr::Await { dst, val } => write_rr(out, 102, dst, val),
         Instr::Nop => out.push(73),
     }
 }
@@ -1018,6 +1041,27 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
             this_reg: cur.read_u16()?,
             args_start: cur.read_u16()?,
             argc: cur.read_u16()?,
+        },
+        98 => Instr::GetIterator {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+            is_async: cur.read_u8()? != 0,
+        },
+        99 => Instr::IterStep {
+            dst_val: cur.read_u16()?,
+            dst_done: cur.read_u16()?,
+            iter: cur.read_u16()?,
+        },
+        100 => Instr::IterClose {
+            iter: cur.read_u16()?,
+        },
+        101 => Instr::Yield {
+            dst: cur.read_u16()?,
+            val: cur.read_u16()?,
+        },
+        102 => Instr::Await {
+            dst: cur.read_u16()?,
+            val: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })
