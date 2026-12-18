@@ -760,6 +760,25 @@ mod tests {
             1,
             &loop_mod.functions[1]
         ));
+        let loop_obj = emit_object_bytes(&loop_mod, "loop").unwrap();
+        assert!(!loop_obj.is_empty());
+
+        let multi_src = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfunction mix(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nfunction combine(a, b) { return { sum: fib(a) + mix(b) }.sum; }\ncombine(10, 20);";
+        let multi_mod = compile_source(multi_src, "multi.js").unwrap();
+        assert!(codegen::is_pure_int_eligible(
+            &multi_mod,
+            1,
+            &multi_mod.functions[1]
+        ));
+        assert!(codegen::is_pure_int_eligible(
+            &multi_mod,
+            2,
+            &multi_mod.functions[2]
+        ));
+        let multi_obj = emit_object_bytes(&multi_mod, "multi").unwrap();
+        assert!(!multi_obj.is_empty());
+        let (vm, aot) = run_both_native(multi_src);
+        assert_eq!(vm, aot);
     }
 
     #[test]
@@ -1320,6 +1339,72 @@ mod tests {
         assert_eq!(vm, "16");
         assert_eq!(vm, aot);
         assert!(gcs > 0);
+    }
+
+    fn run_both_pure_i32(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(codegen::is_pure_int_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
+    #[test]
+    fn pure_i32_wrapper_deopt_parity() {
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(5.5);",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib('6');",
+        );
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mix(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nmix(5.5);",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mix(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nmix('10');",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumFrom(start, n) { let s = start; for (let i = 0; i < n; i++) s = s + 1; return s; }\nsumFrom(2147483647, 5);",
+        );
+        assert_eq!(vm, "2147483652");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mulLoop(a, b, n) { let r = 0; for (let i = 0; i < n; i++) r = a * b; return r; }\nObject.is(mulLoop(0, -5, 3), -0);",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function negLoop(a, n) { let r = 1; for (let i = 0; i < n; i++) r = -a; return r; }\nObject.is(negLoop(0, 2), -0);",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function addLoop(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x; return s; }\naddLoop({ valueOf() { throw new Error('boom'); } }, 2); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function addLoop(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x; return s; }\nfunction run() { const keep = { tag: 7 }; const v = addLoop({ valueOf() { const tmp = { a: 1 }; return 2; } }, 5); return v + keep.tag; }\nrun();",
+        );
+        assert_eq!(out, "17");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 
     fn compile_and_run_aot(src: &str) -> String {
