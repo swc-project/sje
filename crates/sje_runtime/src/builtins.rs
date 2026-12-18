@@ -3227,9 +3227,19 @@ fn object_keys(
         }
     } else if let Some(aid) = target.as_arr_id() {
         let len = heap.get_array(aid).elements.len();
-        (0..len)
-            .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-            .collect()
+        let extra = heap.get_array(aid).extra_props;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let s = heap.intern(&i.to_string());
+            if let Some(e) = extra
+                && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                && !attrs.enumerable
+            {
+                continue;
+            }
+            out.push(JsValue::from_str_id(s));
+        }
+        out
     } else {
         Vec::new()
     };
@@ -3264,7 +3274,23 @@ fn object_values(
             }
         }
     } else if let Some(aid) = target.as_arr_id() {
-        vals = heap.get_array(aid).elements.clone();
+        let extra = heap.get_array(aid).extra_props;
+        if let Some(e) = extra {
+            let len = heap.get_array(aid).elements.len();
+            for i in 0..len {
+                let s = heap.intern(&i.to_string());
+                if let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s)) {
+                    if !attrs.enumerable {
+                        continue;
+                    }
+                    vals.push(heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?);
+                } else {
+                    vals.push(heap.get_array(aid).elements[i]);
+                }
+            }
+        } else {
+            vals = heap.get_array(aid).elements.clone();
+        }
     }
     Ok(JsValue::from_arr_id(heap.alloc_array(vals)))
 }
@@ -3300,10 +3326,29 @@ fn object_entries(
             }
         }
     } else if let Some(aid) = target.as_arr_id() {
-        let elems = heap.get_array(aid).elements.clone();
-        for (i, v) in elems.into_iter().enumerate() {
-            let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
-            pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
+        let extra = heap.get_array(aid).extra_props;
+        if let Some(e) = extra {
+            let len = heap.get_array(aid).elements.len();
+            for i in 0..len {
+                let s = heap.intern(&i.to_string());
+                let v = if let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s)) {
+                    if !attrs.enumerable {
+                        continue;
+                    }
+                    heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                } else {
+                    heap.get_array(aid).elements[i]
+                };
+                pairs.push(JsValue::from_arr_id(
+                    heap.alloc_array(vec![JsValue::from_str_id(s), v]),
+                ));
+            }
+        } else {
+            let elems = heap.get_array(aid).elements.clone();
+            for (i, v) in elems.into_iter().enumerate() {
+                let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
+                pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
+            }
         }
     }
     Ok(JsValue::from_arr_id(heap.alloc_array(pairs)))

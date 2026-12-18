@@ -1442,6 +1442,22 @@ impl Heap {
                     return Ok(());
                 }
                 if let Ok(idx) = self.get_str(key).parse::<usize>() {
+                    if let Some(extra) = self.get_array(aid).extra_props
+                        && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
+                    {
+                        match attrs.kind {
+                            PropKind::Data { writable: false } => return Ok(()),
+                            PropKind::Accessor { set, .. } => {
+                                if self.is_callable_val(set) {
+                                    invoker.invoke(self, set, target, &[value])?;
+                                }
+                                return Ok(());
+                            }
+                            PropKind::Data { writable: true } => {
+                                self.force_set_own_raw_value(extra, pkey, value);
+                            }
+                        }
+                    }
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
@@ -1498,6 +1514,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
         {
             let elems = &self.get_array(aid).elements;
             return Ok(elems
@@ -1543,6 +1560,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
         {
             let i = idx as usize;
             let arr = self.get_array_mut(aid);
@@ -1676,6 +1694,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
+            && self.get_array(aid).extra_props.is_none()
         {
             let arr = self.get_array_mut(aid);
             if (idx as usize) < arr.elements.len() {
@@ -1684,6 +1703,24 @@ impl Heap {
             return true;
         }
         let key_id = self.to_property_key(key);
+        if let Some(aid) = target.as_arr_id() {
+            if key_id == self.well_known.length {
+                return false;
+            }
+            if let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, key_id)
+                && !self.delete_object_prop(extra, key_id)
+            {
+                return false;
+            }
+            if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
+                let arr = self.get_array_mut(aid);
+                if idx < arr.elements.len() {
+                    arr.elements[idx] = JsValue::UNDEFINED;
+                }
+            }
+            return true;
+        }
         if let Some(oid) = target.as_obj_id() {
             return self.delete_object_prop(oid, key_id);
         }

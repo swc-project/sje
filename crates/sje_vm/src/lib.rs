@@ -777,6 +777,26 @@ mod tests {
             "const a = new Uint8Array(1);\n[Reflect.defineProperty(a, '0', { value: 9, writable: false }), a[0], Reflect.defineProperty(a, '0', { value: 9 }), a[0]].join(',');",
         );
         assert_eq!(out, "false,0,true,9");
+
+        let out = run_js(
+            "const a = [1]; const ok = Reflect.defineProperty(a, '0', { value: 2, writable: false }); const d = Reflect.getOwnPropertyDescriptor(a, '0'); const setOk = Reflect.set(a, '0', 3); a[0] = 4;\n[ok, d.value, d.writable, d.enumerable, d.configurable, setOk, a[0], Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "true,2,false,true,true,false,2,0|length");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 10, enumerable: false, configurable: false });\n[Object.keys(a).join('|'), Object.keys(new Proxy(a, {})).join('|'), Reflect.deleteProperty(a, '0'), Reflect.defineProperty(a, '0', { configurable: true }), Reflect.defineProperty(a, 'length', { value: 0 }), a.length].join(',');",
+        );
+        assert_eq!(out, "1,1,false,false,false,1");
+
+        let out = run_js(
+            "const a = [1]; const ok = Reflect.defineProperty(a, '1', { value: 9 }); const d = Reflect.getOwnPropertyDescriptor(a, '1');\n[ok, a.length, d.value, d.writable, d.enumerable, d.configurable, Reflect.set(a, '1', 10), a[1]].join(',');",
+        );
+        assert_eq!(out, "true,2,9,false,false,false,false,9");
+
+        let out = run_js(
+            "let box = 3; const a = [1]; const ok = Reflect.defineProperty(a, '0', { get() { return box; }, set(v) { box = v * 2; }, enumerable: true, configurable: true }); const before = a[0]; const setOk = Reflect.set(a, '0', 5);\n[ok, before, setOk, a[0]].join(',');",
+        );
+        assert_eq!(out, "true,3,true,10");
     }
 
     fn run_js_with_gc(src: &str) -> String {

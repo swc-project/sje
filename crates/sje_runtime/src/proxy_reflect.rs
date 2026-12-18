@@ -352,6 +352,11 @@ impl Heap {
                         configurable: false,
                     });
                 }
+                if let Some(extra) = self.get_array(aid).extra_props
+                    && let Some(attrs) = self.get_own_prop_attrs(extra, key)
+                {
+                    return Some(attrs);
+                }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     return (idx < self.get_array(aid).elements.len())
                         .then_some(PropAttrs::default());
@@ -485,6 +490,28 @@ impl Heap {
                     return Ok(true);
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                    if let Some(extra) = self.get_array(aid).extra_props
+                        && let Some(existing) = self.get_own_prop_attrs(extra, key)
+                    {
+                        return match existing.kind {
+                            PropKind::Accessor { .. } | PropKind::Data { writable: false } => {
+                                Ok(false)
+                            }
+                            PropKind::Data { writable: true } => {
+                                self.force_set_own_raw_value(extra, key, val);
+                                let arr = self.get_array_mut(aid);
+                                let grew = idx >= arr.elements.len();
+                                if grew {
+                                    arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                                }
+                                arr.elements[idx] = val;
+                                if grew {
+                                    self.sync_array_view(aid);
+                                }
+                                Ok(true)
+                            }
+                        };
+                    }
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
@@ -666,12 +693,15 @@ impl Heap {
         } else if let Some(aid) = target.as_arr_id() {
             let len = self.get_array(aid).elements.len();
             for i in 0..len {
-                let s = self.alloc_string(i.to_string());
+                let s = self.intern(&i.to_string());
                 keys.push(PropKey::Str(s));
             }
             keys.push(PropKey::Str(self.well_known.length));
             if let Some(extra) = self.get_array(aid).extra_props {
                 for s in self.object_own_all_keys(extra) {
+                    if parse_canonical_array_index(self.get_str(s)).is_some_and(|i| i < len) {
+                        continue;
+                    }
                     keys.push(PropKey::Str(s));
                 }
                 for sym in self.object_own_symbols(extra) {
@@ -893,6 +923,15 @@ impl Heap {
                         false,
                     )));
                 }
+                if let Some(extra) = self.get_array(aid).extra_props
+                    && self.has_own_object_prop(extra, s)
+                {
+                    return self.get_own_property_descriptor_val(
+                        invoker,
+                        JsValue::from_obj_id(extra),
+                        key,
+                    );
+                }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let elem = self.get_array(aid).elements.get(idx).copied();
                     return Ok(match elem {
@@ -1069,26 +1108,108 @@ impl Heap {
                         return Ok(false);
                     }
                     if let Some(v) = value {
-                        let new_len = self.to_uint32_val(v) as usize;
+                        let requested_len = self.to_uint32_val(v) as usize;
+                        let mut final_len = requested_len;
+                        let mut truncated_all = true;
+                        if let Some(extra) = self.get_array(aid).extra_props {
+                            let mut indices: Vec<(usize, sje_value::StrId)> = self
+                                .object_own_all_keys(extra)
+                                .into_iter()
+                                .filter_map(|k| {
+                                    parse_canonical_array_index(self.get_str(k))
+                                        .filter(|&i| i >= requested_len)
+                                        .map(|i| (i, k))
+                                })
+                                .collect();
+                            indices.sort_by(|a, b| b.0.cmp(&a.0));
+                            for (i, k) in indices {
+                                if !self.delete_object_prop(extra, k) {
+                                    final_len = i + 1;
+                                    truncated_all = false;
+                                    break;
+                                }
+                            }
+                        }
                         self.get_array_mut(aid)
                             .elements
-                            .resize(new_len, JsValue::UNDEFINED);
+                            .resize(final_len, JsValue::UNDEFINED);
                         self.sync_array_view(aid);
+                        if !truncated_all {
+                            return Ok(false);
+                        }
                     }
                     return Ok(true);
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
-                    if is_accessor {
+                    let exists = idx < self.get_array(aid).elements.len();
+                    let has_extra_desc = self
+                        .get_array(aid)
+                        .extra_props
+                        .is_some_and(|e| self.has_own_object_prop(e, s));
+                    let keeps_default_attrs = !is_accessor
+                        && if exists {
+                            writable != Some(false)
+                                && enumerable != Some(false)
+                                && configurable != Some(false)
+                        } else {
+                            writable == Some(true)
+                                && enumerable == Some(true)
+                                && configurable == Some(true)
+                        };
+                    if !has_extra_desc && keeps_default_attrs {
+                        let arr = self.get_array_mut(aid);
+                        let grew = !exists;
+                        if grew {
+                            arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                        }
+                        if let Some(v) = value {
+                            arr.elements[idx] = v;
+                        }
+                        if grew {
+                            self.sync_array_view(aid);
+                        }
+                        return Ok(true);
+                    }
+                    let extra = match self.get_array(aid).extra_props {
+                        Some(id) => id,
+                        None => {
+                            let id = self.alloc_object();
+                            self.get_array_mut(aid).extra_props = Some(id);
+                            self.sync_array_view(aid);
+                            id
+                        }
+                    };
+                    if !has_extra_desc && exists {
+                        let cur_val = self.get_array(aid).elements[idx];
+                        self.force_set_own_raw_value(extra, key, cur_val);
+                    }
+                    if self
+                        .object_define_own_property(
+                            extra,
+                            key,
+                            value,
+                            writable,
+                            get,
+                            set,
+                            enumerable,
+                            configurable,
+                        )
+                        .is_err()
+                    {
                         return Ok(false);
                     }
+                    let elem_val = match self.get_own_prop_attrs(extra, key).map(|a| a.kind) {
+                        Some(PropKind::Data { .. }) => self
+                            .get_own_raw_value(extra, key)
+                            .unwrap_or(JsValue::UNDEFINED),
+                        _ => JsValue::UNDEFINED,
+                    };
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
                         arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                     }
-                    if let Some(v) = value {
-                        arr.elements[idx] = v;
-                    }
+                    arr.elements[idx] = elem_val;
                     if grew {
                         self.sync_array_view(aid);
                     }

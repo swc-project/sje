@@ -1055,11 +1055,11 @@ impl Heap {
     pub fn sync_array_view(&mut self, id: ArrId) {
         let idx = id.index();
         self.fast_arrays[idx] = match &mut self.arrays[idx] {
-            Some(arr) => FastArrayView {
+            Some(arr) if arr.extra_props.is_none() => FastArrayView {
                 data: arr.elements.as_mut_ptr() as *mut u64,
                 len: arr.elements.len(),
             },
-            None => FastArrayView::default(),
+            _ => FastArrayView::default(),
         };
     }
 
