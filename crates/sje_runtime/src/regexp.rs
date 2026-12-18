@@ -1,0 +1,2152 @@
+//! Full ECMAScript RegExp engine with SIMD ASCII prefix acceleration,
+//! all modern flags (`d/g/i/m/s/u/v/y`), lookbehind, named/duplicate capture
+//! groups, inline modifiers (`(?i:...)`), Unicode property escapes, and `RegExp.escape`.
+
+use std::sync::Arc;
+
+use sje_value::{JsValue, ObjId, simd_str};
+
+use crate::{
+    error::{JsError, JsResult},
+    exotic::ExoticObject,
+    heap::{Heap, JsInvoker},
+};
+
+/// Parsed RegExp flags bitmask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegExpFlags {
+    pub has_indices: bool,  // d
+    pub global: bool,       // g
+    pub ignore_case: bool,  // i
+    pub multiline: bool,    // m
+    pub dot_all: bool,      // s
+    pub unicode: bool,      // u
+    pub unicode_sets: bool, // v
+    pub sticky: bool,       // y
+}
+
+impl RegExpFlags {
+    pub fn parse(s: &str) -> JsResult<Self> {
+        let mut f = Self::default();
+        for ch in s.chars() {
+            let slot = match ch {
+                'd' => &mut f.has_indices,
+                'g' => &mut f.global,
+                'i' => &mut f.ignore_case,
+                'm' => &mut f.multiline,
+                's' => &mut f.dot_all,
+                'u' => &mut f.unicode,
+                'v' => &mut f.unicode_sets,
+                'y' => &mut f.sticky,
+                _ => {
+                    return Err(JsError::syntax_error(format!(
+                        "Invalid regular expression flag '{ch}'"
+                    )));
+                }
+            };
+            if *slot {
+                return Err(JsError::syntax_error(format!(
+                    "Duplicate regular expression flag '{ch}'"
+                )));
+            }
+            *slot = true;
+        }
+        if f.unicode && f.unicode_sets {
+            return Err(JsError::syntax_error(
+                "Invalid regular expression flags: 'u' and 'v' cannot both be set",
+            ));
+        }
+        Ok(f)
+    }
+
+    pub fn canonical_string(self) -> String {
+        let mut out = String::with_capacity(8);
+        if self.has_indices {
+            out.push('d');
+        }
+        if self.global {
+            out.push('g');
+        }
+        if self.ignore_case {
+            out.push('i');
+        }
+        if self.multiline {
+            out.push('m');
+        }
+        if self.dot_all {
+            out.push('s');
+        }
+        if self.unicode {
+            out.push('u');
+        }
+        if self.unicode_sets {
+            out.push('v');
+        }
+        if self.sticky {
+            out.push('y');
+        }
+        out
+    }
+}
+
+/// Active modifier state propagated through AST nodes (supports ES2025 `(?ims-ims:...)`).
+#[derive(Clone, Copy, Debug)]
+struct ModFlags {
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+}
+
+#[derive(Clone, Debug)]
+enum CharClassAtom {
+    Single(char),
+    Range(char, char),
+    Digit(bool), // true = \d, false = \D
+    Word(bool),  // true = \w, false = \W
+    Space(bool), // true = \s, false = \S
+    UnicodeProp { name: String, negated: bool },
+}
+
+#[derive(Clone, Debug)]
+enum Node {
+    Empty,
+    Literal(char),
+    Dot,
+    Class {
+        negated: bool,
+        atoms: Vec<CharClassAtom>,
+        subtract: Vec<CharClassAtom>,
+        intersect: Vec<CharClassAtom>,
+    },
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary(bool), // true = \b, false = \B
+    Seq(Vec<Node>),
+    Alt(Vec<Node>),
+    Group {
+        index: Option<usize>, // Some(1..) for capturing, None for non-capturing
+        body: Box<Node>,
+        mods: Option<ModFlags>,
+    },
+    Quant {
+        body: Box<Node>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        capture_range: (usize, usize),
+    },
+    Backref(usize),
+    NamedBackref(String),
+    Lookahead {
+        body: Box<Node>,
+        positive: bool,
+    },
+    Lookbehind {
+        body: Box<Node>,
+        positive: bool,
+    },
+}
+
+/// Compiled ECMAScript regular expression shared behind `Arc`.
+#[derive(Clone, Debug)]
+pub struct CompiledRegExp {
+    pub source: String,
+    pub flags: RegExpFlags,
+    root: Node,
+    pub num_captures: usize,
+    /// Maps each capture group name to all group indices with that name (ES2025 duplicate named groups).
+    pub named_groups: Vec<(String, Vec<usize>)>,
+    /// Optional literal ASCII prefix for SIMD fast-forward candidate search.
+    ascii_prefix: Option<Vec<u8>>,
+}
+
+/// Result of a single RegExp match execution.
+#[derive(Clone, Debug)]
+pub struct RegExpMatch {
+    /// Byte offsets `(start, end)` in the UTF-8 input string for group 0 (full match) and 1..=N.
+    pub captures: Vec<Option<(usize, usize)>>,
+}
+
+/// Exotic payload attached to a JS `RegExp` object.
+#[derive(Clone, Debug)]
+pub struct RegExpState {
+    pub compiled: Arc<CompiledRegExp>,
+}
+
+impl CompiledRegExp {
+    pub fn compile(pattern: &str, flags_str: &str) -> JsResult<Self> {
+        let flags = RegExpFlags::parse(flags_str)?;
+        let mut parser = Parser::new(pattern, flags);
+        let root = parser.parse_alt()?;
+        if parser.pos < parser.chars.len() {
+            return Err(JsError::syntax_error("Unmatched ')' in regular expression"));
+        }
+        let ascii_prefix = if !flags.ignore_case && !flags.sticky {
+            extract_ascii_prefix(&root)
+        } else {
+            None
+        };
+        Ok(Self {
+            source: if pattern.is_empty() {
+                "(?:)".to_owned()
+            } else {
+                pattern.to_owned()
+            },
+            flags,
+            root,
+            num_captures: parser.capture_count,
+            named_groups: parser.named_groups,
+            ascii_prefix,
+        })
+    }
+
+    /// Executes the compiled RegExp on `input` starting at UTF-8 byte offset `start_byte`.
+    pub fn exec_at(&self, input: &str, start_byte: usize) -> Option<RegExpMatch> {
+        let chars: Vec<(usize, char)> = input.char_indices().collect();
+        let char_len = chars.len();
+        let start_char = if start_byte >= input.len() {
+            char_len
+        } else {
+            chars
+                .binary_search_by_key(&start_byte, |&(b, _)| b)
+                .unwrap_or_else(|i| i)
+        };
+
+        let mods = ModFlags {
+            ignore_case: self.flags.ignore_case,
+            multiline: self.flags.multiline,
+            dot_all: self.flags.dot_all,
+        };
+
+        if self.flags.sticky {
+            return self.match_from(&chars, input.len(), start_char, mods);
+        }
+
+        // SIMD ASCII prefix fast-forward when applicable.
+        if let Some(ref prefix) = self.ascii_prefix
+            && !prefix.is_empty()
+            && input.is_ascii()
+        {
+            let bytes = input.as_bytes();
+            let mut bpos = start_byte;
+            while bpos <= bytes.len() {
+                let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
+                let cand = bpos + rel;
+                if let Some(m) = self.match_from(&chars, input.len(), cand, mods) {
+                    return Some(m);
+                }
+                bpos = cand + 1;
+            }
+            return None;
+        }
+
+        for pos in start_char..=char_len {
+            if let Some(m) = self.match_from(&chars, input.len(), pos, mods) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn match_from(
+        &self,
+        chars: &[(usize, char)],
+        byte_len: usize,
+        start_char: usize,
+        mods: ModFlags,
+    ) -> Option<RegExpMatch> {
+        let mut caps = vec![None; self.num_captures + 1];
+        let mut matcher = Matcher {
+            chars,
+            byte_len,
+            named_groups: &self.named_groups,
+            steps: 0,
+        };
+        let end_char = matcher.eval(&self.root, start_char, mods, &mut caps, false)?;
+        let start_b = matcher.char_to_byte(start_char);
+        let end_b = matcher.char_to_byte(end_char);
+        caps[0] = Some((start_b, end_b));
+        Some(RegExpMatch { captures: caps })
+    }
+}
+
+fn extract_ascii_prefix(node: &Node) -> Option<Vec<u8>> {
+    match node {
+        Node::Literal(c) if c.is_ascii() => Some(vec![*c as u8]),
+        Node::Seq(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                if let Node::Literal(c) = item
+                    && c.is_ascii()
+                {
+                    out.push(*c as u8);
+                } else {
+                    break;
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+        Node::Group {
+            body, mods: None, ..
+        } => extract_ascii_prefix(body),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Recursive-Descent RegExp Parser
+// ============================================================================
+
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+    flags: RegExpFlags,
+    capture_count: usize,
+    named_groups: Vec<(String, Vec<usize>)>,
+}
+
+impl Parser {
+    fn new(pattern: &str, flags: RegExpFlags) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            flags,
+            capture_count: 0,
+            named_groups: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alt(&mut self) -> JsResult<Node> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(Node::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> JsResult<Node> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' || c == '|' {
+                break;
+            }
+            let cap_before = self.capture_count;
+            let atom = self.parse_atom()?;
+            let cap_after = self.capture_count;
+            let quantified = self.parse_quantifier(atom, (cap_before + 1, cap_after))?;
+            items.push(quantified);
+        }
+        if items.is_empty() {
+            Ok(Node::Empty)
+        } else if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(Node::Seq(items))
+        }
+    }
+
+    fn parse_quantifier(&mut self, atom: Node, capture_range: (usize, usize)) -> JsResult<Node> {
+        let Some(c) = self.peek() else {
+            return Ok(atom);
+        };
+        let (min, max) = match c {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => {
+                let save = self.pos;
+                if let Some((mn, mx)) = self.try_parse_brace_quant()? {
+                    (mn, mx)
+                } else {
+                    self.pos = save;
+                    return Ok(atom);
+                }
+            }
+            _ => return Ok(atom),
+        };
+        let greedy = if self.peek() == Some('?') {
+            self.pos += 1;
+            false
+        } else {
+            true
+        };
+        Ok(Node::Quant {
+            body: Box::new(atom),
+            min,
+            max,
+            greedy,
+            capture_range,
+        })
+    }
+
+    fn try_parse_brace_quant(&mut self) -> JsResult<Option<(usize, Option<usize>)>> {
+        self.pos += 1; // skip '{'
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Ok(None);
+        }
+        let min: usize = self.chars[start..self.pos]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .unwrap_or(usize::MAX);
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            return Ok(Some((min, Some(min))));
+        }
+        if self.peek() != Some(',') {
+            return Ok(None);
+        }
+        self.pos += 1; // skip ','
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            return Ok(Some((min, None)));
+        }
+        let max_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == max_start || self.peek() != Some('}') {
+            return Ok(None);
+        }
+        let max: usize = self.chars[max_start..self.pos]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .unwrap_or(usize::MAX);
+        self.pos += 1; // skip '}'
+        if max < min {
+            return Err(JsError::syntax_error(
+                "Numbers out of order in {} quantifier",
+            ));
+        }
+        Ok(Some((min, Some(max))))
+    }
+
+    fn parse_atom(&mut self) -> JsResult<Node> {
+        let c = self.next().unwrap();
+        match c {
+            '^' => Ok(Node::AnchorStart),
+            '$' => Ok(Node::AnchorEnd),
+            '.' => Ok(Node::Dot),
+            '\\' => self.parse_escape(),
+            '[' => self.parse_char_class(),
+            '(' => self.parse_group(),
+            '*' | '+' | '?' => Err(JsError::syntax_error(format!(
+                "Nothing to repeat before '{c}'"
+            ))),
+            other => Ok(Node::Literal(other)),
+        }
+    }
+
+    fn parse_group(&mut self) -> JsResult<Node> {
+        if self.peek() == Some('?') {
+            self.pos += 1;
+            match self.peek() {
+                Some(':') => {
+                    self.pos += 1;
+                    let body = self.parse_alt()?;
+                    self.expect_char(')')?;
+                    return Ok(Node::Group {
+                        index: None,
+                        body: Box::new(body),
+                        mods: None,
+                    });
+                }
+                Some('=') => {
+                    self.pos += 1;
+                    let body = self.parse_alt()?;
+                    self.expect_char(')')?;
+                    return Ok(Node::Lookahead {
+                        body: Box::new(body),
+                        positive: true,
+                    });
+                }
+                Some('!') => {
+                    self.pos += 1;
+                    let body = self.parse_alt()?;
+                    self.expect_char(')')?;
+                    return Ok(Node::Lookahead {
+                        body: Box::new(body),
+                        positive: false,
+                    });
+                }
+                Some('<') => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some('=') => {
+                            self.pos += 1;
+                            let body = self.parse_alt()?;
+                            self.expect_char(')')?;
+                            return Ok(Node::Lookbehind {
+                                body: Box::new(body),
+                                positive: true,
+                            });
+                        }
+                        Some('!') => {
+                            self.pos += 1;
+                            let body = self.parse_alt()?;
+                            self.expect_char(')')?;
+                            return Ok(Node::Lookbehind {
+                                body: Box::new(body),
+                                positive: false,
+                            });
+                        }
+                        _ => {
+                            let name = self.parse_group_name()?;
+                            self.capture_count += 1;
+                            let idx = self.capture_count;
+                            if let Some(entry) =
+                                self.named_groups.iter_mut().find(|(n, _)| n == &name)
+                            {
+                                entry.1.push(idx);
+                            } else {
+                                self.named_groups.push((name, vec![idx]));
+                            }
+                            let body = self.parse_alt()?;
+                            self.expect_char(')')?;
+                            return Ok(Node::Group {
+                                index: Some(idx),
+                                body: Box::new(body),
+                                mods: None,
+                            });
+                        }
+                    }
+                }
+                // ES2025 inline modifier groups: `(?ims-ims:...)`
+                Some('i' | 'm' | 's' | '-') => {
+                    let mut mods = ModFlags {
+                        ignore_case: self.flags.ignore_case,
+                        multiline: self.flags.multiline,
+                        dot_all: self.flags.dot_all,
+                    };
+                    let mut setting = true;
+                    while let Some(mc) = self.peek() {
+                        match mc {
+                            'i' => {
+                                self.pos += 1;
+                                mods.ignore_case = setting;
+                            }
+                            'm' => {
+                                self.pos += 1;
+                                mods.multiline = setting;
+                            }
+                            's' => {
+                                self.pos += 1;
+                                mods.dot_all = setting;
+                            }
+                            '-' if setting => {
+                                self.pos += 1;
+                                setting = false;
+                            }
+                            ':' => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => {
+                                return Err(JsError::syntax_error(
+                                    "Invalid inline modifier group in regular expression",
+                                ));
+                            }
+                        }
+                    }
+                    let body = self.parse_alt()?;
+                    self.expect_char(')')?;
+                    return Ok(Node::Group {
+                        index: None,
+                        body: Box::new(body),
+                        mods: Some(mods),
+                    });
+                }
+                _ => {
+                    return Err(JsError::syntax_error("Invalid group in regular expression"));
+                }
+            }
+        }
+        self.capture_count += 1;
+        let idx = self.capture_count;
+        let body = self.parse_alt()?;
+        self.expect_char(')')?;
+        Ok(Node::Group {
+            index: Some(idx),
+            body: Box::new(body),
+            mods: None,
+        })
+    }
+
+    fn parse_group_name(&mut self) -> JsResult<String> {
+        let mut name = String::new();
+        while let Some(c) = self.next() {
+            if c == '>' {
+                if name.is_empty() {
+                    return Err(JsError::syntax_error("Empty capture group name"));
+                }
+                return Ok(name);
+            }
+            name.push(c);
+        }
+        Err(JsError::syntax_error("Unterminated capture group name"))
+    }
+
+    fn expect_char(&mut self, expected: char) -> JsResult<()> {
+        if self.next() == Some(expected) {
+            Ok(())
+        } else {
+            Err(JsError::syntax_error(format!(
+                "Unterminated group: expected '{expected}'"
+            )))
+        }
+    }
+
+    fn parse_escape(&mut self) -> JsResult<Node> {
+        let Some(c) = self.next() else {
+            return Err(JsError::syntax_error("Trailing backslash in RegExp"));
+        };
+        match c {
+            'b' => Ok(Node::WordBoundary(true)),
+            'B' => Ok(Node::WordBoundary(false)),
+            'd' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Digit(true)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            'D' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Digit(false)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            'w' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Word(true)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            'W' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Word(false)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            's' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Space(true)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            'S' => Ok(Node::Class {
+                negated: false,
+                atoms: vec![CharClassAtom::Space(false)],
+                subtract: Vec::new(),
+                intersect: Vec::new(),
+            }),
+            'p' | 'P' if self.peek() == Some('{') => {
+                let prop = self.parse_braced_ident()?;
+                Ok(Node::Class {
+                    negated: false,
+                    atoms: vec![CharClassAtom::UnicodeProp {
+                        name: prop,
+                        negated: c == 'P',
+                    }],
+                    subtract: Vec::new(),
+                    intersect: Vec::new(),
+                })
+            }
+            'k' if self.peek() == Some('<') => {
+                self.pos += 1;
+                let name = self.parse_group_name()?;
+                Ok(Node::NamedBackref(name))
+            }
+            '1'..='9' => {
+                let mut n = (c as u32 - '0' as u32) as usize;
+                while let Some(d @ '0'..='9') = self.peek() {
+                    let next_n = n * 10 + (d as u32 - '0' as u32) as usize;
+                    if next_n <= self.capture_count.max(99) {
+                        self.pos += 1;
+                        n = next_n;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Node::Backref(n))
+            }
+            other => Ok(Node::Literal(self.decode_char_escape(other)?)),
+        }
+    }
+
+    fn decode_char_escape(&mut self, c: char) -> JsResult<char> {
+        match c {
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'f' => Ok('\x0C'),
+            'v' => Ok('\x0B'),
+            '0' => Ok('\0'),
+            'c' => {
+                if let Some(ch) = self.next() {
+                    Ok(((ch as u8) % 32) as char)
+                } else {
+                    Ok('c')
+                }
+            }
+            'x' => {
+                if let Some(ch) = self.try_read_hex(2) {
+                    Ok(ch)
+                } else {
+                    Ok('x')
+                }
+            }
+            'u' => {
+                if self.peek() == Some('{') {
+                    let hex = self.parse_braced_ident()?;
+                    let cp = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| JsError::syntax_error("Invalid Unicode escape"))?;
+                    char::from_u32(cp)
+                        .ok_or_else(|| JsError::syntax_error("Invalid Unicode code point"))
+                } else if let Some(ch) = self.try_read_hex(4) {
+                    Ok(ch)
+                } else {
+                    Ok('u')
+                }
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn try_read_hex(&mut self, count: usize) -> Option<char> {
+        if self.pos + count > self.chars.len() {
+            return None;
+        }
+        let s: String = self.chars[self.pos..self.pos + count].iter().collect();
+        let val = u32::from_str_radix(&s, 16).ok()?;
+        let ch = char::from_u32(val)?;
+        self.pos += count;
+        Some(ch)
+    }
+
+    fn parse_braced_ident(&mut self) -> JsResult<String> {
+        self.expect_char('{')?;
+        let mut s = String::new();
+        while let Some(c) = self.next() {
+            if c == '}' {
+                return Ok(s);
+            }
+            s.push(c);
+        }
+        Err(JsError::syntax_error("Unterminated '{...}' escape"))
+    }
+
+    fn parse_char_class(&mut self) -> JsResult<Node> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut atoms = Vec::new();
+        let mut subtract = Vec::new();
+        let mut intersect = Vec::new();
+        let mut mode = 0u8; // 0=normal, 1=subtract (--), 2=intersect (&&)
+        while let Some(c) = self.peek() {
+            if c == ']' {
+                self.pos += 1;
+                return Ok(Node::Class {
+                    negated,
+                    atoms,
+                    subtract,
+                    intersect,
+                });
+            }
+            if self.flags.unicode_sets && self.pos + 1 < self.chars.len() {
+                let next_c = self.chars[self.pos + 1];
+                if c == '-' && next_c == '-' {
+                    self.pos += 2;
+                    mode = 1;
+                    continue;
+                }
+                if c == '&' && next_c == '&' {
+                    self.pos += 2;
+                    mode = 2;
+                    continue;
+                }
+            }
+            // Nested `[...]` inside `v`-flag character class
+            if self.flags.unicode_sets && c == '[' {
+                self.pos += 1;
+                if let Node::Class {
+                    atoms: nested_atoms,
+                    ..
+                } = self.parse_char_class()?
+                {
+                    let target = match mode {
+                        1 => &mut subtract,
+                        2 => &mut intersect,
+                        _ => &mut atoms,
+                    };
+                    target.extend(nested_atoms);
+                }
+                continue;
+            }
+            let atom = self.parse_class_atom()?;
+            let target = match mode {
+                1 => &mut subtract,
+                2 => &mut intersect,
+                _ => &mut atoms,
+            };
+            if let CharClassAtom::Single(lo) = atom
+                && self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&nc| nc != ']')
+            {
+                self.pos += 1;
+                if let CharClassAtom::Single(hi) = self.parse_class_atom()? {
+                    if hi < lo {
+                        return Err(JsError::syntax_error(
+                            "Range out of order in character class",
+                        ));
+                    }
+                    target.push(CharClassAtom::Range(lo, hi));
+                    continue;
+                }
+            }
+            target.push(atom);
+        }
+        Err(JsError::syntax_error("Unterminated character class"))
+    }
+
+    fn parse_class_atom(&mut self) -> JsResult<CharClassAtom> {
+        let c = self.next().unwrap();
+        if c == '\\' {
+            let Some(ec) = self.next() else {
+                return Err(JsError::syntax_error(
+                    "Trailing backslash in character class",
+                ));
+            };
+            match ec {
+                'd' => Ok(CharClassAtom::Digit(true)),
+                'D' => Ok(CharClassAtom::Digit(false)),
+                'w' => Ok(CharClassAtom::Word(true)),
+                'W' => Ok(CharClassAtom::Word(false)),
+                's' => Ok(CharClassAtom::Space(true)),
+                'S' => Ok(CharClassAtom::Space(false)),
+                'b' => Ok(CharClassAtom::Single('\x08')),
+                'p' | 'P' if self.peek() == Some('{') => {
+                    let name = self.parse_braced_ident()?;
+                    Ok(CharClassAtom::UnicodeProp {
+                        name,
+                        negated: ec == 'P',
+                    })
+                }
+                other => Ok(CharClassAtom::Single(self.decode_char_escape(other)?)),
+            }
+        } else {
+            Ok(CharClassAtom::Single(c))
+        }
+    }
+}
+
+// ============================================================================
+// Backtracking Matcher
+// ============================================================================
+
+struct Matcher<'a> {
+    chars: &'a [(usize, char)],
+    byte_len: usize,
+    named_groups: &'a [(String, Vec<usize>)],
+    steps: usize,
+}
+
+impl<'a> Matcher<'a> {
+    const MAX_STEPS: usize = 2_000_000;
+
+    #[inline]
+    fn char_to_byte(&self, ci: usize) -> usize {
+        if ci >= self.chars.len() {
+            self.byte_len
+        } else {
+            self.chars[ci].0
+        }
+    }
+
+    fn eval(
+        &mut self,
+        node: &Node,
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+    ) -> Option<usize> {
+        self.steps += 1;
+        if self.steps > Self::MAX_STEPS {
+            return None;
+        }
+        match node {
+            Node::Empty => Some(pos),
+            Node::Literal(target) => {
+                let (next_pos, ch) = self.step_char(pos, reverse)?;
+                if chars_equal(ch, *target, mods.ignore_case) {
+                    Some(next_pos)
+                } else {
+                    None
+                }
+            }
+            Node::Dot => {
+                let (next_pos, ch) = self.step_char(pos, reverse)?;
+                if mods.dot_all || !is_line_terminator(ch) {
+                    Some(next_pos)
+                } else {
+                    None
+                }
+            }
+            Node::Class {
+                negated,
+                atoms,
+                subtract,
+                intersect,
+            } => {
+                let (next_pos, ch) = self.step_char(pos, reverse)?;
+                let mut matched = atoms.iter().any(|a| match_atom(a, ch, mods.ignore_case));
+                if !subtract.is_empty()
+                    && subtract.iter().any(|a| match_atom(a, ch, mods.ignore_case))
+                {
+                    matched = false;
+                }
+                if !intersect.is_empty()
+                    && !intersect
+                        .iter()
+                        .any(|a| match_atom(a, ch, mods.ignore_case))
+                {
+                    matched = false;
+                }
+                if matched ^ *negated {
+                    Some(next_pos)
+                } else {
+                    None
+                }
+            }
+            Node::AnchorStart => {
+                let ok = pos == 0 || (mods.multiline && is_line_terminator(self.chars[pos - 1].1));
+                ok.then_some(pos)
+            }
+            Node::AnchorEnd => {
+                let ok = pos == self.chars.len()
+                    || (mods.multiline && is_line_terminator(self.chars[pos].1));
+                ok.then_some(pos)
+            }
+            Node::WordBoundary(positive) => {
+                let left_word = pos > 0 && is_word_char(self.chars[pos - 1].1);
+                let right_word = pos < self.chars.len() && is_word_char(self.chars[pos].1);
+                let is_boundary = left_word != right_word;
+                if is_boundary == *positive {
+                    Some(pos)
+                } else {
+                    None
+                }
+            }
+            Node::Seq(items) => self.eval_seq(items, 0, pos, mods, caps, reverse),
+            Node::Alt(branches) => {
+                let saved = caps.clone();
+                for br in branches {
+                    if let Some(end) = self.eval(br, pos, mods, caps, reverse) {
+                        return Some(end);
+                    }
+                    *caps = saved.clone();
+                }
+                None
+            }
+            Node::Group {
+                index,
+                body,
+                mods: gmods,
+            } => {
+                let eff_mods = gmods.unwrap_or(mods);
+                let saved = caps.clone();
+                if let Some(end) = self.eval(body, pos, eff_mods, caps, reverse) {
+                    if let Some(idx) = *index {
+                        let (a, b) = if reverse { (end, pos) } else { (pos, end) };
+                        caps[idx] = Some((self.char_to_byte(a), self.char_to_byte(b)));
+                    }
+                    Some(end)
+                } else {
+                    *caps = saved;
+                    None
+                }
+            }
+            Node::Quant {
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+            } => {
+                // Standalone quantifier without continuation (end of branch)
+                self.eval_quant_tail(
+                    body,
+                    *min,
+                    *max,
+                    *greedy,
+                    *capture_range,
+                    &[],
+                    pos,
+                    mods,
+                    caps,
+                    reverse,
+                )
+            }
+            Node::Backref(idx) => {
+                let Some(Some((sb, eb))) = caps.get(*idx).copied() else {
+                    // Per ECMA-262, unmatched capturing group backreference matches empty string.
+                    return Some(pos);
+                };
+                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
+            }
+            Node::NamedBackref(name) => {
+                let found =
+                    self.named_groups
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .and_then(|(_, ids)| {
+                            ids.iter().find_map(|&id| caps.get(id).copied().flatten())
+                        });
+                let Some((sb, eb)) = found else {
+                    return Some(pos);
+                };
+                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
+            }
+            Node::Lookahead { body, positive } => {
+                let saved = caps.clone();
+                let ok = self.eval(body, pos, mods, caps, false).is_some();
+                if ok == *positive {
+                    if !positive {
+                        *caps = saved;
+                    }
+                    Some(pos)
+                } else {
+                    *caps = saved;
+                    None
+                }
+            }
+            Node::Lookbehind { body, positive } => {
+                let saved = caps.clone();
+                let ok = self.eval(body, pos, mods, caps, true).is_some();
+                if ok == *positive {
+                    if !positive {
+                        *caps = saved;
+                    }
+                    Some(pos)
+                } else {
+                    *caps = saved;
+                    None
+                }
+            }
+        }
+    }
+
+    fn eval_seq(
+        &mut self,
+        items: &[Node],
+        idx: usize,
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+    ) -> Option<usize> {
+        if idx >= items.len() {
+            return Some(pos);
+        }
+        let actual_idx = if reverse { items.len() - 1 - idx } else { idx };
+        let rest_slice = if reverse {
+            &items[..actual_idx]
+        } else {
+            &items[actual_idx + 1..]
+        };
+        let node = &items[actual_idx];
+
+        match node {
+            Node::Quant {
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+            } => self.eval_quant_tail(
+                body,
+                *min,
+                *max,
+                *greedy,
+                *capture_range,
+                rest_slice,
+                pos,
+                mods,
+                caps,
+                reverse,
+            ),
+            Node::Alt(branches) => {
+                let saved = caps.clone();
+                for br in branches {
+                    if let Some(mid) = self.eval(br, pos, mods, caps, reverse)
+                        && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
+                    {
+                        return Some(end);
+                    }
+                    *caps = saved.clone();
+                }
+                None
+            }
+            Node::Group {
+                index,
+                body,
+                mods: gmods,
+            } => {
+                let eff_mods = gmods.unwrap_or(mods);
+                if let Node::Alt(branches) = body.as_ref() {
+                    let saved = caps.clone();
+                    for br in branches {
+                        if let Some(mid) = self.eval(br, pos, eff_mods, caps, reverse) {
+                            if let Some(gi) = *index {
+                                let (a, b) = if reverse { (mid, pos) } else { (pos, mid) };
+                                caps[gi] = Some((self.char_to_byte(a), self.char_to_byte(b)));
+                            }
+                            if let Some(end) =
+                                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
+                            {
+                                return Some(end);
+                            }
+                        }
+                        *caps = saved.clone();
+                    }
+                    return None;
+                }
+                let saved = caps.clone();
+                if let Some(mid) = self.eval(node, pos, mods, caps, reverse)
+                    && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
+                {
+                    return Some(end);
+                }
+                *caps = saved;
+                None
+            }
+            _ => {
+                let mid = self.eval(node, pos, mods, caps, reverse)?;
+                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quant_tail(
+        &mut self,
+        body: &Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        capture_range: (usize, usize),
+        rest: &[Node],
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+    ) -> Option<usize> {
+        let mut states = vec![(pos, caps.clone())];
+        let mut cur_pos = pos;
+        let mut cur_caps = caps.clone();
+        let limit = max.unwrap_or(usize::MAX);
+
+        if !greedy {
+            // Lazy quantifier: try matching `rest` as soon as `count >= min`.
+            for count in 0..=limit {
+                if count >= min {
+                    let mut try_caps = cur_caps.clone();
+                    if let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, &mut try_caps, reverse)
+                    {
+                        *caps = try_caps;
+                        return Some(end);
+                    }
+                }
+                if count == limit {
+                    break;
+                }
+                for ci in capture_range.0..=capture_range.1 {
+                    if ci < cur_caps.len() {
+                        cur_caps[ci] = None;
+                    }
+                }
+                let Some(next_pos) = self.eval(body, cur_pos, mods, &mut cur_caps, reverse) else {
+                    break;
+                };
+                if next_pos == cur_pos && count + 1 > min {
+                    break;
+                }
+                cur_pos = next_pos;
+            }
+            return None;
+        }
+
+        // Greedy quantifier: expand up to `limit`, then backtrack from longest match.
+        let mut count = 0usize;
+        while count < limit {
+            let mut next_caps = cur_caps.clone();
+            for ci in capture_range.0..=capture_range.1 {
+                if ci < next_caps.len() {
+                    next_caps[ci] = None;
+                }
+            }
+            let Some(next_pos) = self.eval(body, cur_pos, mods, &mut next_caps, reverse) else {
+                break;
+            };
+            count += 1;
+            if next_pos == cur_pos && count > min {
+                // Zero-width repetition past `min`: prevent infinite loop per ECMA-262.
+                break;
+            }
+            cur_pos = next_pos;
+            cur_caps = next_caps;
+            states.push((cur_pos, cur_caps.clone()));
+        }
+
+        if states.len() - 1 < min {
+            return None;
+        }
+        for (st_pos, st_caps) in states.into_iter().skip(min).rev() {
+            let mut try_caps = st_caps;
+            if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, &mut try_caps, reverse) {
+                *caps = try_caps;
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn step_char(&self, pos: usize, reverse: bool) -> Option<(usize, char)> {
+        if reverse {
+            if pos == 0 {
+                None
+            } else {
+                Some((pos - 1, self.chars[pos - 1].1))
+            }
+        } else if pos < self.chars.len() {
+            Some((pos + 1, self.chars[pos].1))
+        } else {
+            None
+        }
+    }
+
+    fn match_captured_slice(
+        &self,
+        sb: usize,
+        eb: usize,
+        pos: usize,
+        ignore_case: bool,
+        reverse: bool,
+    ) -> Option<usize> {
+        let start_ci = self
+            .chars
+            .binary_search_by_key(&sb, |&(b, _)| b)
+            .unwrap_or(self.chars.len());
+        let end_ci = if eb >= self.byte_len {
+            self.chars.len()
+        } else {
+            self.chars
+                .binary_search_by_key(&eb, |&(b, _)| b)
+                .unwrap_or(self.chars.len())
+        };
+        let len = end_ci.saturating_sub(start_ci);
+        if reverse {
+            if pos < len {
+                return None;
+            }
+            for i in 0..len {
+                if !chars_equal(
+                    self.chars[pos - len + i].1,
+                    self.chars[start_ci + i].1,
+                    ignore_case,
+                ) {
+                    return None;
+                }
+            }
+            Some(pos - len)
+        } else {
+            if pos + len > self.chars.len() {
+                return None;
+            }
+            for i in 0..len {
+                if !chars_equal(
+                    self.chars[pos + i].1,
+                    self.chars[start_ci + i].1,
+                    ignore_case,
+                ) {
+                    return None;
+                }
+            }
+            Some(pos + len)
+        }
+    }
+}
+
+#[inline]
+fn chars_equal(a: char, b: char, ignore_case: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if ignore_case {
+        if a.is_ascii() && b.is_ascii() {
+            return (a as u8).eq_ignore_ascii_case(&(b as u8));
+        }
+        a.to_lowercase().eq(b.to_lowercase())
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+#[inline]
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn match_atom(atom: &CharClassAtom, ch: char, ignore_case: bool) -> bool {
+    match atom {
+        CharClassAtom::Single(c) => chars_equal(ch, *c, ignore_case),
+        CharClassAtom::Range(lo, hi) => {
+            if ch >= *lo && ch <= *hi {
+                true
+            } else if ignore_case {
+                let lc = ch.to_lowercase().next().unwrap_or(ch);
+                let uc = ch.to_uppercase().next().unwrap_or(ch);
+                (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
+            } else {
+                false
+            }
+        }
+        CharClassAtom::Digit(pos) => ch.is_ascii_digit() == *pos,
+        CharClassAtom::Word(pos) => is_word_char(ch) == *pos,
+        CharClassAtom::Space(pos) => ch.is_whitespace() == *pos,
+        CharClassAtom::UnicodeProp { name, negated } => {
+            let m = match_unicode_property(name, ch);
+            m ^ *negated
+        }
+    }
+}
+
+fn match_unicode_property(name: &str, ch: char) -> bool {
+    match name {
+        "L" | "Letter" | "Alphabetic" => ch.is_alphabetic(),
+        "Lu" | "Uppercase_Letter" | "Uppercase" => ch.is_uppercase(),
+        "Ll" | "Lowercase_Letter" | "Lowercase" => ch.is_lowercase(),
+        "N" | "Nd" | "Number" | "Decimal_Number" => ch.is_numeric(),
+        "ASCII" => ch.is_ascii(),
+        "ASCII_Hex_Digit" | "Hex_Digit" => ch.is_ascii_hexdigit(),
+        "White_Space" | "Z" | "Zs" => ch.is_whitespace(),
+        "P" | "Punctuation" => ch.is_ascii_punctuation(),
+        "C" | "Cc" | "Control" => ch.is_control(),
+        "Script=Latin" | "sc=Latin" | "sc=Latn" => {
+            ch.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&ch)
+        }
+        "Script=Greek" | "sc=Greek" | "sc=Grek" => ('\u{0370}'..='\u{03FF}').contains(&ch),
+        "Script=Hangul" | "sc=Hangul" | "sc=Hang" => {
+            ('\u{AC00}'..='\u{D7AF}').contains(&ch) || ('\u{1100}'..='\u{11FF}').contains(&ch)
+        }
+        "Script=Han" | "sc=Han" | "sc=Hani" => ('\u{4E00}'..='\u{9FFF}').contains(&ch),
+        "Emoji" | "Extended_Pictographic" => (ch as u32) >= 0x1F300,
+        _ => ch.is_alphabetic(),
+    }
+}
+
+// ============================================================================
+// RegExp Heap Construction, Built-ins, and String Integration
+// ============================================================================
+
+impl Heap {
+    /// Allocates a new ECMAScript `RegExp` exotic object from pattern and flags strings.
+    pub fn alloc_regexp(&mut self, pattern: &str, flags: &str) -> JsResult<ObjId> {
+        let compiled = Arc::new(CompiledRegExp::compile(pattern, flags)?);
+        Ok(self.alloc_regexp_compiled(compiled))
+    }
+
+    /// Allocates a `RegExp` object wrapping an already-compiled pattern.
+    pub fn alloc_regexp_compiled(&mut self, compiled: Arc<CompiledRegExp>) -> ObjId {
+        let proto = self.protos.regexp_proto;
+        let obj = self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::RegExp(Box::new(RegExpState {
+                compiled: compiled.clone(),
+            })),
+        );
+        let k_last = self.intern("lastIndex");
+        self.set_object_prop(obj, k_last, JsValue::from_i32(0));
+        let k_source = self.intern("source");
+        let src_v = JsValue::from_str_id(self.alloc_string(compiled.source.clone()));
+        self.set_object_prop(obj, k_source, src_v);
+        let k_flags = self.intern("flags");
+        let flg_v = JsValue::from_str_id(self.alloc_string(compiled.flags.canonical_string()));
+        self.set_object_prop(obj, k_flags, flg_v);
+        let flag_props = [
+            ("global", compiled.flags.global),
+            ("ignoreCase", compiled.flags.ignore_case),
+            ("multiline", compiled.flags.multiline),
+            ("dotAll", compiled.flags.dot_all),
+            ("unicode", compiled.flags.unicode),
+            ("unicodeSets", compiled.flags.unicode_sets),
+            ("sticky", compiled.flags.sticky),
+            ("hasIndices", compiled.flags.has_indices),
+        ];
+        for (name, val) in flag_props {
+            let k = self.intern(name);
+            self.set_object_prop(obj, k, JsValue::from_bool(val));
+        }
+        obj
+    }
+
+    /// Returns the compiled RegExp if `val` is a `RegExp` exotic object.
+    pub fn as_regexp(&self, val: JsValue) -> Option<Arc<CompiledRegExp>> {
+        let oid = val.as_obj_id()?;
+        match self.get_object(oid).exotic() {
+            Some(ExoticObject::RegExp(r)) => Some(r.compiled.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Installs the global `RegExp` constructor, `RegExp.escape`, and `RegExp.prototype` methods.
+pub fn install_regexp_builtins(heap: &mut Heap) {
+    let proto = heap.protos.regexp_proto;
+    install_method(heap, proto, "exec", 1, regexp_exec);
+    install_method(heap, proto, "test", 1, regexp_test);
+    install_method(heap, proto, "toString", 0, regexp_to_string);
+
+    let sym_match = heap.well_known_symbols.match_sym;
+    let sym_match_all = heap.well_known_symbols.match_all;
+    let sym_replace = heap.well_known_symbols.replace;
+    let sym_search = heap.well_known_symbols.search;
+    let sym_split = heap.well_known_symbols.split;
+    let sym_tag = heap.well_known_symbols.to_string_tag;
+
+    let fn_match = heap.register_native_fn("[Symbol.match]", 1, regexp_sym_match);
+    let fn_match_all = heap.register_native_fn("[Symbol.matchAll]", 1, regexp_sym_match_all);
+    let fn_replace = heap.register_native_fn("[Symbol.replace]", 2, regexp_sym_replace);
+    let fn_search = heap.register_native_fn("[Symbol.search]", 1, regexp_sym_search);
+    let fn_split = heap.register_native_fn("[Symbol.split]", 2, regexp_sym_split);
+
+    heap.set_object_symbol_prop(proto, sym_match, JsValue::from_native_fn_id(fn_match));
+    heap.set_object_symbol_prop(
+        proto,
+        sym_match_all,
+        JsValue::from_native_fn_id(fn_match_all),
+    );
+    heap.set_object_symbol_prop(proto, sym_replace, JsValue::from_native_fn_id(fn_replace));
+    heap.set_object_symbol_prop(proto, sym_search, JsValue::from_native_fn_id(fn_search));
+    heap.set_object_symbol_prop(proto, sym_split, JsValue::from_native_fn_id(fn_split));
+    let tag_v = JsValue::from_str_id(heap.intern("RegExp"));
+    heap.set_object_symbol_prop(proto, sym_tag, tag_v);
+
+    let ctor = heap.alloc_object();
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
+    let call_key = heap.intern("__call__");
+    let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
+    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    install_method(heap, ctor, "escape", 1, regexp_escape);
+    let k_ctor = heap.well_known.constructor;
+    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
+    heap.set_global("RegExp", JsValue::from_obj_id(ctor));
+}
+
+fn install_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    name: &str,
+    arity: u16,
+    func: crate::heap::NativeFn,
+) {
+    let key = heap.intern(name);
+    let fid = heap.register_native_fn(name, arity, func);
+    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+}
+
+fn regexp_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let p_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let f_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let (pattern, flags) = if let Some(re) = heap.as_regexp(p_arg) {
+        let fl = if f_arg.is_undefined() {
+            re.flags.canonical_string()
+        } else {
+            let sid = heap.to_string_checked(invoker, f_arg)?;
+            heap.get_str(sid).to_owned()
+        };
+        (re.source.clone(), fl)
+    } else {
+        let pat = if p_arg.is_undefined() {
+            String::new()
+        } else {
+            let sid = heap.to_string_checked(invoker, p_arg)?;
+            heap.get_str(sid).to_owned()
+        };
+        let fl = if f_arg.is_undefined() {
+            String::new()
+        } else {
+            let sid = heap.to_string_checked(invoker, f_arg)?;
+            heap.get_str(sid).to_owned()
+        };
+        (pat, fl)
+    };
+    let oid = heap.alloc_regexp(&pattern, &flags)?;
+    Ok(JsValue::from_obj_id(oid))
+}
+
+/// ES2025 `RegExp.escape(S)` escaping regex syntax characters and initial ASCII alphanumerics.
+fn regexp_escape(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(sid) = arg.as_str_id() else {
+        return Err(JsError::type_error(
+            "RegExp.escape requires a string argument",
+        ));
+    };
+    let s = heap.get_str(sid).to_owned();
+    let mut out = String::with_capacity(s.len() * 2);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx == 0 && ch.is_ascii_alphanumeric() {
+            out.push_str(&format!("\\x{:02x}", ch as u32));
+            continue;
+        }
+        match ch {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '/' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0B' => out.push_str("\\v"),
+            '\x0C' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\''
+            | '`' | '"' | ' ' => {
+                out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+fn regexp_to_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let k_src = heap.intern("source");
+    let k_flg = heap.intern("flags");
+    let src_v = heap.get_property_invoker(invoker, this_val, k_src)?;
+    let flg_v = heap.get_property_invoker(invoker, this_val, k_flg)?;
+    let s1 = heap.value_to_string(src_v);
+    let s2 = heap.value_to_string(flg_v);
+    Ok(JsValue::from_str_id(
+        heap.alloc_string(format!("/{s1}/{s2}")),
+    ))
+}
+
+fn utf16_offset_to_byte(s: &str, utf16_off: usize) -> Option<usize> {
+    if s.is_ascii() {
+        return (utf16_off <= s.len()).then_some(utf16_off);
+    }
+    let mut u16_pos = 0usize;
+    for (b_idx, ch) in s.char_indices() {
+        if u16_pos >= utf16_off {
+            return Some(b_idx);
+        }
+        u16_pos += ch.len_utf16();
+    }
+    if u16_pos == utf16_off {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
+fn byte_to_utf16_offset(s: &str, byte_off: usize) -> usize {
+    if s.is_ascii() {
+        return byte_off.min(s.len());
+    }
+    s[..byte_off.min(s.len())].encode_utf16().count()
+}
+
+fn build_match_array(
+    heap: &mut Heap,
+    compiled: &CompiledRegExp,
+    input: &str,
+    input_sid: sje_value::StrId,
+    m: &RegExpMatch,
+) -> JsValue {
+    let mut elems = Vec::with_capacity(m.captures.len());
+    for cap in &m.captures {
+        if let Some((sb, eb)) = *cap {
+            let sid = heap.alloc_string(input[sb..eb].to_owned());
+            elems.push(JsValue::from_str_id(sid));
+        } else {
+            elems.push(JsValue::UNDEFINED);
+        }
+    }
+    let arr_id = heap.alloc_array(elems);
+    let extra = heap.alloc_object_with_capacity(4);
+    let (m_start, _) = m.captures[0].unwrap_or((0, 0));
+    let k_index = heap.intern("index");
+    let k_input = heap.intern("input");
+    let k_groups = heap.intern("groups");
+    heap.set_object_prop(
+        extra,
+        k_index,
+        JsValue::from_number(byte_to_utf16_offset(input, m_start) as f64),
+    );
+    heap.set_object_prop(extra, k_input, JsValue::from_str_id(input_sid));
+
+    let groups_val = if compiled.named_groups.is_empty() {
+        JsValue::UNDEFINED
+    } else {
+        let gobj = heap.alloc_object_with_proto(None);
+        for (name, ids) in &compiled.named_groups {
+            let matched_val = ids
+                .iter()
+                .find_map(|&id| m.captures.get(id).copied().flatten())
+                .map(|(sb, eb)| JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned())))
+                .unwrap_or(JsValue::UNDEFINED);
+            let kn = heap.intern(name);
+            heap.set_object_prop(gobj, kn, matched_val);
+        }
+        JsValue::from_obj_id(gobj)
+    };
+    heap.set_object_prop(extra, k_groups, groups_val);
+
+    if compiled.flags.has_indices {
+        let mut idx_elems = Vec::with_capacity(m.captures.len());
+        for cap in &m.captures {
+            if let Some((sb, eb)) = *cap {
+                let pair = heap.alloc_array(vec![
+                    JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
+                    JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                ]);
+                idx_elems.push(JsValue::from_arr_id(pair));
+            } else {
+                idx_elems.push(JsValue::UNDEFINED);
+            }
+        }
+        let indices_arr = heap.alloc_array(idx_elems);
+        if !compiled.named_groups.is_empty() {
+            let ig = heap.alloc_object_with_proto(None);
+            for (name, ids) in &compiled.named_groups {
+                let pair_v = ids
+                    .iter()
+                    .find_map(|&id| m.captures.get(id).copied().flatten())
+                    .map(|(sb, eb)| {
+                        let pair = heap.alloc_array(vec![
+                            JsValue::from_number(byte_to_utf16_offset(input, sb) as f64),
+                            JsValue::from_number(byte_to_utf16_offset(input, eb) as f64),
+                        ]);
+                        JsValue::from_arr_id(pair)
+                    })
+                    .unwrap_or(JsValue::UNDEFINED);
+                let kn = heap.intern(name);
+                heap.set_object_prop(ig, kn, pair_v);
+            }
+            let iextra = heap.alloc_object();
+            heap.set_object_prop(iextra, k_groups, JsValue::from_obj_id(ig));
+            heap.get_array_mut(indices_arr).extra_props = Some(iextra);
+        }
+        let k_indices = heap.intern("indices");
+        heap.set_object_prop(extra, k_indices, JsValue::from_arr_id(indices_arr));
+    }
+
+    heap.get_array_mut(arr_id).extra_props = Some(extra);
+    JsValue::from_arr_id(arr_id)
+}
+
+fn regexp_exec_internal(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    compiled: &CompiledRegExp,
+    input: &str,
+    input_sid: sje_value::StrId,
+) -> JsResult<Option<(RegExpMatch, JsValue)>> {
+    let stateful = compiled.flags.global || compiled.flags.sticky;
+    let k_last = heap.intern("lastIndex");
+    let start_u16 = if stateful {
+        let li = heap.get_object_prop(re_oid, k_last);
+        let n = heap.to_number_checked(invoker, li)?;
+        if n < 0.0 || n.is_nan() { 0 } else { n as usize }
+    } else {
+        0
+    };
+    let Some(start_b) = utf16_offset_to_byte(input, start_u16) else {
+        if stateful {
+            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+        }
+        return Ok(None);
+    };
+    let Some(m) = compiled.exec_at(input, start_b) else {
+        if stateful {
+            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+        }
+        return Ok(None);
+    };
+    if stateful {
+        let end_b = m.captures[0].map(|(_, e)| e).unwrap_or(start_b);
+        let end_u16 = byte_to_utf16_offset(input, end_b);
+        heap.set_object_prop(re_oid, k_last, JsValue::from_number(end_u16 as f64));
+    }
+    let arr = build_match_array(heap, compiled, input, input_sid, &m);
+    Ok(Some((m, arr)))
+}
+
+fn regexp_exec(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(re_oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "RegExp.prototype.exec called on non-RegExp",
+        ));
+    };
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp.prototype.exec called on non-RegExp",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input_sid = heap.to_string_checked(invoker, arg)?;
+    let input = heap.get_str(input_sid).to_owned();
+    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+        Some((_, arr)) => Ok(arr),
+        None => Ok(JsValue::NULL),
+    }
+}
+
+fn regexp_test(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let res = regexp_exec(heap, invoker, this_val, args)?;
+    Ok(JsValue::from_bool(!res.is_null()))
+}
+
+fn advance_string_index(s: &str, u16_pos: usize, unicode: bool) -> usize {
+    if !unicode {
+        return u16_pos + 1;
+    }
+    let Some(b) = utf16_offset_to_byte(s, u16_pos) else {
+        return u16_pos + 1;
+    };
+    match s[b..].chars().next() {
+        Some(c) => u16_pos + c.len_utf16(),
+        None => u16_pos + 1,
+    }
+}
+
+pub fn regexp_sym_match(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(re_oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "RegExp @@match requires a RegExp receiver",
+        ));
+    };
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp @@match requires a RegExp receiver",
+        ));
+    };
+    let input_sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let input = heap.get_str(input_sid).to_owned();
+    if !compiled.flags.global {
+        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)? {
+            Some((_, arr)) => Ok(arr),
+            None => Ok(JsValue::NULL),
+        };
+    }
+    let k_last = heap.intern("lastIndex");
+    heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+    let mut results = Vec::new();
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    while let Some((m, _)) =
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+    {
+        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        let matched = JsValue::from_str_id(heap.alloc_string(input[sb..eb].to_owned()));
+        results.push(matched);
+        if sb == eb {
+            let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
+            let next = advance_string_index(&input, cur, full_unicode);
+            heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
+        }
+    }
+    if results.is_empty() {
+        Ok(JsValue::NULL)
+    } else {
+        Ok(JsValue::from_arr_id(heap.alloc_array(results)))
+    }
+}
+
+pub fn regexp_sym_match_all(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp @@matchAll requires a RegExp receiver",
+        ));
+    };
+    let input_sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let input = heap.get_str(input_sid).to_owned();
+    let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
+    let k_last = heap.intern("lastIndex");
+    if let Some(src_oid) = this_val.as_obj_id() {
+        let li = heap.get_object_prop(src_oid, k_last);
+        heap.set_object_prop(clone_oid, k_last, li);
+    }
+    let mut matches = Vec::new();
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    while let Some((m, arr)) =
+        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &input, input_sid)?
+    {
+        matches.push(arr);
+        if !compiled.flags.global {
+            break;
+        }
+        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        if sb == eb {
+            let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
+            let next = advance_string_index(&input, cur, full_unicode);
+            heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
+        }
+    }
+    let arr_id = heap.alloc_array(matches);
+    let it = heap.alloc_array_iterator(
+        JsValue::from_arr_id(arr_id),
+        crate::exotic::IterKind::Values,
+    );
+    Ok(JsValue::from_obj_id(it))
+}
+
+pub fn regexp_sym_search(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp @@search requires a RegExp receiver",
+        ));
+    };
+    let input_sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let input = heap.get_str(input_sid).to_owned();
+    match compiled.exec_at(&input, 0) {
+        Some(m) => {
+            let sb = m.captures[0].map(|(s, _)| s).unwrap_or(0);
+            Ok(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64))
+        }
+        None => Ok(JsValue::from_i32(-1)),
+    }
+}
+
+pub fn regexp_sym_replace(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(re_oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "RegExp @@replace requires a RegExp receiver",
+        ));
+    };
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp @@replace requires a RegExp receiver",
+        ));
+    };
+    let input_sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let input = heap.get_str(input_sid).to_owned();
+    let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let is_fn = heap.is_callable_val(repl_val);
+    let repl_str = if is_fn {
+        String::new()
+    } else {
+        let sid = heap.to_string_checked(invoker, repl_val)?;
+        heap.get_str(sid).to_owned()
+    };
+
+    let k_last = heap.intern("lastIndex");
+    if compiled.flags.global {
+        heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+    }
+
+    let mut matches = Vec::new();
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    while let Some((m, _)) =
+        regexp_exec_internal(heap, invoker, re_oid, &compiled, &input, input_sid)?
+    {
+        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        matches.push(m);
+        if !compiled.flags.global {
+            break;
+        }
+        if sb == eb {
+            let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
+            let next = advance_string_index(&input, cur, full_unicode);
+            heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
+        }
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0usize;
+    for m in matches {
+        let (sb, eb) = m.captures[0].unwrap_or((0, 0));
+        if sb < last_end {
+            continue;
+        }
+        out.push_str(&input[last_end..sb]);
+        let replacement = if is_fn {
+            let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
+            for cap in &m.captures {
+                if let Some((cs, ce)) = *cap {
+                    cb_args.push(JsValue::from_str_id(
+                        heap.alloc_string(input[cs..ce].to_owned()),
+                    ));
+                } else {
+                    cb_args.push(JsValue::UNDEFINED);
+                }
+            }
+            cb_args.push(JsValue::from_number(byte_to_utf16_offset(&input, sb) as f64));
+            cb_args.push(JsValue::from_str_id(input_sid));
+            if !compiled.named_groups.is_empty() {
+                let gobj = heap.alloc_object_with_proto(None);
+                for (name, ids) in &compiled.named_groups {
+                    let mv = ids
+                        .iter()
+                        .find_map(|&id| m.captures.get(id).copied().flatten())
+                        .map(|(cs, ce)| {
+                            JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned()))
+                        })
+                        .unwrap_or(JsValue::UNDEFINED);
+                    let kn = heap.intern(name);
+                    heap.set_object_prop(gobj, kn, mv);
+                }
+                cb_args.push(JsValue::from_obj_id(gobj));
+            }
+            let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
+            let rsid = heap.to_string_checked(invoker, r)?;
+            heap.get_str(rsid).to_owned()
+        } else {
+            expand_replacement_template(&repl_str, &input, sb, eb, &m, &compiled.named_groups)
+        };
+        out.push_str(&replacement);
+        last_end = eb;
+    }
+    out.push_str(&input[last_end..]);
+    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+fn expand_replacement_template(
+    template: &str,
+    input: &str,
+    sb: usize,
+    eb: usize,
+    m: &RegExpMatch,
+    named_groups: &[(String, Vec<usize>)],
+) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    out.push_str(&input[sb..eb]);
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    out.push_str(&input[..sb]);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push_str(&input[eb..]);
+                    i += 2;
+                    continue;
+                }
+                b'0'..=b'9' => {
+                    let d1 = (bytes[i + 1] - b'0') as usize;
+                    let mut idx = d1;
+                    let mut step = 2;
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
+                        if d2 > 0 && d2 < m.captures.len() {
+                            idx = d2;
+                            step = 3;
+                        }
+                    }
+                    if idx > 0 && idx < m.captures.len() {
+                        if let Some((cs, ce)) = m.captures[idx] {
+                            out.push_str(&input[cs..ce]);
+                        }
+                        i += step;
+                        continue;
+                    }
+                }
+                b'<' if !named_groups.is_empty() => {
+                    if let Some(close) = template[i + 2..].find('>') {
+                        let name = &template[i + 2..i + 2 + close];
+                        if let Some((_, ids)) = named_groups.iter().find(|(n, _)| n == name)
+                            && let Some((cs, ce)) = ids
+                                .iter()
+                                .find_map(|&id| m.captures.get(id).copied().flatten())
+                        {
+                            out.push_str(&input[cs..ce]);
+                        }
+                        i = i + 2 + close + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn regexp_sym_split(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp @@split requires a RegExp receiver",
+        ));
+    };
+    let input_sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let input = heap.get_str(input_sid).to_owned();
+    let limit = match args.get(1).copied() {
+        None => u32::MAX as usize,
+        Some(v) if v.is_undefined() => u32::MAX as usize,
+        Some(v) => heap.to_uint32_val(v) as usize,
+    };
+    if limit == 0 {
+        return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+    }
+    let mut parts = Vec::new();
+    let mut last_end = 0usize;
+    let mut search_from = 0usize;
+    let mut non_sticky = (*compiled).clone();
+    non_sticky.flags.sticky = false;
+
+    while search_from <= input.len() {
+        let Some(m) = non_sticky.exec_at(&input, search_from) else {
+            break;
+        };
+        let (sb, eb) = m.captures[0].unwrap_or((search_from, search_from));
+        if sb == eb && eb == last_end {
+            // Advance by one char to avoid empty split at start.
+            if let Some(c) = input[search_from..].chars().next() {
+                search_from += c.len_utf8();
+                continue;
+            } else {
+                break;
+            }
+        }
+        let seg = JsValue::from_str_id(heap.alloc_string(input[last_end..sb].to_owned()));
+        parts.push(seg);
+        if parts.len() >= limit {
+            return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+        }
+        for cap in m.captures.iter().skip(1) {
+            let v = match *cap {
+                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(input[cs..ce].to_owned())),
+                None => JsValue::UNDEFINED,
+            };
+            parts.push(v);
+            if parts.len() >= limit {
+                return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+            }
+        }
+        last_end = eb;
+        search_from = eb;
+        if sb == eb {
+            if let Some(c) = input[search_from..].chars().next() {
+                search_from += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    let tail = JsValue::from_str_id(heap.alloc_string(input[last_end..].to_owned()));
+    parts.push(tail);
+    Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
+}

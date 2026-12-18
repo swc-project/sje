@@ -352,4 +352,55 @@ mod tests {
         );
         assert_eq!(out, "60");
     }
+
+    #[test]
+    fn regexp_proxy_reflect_and_weak_collections() {
+        let out = run_js(
+            "const re = /(?<year>\\d{4})-(?<month>\\d{2})/d; const m = re.exec('date: 2026-12!'); [m[0], m.groups.year, m.groups.month, m.index, m.indices[1].join('-')].join(',');",
+        );
+        assert_eq!(out, "2026-12,2026,12,6,6-10");
+
+        let out = run_js(
+            "const r1 = /(?<=\\$)\\d+/g; const r2 = /(?i:abc)/; const r3 = /(\\w+)\\s+\\1/; ['price $12 and $34'.match(r1).join(','), r2.test('ABC'), r3.test('hi hi'), r3.test('hi yo')].join('|');",
+        );
+        assert_eq!(out, "12,34|true|true|false");
+
+        let out = run_js(
+            "const dup = /(?<v>\\d+)|(?<v>[a-z]+)/; [dup.exec('123').groups.v, dup.exec('abc').groups.v].join(',');",
+        );
+        assert_eq!(out, "123,abc");
+
+        let out = run_js("const esc = RegExp.escape('a+b(c)?'); new RegExp(esc).test('a+b(c)?');");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "['foo bar baz'.replace(/(\\w+)/g, (m) => m.toUpperCase()), 'a1b2c'.split(/\\d/).join('-'), [...'a1b2'.matchAll(/([a-z])(\\d)/g)].map(m => m[1] + ':' + m[2]).join(','), 'hello world'.search(/world/)].join('|');",
+        );
+        assert_eq!(out, "FOO BAR BAZ|a-b-c|a:1,b:2|6");
+
+        let out = run_js(
+            "const log = []; const target = { a: 1 }; const p = new Proxy(target, { get(t, k, r) { log.push('get:' + k); return Reflect.get(t, k, r) * 10; }, set(t, k, v, r) { log.push('set:' + k); return Reflect.set(t, k, v + 1, r); }, has(t, k) { return k === 'ghost' || Reflect.has(t, k); }, deleteProperty(t, k) { log.push('del:' + k); return Reflect.deleteProperty(t, k); } }); p.b = 4; const res = [p.a, p.b, 'ghost' in p, delete p.b, 'b' in target, log.join(',')].join('|'); res;",
+        );
+        assert_eq!(out, "10|50|true|true|false|set:b,get:a,get:b,del:b");
+
+        let out = run_js(
+            "const fn = new Proxy(function(x) { return x + 1; }, { apply(t, thisArg, args) { return Reflect.apply(t, thisArg, [args[0] * 2]); }, construct(t, args) { return { made: args[0] }; } }); [fn(5), new fn(9).made].join(',');",
+        );
+        assert_eq!(out, "11,9");
+
+        let out = run_js(
+            "const { proxy, revoke } = Proxy.revocable({ x: 1 }, {}); const before = proxy.x; revoke(); let err = ''; try { proxy.x; } catch (e) { err = e.name; }\n[before, err].join(',');",
+        );
+        assert_eq!(out, "1,TypeError");
+
+        let out = run_js(
+            "const wm = new WeakMap(); const ws = new WeakSet(); const k1 = {}; const sym = Symbol('local'); wm.set(k1, 100); wm.set(sym, 200); ws.add(k1); ws.add(sym); const wr = new WeakRef(k1); let regErr = ''; try { wm.set(Symbol.for('global'), 1); } catch (e) { regErr = e.name; }\n[wm.get(k1), wm.get(sym), ws.has(k1), ws.has(sym), wr.deref() === k1, regErr].join(',');",
+        );
+        assert_eq!(out, "100,200,true,true,true,TypeError");
+
+        let out = run_js(
+            "const fr = new FinalizationRegistry(() => {}); const tok = {}; const obj = {}; fr.register(obj, 'held', tok); [fr.unregister(tok), fr.unregister(tok)].join(',');",
+        );
+        assert_eq!(out, "true,false");
+    }
 }

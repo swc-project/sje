@@ -166,6 +166,18 @@ pub enum ExoticObject {
         func: crate::heap::NativeFn,
         state: ObjId,
     },
+    /// Compiled ECMAScript `RegExp` object.
+    RegExp(Box<crate::regexp::RegExpState>),
+    /// ECMAScript `Proxy` exotic object.
+    Proxy(Box<crate::proxy_reflect::ProxyState>),
+    /// ECMAScript `WeakMap` collection.
+    WeakMap(Box<crate::weak::WeakMapState>),
+    /// ECMAScript `WeakSet` collection.
+    WeakSet(Box<crate::weak::WeakSetState>),
+    /// ECMAScript `WeakRef` weak reference.
+    WeakRef(Box<crate::weak::WeakRefState>),
+    /// ECMAScript `FinalizationRegistry` cleanup registry.
+    FinalizationRegistry(Box<crate::weak::FinalizationRegistryState>),
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

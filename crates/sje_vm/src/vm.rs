@@ -1046,10 +1046,9 @@ impl Vm {
                     Ok(None)
                 }
                 Instr::In { dst, lhs, rhs } => {
-                    let b = heap.has_property(
-                        self.regs[base + rhs as usize],
-                        self.regs[base + lhs as usize],
-                    );
+                    let target = self.regs[base + rhs as usize];
+                    let key = self.regs[base + lhs as usize];
+                    let b = heap.has_property_invoker(self, target, key);
                     b.map(|res| {
                         self.regs[base + dst as usize] = JsValue::from_bool(res);
                         None
@@ -1234,9 +1233,10 @@ impl Vm {
                 Instr::DeleteElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
-                    let ok = heap.delete_element(target, k);
-                    self.regs[base + dst as usize] = JsValue::from_bool(ok);
-                    Ok(None)
+                    heap.delete_element_invoker(self, target, k).map(|ok| {
+                        self.regs[base + dst as usize] = JsValue::from_bool(ok);
+                        None
+                    })
                 }
                 Instr::ObjectKeys { dst, obj } => {
                     let target = self.regs[base + obj as usize];
@@ -1682,6 +1682,18 @@ impl Vm {
                             Err(e) => Err(e),
                         }
                     } else if let Some(oid) = callee_val.as_obj_id()
+                        && heap.is_proxy_obj(oid)
+                    {
+                        let args: SmallVec<[JsValue; 8]> = self.regs[base + args_start as usize
+                            ..base + args_start as usize + argc as usize]
+                            .iter()
+                            .copied()
+                            .collect();
+                        heap.proxy_construct(self, oid, &args, callee_val).map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    } else if let Some(oid) = callee_val.as_obj_id()
                         && {
                             let no_ctor = heap.intern("__no_construct__");
                             heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
@@ -1808,6 +1820,18 @@ impl Vm {
                         }
                     }
                 }
+                Instr::NewRegExp {
+                    dst,
+                    pattern,
+                    flags,
+                } => {
+                    let pat = self.prepared.module.strings[pattern as usize].clone();
+                    let flg = self.prepared.module.strings[flags as usize].clone();
+                    heap.alloc_regexp(&pat, &flg).map(|oid| {
+                        self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+                        None
+                    })
+                }
                 Instr::Nop => Ok(None),
             };
 
@@ -1903,6 +1927,15 @@ impl Vm {
                         .copied()
                         .collect();
                     let res = func(heap, self, JsValue::from_obj_id(state), &args)?;
+                    self.regs[dst_idx] = res;
+                    return Ok(());
+                }
+                Some(ExoticObject::Proxy(_)) => {
+                    let args: SmallVec<[JsValue; 8]> = self.regs[args_start..args_start + argc]
+                        .iter()
+                        .copied()
+                        .collect();
+                    let res = heap.proxy_apply(self, oid, this_val, &args)?;
                     self.regs[dst_idx] = res;
                     return Ok(());
                 }
@@ -2115,6 +2148,10 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
         Instr::ThrowTypeError { msg } => *msg += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;
+        }
+        Instr::NewRegExp { pattern, flags, .. } => {
+            *pattern += str_off;
+            *flags += str_off;
         }
         _ => {}
     }
@@ -2366,6 +2403,9 @@ impl JsInvoker for Vm {
                     let (func, state) = (*func, *state);
                     return func(heap, self, JsValue::from_obj_id(state), args);
                 }
+                Some(ExoticObject::Proxy(_)) => {
+                    return heap.proxy_apply(self, oid, this_val, args);
+                }
                 _ => {}
             }
             let call_fn = heap.get_object_prop(oid, self.prepared.call_key);
@@ -2378,5 +2418,37 @@ impl JsInvoker for Vm {
             "{} is not a function",
             heap.value_to_string(callee)
         )))
+    }
+
+    fn construct_value(
+        &mut self,
+        heap: &mut Heap,
+        target: JsValue,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if let Some(fid) = target.as_func_id() {
+            let proto_obj = heap.closure_prototype(fid);
+            let inst = heap.alloc_object_with_proto(Some(proto_obj));
+            let cl_proto = heap.get_closure(fid).proto_id;
+            let has_super = heap.get_closure(fid).super_ctor.is_some();
+            let field_init = heap.get_closure(fid).field_init;
+            if !has_super && let Some(fi) = field_init {
+                self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])?;
+            }
+            return self.call_proto(
+                heap,
+                cl_proto,
+                Some(fid),
+                JsValue::from_obj_id(inst),
+                args,
+                Some(inst),
+            );
+        }
+        if let Some(oid) = target.as_obj_id()
+            && heap.is_proxy_obj(oid)
+        {
+            return heap.proxy_construct(self, oid, args, target);
+        }
+        self.invoke(heap, target, JsValue::UNDEFINED, args)
     }
 }
