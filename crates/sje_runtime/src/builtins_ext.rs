@@ -2457,7 +2457,7 @@ fn serialize_json_prop(
                         })
                         .collect()
                 } else {
-                    heap.object_own_keys(oid)
+                    heap.object_own_keys_mut(oid)
                 };
                 ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
             }

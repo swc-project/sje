@@ -515,7 +515,12 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
             &[ptr_ty, i64t, i64t],
             Some(i64t),
         )?,
-        object_spread: decl(module, "sje_rt_object_spread", &[ptr_ty, i64t, i64t], None)?,
+        object_spread: decl(
+            module,
+            "sje_rt_object_spread",
+            &[ptr_ty, i64t, i64t],
+            Some(i64t),
+        )?,
         get_prop: decl(
             module,
             "sje_rt_get_prop",
@@ -1657,7 +1662,9 @@ fn lower_function<M: Module>(
             Instr::ObjectSpread { obj, src } => {
                 let o = b.use_var(vars[obj as usize]);
                 let s = b.use_var(vars[src as usize]);
-                b.ins().call(h_object_spread, &[ctx_val, o, s]);
+                let call = b.ins().call(h_object_spread, &[ctx_val, o, s]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
             }
             Instr::GetProp { dst, obj, key, ic } => {
                 let o = b.use_var(vars[obj as usize]);

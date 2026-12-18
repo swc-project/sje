@@ -542,17 +542,18 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
     }
 }
 
-unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) {
+unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
-        if let (Some(dst_oid), Some(src_oid)) = (v(obj).as_obj_id(), v(src).as_obj_id()) {
-            let keys = heap.object_own_keys(src_oid);
-            for k in keys {
-                let val = heap.get_object_prop(src_oid, k);
-                heap.set_object_prop(dst_oid, k, val);
-            }
-        }
+        let vm = (*ctx).vm();
+        let res = if let Some(dst_oid) = v(obj).as_obj_id() {
+            heap.copy_data_properties(vm, dst_oid, v(src))
+                .map(|()| JsValue::UNDEFINED)
+        } else {
+            Ok(JsValue::UNDEFINED)
+        };
         (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
@@ -636,7 +637,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
         let heap = (*ctx).heap();
         let target = v(obj);
         let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-            heap.object_own_keys(oid)
+            heap.object_own_keys_mut(oid)
                 .into_iter()
                 .map(JsValue::from_str_id)
                 .collect()

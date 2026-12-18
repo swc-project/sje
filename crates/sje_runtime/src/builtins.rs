@@ -3200,7 +3200,7 @@ fn object_keys(
                 })
                 .collect()
         } else {
-            heap.object_own_keys(oid)
+            heap.object_own_keys_mut(oid)
                 .into_iter()
                 .map(JsValue::from_str_id)
                 .collect()
@@ -3225,7 +3225,7 @@ fn object_values(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut vals = Vec::new();
     if let Some(oid) = target.as_obj_id() {
-        let keys = heap.object_own_keys(oid);
+        let keys = heap.object_own_keys_mut(oid);
         for k in keys {
             let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
             vals.push(v);
@@ -3245,7 +3245,7 @@ fn object_entries(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut pairs = Vec::new();
     if let Some(oid) = target.as_obj_id() {
-        let keys = heap.object_own_keys(oid);
+        let keys = heap.object_own_keys_mut(oid);
         for k in keys {
             let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
             let pair = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
@@ -3275,7 +3275,7 @@ fn object_assign(
     }
     for &src in args.iter().skip(1) {
         if let Some(src_oid) = src.as_obj_id() {
-            let keys = heap.object_own_keys(src_oid);
+            let keys = heap.object_own_keys_mut(src_oid);
             for k in keys {
                 let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
                 heap.set_prop_key_invoker(invoker, target, PropKey::Str(k), v)?;
@@ -3436,7 +3436,8 @@ fn apply_property_descriptor(
     } else {
         None
     };
-    heap.object_define_own_property(
+    if !heap.object_define_own_property_invoker(
+        invoker,
         oid,
         pkey,
         value,
@@ -3445,7 +3446,10 @@ fn apply_property_descriptor(
         set,
         enumerable,
         configurable,
-    )
+    )? {
+        return Err(JsError::type_error("Cannot define property"));
+    }
+    Ok(())
 }
 
 fn object_define_property(
@@ -3508,6 +3512,27 @@ fn object_define_properties(
 }
 
 fn build_descriptor_obj(heap: &mut Heap, oid: sje_value::ObjId, pkey: PropKey) -> Option<JsValue> {
+    if let PropKey::Str(k) = pkey
+        && matches!(
+            heap.get_object(oid).exotic(),
+            Some(crate::exotic::ExoticObject::TypedArray(_))
+        )
+        && let Some(num) = crate::binary::canonical_numeric_index_string(heap.get_str(k))
+    {
+        let len = heap.typed_array_len_checked(oid)?;
+        let idx = crate::binary::valid_integer_index(num, len)?;
+        let val = heap.typed_array_get_elem(oid, idx);
+        let desc_obj = heap.alloc_object();
+        let k_value = heap.intern("value");
+        let k_writable = heap.intern("writable");
+        let k_enum = heap.intern("enumerable");
+        let k_conf = heap.intern("configurable");
+        heap.set_object_prop(desc_obj, k_value, val);
+        heap.set_object_prop(desc_obj, k_writable, JsValue::TRUE);
+        heap.set_object_prop(desc_obj, k_enum, JsValue::TRUE);
+        heap.set_object_prop(desc_obj, k_conf, JsValue::TRUE);
+        return Some(JsValue::from_obj_id(desc_obj));
+    }
     let attrs = heap.get_own_prop_attrs(oid, pkey)?;
     let desc_obj = heap.alloc_object();
     match attrs.kind {
@@ -3557,7 +3582,7 @@ fn object_get_own_property_descriptors(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let result = heap.alloc_object();
     if let Some(oid) = target.as_obj_id() {
-        for k in heap.object_own_all_keys(oid) {
+        for k in heap.object_own_all_keys_mut(oid) {
             if let Some(desc) = build_descriptor_obj(heap, oid, PropKey::Str(k)) {
                 heap.set_object_prop(result, k, desc);
             }
@@ -3579,7 +3604,7 @@ fn object_get_own_property_names(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_all_keys(oid)
+        heap.object_own_all_keys_mut(oid)
             .into_iter()
             .map(JsValue::from_str_id)
             .collect()

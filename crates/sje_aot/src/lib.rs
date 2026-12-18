@@ -84,7 +84,7 @@ impl AotEngine {
                 .last_error
                 .unwrap_or_else(|| JsError::error("Unknown native exception")))
         } else {
-            if !heap.microtasks.is_empty() {
+            if heap.has_pending_microtask_work() {
                 heap.drain_microtasks(vm)?;
             }
             Ok(JsValue::from_raw_bits(raw))
@@ -143,6 +143,17 @@ mod tests {
         };
 
         (out_vm, out_aot)
+    }
+
+    fn run_aot_native_err(src: &str) -> (bool, Vec<String>) {
+        let m = compile_source(src, "parity.js").unwrap();
+        let engine = AotEngine::compile(&m).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        let mut h = Heap::new();
+        h.enable_output_capture();
+        let mut vm = Vm::new(m, &mut h);
+        let is_err = engine.execute(&mut vm, &mut h).is_err();
+        (is_err, h.captured_output().to_vec())
     }
 
     #[test]
@@ -227,6 +238,37 @@ mod tests {
             "const d = new Date('2026-06-15T00:00:00Z'); const s = new Set([1, 2]).union(new Set([2, 3])); [d.getUTCFullYear(), Math.sumPrecise([1e20, 1, -1e20]), [...s].join(','), JSON.stringify({ n: JSON.rawJSON('99') })].join('|');",
         );
         assert_eq!(vm, "2026|1|1,2,3|{\"n\":99}");
+        assert_eq!(vm, aot);
+
+        // Object spread getter exception aborts AOT execution without running later side effects
+        let (is_err, output) = run_aot_native_err(
+            "const o = { get x() { throw new Error('boom'); } }; const copy = { ...o }; console.log('after'); copy;",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { delete this.b; return 1; }, b: 2 }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "let bRead = false; const s = { get a() { Object.defineProperty(this, 'b', { enumerable: false }); return 1; }, get b() { bRead = true; return 2; } }; [Object.keys({ ...s }).join(','), bRead].join('|');",
+        );
+        assert_eq!(vm, "a|false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { Object.defineProperty(this, 'b', { enumerable: true }); return 1; } }; Object.defineProperty(s, 'b', { value: 2, enumerable: false, configurable: true }); const c = { ...s }; [Object.keys(c).join(','), c.b].join('|');",
+        );
+        assert_eq!(vm, "a,b|2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const s = { get a() { this.added = 9; return 1; } }; Object.keys({ ...s }).join(',');",
+        );
+        assert_eq!(vm, "a");
         assert_eq!(vm, aot);
     }
 
