@@ -1022,6 +1022,16 @@ mod tests {
             "let box = 3; const a = [1]; const ok = Reflect.defineProperty(a, '0', { get() { return box; }, set(v) { box = v * 2; }, enumerable: true, configurable: true }); const before = a[0]; const setOk = Reflect.set(a, '0', 5);\n[ok, before, setOk, a[0]].join(',');",
         );
         assert_eq!(out, "true,3,true,10");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { a.length = 0; return 1; }, enumerable: true, configurable: true });\nObject.values(a).join(',');",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { a.length = 0; return 1; }, enumerable: true, configurable: true });\nObject.entries(a).map((e) => e.join(':')).join(',');",
+        );
+        assert_eq!(out, "0:1");
     }
 
     fn run_js_with_gc(src: &str) -> String {
