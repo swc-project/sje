@@ -123,6 +123,15 @@ struct LinkedModule {
     key: String,
     ns: ObjId,
     init_proto: u32,
+    deps: Vec<String>,
+}
+
+enum ModuleEvalState {
+    Linked,
+    Instantiated { eval_fn: JsValue, deps: Vec<String> },
+    Evaluating { eval_fn: JsValue },
+    Evaluated,
+    Failed(JsError),
 }
 
 /// High-performance register bytecode virtual machine.
@@ -135,7 +144,7 @@ pub struct Vm {
     module_meta: HashMap<String, ObjId>,
     virtual_modules: HashMap<String, String>,
     module_stack: Vec<String>,
-    pending_module_evals: Vec<JsValue>,
+    module_states: HashMap<String, ModuleEvalState>,
 }
 
 impl Vm {
@@ -151,7 +160,7 @@ impl Vm {
             module_meta: HashMap::new(),
             virtual_modules: HashMap::new(),
             module_stack: Vec::new(),
-            pending_module_evals: Vec::new(),
+            module_states: HashMap::new(),
         }
     }
 
@@ -183,20 +192,30 @@ impl Vm {
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
+        self.module_states
+            .insert(key.clone(), ModuleEvalState::Linked);
         let mut newly_cached = vec![(key.clone(), ns)];
         let mut linked = Vec::new();
-        if let Err(err) =
-            self.link_module_deps(heap, &key, &root_deps, &mut linked, &mut newly_cached)
-        {
-            self.rollback_modules(&newly_cached);
-            return Err(err);
-        }
+        let dep_keys = match self.link_module_deps(
+            heap,
+            &key,
+            &root_deps,
+            &mut linked,
+            &mut newly_cached,
+        ) {
+            Ok(dep_keys) => dep_keys,
+            Err(err) => {
+                self.rollback_modules(&newly_cached);
+                return Err(err);
+            }
+        };
         linked.push(LinkedModule {
-            key,
+            key: key.clone(),
             ns,
             init_proto: 0,
+            deps: dep_keys,
         });
-        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached)?;
+        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         if !heap.microtasks.is_empty() {
             heap.drain_microtasks(self)?;
         }
@@ -283,6 +302,7 @@ impl Vm {
         for (key, ns) in entries {
             self.module_cache.remove(key);
             self.module_key_by_ns.remove(ns);
+            self.module_states.remove(key);
         }
     }
 
@@ -293,12 +313,14 @@ impl Vm {
         deps: &[(String, bool)],
         linked: &mut Vec<LinkedModule>,
         newly_cached: &mut Vec<(String, ObjId)>,
-    ) -> JsResult<()> {
+    ) -> JsResult<Vec<String>> {
+        let mut dep_keys = Vec::with_capacity(deps.len());
         for (spec, is_json) in deps {
             let dep_key = self.resolve_module_key_with_referrer(spec, Some(referrer));
             self.link_module_recursive(heap, &dep_key, spec, *is_json, linked, newly_cached)?;
+            dep_keys.push(dep_key);
         }
-        Ok(())
+        Ok(dep_keys)
     }
 
     fn link_module_recursive(
@@ -328,9 +350,13 @@ impl Vm {
             let parsed = sje_runtime::json::json_parse(heap, &source)?;
             let def_key = heap.intern("default");
             heap.set_object_prop(ns, def_key, parsed);
+            self.module_states
+                .insert(key.to_owned(), ModuleEvalState::Evaluated);
             return Ok(ns);
         }
 
+        self.module_states
+            .insert(key.to_owned(), ModuleEvalState::Linked);
         let compiled =
             compile_module_source(&source, key).map_err(|e| JsError::syntax_error(e.message))?;
         let deps: Vec<(String, bool)> = compiled
@@ -340,11 +366,12 @@ impl Vm {
             .collect();
         let init_proto = self.append_module(compiled, heap);
 
-        self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
+        let dep_keys = self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
         linked.push(LinkedModule {
             key: key.to_owned(),
             ns,
             init_proto,
+            deps: dep_keys,
         });
         Ok(ns)
     }
@@ -354,18 +381,24 @@ impl Vm {
         heap: &mut Heap,
         linked: &[LinkedModule],
         newly_cached: &[(String, ObjId)],
+        root_key: &str,
     ) -> JsResult<()> {
-        let eval_root_base = self.pending_module_evals.len();
-
         // Phase 1b: Instantiate every newly linked module before evaluating any body.
         for m in linked {
             self.module_stack.push(m.key.clone());
             let init_res = self.call_module_proto(heap, m.init_proto, m.ns);
             self.module_stack.pop();
             match init_res {
-                Ok(eval_fn) => self.pending_module_evals.push(eval_fn),
+                Ok(eval_fn) => {
+                    self.module_states.insert(
+                        m.key.clone(),
+                        ModuleEvalState::Instantiated {
+                            eval_fn,
+                            deps: m.deps.clone(),
+                        },
+                    );
+                }
                 Err(err) => {
-                    self.pending_module_evals.truncate(eval_root_base);
                     self.rollback_modules(newly_cached);
                     return Err(err);
                 }
@@ -373,33 +406,55 @@ impl Vm {
         }
 
         // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
-        for (idx, m) in linked.iter().enumerate() {
-            let eval_fn = self.pending_module_evals[eval_root_base + idx];
-            let Some(fid) = eval_fn.as_func_id() else {
-                continue;
-            };
-            let eval_proto = heap.get_closure(fid).proto_id;
-            self.module_stack.push(m.key.clone());
-            let eval_res =
-                self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
-            self.module_stack.pop();
-            if let Err(err) = eval_res {
-                self.pending_module_evals.truncate(eval_root_base);
-                for rem in &linked[idx..] {
-                    self.module_cache.remove(&rem.key);
-                    self.module_key_by_ns.remove(&rem.ns);
-                }
+        self.evaluate_module_by_key(heap, root_key)
+    }
+
+    fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        let (eval_fn, deps) = match self.module_states.get(key) {
+            Some(
+                ModuleEvalState::Evaluated
+                | ModuleEvalState::Evaluating { .. }
+                | ModuleEvalState::Linked,
+            )
+            | None => return Ok(()),
+            Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
+            Some(ModuleEvalState::Instantiated { eval_fn, deps }) => (*eval_fn, deps.clone()),
+        };
+
+        // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
+        self.module_states
+            .insert(key.to_owned(), ModuleEvalState::Evaluating { eval_fn });
+
+        for dep_key in &deps {
+            if let Err(err) = self.evaluate_module_by_key(heap, dep_key) {
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
                 return Err(err);
             }
         }
 
-        self.pending_module_evals.truncate(eval_root_base);
+        if let Some(fid) = eval_fn.as_func_id() {
+            let eval_proto = heap.get_closure(fid).proto_id;
+            self.module_stack.push(key.to_owned());
+            let eval_res =
+                self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+            self.module_stack.pop();
+            if let Err(err) = eval_res {
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+                return Err(err);
+            }
+        }
+
+        self.module_states
+            .insert(key.to_owned(), ModuleEvalState::Evaluated);
         Ok(())
     }
 
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
         let key = self.resolve_module_key(spec);
         if let Some(&ns) = self.module_cache.get(&key) {
+            self.evaluate_module_by_key(heap, &key)?;
             return Ok(ns);
         }
         let mut newly_cached = Vec::new();
@@ -419,7 +474,7 @@ impl Vm {
             }
         };
         if !linked.is_empty() {
-            self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached)?;
+            self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         }
         Ok(ns)
     }
@@ -2494,11 +2549,20 @@ impl Vm {
                 + self.frames.len() * 4
                 + self.module_cache.len()
                 + self.module_meta.len()
-                + self.pending_module_evals.len(),
+                + self.module_states.len(),
         );
         roots.extend_from_slice(&self.regs);
         roots.extend_from_slice(&self.prepared.consts);
-        roots.extend_from_slice(&self.pending_module_evals);
+        for state in self.module_states.values() {
+            match state {
+                ModuleEvalState::Instantiated { eval_fn, .. }
+                | ModuleEvalState::Evaluating { eval_fn } => roots.push(*eval_fn),
+                ModuleEvalState::Failed(JsError::Thrown(val)) => roots.push(*val),
+                ModuleEvalState::Linked
+                | ModuleEvalState::Evaluated
+                | ModuleEvalState::Failed(JsError::Runtime { .. }) => {}
+            }
+        }
         for &oid in self.module_cache.values() {
             roots.push(JsValue::from_obj_id(oid));
         }

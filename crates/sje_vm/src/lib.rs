@@ -751,6 +751,60 @@ mod tests {
             ],
         );
         assert_eq!(out, "c\na\nb\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const b = await import('./b.mjs'); console.log('a:' + b.x);",
+                ),
+                ("b.mjs", "console.log('b'); export const x = 1;"),
+            ],
+        );
+        assert_eq!(out, "b\na:1\nentry");
+
+        let out = run_esm_with_gc(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const b = await import('./b.mjs'); console.log('a:' + b.x);",
+                ),
+                (
+                    "b.mjs",
+                    "import { c } from './c.mjs'; console.log('b'); export const x = c + 1;",
+                ),
+                ("c.mjs", "console.log('c'); export const c = 10;"),
+            ],
+            Some(1),
+        );
+        assert_eq!(out, "c\nb\na:11\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                (
+                    "a.mjs",
+                    "const x = await import('./x.mjs'); console.log('a:' + x.val);",
+                ),
+                (
+                    "x.mjs",
+                    "import { b } from './b.mjs'; export const val = b + 1;",
+                ),
+                ("b.mjs", "console.log('b'); export const b = 41;"),
+            ],
+        );
+        assert_eq!(out, "b\na:42\nentry");
+
+        let out = run_esm(
+            "import './a.mjs'; console.log('entry');",
+            &[(
+                "a.mjs",
+                "export const first = 1; const selfNs = await import('./a.mjs'); const entryNs = await import('./entry.mjs'); console.log(selfNs.first + ':' + typeof entryNs);",
+            )],
+        );
+        assert_eq!(out, "1:object\nentry");
     }
 
     fn run_js_with_gc(src: &str) -> String {
