@@ -392,7 +392,10 @@ mod tests {
         let out = run_js(
             "function tag(s) { const old = s[0]; const oldRaw = s.raw[0]; s[0] = 'bad'; s.raw[0] = 'badRaw'; s.length = 0; s.raw.length = 0; delete s[0]; let pushed = false; try { s.push('x'); } catch { pushed = true; } return [old, oldRaw, s.length, s.raw.length, Object.isFrozen(s), Object.isFrozen(s.raw), pushed].join(':'); }\nfunction f() { return tag`a\\nb`; }\n[f(), f()].join(',');",
         );
-        assert_eq!(out, "a\nb:a\\nb:1:1:true:true:true,a\nb:a\\nb:1:1:true:true:true");
+        assert_eq!(
+            out,
+            "a\nb:a\\nb:1:1:true:true:true,a\nb:a\\nb:1:1:true:true:true"
+        );
 
         let out = run_js(
             "const obj = { a: 10, b: 20, [Symbol.unscopables]: { b: true } }; let b = 99; let out = 0; with (obj) { out = a + b; }\nout;",
