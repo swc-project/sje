@@ -2753,6 +2753,7 @@ fn array_join(
     let aid = require_array(this_val)?;
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
+    let len = heap.get_array(aid).elements.len();
     let sep = match args.first().copied() {
         Some(v) if !v.is_undefined() => {
             let sid_res = heap.to_string_checked(invoker, v);
@@ -2772,7 +2773,6 @@ fn array_join(
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
     heap.active_array_joins.push(aid);
-    let len = heap.get_array(aid).elements.len();
     let res = (|| -> JsResult<String> {
         let mut out = String::new();
         for idx in 0..len {

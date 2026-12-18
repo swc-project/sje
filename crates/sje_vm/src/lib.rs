@@ -2069,6 +2069,21 @@ mod tests {
         let out = run_js("const a = []; a[0] = a; a.join();");
         assert_eq!(out, "");
 
+        let run_join_sep = |body: &str| {
+            run_js(&format!(
+                "const a = [1, 2]; a.join({{ toString() {{ {body} }} }});"
+            ))
+        };
+
+        let out = run_join_sep("a.pop(); return ',';");
+        assert_eq!(out, "1,");
+
+        let out = run_join_sep("a.push(3); return ',';");
+        assert_eq!(out, "1,2");
+
+        let out = run_join_sep("a[1] = 9; return '|';");
+        assert_eq!(out, "1|9");
+
         let out = run_js(
             "const enc = encodeURIComponent('a b&c=한'); const dec = decodeURIComponent(enc); const uri = encodeURI('https://ex.com/a b?x=1'); [enc, dec, decodeURI(uri)].join('|');",
         );
