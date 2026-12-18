@@ -501,6 +501,18 @@ mod tests {
         assert_eq!(vm, "123,6,ok");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both(
+            "const a = [1]; a.tag = true; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true });\na[0];",
+        );
+        assert_eq!(vm, "7");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const a = [1]; a.tag = true; Reflect.defineProperty(a, '0', { value: 2, writable: false, configurable: true }); a[0] = 9;\na[0];",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
         // Layer 5 TypedArray, DataView, base64/hex, and Atomics parity
         let (vm, aot) = run_both(
             "const a = new Int32Array(4); for (let i = 0; i < 4; i++) a[i] = i * 10; Atomics.add(a, 2, 5); [a[2], Uint8Array.fromHex('4142').toBase64()].join(',');",
