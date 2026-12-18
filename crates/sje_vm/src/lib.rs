@@ -78,6 +78,13 @@ mod tests {
             ),
             "boom!"
         );
+
+        assert_eq!(
+            run_js(
+                "let res = ''; try { ({ ...{ get x() { throw 'boom'; } } }); } catch (e) { res = e; } finally { res += '!'; }\nres;"
+            ),
+            "boom!"
+        );
     }
 
     #[test]

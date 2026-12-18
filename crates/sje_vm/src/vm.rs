@@ -1617,12 +1617,16 @@ impl Vm {
                     ) {
                         let src_val = self.regs[base + src as usize];
                         let keys = heap.object_own_keys_mut(src_oid);
-                        for k in keys {
-                            let v = heap.get_property_invoker(self, src_val, k)?;
-                            heap.set_object_prop(dst_oid, k, v);
-                        }
+                        keys.into_iter()
+                            .try_for_each(|k| {
+                                let v = heap.get_property_invoker(self, src_val, k)?;
+                                heap.set_object_prop(dst_oid, k, v);
+                                Ok(())
+                            })
+                            .map(|()| None)
+                    } else {
+                        Ok(None)
                     }
-                    Ok(None)
                 }
                 Instr::GetProp { dst, obj, key, ic } => {
                     let target = self.regs[base + obj as usize];
