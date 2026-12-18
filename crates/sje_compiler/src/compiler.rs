@@ -408,6 +408,8 @@ struct ModuleCompiler<'a, 's, B> {
     exported_locals: FxHashMap<String, Vec<String>>,
     /// Counter for synthetic module namespace locals.
     next_ns_id: u32,
+    /// Counter for synthetic compiler-internal locals (computed class keys, private brands).
+    next_synth_id: u32,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -431,6 +433,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             imported_bindings: FxHashMap::default(),
             exported_locals: FxHashMap::default(),
             next_ns_id: 0,
+            next_synth_id: 0,
         }
     }
 
@@ -710,6 +713,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .upvalue_map
             .insert(name.to_owned(), uv_idx);
         Some(VarStorage::Upvalue(uv_idx))
+    }
+
+    fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
+        let storage = self
+            .resolve_variable(name)
+            .expect("synthetic lexical variable must exist");
+        match storage {
+            VarStorage::LocalReg(r) => {
+                if dst != r {
+                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                }
+            }
+            VarStorage::LocalCell(slot) => {
+                self.cur_mut().emit(Instr::GetLocalCell { dst, slot });
+            }
+            VarStorage::Upvalue(idx) => {
+                self.cur_mut().emit(Instr::GetUpval { dst, idx });
+            }
+        }
     }
 
     fn emit_load_var(&mut self, dst: u16, name: &str) {
@@ -2911,6 +2933,85 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|id| self.ast.get_node_in_sub_range(id))
             .collect();
 
+        // Capture outer declaration scope before entering any synthetic class scope so the
+        // class binding remains visible after the synthetic scope is left.
+        let outer_is_global = self.cur().is_top_level && self.cur().scope_depth == 0;
+        let decl_storage = if bind_decl && !outer_is_global && let Some(ref cname) = name {
+            let sym = cls
+                .id(self.ast)
+                .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
+            let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+            Some(self.cur_mut().declare_local(cname.clone(), captured))
+        } else {
+            None
+        };
+
+        let has_computed_keys = elements.iter().any(|&elem| match self.ast.class_element_data(elem) {
+            ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
+            ClassElementData::MethodDefinition(md) => {
+                md.kind(self.ast) != MethodDefinitionKind::Constructor && md.computed(self.ast)
+            }
+            _ => false,
+        });
+        let entered_class_scope = has_computed_keys;
+        if entered_class_scope {
+            self.enter_scope();
+        }
+
+        let save = self.cur().next_reg;
+
+        // Evaluate heritage (`extends`) before computed element keys (ECMA-262).
+        let super_reg = if let Some(super_cls) = cls.super_class(self.ast) {
+            let r = self.cur_mut().alloc_reg();
+            self.compile_expr_into(super_cls, r)?;
+            Some(r)
+        } else {
+            None
+        };
+
+        // Evaluate all computed element property keys once in source order at class definition time.
+        let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
+        let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
+        for (elem_idx, &elem) in elements.iter().enumerate() {
+            match self.ast.class_element_data(elem) {
+                ClassElementData::PropertyDefinition(pd) if pd.computed(self.ast) => {
+                    let key_save = self.cur().next_reg;
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
+                    self.cur_mut().emit(Instr::ToPropKey {
+                        dst: key_reg,
+                        src: key_reg,
+                    });
+                    let synth_id = self.next_synth_id;
+                    self.next_synth_id += 1;
+                    let synth_name = format!("__cls_key_{synth_id}");
+                    let storage = self
+                        .cur_mut()
+                        .declare_local_with_const(synth_name.clone(), true, true);
+                    let VarStorage::LocalCell(slot) = storage else {
+                        unreachable!()
+                    };
+                    self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+                    self.cur_mut().emit(Instr::SetLocalCell { slot, src: key_reg });
+                    self.cur_mut().next_reg = key_save;
+                    computed_field_keys.insert(elem_idx, synth_name);
+                }
+                ClassElementData::MethodDefinition(md)
+                    if md.kind(self.ast) != MethodDefinitionKind::Constructor
+                        && md.computed(self.ast) =>
+                {
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                    self.cur_mut().emit(Instr::ToPropKey {
+                        dst: key_reg,
+                        src: key_reg,
+                    });
+                    computed_method_keys.insert(elem_idx, key_reg);
+                }
+                _ => {}
+            }
+        }
+
         // Push a fresh private scope for this class body and pre-register all `#private` names.
         self.private_scopes.push(FxHashMap::default());
         for &elem in &elements {
@@ -2943,30 +3044,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut static_methods = Vec::new();
         let mut static_inits = Vec::new();
 
-        for &elem in &elements {
+        for (elem_idx, &elem) in elements.iter().enumerate() {
             match self.ast.class_element_data(elem) {
                 ClassElementData::MethodDefinition(md) => {
                     if md.kind(self.ast) == MethodDefinitionKind::Constructor {
                         ctor_fn = Some(md.value(self.ast));
                     } else if md.r#static(self.ast) {
-                        static_methods.push(md);
+                        static_methods.push((elem_idx, md));
                     } else if !md.computed(self.ast)
                         && self.private_key_name(md.key(self.ast)).is_some()
                     {
                         instance_private_methods.push(md);
                     } else {
-                        instance_methods.push(md);
+                        instance_methods.push((elem_idx, md));
                     }
                 }
                 ClassElementData::PropertyDefinition(pd) => {
                     if pd.r#static(self.ast) {
-                        static_inits.push(elem);
+                        static_inits.push((elem_idx, elem));
                     } else {
-                        instance_fields.push(pd);
+                        instance_fields.push((elem_idx, pd));
                     }
                 }
                 ClassElementData::StaticBlock(_) => {
-                    static_inits.push(elem);
+                    static_inits.push((elem_idx, elem));
                 }
                 _ => {}
             }
@@ -3034,7 +3135,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
 
                 // Initialize instance fields (public and private).
-                for pd in &instance_fields {
+                for &(elem_idx, pd) in &instance_fields {
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(init_expr) = pd.value(self.ast) {
                         self.compile_expr_into(init_expr, val_reg)?;
@@ -3051,9 +3152,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             val: val_reg,
                             kind: 0,
                         });
-                    } else if pd.computed(self.ast) {
+                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
+                        self.emit_load_lexical_var(key_reg, key_var);
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: this_reg,
                             key: key_reg,
@@ -3084,7 +3185,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             proto_id: ctor_proto_id,
         });
 
-        let save = self.cur().next_reg;
         let proto_reg = self.cur_mut().alloc_reg();
         let proto_key = self.intern_str("prototype");
         let ic = self.cur_mut().alloc_ic();
@@ -3116,10 +3216,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
-        if let Some(super_cls) = cls.super_class(self.ast) {
-            let super_reg = self.cur_mut().alloc_reg();
+        if let Some(super_reg) = super_reg {
             let super_proto_reg = self.cur_mut().alloc_reg();
-            self.compile_expr_into(super_cls, super_reg)?;
             let ic2 = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst: super_proto_reg,
@@ -3139,7 +3237,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Install instance public methods & getters/setters on prototype.
-        for md in instance_methods {
+        for (elem_idx, md) in instance_methods {
             let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -3150,12 +3248,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: fn_reg,
                 home: proto_reg,
             });
-            self.emit_install_class_method(proto_reg, fn_reg, md)?;
+            self.emit_install_class_method(
+                proto_reg,
+                fn_reg,
+                md,
+                computed_method_keys.get(&elem_idx).copied(),
+            )?;
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Install static methods & getters/setters on constructor.
-        for md in static_methods {
+        for (elem_idx, md) in static_methods {
             let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -3182,31 +3285,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     kind,
                 });
             } else {
-                self.emit_install_class_method(dst, fn_reg, md)?;
+                self.emit_install_class_method(
+                    dst,
+                    fn_reg,
+                    md,
+                    computed_method_keys.get(&elem_idx).copied(),
+                )?;
             }
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
         // Bind class declaration name before static fields/blocks run (ECMA-262).
         if bind_decl && let Some(ref cname) = name {
-            if self.cur().is_top_level && self.cur().scope_depth == 0 {
+            if outer_is_global {
                 let name_id = self.intern_str(cname);
                 self.cur_mut().emit(Instr::SetGlobal {
                     name: name_id,
                     src: dst,
                 });
-            } else {
-                let sym = cls
-                    .id(self.ast)
-                    .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                let storage = self.cur_mut().declare_local(cname.clone(), captured);
+            } else if let Some(storage) = decl_storage {
                 self.emit_store_storage(storage, dst);
             }
         }
 
         // Execute static fields & static blocks in source order with `this = classCtor`.
-        for elem in static_inits {
+        for (elem_idx, elem) in static_inits {
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) => {
                     let val_reg = self.cur_mut().alloc_reg();
@@ -3251,9 +3354,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             val: val_reg,
                             kind: 0,
                         });
-                    } else if pd.computed(self.ast) {
+                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
+                        self.emit_load_lexical_var(key_reg, key_var);
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
@@ -3311,6 +3414,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         self.private_scopes.pop();
+        if entered_class_scope {
+            self.leave_scope();
+        }
         self.cur_mut().next_reg = save;
         Ok(name)
     }
@@ -3320,22 +3426,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         target_obj: u16,
         fn_reg: u16,
         md: MethodDefinition<B>,
+        precomputed_key: Option<u16>,
     ) -> Result<(), CompileError> {
         let kind = md.kind(self.ast);
         if kind == MethodDefinitionKind::Get || kind == MethodDefinitionKind::Set {
-            let key_reg = self.cur_mut().alloc_reg();
-            if md.computed(self.ast) {
-                self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-                let sid = self.intern_str(&mname);
-                let cid = self.add_const(ConstValue::Str(sid));
-                self.cur_mut().emit(Instr::LoadConst {
-                    dst: key_reg,
-                    idx: cid,
-                });
+            let key_reg = if let Some(kreg) = precomputed_key {
+                kreg
             } else {
-                self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            }
+                let key_reg = self.cur_mut().alloc_reg();
+                if md.computed(self.ast) {
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
+                    let sid = self.intern_str(&mname);
+                    let cid = self.add_const(ConstValue::Str(sid));
+                    self.cur_mut().emit(Instr::LoadConst {
+                        dst: key_reg,
+                        idx: cid,
+                    });
+                } else {
+                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                }
+                key_reg
+            };
             self.cur_mut().emit(Instr::DefineAccessor {
                 obj: target_obj,
                 key: key_reg,
@@ -3344,7 +3456,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             return Ok(());
         }
-        if md.computed(self.ast) {
+        if let Some(key_reg) = precomputed_key {
+            self.cur_mut().emit(Instr::DefineDataProp {
+                obj: target_obj,
+                key: key_reg,
+                val: fn_reg,
+            });
+        } else if md.computed(self.ast) {
             let key_reg = self.cur_mut().alloc_reg();
             self.compile_property_key_expr(md.key(self.ast), key_reg)?;
             self.cur_mut().emit(Instr::DefineDataProp {
@@ -5317,6 +5435,17 @@ fn compute_captured_symbols(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
     captured
 }
 
-fn enclosing_function_scope(semantic: &Semantic<'_>, scope_id: ScopeId) -> ScopeId {
-    semantic.scope(scope_id).hoist_target
+fn enclosing_function_scope(semantic: &Semantic<'_>, mut scope_id: ScopeId) -> ScopeId {
+    loop {
+        let scope = semantic.scope(scope_id);
+        if scope.kind.is_hoist_target()
+            || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
+        {
+            return scope_id;
+        }
+        match scope.parent {
+            Some(parent) => scope_id = parent,
+            None => return scope_id,
+        }
+    }
 }

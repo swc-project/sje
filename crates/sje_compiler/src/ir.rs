@@ -350,6 +350,10 @@ pub enum Instr {
         key: u16,
         val: u16,
     },
+    ToPropKey {
+        dst: u16,
+        src: u16,
+    },
     DeleteElem {
         dst: u16,
         obj: u16,

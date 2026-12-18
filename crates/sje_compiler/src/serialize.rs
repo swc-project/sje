@@ -644,6 +644,7 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::DefineDataProp { obj, key, val } => {
             write_rrr(out, 110, obj, key, val);
         }
+        Instr::ToPropKey { dst, src } => write_rr(out, 111, dst, src),
         Instr::Nop => out.push(73),
     }
 }
@@ -1136,6 +1137,10 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
             obj: cur.read_u16()?,
             key: cur.read_u16()?,
             val: cur.read_u16()?,
+        },
+        111 => Instr::ToPropKey {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

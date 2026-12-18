@@ -257,6 +257,21 @@ mod tests {
         assert_eq!(out, "0|1|2|3|x,y");
 
         let out = run_js(
+            "let n = 0; class C { [++n] = 1; } const a = new C(); const b = new C(); [n, Object.keys(a)[0], Object.keys(b)[0]].join(',');",
+        );
+        assert_eq!(out, "1,1,1");
+
+        let out = run_js(
+            "const log = []; const kObj = { toString() { log.push('toStr'); return 'p'; } };\nclass C { [kObj] = (log.push('inst'), 10); static [(log.push('sk'), 's')] = (log.push('sv'), 20); }\nconst c1 = new C(); const c2 = new C(); [c1.p, c2.p, C.s, log.join(',')].join('|');",
+        );
+        assert_eq!(out, "10|10|20|toStr,sk,sv,inst,inst");
+
+        let out = run_js(
+            "const classes = []; for (let i = 0; i < 3; i++) { classes.push(class { ['k' + i] = i * 10; }); }\nclasses.map((K, i) => new K()['k' + i]).join(',');",
+        );
+        assert_eq!(out, "0,10,20");
+
+        let out = run_js(
             "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",
         );
         assert_eq!(out, "false,true");
