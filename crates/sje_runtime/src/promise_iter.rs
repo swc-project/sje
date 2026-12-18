@@ -815,7 +815,7 @@ impl Heap {
             };
             v
         } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
-            obj.slots[slot as usize]
+            obj.get_slot(slot as usize)
         } else {
             return false;
         };
@@ -833,7 +833,7 @@ impl Heap {
             return false;
         };
         let obj = self.get_object(oid);
-        obj.prototype == Some(self.protos.iterator_proto)
+        obj.prototype() == Some(self.protos.iterator_proto)
             && !self.has_own_object_prop(oid, next_key)
             && self.is_builtin_proto_str_fn(
                 self.protos.iterator_proto,
@@ -1718,12 +1718,12 @@ fn iterator_from(
     };
     // If already inherits from Iterator.prototype, return directly.
     if let Some(oid) = iter.as_obj_id() {
-        let mut cur = heap.get_object(oid).prototype;
+        let mut cur = heap.get_object(oid).prototype();
         while let Some(p) = cur {
             if p == heap.protos.iterator_proto {
                 return Ok(iter);
             }
-            cur = heap.get_object(p).prototype;
+            cur = heap.get_object(p).prototype();
         }
     }
     let proto = heap.protos.iterator_proto;

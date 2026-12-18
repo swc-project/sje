@@ -1262,4 +1262,59 @@ mod tests {
         assert_eq!(vm, "4");
         assert_eq!(vm, aot);
     }
+
+    #[test]
+    fn object_inline_slots_parity() {
+        fn run_both_gc(src: &str, gc_threshold: usize) -> (String, String, usize) {
+            let m1 = compile_source(src, "inline_gc.js").unwrap();
+            let mut h1 = Heap::new();
+            h1.gc_threshold = gc_threshold;
+            let mut vm1 = Vm::new(m1, &mut h1);
+            let v1 = vm1.run(&mut h1).unwrap();
+            let out_vm = h1.value_to_string(v1);
+
+            let m2 = compile_source(src, "inline_gc.js").unwrap();
+            let engine = AotEngine::compile(&m2).unwrap();
+            assert_all_native(&m2, &engine);
+            let mut h2 = Heap::new();
+            h2.gc_threshold = gc_threshold;
+            let mut vm2 = Vm::new(m2, &mut h2);
+            let v2 = engine.execute(&mut vm2, &mut h2).unwrap();
+            let out_aot = h2.value_to_string(v2);
+
+            (out_vm, out_aot, h2.gc_collections)
+        }
+
+        let (vm, aot) = run_both_native(
+            "function sum4(o) { return o.a + o.b + o.c + o.d; }\nlet s = 0; for (let i = 0; i < 10; i++) { const o = { a: i, b: i + 1, c: i + 2, d: i + 3 }; o.b = o.b * 2; s += sum4(o); }\ns;",
+        );
+        assert_eq!(vm, "295");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function readAll(o) { return o.a + o.b + o.c + o.d + o.e + o.f; }\nconst o = { a: 1, b: 2, c: 3, d: 4 }; o.e = 5; o.f = 6; o.a = 10; o.f = 60;\nreadAll(o) + readAll(o);",
+        );
+        assert_eq!(vm, "168");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function read6(o) { return o.a + o.b + o.c + o.d + o.e + o.f; }\nlet total = 0; for (let i = 0; i < 8; i++) { const o = { a: i, b: 1, c: 2, d: 3, e: 4, f: 5 }; o.e += i; total += read6(o); }\ntotal;",
+        );
+        assert_eq!(vm, "176");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfunction bump(p) { p.x = p.x + 1; p.y = p.y + 2; return p.x + p.y; }\nfunction sumSpilled(o) { return o.a + o.b + o.c + o.d + o.e; }\nconst first = new Point(10, 20); const wide = { a: 1, b: 2, c: 3, d: 4 }; wide.e = 5;\nconst keep = []; for (let i = 0; i < 1200; i++) keep.push(new Point(i, i + 1));\nlet acc = bump(first) + bump(first) + sumSpilled(wide);\nfor (let i = 0; i < keep.length; i += 200) acc += bump(keep[i]);\nacc;",
+        );
+        assert_eq!(vm, "6108");
+        assert_eq!(vm, aot);
+
+        let (vm, aot, gcs) = run_both_gc(
+            "function Box(v) { this.v = v; }\nfunction Wide(a, b, c, e) { this.a = a; this.b = b; this.c = c; this.d = 3; this.e = e; }\nfunction run(n) { const rootInline = new Box(new Box(7)); const rootSpilled = new Wide(1, 2, 3, new Box(9)); for (let i = 0; i < n; i++) { let tmp = new Box(i); let tmp2 = new Wide(i, 1, 2, 4); rootInline.v.v += tmp.v - i; rootSpilled.e.v += tmp2.e - 4; } return rootInline.v.v + rootSpilled.e.v; }\nrun(400);",
+            20,
+        );
+        assert_eq!(vm, "16");
+        assert_eq!(vm, aot);
+        assert!(gcs > 0);
+    }
 }

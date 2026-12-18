@@ -238,13 +238,34 @@ pub enum PrivateSlot {
     Accessor { get: JsValue, set: JsValue },
 }
 
-/// Lazily allocated side-table for rarely-used object state (dictionary properties,
-/// symbol properties, non-default descriptors, private fields, and exotic payloads).
+/// Number of property slots stored inline directly inside [`JsObject`] before
+/// spilling to a heap `Vec<JsValue>` in [`ObjectRareData`].
+pub const INLINE_OBJECT_SLOTS: usize = 4;
+
+const SPILLED_SLOTS_SENTINEL: u8 = u8::MAX;
+const NO_PROTOTYPE: u32 = u32::MAX;
+
+#[inline(always)]
+fn encode_prototype(prototype: Option<ObjId>) -> u32 {
+    match prototype {
+        Some(id) => {
+            debug_assert!(id.0 != NO_PROTOTYPE);
+            id.0
+        }
+        None => NO_PROTOTYPE,
+    }
+}
+
+/// Lazily allocated side-table for rarely-used object state (spilled property slots,
+/// dictionary properties, symbol properties, non-default descriptors, private fields,
+/// and exotic payloads).
 ///
-/// Packing these behind one `Option<Box<ObjectRareData>>` shrinks [`JsObject`] to 48 bytes
-/// (fitting inside one 64-byte cache line) so plain object allocations and IC lookups stay fast.
+/// Packing these behind one `Option<Box<ObjectRareData>>` keeps [`JsObject`] and
+/// `Option<JsObject>` at 56 bytes (fitting inside one 64-byte cache line) while
+/// storing up to 4 property slots inline without heap allocation.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRareData {
+    pub spilled_slots: Option<Vec<JsValue>>,
     pub dict: Option<FxHashMap<StrId, JsValue>>,
     pub dict_order: Option<Vec<StrId>>,
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
@@ -267,39 +288,203 @@ const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
     OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_ATTRS | OBJ_FLAG_HAS_EXOTIC;
 
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
+///
+/// Up to [`INLINE_OBJECT_SLOTS`] property values live inline in `inline_slots`;
+/// adding a 5th property spills all slots into `rare.spilled_slots` and marks
+/// `inline_len = SPILLED_SLOTS_SENTINEL`.
 #[derive(Clone, Debug)]
 pub struct JsObject {
     pub shape_id: u32,
+    prototype_raw: u32,
     flags: u8,
+    inline_len: u8,
     pub is_error: bool,
-    pub prototype: Option<ObjId>,
-    pub slots: Vec<JsValue>,
+    inline_slots: [JsValue; INLINE_OBJECT_SLOTS],
     pub rare: Option<Box<ObjectRareData>>,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<JsObject>() <= 64);
+    assert!(core::mem::size_of::<Option<JsObject>>() <= 64);
+};
 
 impl JsObject {
     #[inline]
     pub fn new(prototype: Option<ObjId>) -> Self {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            prototype_raw: encode_prototype(prototype),
             flags: 0,
+            inline_len: 0,
             is_error: false,
-            prototype,
-            slots: Vec::new(),
+            inline_slots: [JsValue::UNDEFINED; INLINE_OBJECT_SLOTS],
             rare: None,
         }
     }
 
     #[inline]
     pub fn with_capacity(prototype: Option<ObjId>, cap: usize) -> Self {
-        Self {
-            shape_id: ShapeTable::EMPTY_SHAPE_ID,
-            flags: 0,
-            is_error: false,
-            prototype,
-            slots: Vec::with_capacity(cap),
-            rare: None,
+        if cap <= INLINE_OBJECT_SLOTS {
+            Self::new(prototype)
+        } else {
+            let mut rare = Box::new(ObjectRareData::default());
+            rare.spilled_slots = Some(Vec::with_capacity(cap));
+            Self {
+                shape_id: ShapeTable::EMPTY_SHAPE_ID,
+                prototype_raw: encode_prototype(prototype),
+                flags: 0,
+                inline_len: SPILLED_SLOTS_SENTINEL,
+                is_error: false,
+                inline_slots: [JsValue::UNDEFINED; INLINE_OBJECT_SLOTS],
+                rare: Some(rare),
+            }
         }
+    }
+
+    #[inline(always)]
+    pub fn prototype(&self) -> Option<ObjId> {
+        if self.prototype_raw == NO_PROTOTYPE {
+            None
+        } else {
+            Some(ObjId(self.prototype_raw))
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_prototype(&mut self, prototype: Option<ObjId>) {
+        self.prototype_raw = encode_prototype(prototype);
+    }
+
+    #[inline(always)]
+    pub fn is_spilled(&self) -> bool {
+        self.inline_len == SPILLED_SLOTS_SENTINEL
+    }
+
+    /// Reads a property slot value by index.
+    #[inline(always)]
+    pub fn get_slot(&self, slot: usize) -> JsValue {
+        if !self.is_spilled() {
+            debug_assert!(slot < self.inline_len as usize);
+            self.inline_slots[slot]
+        } else {
+            self.get_slot_spilled(slot)
+        }
+    }
+
+    #[inline]
+    fn get_slot_spilled(&self, slot: usize) -> JsValue {
+        self.rare
+            .as_deref()
+            .and_then(|r| r.spilled_slots.as_deref())
+            .expect("spilled object has spilled_slots")[slot]
+    }
+
+    /// Writes a property slot value by index.
+    #[inline(always)]
+    pub fn set_slot(&mut self, slot: usize, value: JsValue) {
+        if !self.is_spilled() {
+            debug_assert!(slot < self.inline_len as usize);
+            self.inline_slots[slot] = value;
+        } else {
+            self.set_slot_spilled(slot, value);
+        }
+    }
+
+    #[inline]
+    fn set_slot_spilled(&mut self, slot: usize, value: JsValue) {
+        self.rare
+            .as_deref_mut()
+            .and_then(|r| r.spilled_slots.as_deref_mut())
+            .expect("spilled object has spilled_slots")[slot] = value;
+    }
+
+    /// Appends a property slot value and returns the active slot storage pointer
+    /// for [`FastObjectView::slots`].
+    ///
+    /// Callers must only invoke this on a `JsObject` already residing in `Heap::objects`.
+    #[inline(always)]
+    pub fn push_slot(&mut self, value: JsValue) -> *mut u64 {
+        let len = self.inline_len as usize;
+        if len < INLINE_OBJECT_SLOTS {
+            self.inline_slots[len] = value;
+            self.inline_len = (len + 1) as u8;
+            self.inline_slots.as_mut_ptr() as *mut u64
+        } else {
+            self.push_slot_slow(value)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slot_slow(&mut self, value: JsValue) -> *mut u64 {
+        if self.inline_len == INLINE_OBJECT_SLOTS as u8 {
+            let mut vec = Vec::with_capacity(INLINE_OBJECT_SLOTS * 2);
+            vec.extend_from_slice(&self.inline_slots);
+            vec.push(value);
+            let ptr = vec.as_mut_ptr() as *mut u64;
+            self.rare_mut().spilled_slots = Some(vec);
+            self.inline_len = SPILLED_SLOTS_SENTINEL;
+            ptr
+        } else {
+            debug_assert!(self.is_spilled());
+            let vec = self
+                .rare
+                .as_deref_mut()
+                .and_then(|r| r.spilled_slots.as_mut())
+                .expect("spilled object has spilled_slots");
+            vec.push(value);
+            vec.as_mut_ptr() as *mut u64
+        }
+    }
+
+    /// Returns a slice of all live property slots (inline or spilled).
+    #[inline(always)]
+    pub fn slots_slice(&self) -> &[JsValue] {
+        if !self.is_spilled() {
+            &self.inline_slots[..self.inline_len as usize]
+        } else {
+            self.spilled_slots_slice()
+        }
+    }
+
+    #[inline]
+    fn spilled_slots_slice(&self) -> &[JsValue] {
+        self.rare
+            .as_deref()
+            .and_then(|r| r.spilled_slots.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the raw pointer to this object's inline slot array.
+    #[inline(always)]
+    pub(crate) fn inline_slots_mut_ptr(&mut self) -> *mut u64 {
+        self.inline_slots.as_mut_ptr() as *mut u64
+    }
+
+    /// Returns the raw pointer to this object's active slot buffer (inline or spilled).
+    ///
+    /// Callers must only invoke this on a `JsObject` already residing in `Heap::objects`.
+    #[inline(always)]
+    pub fn slots_mut_ptr(&mut self) -> *mut u64 {
+        if !self.is_spilled() {
+            self.inline_slots.as_mut_ptr() as *mut u64
+        } else {
+            self.rare
+                .as_deref_mut()
+                .and_then(|r| r.spilled_slots.as_mut())
+                .map_or(core::ptr::null_mut(), |v| v.as_mut_ptr() as *mut u64)
+        }
+    }
+
+    /// Clears all shape-mode property slots (called when transitioning to dictionary mode).
+    #[inline]
+    pub fn clear_slots(&mut self) {
+        if self.is_spilled()
+            && let Some(rare) = self.rare.as_deref_mut()
+        {
+            rare.spilled_slots = None;
+        }
+        self.inline_len = 0;
     }
 
     #[inline(always)]
@@ -809,16 +994,9 @@ impl Heap {
         };
 
         let mut objects = Vec::with_capacity(256);
-        let mut fast_objects = Vec::with_capacity(256);
         let mut alloc_proto = |proto: Option<ObjId>| -> ObjId {
             let id = ObjId(objects.len() as u32);
-            let obj = JsObject::new(proto);
-            fast_objects.push(FastObjectView {
-                slots: core::ptr::null_mut(),
-                shape_id: obj.shape_id,
-                flags: 0,
-            });
-            objects.push(Some(obj));
+            objects.push(Some(JsObject::new(proto)));
             id
         };
 
@@ -863,6 +1041,16 @@ impl Heap {
         ];
         let date_proto = alloc_proto(Some(object_proto));
         let global_obj = alloc_proto(Some(object_proto));
+
+        let mut fast_objects = Vec::with_capacity(objects.capacity());
+        for slot in &mut objects {
+            let obj = slot.as_mut().expect("prototype slot");
+            fast_objects.push(FastObjectView {
+                slots: obj.slots_mut_ptr(),
+                shape_id: obj.shape_id,
+                flags: 0,
+            });
+        }
 
         let mut symbols = Vec::with_capacity(32);
         let mut alloc_wk_sym = |desc: &str| -> SymId {
@@ -1286,48 +1474,67 @@ impl Heap {
         self.alloc_object_with_proto(Some(self.protos.object_proto))
     }
 
+    /// Inserts a newly constructed `JsObject` into `self.objects` and initializes
+    /// its `FastObjectView` after insertion so inline slot pointers point directly
+    /// into `self.objects`. Refreshes all inline views if `self.objects` reallocates.
+    #[inline]
+    fn alloc_object_inner(&mut self, obj: JsObject) -> ObjId {
+        self.alloc_since_gc += 1;
+        let shape_id = obj.shape_id;
+        if let Some(slot) = self.free_objects.pop() {
+            let idx = slot as usize;
+            let inserted = self.objects[idx].insert(obj);
+            let slots = inserted.slots_mut_ptr();
+            self.fast_objects[idx] = FastObjectView {
+                slots,
+                shape_id,
+                flags: 0,
+            };
+            ObjId(slot)
+        } else {
+            let old_cap = self.objects.capacity();
+            let idx = self.objects.len();
+            self.objects.push(Some(obj));
+            let slots = self.objects[idx]
+                .as_mut()
+                .expect("just pushed object")
+                .slots_mut_ptr();
+            self.fast_objects.push(FastObjectView {
+                slots,
+                shape_id,
+                flags: 0,
+            });
+            if self.objects.capacity() != old_cap {
+                self.refresh_all_inline_object_views();
+            }
+            ObjId(idx as u32)
+        }
+    }
+
+    /// Re-points every live inline-slot object's `FastObjectView::slots` after
+    /// `self.objects` reallocates its backing buffer.
+    #[cold]
+    #[inline(never)]
+    fn refresh_all_inline_object_views(&mut self) {
+        for (slot, view) in self.objects.iter_mut().zip(self.fast_objects.iter_mut()) {
+            if let Some(obj) = slot
+                && !obj.is_spilled()
+            {
+                view.slots = obj.inline_slots_mut_ptr();
+            }
+        }
+    }
+
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
-        self.alloc_since_gc += 1;
-        let obj = JsObject::new(prototype);
-        let view = FastObjectView {
-            slots: obj.slots.as_ptr() as *mut u64,
-            shape_id: obj.shape_id,
-            flags: 0,
-        };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
-        }
+        self.alloc_object_inner(JsObject::new(prototype))
     }
 
     /// Allocates a new object pre-sized for `cap` properties.
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
-        self.alloc_since_gc += 1;
-        let obj = JsObject::with_capacity(Some(self.protos.object_proto), cap);
-        let view = FastObjectView {
-            slots: obj.slots.as_ptr() as *mut u64,
-            shape_id: obj.shape_id,
-            flags: 0,
-        };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
-        }
+        self.alloc_object_inner(JsObject::with_capacity(Some(self.protos.object_proto), cap))
     }
 
     /// Refreshes `fast_objects[id]` after any layout, shape, or descriptor change.
@@ -1336,7 +1543,7 @@ impl Heap {
         let idx = id.index();
         self.fast_objects[idx] = match &mut self.objects[idx] {
             Some(obj) => FastObjectView {
-                slots: obj.slots.as_mut_ptr() as *mut u64,
+                slots: obj.slots_mut_ptr(),
                 shape_id: obj.shape_id,
                 flags: u32::from(!obj.is_fast_shape()),
             },
@@ -1704,7 +1911,7 @@ impl Heap {
     pub fn get_object_prop_ic_fast(&self, obj_id: ObjId, ic: &ShapeIc) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            Some(obj.slots[ic.slot as usize])
+            Some(obj.get_slot(ic.slot as usize))
         } else {
             None
         }
@@ -1715,7 +1922,7 @@ impl Heap {
     pub fn set_object_prop_ic_fast(&mut self, obj_id: ObjId, value: JsValue, ic: &ShapeIc) -> bool {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            obj.slots[ic.slot as usize] = value;
+            obj.set_slot(ic.slot as usize, value);
             true
         } else {
             false
@@ -1727,7 +1934,7 @@ impl Heap {
     pub fn get_object_prop_ic(&self, obj_id: ObjId, key: StrId, ic: &mut ShapeIc) -> JsValue {
         let obj = self.get_object(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            return obj.slots[ic.slot as usize];
+            return obj.get_slot(ic.slot as usize);
         }
         self.get_object_prop_slow(obj_id, key, Some(ic))
     }
@@ -1755,14 +1962,14 @@ impl Heap {
                     cache.shape_id = obj.shape_id;
                     cache.slot = slot;
                 }
-                return obj.slots[slot as usize];
+                return obj.get_slot(slot as usize);
             }
             if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
                 && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
             {
                 return val;
             }
-            cur = obj.prototype;
+            cur = obj.prototype();
             is_own = false;
         }
         JsValue::UNDEFINED
@@ -1778,7 +1985,7 @@ impl Heap {
             {
                 return val;
             }
-            cur = obj.prototype;
+            cur = obj.prototype();
         }
         JsValue::UNDEFINED
     }
@@ -1798,7 +2005,7 @@ impl Heap {
             if self.has_own_object_symbol_prop(oid, sym) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.get_object(oid).prototype();
         }
         false
     }
@@ -1916,7 +2123,7 @@ impl Heap {
                     } else {
                         self.shapes
                             .lookup_slot(obj.shape_id, s)
-                            .map(|slot| obj.slots[slot as usize])
+                            .map(|slot| obj.get_slot(slot as usize))
                     }
                 }
                 PropKey::Sym(s) => obj
@@ -1939,7 +2146,7 @@ impl Heap {
                 }
                 return Some((oid, attrs, val));
             }
-            cur = obj.prototype;
+            cur = obj.prototype();
         }
         None
     }
@@ -1959,11 +2166,11 @@ impl Heap {
                         order.push(s);
                     }
                 } else if let Some(slot) = self.shapes.lookup_slot(shape_id, s) {
-                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    self.get_object_mut(obj_id).set_slot(slot as usize, value);
                 } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, s) {
                     let obj = self.get_object_mut(obj_id);
                     obj.shape_id = new_shape;
-                    obj.slots.push(value);
+                    obj.push_slot(value);
                     self.sync_object_view(obj_id);
                 } else {
                     self.convert_object_to_dict(obj_id);
@@ -2038,13 +2245,15 @@ impl Heap {
             let obj = self.objects[idx].as_mut().expect("valid ObjId");
             debug_assert!(obj.is_fast_shape());
             obj.shape_id = new_shape;
-            obj.slots.push(value);
-            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+            let slots_ptr = obj.push_slot(value);
             self.sync_fast_object_view(oid, slots_ptr, new_shape);
             return;
         }
         if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-            self.objects[idx].as_mut().expect("valid ObjId").slots[slot as usize] = value;
+            self.objects[idx]
+                .as_mut()
+                .expect("valid ObjId")
+                .set_slot(slot as usize, value);
         } else {
             self.set_fast_shape_new_prop(oid, shape_id, key, value, None);
         }
@@ -2474,7 +2683,7 @@ impl Heap {
             } else {
                 self.shapes
                     .lookup_slot(obj.shape_id, s)
-                    .map(|slot| obj.slots[slot as usize])
+                    .map(|slot| obj.get_slot(slot as usize))
             }
             .or_else(|| {
                 matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
@@ -2602,7 +2811,7 @@ impl Heap {
             if self.has_own_object_prop(oid, key) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.get_object(oid).prototype();
         }
         false
     }
@@ -2618,7 +2827,7 @@ impl Heap {
     ) {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            obj.slots[ic.slot as usize] = value;
+            obj.set_slot(ic.slot as usize, value);
             return;
         }
         self.set_object_prop_slow(obj_id, key, value, Some(ic));
@@ -2644,8 +2853,7 @@ impl Heap {
         if let Some((new_shape, slot)) = self.shapes.transition(shape_id, key) {
             let obj = self.get_object_mut(obj_id);
             obj.shape_id = new_shape;
-            obj.slots.push(value);
-            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+            let slots_ptr = obj.push_slot(value);
             self.sync_fast_object_view(obj_id, slots_ptr, new_shape);
             if let Some(cache) = ic {
                 cache.shape_id = new_shape;
@@ -2670,7 +2878,7 @@ impl Heap {
         if obj.is_fast_shape() {
             let shape_id = obj.shape_id;
             if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                self.get_object_mut(obj_id).slots[slot as usize] = value;
+                self.get_object_mut(obj_id).set_slot(slot as usize, value);
                 if let Some(cache) = ic {
                     cache.shape_id = shape_id;
                     cache.slot = slot;
@@ -2717,14 +2925,14 @@ impl Heap {
         }
 
         if let Some(slot) = existing_slot {
-            self.get_object_mut(obj_id).slots[slot as usize] = value;
+            self.get_object_mut(obj_id).set_slot(slot as usize, value);
             return;
         }
 
         if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
             let obj = self.get_object_mut(obj_id);
             obj.shape_id = new_shape;
-            obj.slots.push(value);
+            obj.push_slot(value);
             self.sync_object_view(obj_id);
             return;
         }
@@ -2771,10 +2979,10 @@ impl Heap {
         let keys = self.shapes.get(shape_id).keys.clone();
         let obj = self.get_object_mut(obj_id);
         let mut dict = FxHashMap::with_capacity_and_hasher(keys.len() + 4, Default::default());
-        for (&k, &v) in keys.iter().zip(obj.slots.iter()) {
+        for (&k, &v) in keys.iter().zip(obj.slots_slice().iter()) {
             dict.insert(k, v);
         }
-        obj.slots.clear();
+        obj.clear_slots();
         obj.set_dict(dict, keys);
         self.sync_object_view(obj_id);
     }
@@ -3135,7 +3343,7 @@ impl Heap {
                     return Some(val);
                 }
             } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
-                return Some(obj.slots[slot as usize]);
+                return Some(obj.get_slot(slot as usize));
             }
             self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
         }
@@ -3443,10 +3651,10 @@ impl Heap {
                         continue;
                     }
                     if let Some(obj) = &self.objects[oid.index()] {
-                        if let Some(proto) = obj.prototype {
+                        if let Some(proto) = obj.prototype() {
                             worklist.push(JsValue::from_obj_id(proto));
                         }
-                        worklist.extend(obj.slots.iter().copied());
+                        worklist.extend(obj.slots_slice().iter().copied());
                         if let Some(rare) = obj.rare() {
                             if let Some(ctor) = rare.constructor_tag {
                                 worklist.push(ctor);

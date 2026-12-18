@@ -363,12 +363,12 @@ impl Heap {
         {
             return true;
         }
-        let mut cur = self.get_object(oid).prototype;
+        let mut cur = self.get_object(oid).prototype();
         while let Some(p) = cur {
             if p == self.protos.error_proto {
                 return true;
             }
-            cur = self.get_object(p).prototype;
+            cur = self.get_object(p).prototype();
         }
         false
     }
@@ -1158,7 +1158,7 @@ impl Heap {
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
                         Some((
-                            obj.slots[slot as usize],
+                            obj.get_slot(slot as usize),
                             can_cache.then_some((obj.shape_id, slot)),
                         ))
                     } else {
@@ -1196,7 +1196,7 @@ impl Heap {
             {
                 return Ok(val);
             }
-            cur = obj.prototype;
+            cur = obj.prototype();
             is_own = false;
         }
         Ok(JsValue::UNDEFINED)
@@ -1686,14 +1686,14 @@ impl Heap {
             if obj.is_fast_shape() {
                 let shape_id = obj.shape_id;
                 if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    self.get_object_mut(obj_id).set_slot(slot as usize, value);
                     if let Some(cache) = ic {
                         cache.shape_id = shape_id;
                         cache.slot = slot;
                     }
                     return Ok(());
                 }
-                let first_proto = obj.prototype;
+                let first_proto = obj.prototype();
                 let mut cur = first_proto;
                 let mut proto_needs_check = false;
                 while let Some(pid) = cur {
@@ -1702,7 +1702,7 @@ impl Heap {
                         proto_needs_check = true;
                         break;
                     }
-                    cur = p.prototype;
+                    cur = p.prototype();
                 }
                 if proto_needs_check
                     && let Some(pid) = first_proto
@@ -2442,7 +2442,7 @@ impl Heap {
         };
 
         let mut cur = if let Some(oid) = lhs.as_obj_id() {
-            self.get_object(oid).prototype
+            self.get_object(oid).prototype()
         } else if lhs.is_array() {
             Some(self.protos.array_proto)
         } else if lhs.is_map() {
@@ -2461,7 +2461,7 @@ impl Heap {
             if proto == target_proto {
                 return Ok(true);
             }
-            cur = self.get_object(proto).prototype;
+            cur = self.get_object(proto).prototype();
         }
         Ok(false)
     }

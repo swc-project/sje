@@ -367,7 +367,7 @@ impl Heap {
             }
             return Ok(self
                 .get_object(oid)
-                .prototype
+                .prototype()
                 .map(JsValue::from_obj_id)
                 .unwrap_or(JsValue::NULL));
         }
@@ -406,7 +406,7 @@ impl Heap {
         }
         let new_proto = proto.as_obj_id();
         let obj = self.get_object(oid);
-        if obj.prototype == new_proto {
+        if obj.prototype() == new_proto {
             return Ok(true);
         }
         if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
@@ -418,9 +418,9 @@ impl Heap {
             if p == oid {
                 return Ok(false);
             }
-            cur = self.get_object(p).prototype;
+            cur = self.get_object(p).prototype();
         }
-        self.get_object_mut(oid).prototype = new_proto;
+        self.get_object_mut(oid).set_prototype(new_proto);
         Ok(true)
     }
 
@@ -788,7 +788,7 @@ fn reflect_construct(
         let proto_key = heap.well_known.prototype;
         let nt_proto = heap.get_property_invoker(invoker, new_target, proto_key)?;
         if let Some(pid) = nt_proto.as_obj_id() {
-            heap.get_object_mut(inst_oid).prototype = Some(pid);
+            heap.get_object_mut(inst_oid).set_prototype(Some(pid));
         }
     }
     Ok(inst)

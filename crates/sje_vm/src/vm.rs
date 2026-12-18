@@ -2857,7 +2857,7 @@ impl Vm {
                     self.regs[base + obj as usize].as_obj_id(),
                     self.regs[base + proto as usize].as_obj_id(),
                 ) {
-                    heap.get_object_mut(oid).prototype = Some(pid);
+                    heap.get_object_mut(oid).set_prototype(Some(pid));
                 }
                 Ok(None)
             }
@@ -3712,7 +3712,7 @@ impl Vm {
         let super_obj = match home {
             Some(h) if h.is_object() => heap
                 .get_object(h.as_obj_id().unwrap())
-                .prototype
+                .prototype()
                 .map(JsValue::from_obj_id),
             Some(h) if h.is_function() => heap.get_closure(h.as_func_id().unwrap()).super_ctor,
             _ => None,
@@ -4132,10 +4132,10 @@ fn get_object_prop_proto_ic_fast(heap: &Heap, oid: ObjId, ic_ext: &VmIcExt) -> O
         && gc_epoch == heap.gc_collections
     {
         let obj = heap.get_object(oid);
-        if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape() {
+        if obj.shape_id == recv_shape && obj.prototype() == Some(proto_oid) && obj.is_fast_shape() {
             let proto = heap.get_object(proto_oid);
             if proto.shape_id == proto_shape && proto.is_fast_shape() {
-                return Some(proto.slots[proto_slot as usize]);
+                return Some(proto.get_slot(proto_slot as usize));
             }
         }
     }
@@ -4157,7 +4157,7 @@ fn try_populate_proto_read(
     if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
         return;
     }
-    if let Some(proto_oid) = obj.prototype {
+    if let Some(proto_oid) = obj.prototype() {
         let proto = heap.get_object(proto_oid);
         if proto.is_fast_shape()
             && let Some(proto_slot) = heap.shapes.lookup_slot(proto.shape_id, key_id)
@@ -4192,19 +4192,19 @@ fn set_object_prop_transition_ic_fast(
         let obj = heap.get_object(oid);
         if obj.shape_id == from_shape && obj.is_fast_shape() {
             let chain_ok = match proto1 {
-                None => obj.prototype.is_none(),
+                None => obj.prototype().is_none(),
                 Some((p1_oid, p1_shape)) => {
-                    if obj.prototype == Some(p1_oid) {
+                    if obj.prototype() == Some(p1_oid) {
                         let p1 = heap.get_object(p1_oid);
                         if p1.shape_id == p1_shape && p1.is_fast_shape() {
                             match proto2 {
-                                None => p1.prototype.is_none(),
+                                None => p1.prototype().is_none(),
                                 Some((p2_oid, p2_shape)) => {
-                                    if p1.prototype == Some(p2_oid) {
+                                    if p1.prototype() == Some(p2_oid) {
                                         let p2 = heap.get_object(p2_oid);
                                         p2.shape_id == p2_shape
                                             && p2.is_fast_shape()
-                                            && p2.prototype.is_none()
+                                            && p2.prototype().is_none()
                                     } else {
                                         false
                                     }
@@ -4221,8 +4221,7 @@ fn set_object_prop_transition_ic_fast(
             if chain_ok {
                 let obj = heap.get_object_mut(oid);
                 obj.shape_id = to_shape;
-                obj.slots.push(value);
-                let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+                let slots_ptr = obj.push_slot(value);
                 heap.fast_objects[oid.index()] = FastObjectView {
                     slots: slots_ptr,
                     shape_id: to_shape,
@@ -4251,19 +4250,19 @@ fn try_populate_transition_store(
     {
         return;
     }
-    let (proto1, proto2) = match obj.prototype {
+    let (proto1, proto2) = match obj.prototype() {
         None => (None, None),
         Some(p1_oid) => {
             let p1 = heap.get_object(p1_oid);
             if !p1.is_fast_shape() || heap.shapes.lookup_slot(p1.shape_id, key_id).is_some() {
                 return;
             }
-            let p2_entry = match p1.prototype {
+            let p2_entry = match p1.prototype() {
                 None => None,
                 Some(p2_oid) => {
                     let p2 = heap.get_object(p2_oid);
                     if !p2.is_fast_shape()
-                        || p2.prototype.is_some()
+                        || p2.prototype().is_some()
                         || heap.shapes.lookup_slot(p2.shape_id, key_id).is_some()
                     {
                         return;

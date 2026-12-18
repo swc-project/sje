@@ -920,4 +920,150 @@ mod tests {
         heap.get_array_mut(arr_id).elements[0] = arr_val;
         assert_eq!(heap.value_to_string(arr_val), "");
     }
+
+    #[test]
+    fn object_inline_slots() {
+        assert!(core::mem::size_of::<JsObject>() <= 64);
+        assert!(core::mem::size_of::<Option<JsObject>>() <= 64);
+
+        let mut heap = Heap::new();
+        let keys: Vec<StrId> = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"]
+            .into_iter()
+            .map(|name| heap.intern(name))
+            .collect();
+
+        let small = heap.alloc_object();
+        assert!(!heap.get_object(small).is_spilled());
+        assert!(heap.get_object(small).rare().is_none());
+        assert_eq!(heap.get_object(small).slots_slice().len(), 0);
+        let expected_ptr = heap.get_object_mut(small).slots_mut_ptr();
+        assert_eq!(heap.fast_objects[small.index()].slots, expected_ptr);
+
+        for (i, &k) in keys[..4].iter().enumerate() {
+            heap.set_object_prop(small, k, JsValue::from_i32((i as i32 + 1) * 10));
+            assert!(!heap.get_object(small).is_spilled());
+            assert!(heap.get_object(small).rare().is_none());
+            assert_eq!(heap.get_object(small).slots_slice().len(), i + 1);
+            let ptr = heap.get_object_mut(small).slots_mut_ptr();
+            assert_eq!(heap.fast_objects[small.index()].slots, ptr);
+        }
+        let mut ic = ShapeIc::default();
+        assert_eq!(
+            heap.get_object_prop_ic(small, keys[2], &mut ic),
+            JsValue::from_i32(30)
+        );
+        heap.set_object_prop_ic(small, keys[2], JsValue::from_i32(33), &mut ic);
+        assert_eq!(
+            heap.get_object_prop_ic(small, keys[2], &mut ic),
+            JsValue::from_i32(33)
+        );
+
+        let spilling = heap.alloc_object();
+        for (i, &k) in keys[..6].iter().enumerate() {
+            heap.set_object_prop(spilling, k, JsValue::from_i32(i as i32 + 1));
+        }
+        assert!(heap.get_object(spilling).is_spilled());
+        assert_eq!(heap.get_object(spilling).slots_slice().len(), 6);
+        let spilled_ptr = heap.get_object_mut(spilling).slots_mut_ptr();
+        assert_eq!(heap.fast_objects[spilling.index()].slots, spilled_ptr);
+        for (i, &k) in keys[..6].iter().enumerate() {
+            assert_eq!(
+                heap.get_object_prop(spilling, k),
+                JsValue::from_i32(i as i32 + 1)
+            );
+        }
+        heap.set_object_prop(spilling, keys[0], JsValue::from_i32(100));
+        heap.set_object_prop(spilling, keys[5], JsValue::from_i32(600));
+        assert_eq!(
+            heap.get_object_prop(spilling, keys[0]),
+            JsValue::from_i32(100)
+        );
+        assert_eq!(
+            heap.get_object_prop(spilling, keys[5]),
+            JsValue::from_i32(600)
+        );
+
+        let presized = heap.alloc_object_with_capacity(6);
+        assert!(heap.get_object(presized).is_spilled());
+        for (i, &k) in keys.iter().enumerate() {
+            heap.set_object_prop(presized, k, JsValue::from_i32(i as i32 + 10));
+        }
+        let presized_ptr = heap.get_object_mut(presized).slots_mut_ptr();
+        assert_eq!(heap.fast_objects[presized.index()].slots, presized_ptr);
+        assert_eq!(
+            heap.get_object_prop(presized, keys[6]),
+            JsValue::from_i32(16)
+        );
+
+        let old_cap = heap.objects.capacity();
+        let mut extra_ids = Vec::new();
+        while heap.objects.capacity() <= old_cap * 2 {
+            let oid = heap.alloc_object();
+            heap.set_object_prop(oid, keys[0], JsValue::from_i32(oid.0 as i32));
+            extra_ids.push(oid);
+        }
+        let refreshed_small_ptr = heap.get_object_mut(small).slots_mut_ptr();
+        assert_eq!(heap.fast_objects[small.index()].slots, refreshed_small_ptr);
+        assert_eq!(heap.fast_objects[spilling.index()].slots, spilled_ptr);
+        for &oid in &extra_ids {
+            let ptr = heap.get_object_mut(oid).slots_mut_ptr();
+            assert_eq!(heap.fast_objects[oid.index()].slots, ptr);
+            assert_eq!(
+                heap.get_object_prop(oid, keys[0]),
+                JsValue::from_i32(oid.0 as i32)
+            );
+        }
+
+        let inline_holder = heap.alloc_object();
+        let inline_child = heap.alloc_object();
+        heap.set_object_prop(inline_child, keys[0], JsValue::from_i32(77));
+        heap.set_object_prop(inline_holder, keys[0], JsValue::from_obj_id(inline_child));
+
+        let spilled_holder = heap.alloc_object();
+        let spilled_child = heap.alloc_object();
+        heap.set_object_prop(spilled_child, keys[0], JsValue::from_i32(88));
+        for &k in &keys[..4] {
+            heap.set_object_prop(spilled_holder, k, JsValue::from_i32(1));
+        }
+        heap.set_object_prop(spilled_holder, keys[4], JsValue::from_obj_id(spilled_child));
+
+        let dead_inline = heap.alloc_object();
+        heap.set_object_prop(dead_inline, keys[0], JsValue::from_i32(99));
+        let dead_spilled = heap.alloc_object();
+        for (i, &k) in keys[..5].iter().enumerate() {
+            heap.set_object_prop(dead_spilled, k, JsValue::from_i32(i as i32));
+        }
+
+        let roots = [
+            JsValue::from_obj_id(inline_holder),
+            JsValue::from_obj_id(spilled_holder),
+        ];
+        let freed = heap.collect_garbage(&roots);
+        assert!(freed >= 2);
+        assert!(heap.objects[dead_inline.index()].is_none());
+        assert!(heap.objects[dead_spilled.index()].is_none());
+        assert!(heap.fast_objects[dead_inline.index()].slots.is_null());
+        assert_eq!(heap.fast_objects[dead_inline.index()].flags, 1);
+        assert_eq!(
+            heap.get_object_prop(inline_child, keys[0]),
+            JsValue::from_i32(77)
+        );
+        assert_eq!(
+            heap.get_object_prop(spilled_child, keys[0]),
+            JsValue::from_i32(88)
+        );
+
+        let reused = heap.alloc_object();
+        let reused_ptr = heap.get_object_mut(reused).slots_mut_ptr();
+        assert_eq!(heap.fast_objects[reused.index()].slots, reused_ptr);
+        assert_eq!(heap.fast_objects[reused.index()].flags, 0);
+
+        assert!(heap.delete_object_prop(spilled_holder, keys[0]));
+        assert!(heap.get_object(spilled_holder).slots_slice().is_empty());
+        assert_eq!(heap.fast_objects[spilled_holder.index()].flags, 1);
+        assert_eq!(
+            heap.get_object_prop(spilled_holder, keys[4]),
+            JsValue::from_obj_id(spilled_child)
+        );
+    }
 }

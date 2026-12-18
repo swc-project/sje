@@ -4284,7 +4284,7 @@ fn object_get_prototype_of(
         }
         return Ok(heap
             .get_object(oid)
-            .prototype
+            .prototype()
             .map(JsValue::from_obj_id)
             .unwrap_or(JsValue::NULL));
     }
@@ -4343,7 +4343,7 @@ fn object_set_prototype_of(
                 "Cannot set prototype of non-extensible object",
             ));
         }
-        heap.get_object_mut(oid).prototype = proto.as_obj_id();
+        heap.get_object_mut(oid).set_prototype(proto.as_obj_id());
     }
     Ok(target)
 }
@@ -4375,12 +4375,12 @@ fn object_proto_is_prototype_of(
         .first()
         .copied()
         .and_then(JsValue::as_obj_id)
-        .and_then(|o| heap.get_object(o).prototype);
+        .and_then(|o| heap.get_object(o).prototype());
     while let Some(p) = cur {
         if p == target_proto {
             return Ok(JsValue::TRUE);
         }
-        cur = heap.get_object(p).prototype;
+        cur = heap.get_object(p).prototype();
     }
     Ok(JsValue::FALSE)
 }
