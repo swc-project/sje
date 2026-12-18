@@ -1,0 +1,15 @@
+[package]
+description = "Heap, hidden-class shapes, garbage collector, and standard built-ins for SJE"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_runtime"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+rustc-hash = { workspace = true }
+sje_value  = { workspace = true }
+smallvec   = { workspace = true }

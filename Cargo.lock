@@ -43,6 +43,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -70,8 +76,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sje_runtime"
+version = "0.0.0"
+dependencies = [
+ "rustc-hash",
+ "sje_value",
+ "smallvec",
+]
+
+[[package]]
 name = "sje_value"
 version = "0.0.0"
 dependencies = [
  "fearless_simd",
 ]
+
+[[package]]
+name = "smallvec"
+version = "1.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"

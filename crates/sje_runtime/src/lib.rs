@@ -1,0 +1,72 @@
+//! Heap, hidden-class shapes, garbage collector, and ECMAScript built-ins for SJE.
+
+pub mod builtins;
+pub mod error;
+pub mod heap;
+pub mod json;
+pub mod ops;
+pub mod shape;
+
+pub use error::{JsError, JsResult};
+pub use heap::{
+    BuiltinPrototypes, Heap, JsArray, JsClosure, JsErrorObj, JsInvoker, JsMap, JsObject, JsSet,
+    JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker, UpvalueCell, UpvalueId,
+    WellKnownStrings,
+};
+pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
+
+#[cfg(test)]
+mod tests {
+    use sje_value::JsValue;
+
+    use super::*;
+
+    #[test]
+    fn shape_transitions_and_inline_cache() {
+        let mut heap = Heap::new();
+        let kx = heap.intern("x");
+        let ky = heap.intern("y");
+
+        let o1 = heap.alloc_object();
+        heap.set_object_prop(o1, kx, JsValue::from_i32(10));
+        heap.set_object_prop(o1, ky, JsValue::from_i32(20));
+
+        let o2 = heap.alloc_object();
+        heap.set_object_prop(o2, kx, JsValue::from_i32(30));
+        heap.set_object_prop(o2, ky, JsValue::from_i32(40));
+
+        assert_eq!(heap.get_object(o1).shape_id, heap.get_object(o2).shape_id);
+
+        let mut ic = ShapeIc::new();
+        assert_eq!(
+            heap.get_object_prop_ic(o1, ky, &mut ic),
+            JsValue::from_i32(20)
+        );
+        assert_eq!(ic.shape_id, heap.get_object(o1).shape_id);
+        assert_eq!(
+            heap.get_object_prop_ic(o2, ky, &mut ic),
+            JsValue::from_i32(40)
+        );
+
+        heap.set_object_prop_ic(o2, ky, JsValue::from_i32(99), &mut ic);
+        assert_eq!(heap.get_object_prop(o2, ky), JsValue::from_i32(99));
+    }
+
+    #[test]
+    fn json_roundtrip_and_gc() {
+        let mut heap = Heap::new();
+        let parsed = json::json_parse(&mut heap, r#"{"a":1,"b":[true,"hello"],"c":null}"#).unwrap();
+        let out = json::json_stringify(&heap, parsed, None).unwrap().unwrap();
+        assert_eq!(out, r#"{"a":1,"b":[true,"hello"],"c":null}"#);
+
+        let temp = heap.alloc_object();
+        let kept = heap.alloc_object();
+        let k = heap.intern("alive");
+        heap.set_object_prop(kept, k, JsValue::from_i32(7));
+        let _ = temp;
+
+        let freed = heap.collect_garbage(&[JsValue::from_obj_id(kept)]);
+        assert!(freed >= 2);
+        assert_eq!(heap.get_object_prop(kept, k), JsValue::from_i32(7));
+    }
+}
