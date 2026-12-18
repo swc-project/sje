@@ -12,6 +12,14 @@ use crate::{
     heap::{Heap, JsInvoker},
 };
 
+/// ECMAScript iterator record retaining an iterator object and its cached `next` method.
+#[derive(Clone, Copy, Debug)]
+pub struct IteratorRecord {
+    pub iterator: JsValue,
+    /// Cached `iterator.next` method for non-fast-path iterators (`None` for built-in exotic iterators).
+    pub next_method: Option<JsValue>,
+}
+
 /// Creates an `{ value, done }` IteratorResult object.
 pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue {
     let obj = heap.alloc_object_with_capacity(2);
@@ -626,6 +634,88 @@ impl Heap {
         self.get_prop_key_invoker(invoker, val, crate::heap::PropKey::Sym(sym))
     }
 
+    fn is_fast_builtin_iterator(&self, iter: JsValue) -> bool {
+        iter.as_obj_id().is_some_and(|oid| {
+            matches!(
+                self.get_object(oid).exotic(),
+                Some(
+                    ExoticObject::ArrayIterator { .. }
+                        | ExoticObject::StringIterator { .. }
+                        | ExoticObject::MapIterator { .. }
+                        | ExoticObject::SetIterator { .. }
+                        | ExoticObject::IteratorHelper(_)
+                )
+            )
+        })
+    }
+
+    /// Obtains an iterator record for `iterable`, caching `iterator.next` once up front
+    /// for custom iterators per ECMA-262 `GetIterator`.
+    pub fn get_iterator_record(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        is_async: bool,
+    ) -> JsResult<IteratorRecord> {
+        let iterator = self.get_iterator(invoker, iterable, is_async)?;
+        let next_method = if self.is_fast_builtin_iterator(iterator) {
+            None
+        } else {
+            let root_mark = self.temp_roots_mark();
+            self.push_temp_root(iterator);
+            let k_next = self.intern("next");
+            let next_res = self.get_property_invoker(invoker, iterator, k_next);
+            self.truncate_temp_roots(root_mark);
+            Some(next_res?)
+        };
+        Ok(IteratorRecord {
+            iterator,
+            next_method,
+        })
+    }
+
+    /// Steps an [`IteratorRecord`] once using its cached `next` method (or built-in fast path).
+    pub fn iterator_record_step(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        record: IteratorRecord,
+    ) -> JsResult<(JsValue, bool)> {
+        if let Some(next_fn) = record.next_method {
+            return self.iterator_step_with_next(invoker, record.iterator, next_fn);
+        }
+        self.iterator_step(invoker, record.iterator)
+    }
+
+    fn iterator_step_with_next(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+        next_fn: JsValue,
+    ) -> JsResult<(JsValue, bool)> {
+        if !self.is_callable_val(next_fn) {
+            return Err(JsError::type_error("Iterator next is not a function"));
+        }
+        let result = invoker.invoke(self, next_fn, iter, &[])?;
+        if !result.is_object_like() {
+            return Err(JsError::type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(result);
+        let step = (|| {
+            let k_done = self.intern("done");
+            let done_val = self.get_property_invoker(invoker, result, k_done)?;
+            let done = self.to_boolean(done_val);
+            if done {
+                return Ok((JsValue::UNDEFINED, true));
+            }
+            let k_val = self.intern("value");
+            let value = self.get_property_invoker(invoker, result, k_val)?;
+            Ok((value, false))
+        })();
+        self.truncate_temp_roots(root_mark);
+        step
+    }
+
     /// Steps an iterator once, returning `(value, done)` without allocating an
     /// intermediate `{ value, done }` object on built-in fast paths.
     pub fn iterator_step(
@@ -655,19 +745,7 @@ impl Heap {
         }
         let k_next = self.intern("next");
         let next_fn = self.get_property_invoker(invoker, iter, k_next)?;
-        if !self.is_callable_val(next_fn) {
-            return Err(JsError::type_error("Iterator next is not a function"));
-        }
-        let result = invoker.invoke(self, next_fn, iter, &[])?;
-        if !result.is_object_like() {
-            return Err(JsError::type_error("Iterator result is not an object"));
-        }
-        let k_done = self.intern("done");
-        let k_val = self.intern("value");
-        let done_val = self.get_property_invoker(invoker, result, k_done)?;
-        let done = self.to_boolean(done_val);
-        let value = self.get_property_invoker(invoker, result, k_val)?;
-        Ok((value, done))
+        self.iterator_step_with_next(invoker, iter, next_fn)
     }
 
     /// Calls `iter.return()` when closing an iterator early (`break`, `return`, `throw`).

@@ -340,6 +340,21 @@ mod tests {
             ),
             "1,2"
         );
+
+        let out = run_js(
+            "let it; const src = { [Symbol.iterator]() { let i = 0; it = { next() { return i < 2 ? { value: ++i, done: false } : { value: undefined, done: true }; } }; return it; } }; Map.groupBy(src, () => { it.next = () => ({ value: undefined, done: true }); return 'k'; }).get('k').join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "let it; const src = { [Symbol.iterator]() { let i = 0; it = { next() { return i < 2 ? { value: ++i, done: false } : { value: undefined, done: true }; } }; return it; } }; Object.groupBy(src, () => { it.next = () => ({ value: undefined, done: true }); return 'k'; }).k.join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "let reads = 0; const src = { [Symbol.iterator]() { let i = 0; const fn = () => (i < 2 ? { value: ++i, done: false } : { value: undefined, done: true }); return { get next() { reads++; return fn; } }; } }; Object.groupBy(src, () => 'k'); reads;",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]
