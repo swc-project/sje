@@ -68,7 +68,7 @@ mod tests {
             module.functions[2].return_handlers
         );
 
-        let tpl_src = "function tag(s) { return s; }\ntag`a\\nb${1}c`;";
+        let tpl_src = "function tag(s) { return s; }\ntag`a\\nb${1}c`;\n{ using r = null; }";
         let tpl_mod = compile_source(tpl_src, "tpl.js").unwrap();
         let tpl_decoded = decode_module(&encode_module(&tpl_mod)).unwrap();
         assert_eq!(tpl_decoded.template_sites, tpl_mod.template_sites);

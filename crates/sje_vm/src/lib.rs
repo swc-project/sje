@@ -440,6 +440,36 @@ mod tests {
         assert_eq!(out, "r,fin,caught:finErr");
 
         let out = run_js(
+            "try { using r = { [Symbol.dispose]() { throw 'dispose'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,dispose,body");
+
+        let out = run_js(
+            "try { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed.name, e.suppressed.error, e.suppressed.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,SuppressedError,d2,body");
+
+        let out = run_js(
+            "const log = []; try { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; throw 'body'; } catch (e) { log.push([e.name, e.error, e.suppressed].join(':')); }\nlog.join(',');",
+        );
+        assert_eq!(out, "a,SuppressedError:d2:body");
+
+        let out = run_js(
+            "try { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "function f() { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; return 1; } try { f(); } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "try { using outer = { [Symbol.dispose]() { throw 'out'; } }; { using inner = { [Symbol.dispose]() { throw 'in'; } }; throw 'body'; } } catch (e) { [e.name, e.error, e.suppressed.name, e.suppressed.error, e.suppressed.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,out,SuppressedError,in,body");
+
+        let out = run_js(
             "const log = []; const ds = new DisposableStack(); ds.defer(() => log.push('first')); ds.defer(() => log.push('second')); ds.dispose(); [log.join(','), ds.disposed].join('|');",
         );
         assert_eq!(out, "second,first|true");

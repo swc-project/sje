@@ -758,6 +758,16 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             write_u16(out, dst);
             write_u32(out, site_id);
         }
+        Instr::MakeSuppressedError {
+            dst,
+            error,
+            suppressed,
+        } => {
+            out.push(115);
+            write_u16(out, dst);
+            write_u16(out, error);
+            write_u16(out, suppressed);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1272,6 +1282,11 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         114 => Instr::GetTemplateObject {
             dst: cur.read_u16()?,
             site_id: cur.read_u32()?,
+        },
+        115 => Instr::MakeSuppressedError {
+            dst: cur.read_u16()?,
+            error: cur.read_u16()?,
+            suppressed: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

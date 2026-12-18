@@ -533,20 +533,8 @@ fn suppressed_error_ctor(
         .get(2)
         .copied()
         .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
-    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
-    let k_name = heap.well_known.name;
-    let k_msg = heap.well_known.message;
-    let k_err = heap.intern("error");
-    let k_sup = heap.intern("suppressed");
-    let name_val = JsValue::from_str_id(heap.intern("SuppressedError"));
-    let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
-    heap.set_object_prop(obj, k_name, name_val);
-    heap.set_object_prop(obj, k_msg, msg_val);
-    heap.set_object_prop(obj, k_err, err);
-    heap.set_object_prop(obj, k_sup, suppressed);
-    Ok(JsValue::from_obj_id(obj))
+        .map(|v| heap.value_to_string(v));
+    Ok(heap.alloc_suppressed_error(err, suppressed, msg))
 }
 
 fn disposable_stack_ctor(

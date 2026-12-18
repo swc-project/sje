@@ -2378,6 +2378,17 @@ impl Vm {
                     heap.dispose_resource(self, res_val, is_async)
                         .map(|()| None)
                 }
+                Instr::MakeSuppressedError {
+                    dst,
+                    error,
+                    suppressed,
+                } => {
+                    let err_val = self.regs[base + error as usize];
+                    let sup_val = self.regs[base + suppressed as usize];
+                    self.regs[base + dst as usize] =
+                        heap.alloc_suppressed_error(err_val, sup_val, None);
+                    Ok(None)
+                }
                 Instr::ThrowTypeError { msg } => {
                     let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                     Err(JsError::type_error(text))

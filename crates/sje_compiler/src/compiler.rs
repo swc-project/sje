@@ -1483,16 +1483,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
 
-        // Exceptional-exit path: LIFO disposal ladder preserving the pending exception.
+        // Exceptional-exit path: LIFO disposal ladder preserving the pending exception
+        // and chaining disposal failures into SuppressedError(new_error, pending_error).
         let exc_reg = self.cur_mut().alloc_reg();
+        let disp_err_reg = self.cur_mut().alloc_reg();
         let mut catch_pcs = vec![0u32; k];
+        let mut step_try_pcs = vec![0u32; k];
+        let mut step_wrap_pcs = vec![0u32; k];
         for i in (0..k).rev() {
             catch_pcs[i] = self.cur().current_pc();
+            step_try_pcs[i] = self.cur().current_pc();
             let res = scope.resources[i];
             self.cur_mut().emit(Instr::Dispose {
                 reg: res.reg,
                 is_async: res.is_async,
             });
+            let jump_next = self.cur_mut().emit(Instr::Jump { target: 0 });
+            step_wrap_pcs[i] = self.cur().current_pc();
+            self.cur_mut().emit(Instr::MakeSuppressedError {
+                dst: exc_reg,
+                error: disp_err_reg,
+                suppressed: exc_reg,
+            });
+            let next_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(jump_next, next_pc);
         }
         self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
@@ -1517,7 +1531,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             );
         }
 
-        // If a disposer throws on the normal or exceptional path, still dispose earlier resources.
+        // If a disposer throws on the normal path, dispose earlier resources with that error pending.
         for i in 1..k {
             cur.handlers.push(ExceptionHandler {
                 try_start: normal_pcs[i],
@@ -1525,11 +1539,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 catch_pc: catch_pcs[i - 1],
                 catch_reg: exc_reg,
             });
+        }
+
+        // If a disposer throws on the exceptional path, chain into SuppressedError and continue.
+        for i in 0..k {
             cur.handlers.push(ExceptionHandler {
-                try_start: catch_pcs[i],
-                try_end: catch_pcs[i] + 1,
-                catch_pc: catch_pcs[i - 1],
-                catch_reg: exc_reg,
+                try_start: step_try_pcs[i],
+                try_end: step_try_pcs[i] + 1,
+                catch_pc: step_wrap_pcs[i],
+                catch_reg: disp_err_reg,
             });
         }
     }
@@ -1555,18 +1573,67 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .filter_map(|(idx, scope)| (scope.depth >= min_depth).then_some(idx))
             .collect();
         for idx in matching_indices {
-            let resources: Vec<UsingResource> = self.cur().using_scopes[idx]
-                .resources
-                .iter()
-                .rev()
-                .copied()
-                .collect();
+            let resources: Vec<UsingResource> = self.cur().using_scopes[idx].resources.clone();
+            let k = resources.len();
+            if k == 0 {
+                continue;
+            }
             let disp_start = self.cur().current_pc();
-            for res in resources {
+            let mut normal_pcs = vec![0u32; k];
+            for i in (0..k).rev() {
+                normal_pcs[i] = self.cur().current_pc();
+                let res = resources[i];
                 self.cur_mut().emit(Instr::Dispose {
                     reg: res.reg,
                     is_async: res.is_async,
                 });
+            }
+            if k > 1 {
+                let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
+                let exc_reg = self.cur_mut().alloc_reg();
+                let disp_err_reg = self.cur_mut().alloc_reg();
+                let mut catch_pcs = vec![0u32; k - 1];
+                let mut step_try_pcs = vec![0u32; k - 1];
+                let mut step_wrap_pcs = vec![0u32; k - 1];
+                for i in (0..k - 1).rev() {
+                    catch_pcs[i] = self.cur().current_pc();
+                    step_try_pcs[i] = self.cur().current_pc();
+                    let res = resources[i];
+                    self.cur_mut().emit(Instr::Dispose {
+                        reg: res.reg,
+                        is_async: res.is_async,
+                    });
+                    let jump_next = self.cur_mut().emit(Instr::Jump { target: 0 });
+                    step_wrap_pcs[i] = self.cur().current_pc();
+                    self.cur_mut().emit(Instr::MakeSuppressedError {
+                        dst: exc_reg,
+                        error: disp_err_reg,
+                        suppressed: exc_reg,
+                    });
+                    let next_pc = self.cur().current_pc();
+                    self.cur_mut().patch_jump(jump_next, next_pc);
+                }
+                self.cur_mut().emit(Instr::Throw { val: exc_reg });
+                let done_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(jump_done, done_pc);
+
+                let cur = self.cur_mut();
+                for i in 1..k {
+                    cur.handlers.push(ExceptionHandler {
+                        try_start: normal_pcs[i],
+                        try_end: normal_pcs[i] + 1,
+                        catch_pc: catch_pcs[i - 1],
+                        catch_reg: exc_reg,
+                    });
+                }
+                for i in 0..k - 1 {
+                    cur.handlers.push(ExceptionHandler {
+                        try_start: step_try_pcs[i],
+                        try_end: step_try_pcs[i] + 1,
+                        catch_pc: step_wrap_pcs[i],
+                        catch_reg: disp_err_reg,
+                    });
+                }
             }
             let disp_end = self.cur().current_pc();
             let cur = self.cur_mut();

@@ -1249,6 +1249,28 @@ impl Heap {
         self.errors[id.index()].as_mut().expect("valid ErrId")
     }
 
+    /// Allocates a `SuppressedError` object with `.error`, `.suppressed`, `.name`, and `.message`.
+    pub fn alloc_suppressed_error(
+        &mut self,
+        error: JsValue,
+        suppressed: JsValue,
+        message: Option<String>,
+    ) -> JsValue {
+        let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
+        let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
+        let k_name = self.well_known.name;
+        let k_msg = self.well_known.message;
+        let k_err = self.intern("error");
+        let k_sup = self.intern("suppressed");
+        let name_val = JsValue::from_str_id(self.intern("SuppressedError"));
+        let msg_val = JsValue::from_str_id(self.alloc_string(msg));
+        self.set_object_prop(obj, k_name, name_val);
+        self.set_object_prop(obj, k_msg, msg_val);
+        self.set_object_prop(obj, k_err, error);
+        self.set_object_prop(obj, k_sup, suppressed);
+        JsValue::from_obj_id(obj)
+    }
+
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
         let id = SymId(self.symbols.len() as u32);

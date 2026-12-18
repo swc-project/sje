@@ -466,6 +466,11 @@ pub enum Instr {
         reg: u16,
         is_async: bool,
     },
+    MakeSuppressedError {
+        dst: u16,
+        error: u16,
+        suppressed: u16,
+    },
     ThrowTypeError {
         msg: u32,
     },
