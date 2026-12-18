@@ -119,6 +119,12 @@ enum FrameOutcome {
     Awaited(JsValue),
 }
 
+struct LinkedModule {
+    key: String,
+    ns: ObjId,
+    init_proto: u32,
+}
+
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
     pub prepared: PreparedModule,
@@ -129,6 +135,7 @@ pub struct Vm {
     module_meta: HashMap<String, ObjId>,
     virtual_modules: HashMap<String, String>,
     module_stack: Vec<String>,
+    pending_module_evals: Vec<JsValue>,
 }
 
 impl Vm {
@@ -144,6 +151,7 @@ impl Vm {
             module_meta: HashMap::new(),
             virtual_modules: HashMap::new(),
             module_stack: Vec::new(),
+            pending_module_evals: Vec::new(),
         }
     }
 
@@ -160,17 +168,35 @@ impl Vm {
     /// returning its module namespace object.
     pub fn run_module(&mut self, heap: &mut Heap, entry_path: &str) -> JsResult<ObjId> {
         let key = self.canonical_entry_key(entry_path);
+        let root_deps: Vec<(String, bool)> = self
+            .prepared
+            .module
+            .module_deps
+            .iter()
+            .map(|d| {
+                (
+                    self.prepared.module.strings[d.spec as usize].clone(),
+                    d.is_json,
+                )
+            })
+            .collect();
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
-        self.module_stack.push(key.clone());
-        let res = self.call_module_proto(heap, 0, ns);
-        self.module_stack.pop();
-        if let Err(err) = res {
-            self.module_cache.remove(&key);
-            self.module_key_by_ns.remove(&ns);
+        let mut newly_cached = vec![(key.clone(), ns)];
+        let mut linked = Vec::new();
+        if let Err(err) =
+            self.link_module_deps(heap, &key, &root_deps, &mut linked, &mut newly_cached)
+        {
+            self.rollback_modules(&newly_cached);
             return Err(err);
         }
+        linked.push(LinkedModule {
+            key,
+            ns,
+            init_proto: 0,
+        });
+        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached)?;
         if !heap.microtasks.is_empty() {
             heap.drain_microtasks(self)?;
         }
@@ -205,10 +231,14 @@ impl Vm {
     }
 
     fn resolve_module_key(&self, spec: &str) -> String {
+        self.resolve_module_key_with_referrer(spec, self.current_module_key())
+    }
+
+    fn resolve_module_key_with_referrer(&self, spec: &str, referrer: Option<&str>) -> String {
         if self.virtual_modules.contains_key(spec) || self.module_cache.contains_key(spec) {
             return spec.to_owned();
         }
-        if let Some(referrer) = self.current_module_key()
+        if let Some(referrer) = referrer
             && (spec.starts_with("./") || spec.starts_with("../"))
         {
             let joined = normalize_relative_spec(referrer, spec);
@@ -249,49 +279,147 @@ impl Vm {
         spec.to_owned()
     }
 
+    fn rollback_modules(&mut self, entries: &[(String, ObjId)]) {
+        for (key, ns) in entries {
+            self.module_cache.remove(key);
+            self.module_key_by_ns.remove(ns);
+        }
+    }
+
+    fn link_module_deps(
+        &mut self,
+        heap: &mut Heap,
+        referrer: &str,
+        deps: &[(String, bool)],
+        linked: &mut Vec<LinkedModule>,
+        newly_cached: &mut Vec<(String, ObjId)>,
+    ) -> JsResult<()> {
+        for (spec, is_json) in deps {
+            let dep_key = self.resolve_module_key_with_referrer(spec, Some(referrer));
+            self.link_module_recursive(heap, &dep_key, spec, *is_json, linked, newly_cached)?;
+        }
+        Ok(())
+    }
+
+    fn link_module_recursive(
+        &mut self,
+        heap: &mut Heap,
+        key: &str,
+        spec_for_err: &str,
+        is_json: bool,
+        linked: &mut Vec<LinkedModule>,
+        newly_cached: &mut Vec<(String, ObjId)>,
+    ) -> JsResult<ObjId> {
+        if let Some(&ns) = self.module_cache.get(key) {
+            return Ok(ns);
+        }
+        let source = if let Some(src) = self.virtual_modules.get(key) {
+            src.clone()
+        } else {
+            std::fs::read_to_string(key)
+                .map_err(|e| JsError::error(format!("Cannot load module '{spec_for_err}': {e}")))?
+        };
+        let ns = self.alloc_module_namespace(heap);
+        self.module_cache.insert(key.to_owned(), ns);
+        self.module_key_by_ns.insert(ns, key.to_owned());
+        newly_cached.push((key.to_owned(), ns));
+
+        if is_json || key.ends_with(".json") {
+            let parsed = sje_runtime::json::json_parse(heap, &source)?;
+            let def_key = heap.intern("default");
+            heap.set_object_prop(ns, def_key, parsed);
+            return Ok(ns);
+        }
+
+        let compiled =
+            compile_module_source(&source, key).map_err(|e| JsError::syntax_error(e.message))?;
+        let deps: Vec<(String, bool)> = compiled
+            .module_deps
+            .iter()
+            .map(|d| (compiled.strings[d.spec as usize].clone(), d.is_json))
+            .collect();
+        let init_proto = self.append_module(compiled, heap);
+
+        self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
+        linked.push(LinkedModule {
+            key: key.to_owned(),
+            ns,
+            init_proto,
+        });
+        Ok(ns)
+    }
+
+    fn instantiate_and_evaluate_modules(
+        &mut self,
+        heap: &mut Heap,
+        linked: &[LinkedModule],
+        newly_cached: &[(String, ObjId)],
+    ) -> JsResult<()> {
+        let eval_root_base = self.pending_module_evals.len();
+
+        // Phase 1b: Instantiate every newly linked module before evaluating any body.
+        for m in linked {
+            self.module_stack.push(m.key.clone());
+            let init_res = self.call_module_proto(heap, m.init_proto, m.ns);
+            self.module_stack.pop();
+            match init_res {
+                Ok(eval_fn) => self.pending_module_evals.push(eval_fn),
+                Err(err) => {
+                    self.pending_module_evals.truncate(eval_root_base);
+                    self.rollback_modules(newly_cached);
+                    return Err(err);
+                }
+            }
+        }
+
+        // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
+        for (idx, m) in linked.iter().enumerate() {
+            let eval_fn = self.pending_module_evals[eval_root_base + idx];
+            let Some(fid) = eval_fn.as_func_id() else {
+                continue;
+            };
+            let eval_proto = heap.get_closure(fid).proto_id;
+            self.module_stack.push(m.key.clone());
+            let eval_res =
+                self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+            self.module_stack.pop();
+            if let Err(err) = eval_res {
+                self.pending_module_evals.truncate(eval_root_base);
+                for rem in &linked[idx..] {
+                    self.module_cache.remove(&rem.key);
+                    self.module_key_by_ns.remove(&rem.ns);
+                }
+                return Err(err);
+            }
+        }
+
+        self.pending_module_evals.truncate(eval_root_base);
+        Ok(())
+    }
+
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
         let key = self.resolve_module_key(spec);
         if let Some(&ns) = self.module_cache.get(&key) {
             return Ok(ns);
         }
-        let source = if let Some(src) = self.virtual_modules.get(&key) {
-            src.clone()
-        } else {
-            std::fs::read_to_string(&key)
-                .map_err(|e| JsError::error(format!("Cannot load module '{spec}': {e}")))?
-        };
-        let ns = self.alloc_module_namespace(heap);
-        self.module_cache.insert(key.clone(), ns);
-        self.module_key_by_ns.insert(ns, key.clone());
-        if is_json || key.ends_with(".json") {
-            let parsed = match sje_runtime::json::json_parse(heap, &source) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.module_cache.remove(&key);
-                    self.module_key_by_ns.remove(&ns);
-                    return Err(e);
-                }
-            };
-            let def_key = heap.intern("default");
-            heap.set_object_prop(ns, def_key, parsed);
-            return Ok(ns);
-        }
-        let compiled = match compile_module_source(&source, &key) {
-            Ok(m) => m,
-            Err(e) => {
-                self.module_cache.remove(&key);
-                self.module_key_by_ns.remove(&ns);
-                return Err(JsError::syntax_error(e.message));
+        let mut newly_cached = Vec::new();
+        let mut linked = Vec::new();
+        let ns = match self.link_module_recursive(
+            heap,
+            &key,
+            spec,
+            is_json,
+            &mut linked,
+            &mut newly_cached,
+        ) {
+            Ok(ns) => ns,
+            Err(err) => {
+                self.rollback_modules(&newly_cached);
+                return Err(err);
             }
         };
-        let entry_proto = self.append_module(compiled, heap);
-        self.module_stack.push(key.clone());
-        let res = self.call_module_proto(heap, entry_proto, ns);
-        self.module_stack.pop();
-        if let Err(err) = res {
-            self.module_cache.remove(&key);
-            self.module_key_by_ns.remove(&ns);
-            return Err(err);
+        if !linked.is_empty() {
+            self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached)?;
         }
         Ok(ns)
     }
@@ -2099,10 +2227,16 @@ impl Vm {
                 }
                 Instr::ImportModule { dst, spec, is_json } => {
                     let spec_str = self.prepared.module.strings[spec as usize].clone();
-                    self.load_module(heap, &spec_str, is_json).map(|ns| {
+                    let key = self.resolve_module_key(&spec_str);
+                    if let Some(&ns) = self.module_cache.get(&key) {
                         self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
-                        None
-                    })
+                        Ok(None)
+                    } else {
+                        self.load_module(heap, &spec_str, is_json).map(|ns| {
+                            self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
+                            None
+                        })
+                    }
                 }
                 Instr::DynamicImport { dst, spec, opts } => {
                     let spec_val = self.regs[base + spec as usize];
@@ -2359,16 +2493,19 @@ impl Vm {
             self.regs.len()
                 + self.frames.len() * 4
                 + self.module_cache.len()
-                + self.module_meta.len(),
+                + self.module_meta.len()
+                + self.pending_module_evals.len(),
         );
         roots.extend_from_slice(&self.regs);
         roots.extend_from_slice(&self.prepared.consts);
+        roots.extend_from_slice(&self.pending_module_evals);
         for &oid in self.module_cache.values() {
             roots.push(JsValue::from_obj_id(oid));
         }
         for &oid in self.module_meta.values() {
             roots.push(JsValue::from_obj_id(oid));
         }
+        let mut root_upvalues = Vec::new();
         for f in &self.frames {
             roots.push(f.this_val);
             if let Some(cid) = f.closure_id {
@@ -2391,12 +2528,10 @@ impl Vm {
                 for &oid in &rare.with_stack {
                     roots.push(JsValue::from_obj_id(oid));
                 }
-                for &uid in &rare.local_cells {
-                    roots.push(heap.get_upvalue(uid));
-                }
+                root_upvalues.extend_from_slice(&rare.local_cells);
             }
         }
-        heap.collect_garbage(&roots);
+        heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
     }
 
     fn eval_super_call(

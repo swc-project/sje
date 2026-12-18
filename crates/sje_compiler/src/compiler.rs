@@ -7,7 +7,9 @@ use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
 use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SyntaxChecks};
 
 use crate::{
-    ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc},
+    ir::{
+        CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, UpvalueDesc,
+    },
     optimizer::optimize_module,
 };
 
@@ -339,6 +341,8 @@ struct ModuleCompiler<'a, 's, B> {
     exported_locals: FxHashMap<String, Vec<String>>,
     /// Counter for synthetic module namespace locals.
     next_ns_id: u32,
+    /// Static ES module dependencies recorded in source order during compilation.
+    module_deps: Vec<ModuleDep>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -362,6 +366,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             imported_bindings: FxHashMap::default(),
             exported_locals: FxHashMap::default(),
             next_ns_id: 0,
+            module_deps: Vec::new(),
         }
     }
 
@@ -425,6 +430,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .into_iter()
                 .map(|f| f.expect("finalized function proto"))
                 .collect(),
+            module_deps: self.module_deps,
         }
     }
 
@@ -507,26 +513,43 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // In ES Modules, bind imports and pre-declare top-level lexical bindings before hoisting functions
-        // so hoisted/exported functions can capture top-level `let`/`const`/`class` variables as upvalues.
+        // In ES Modules, Phase 1 (`functions[0]`, `<module_init>`) wires static imports and
+        // re-exports, pre-declares all top-level bindings in upvalue cells, and instantiates +
+        // exports hoisted functions before returning a `<module_body>` closure for Phase 2.
         if self.is_module {
             for &stmt in &body_stmts {
-                if let StmtData::ImportDeclaration(imp) = self.ast.stmt_data(stmt) {
-                    self.compile_import_decl(imp)?;
+                match self.ast.stmt_data(stmt) {
+                    StmtData::ImportDeclaration(imp) => {
+                        self.compile_import_decl(imp)?;
+                    }
+                    StmtData::ExportNamedDeclaration(exp) if exp.source(self.ast).is_some() => {
+                        self.compile_export_named(exp)?;
+                    }
+                    StmtData::ExportAllDeclaration(exp) => {
+                        self.compile_export_all(exp)?;
+                    }
+                    _ => {}
                 }
             }
             self.predeclare_module_bindings(&body_stmts);
+            for &stmt in &body_stmts {
+                if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt)
+                    && exp.source(self.ast).is_none()
+                    && exp.declaration(self.ast).is_none()
+                {
+                    self.compile_export_named(exp)?;
+                }
+            }
         }
 
         // Compile hoisted top-level functions and bind them to globals (script) or module locals.
-        for (func, proto_id, name, sym, default_exp) in hoisted_fns {
+        for (func, proto_id, name, _sym, default_exp) in hoisted_fns {
             self.compile_function_into(func, Some(proto_id), false)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
                 .emit(Instr::MakeClosure { dst: tmp, proto_id });
             if self.is_module {
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                let storage = self.cur_mut().declare_local(name.clone(), captured);
+                let storage = self.cur_mut().declare_local(name.clone(), true);
                 self.emit_store_storage(storage, tmp);
                 self.emit_live_export_sync(&name, tmp);
                 if let Some(dname) = default_exp {
@@ -546,28 +569,69 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = tmp;
         }
 
-        // Compile remaining top-level statements.
+        if self.is_module {
+            let eval_proto_id = self.functions.len() as u32;
+            self.functions.push(None);
+            let body_name = self.intern_str("<module_body>");
+            let mut body_builder = FunctionBuilder::new(body_name, 0, false, false, true);
+            body_builder.scope_depth = 1;
+            let body_comp = body_builder.alloc_reg();
+            body_builder.emit(Instr::LoadUndef { dst: body_comp });
+            body_builder.completion_reg = Some(body_comp);
+            self.fn_stack.push(body_builder);
+
+            for &stmt in &body_stmts {
+                match self.ast.stmt_data(stmt) {
+                    StmtData::ImportDeclaration(_) | StmtData::ExportAllDeclaration(_) => continue,
+                    StmtData::Declaration(decl)
+                        if matches!(self.ast.decl_data(decl), DeclData::Function(_)) =>
+                    {
+                        continue;
+                    }
+                    StmtData::ExportNamedDeclaration(exp)
+                        if exp.source(self.ast).is_some()
+                            || exp.declaration(self.ast).is_none()
+                            || exp.declaration(self.ast).is_some_and(|d| {
+                                matches!(self.ast.decl_data(d), DeclData::Function(_))
+                            }) =>
+                    {
+                        continue;
+                    }
+                    StmtData::ExportDefaultDeclaration(exp)
+                        if matches!(
+                            self.ast
+                                .export_default_declaration_kind_data(exp.declaration(self.ast)),
+                            ExportDefaultDeclarationKindData::Function(f) if f.id(self.ast).is_some()
+                        ) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                self.compile_stmt(stmt)?;
+            }
+
+            let body_ret = self.cur().completion_reg.unwrap();
+            self.cur_mut().emit(Instr::Return { val: body_ret });
+            let body_proto = self.fn_stack.pop().unwrap().finish();
+            self.functions[eval_proto_id as usize] = Some(body_proto);
+
+            let eval_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::MakeClosure {
+                dst: eval_reg,
+                proto_id: eval_proto_id,
+            });
+            self.cur_mut().emit(Instr::Return { val: eval_reg });
+            let init_proto = self.fn_stack.pop().unwrap().finish();
+            self.functions[0] = Some(init_proto);
+            return Ok(());
+        }
+
+        // Compile remaining top-level statements (scripts).
         for &stmt in &body_stmts {
             match self.ast.stmt_data(stmt) {
-                StmtData::ImportDeclaration(_) => continue,
                 StmtData::Declaration(decl)
                     if matches!(self.ast.decl_data(decl), DeclData::Function(_)) =>
-                {
-                    continue;
-                }
-                StmtData::ExportNamedDeclaration(exp)
-                    if exp.declaration(self.ast).is_some_and(|d| {
-                        matches!(self.ast.decl_data(d), DeclData::Function(_))
-                    }) =>
-                {
-                    continue;
-                }
-                StmtData::ExportDefaultDeclaration(exp)
-                    if matches!(
-                        self.ast
-                            .export_default_declaration_kind_data(exp.declaration(self.ast)),
-                        ExportDefaultDeclarationKindData::Function(f) if f.id(self.ast).is_some()
-                    ) =>
                 {
                     continue;
                 }
@@ -836,20 +900,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         ExportDefaultDeclarationKindData::Function(f) => {
                             if let Some(id) = f.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                                let captured =
-                                    sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                                self.cur_mut().declare_local(name, captured);
+                                self.cur_mut().declare_local(name, true);
                             }
                             None
                         }
                         ExportDefaultDeclarationKindData::Class(c) => {
                             if let Some(id) = c.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                                let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                                let captured =
-                                    sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                                self.cur_mut().declare_local(name, captured);
+                                self.cur_mut().declare_local(name, true);
                             }
                             None
                         }
@@ -861,33 +919,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let Some(decl) = decl_opt {
                 match self.ast.decl_data(decl) {
                     DeclData::VariableDeclaration(vd) => {
-                        let is_const = vd.kind(self.ast) == VariableKind::Const;
+                        let is_const = matches!(
+                            vd.kind(self.ast),
+                            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
+                        );
                         for id in vd.declarators(self.ast).iter() {
                             let d = self.ast.get_node_in_sub_range(id);
                             let mut names = Vec::new();
                             self.collect_pat_idents(d.id(self.ast), &mut names);
-                            for (name, sym) in names {
-                                let captured =
-                                    sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                            for (name, _) in names {
                                 self.cur_mut()
-                                    .declare_local_with_const(name, captured, is_const);
+                                    .declare_local_with_const(name, true, is_const);
                             }
                         }
                     }
                     DeclData::Function(f) => {
                         if let Some(id) = f.id(self.ast) {
                             let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                            let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                            let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                            self.cur_mut().declare_local(name, captured);
+                            self.cur_mut().declare_local(name, true);
                         }
                     }
                     DeclData::Class(c) => {
                         if let Some(id) = c.id(self.ast) {
                             let name = self.ast.get_utf8(id.name(self.ast)).to_owned();
-                            let sym = self.semantic.symbol_of(id.node_id().into_raw());
-                            let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                            self.cur_mut().declare_local(name, captured);
+                            self.cur_mut().declare_local(name, true);
                         }
                     }
                     _ => {}
@@ -898,9 +953,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.collect_hoisted_vars(stmts, &mut hoisted_vars);
         let save = self.cur().next_reg;
         let mut undef_reg = None;
-        for (name, sym) in hoisted_vars {
-            let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-            self.cur_mut().declare_local(name.clone(), captured);
+        for (name, _) in hoisted_vars {
+            self.cur_mut().declare_local(name.clone(), true);
             if self.exported_locals.contains_key(&name) {
                 let reg = *undef_reg.get_or_insert_with(|| {
                     let r = self.cur_mut().alloc_reg();
@@ -965,6 +1019,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .into_owned();
         let is_json = self.has_json_import_attr(imp.attributes(self.ast));
         let spec_id = self.intern_str(&spec_str);
+        self.module_deps.push(ModuleDep {
+            spec: spec_id,
+            is_json,
+        });
+        let save = self.cur().next_reg;
         let ns_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::ImportModule {
             dst: ns_reg,
@@ -978,6 +1037,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|id| self.ast.get_node_in_sub_range(id))
             .collect();
         if specs.is_empty() {
+            self.cur_mut().next_reg = save;
             return Ok(());
         }
 
@@ -1011,18 +1071,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         .ast
                         .get_utf8(ins.local(self.ast).name(self.ast))
                         .to_owned();
-                    let sym = self
-                        .semantic
-                        .symbol_of(ins.local(self.ast).node_id().into_raw());
-                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                    let storage = self
-                        .cur_mut()
-                        .declare_local_with_const(local.clone(), captured, true);
+                    let storage =
+                        self.cur_mut()
+                            .declare_local_with_const(local.clone(), true, true);
                     self.emit_store_storage(storage, ns_reg);
                     self.emit_live_export_sync(&local, ns_reg);
                 }
             }
         }
+        self.cur_mut().next_reg = save;
         Ok(())
     }
 
@@ -1039,6 +1096,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .into_owned();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
             let spec_id = self.intern_str(&spec_str);
+            self.module_deps.push(ModuleDep {
+                spec: spec_id,
+                is_json,
+            });
             let save = self.cur().next_reg;
             let ns_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::ImportModule {
@@ -1136,6 +1197,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .into_owned();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
         let spec_id = self.intern_str(&spec_str);
+        self.module_deps.push(ModuleDep {
+            spec: spec_id,
+            is_json,
+        });
         let save = self.cur().next_reg;
         let ns_reg = self.cur_mut().alloc_reg();
         self.cur_mut().emit(Instr::ImportModule {
@@ -1521,8 +1586,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     self.cur_mut().next_reg = save;
                 } else {
-                    // Reuse hoisted `var` slot if already declared at current function scope.
-                    let existing = if kind == VariableKind::Var {
+                    let sync_export = self.is_module
+                        && self.cur().is_top_level
+                        && (self.cur().scope_depth == 1
+                            || (kind == VariableKind::Var
+                                && self.resolves_to_module_top_binding(&name)));
+                    // Reuse hoisted `var` slot if already declared at current function scope,
+                    // or pre-declared module top-level binding cell on `<module_init>`.
+                    let reuse_var = kind == VariableKind::Var
+                        && (self.cur().lookup_local(&name).is_some()
+                            || (self.is_module
+                                && self.cur().is_top_level
+                                && self.resolves_to_module_top_binding(&name)));
+                    let existing = if sync_export {
+                        self.resolve_variable(&name)
+                    } else if kind == VariableKind::Var {
                         self.cur().lookup_local(&name)
                     } else {
                         None
@@ -1538,16 +1616,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             )
                         }
                     };
-                    let sync_export = self.is_module
-                        && self.cur().is_top_level
-                        && (self.cur().scope_depth == 1
-                            || (kind == VariableKind::Var
-                                && self.resolves_to_module_top_binding(&name)));
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init {
                                 self.compile_expr_into(expr, r)?;
-                            } else if existing.is_none() {
+                            } else if !reuse_var {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
                             }
                             if sync_export {
@@ -1572,7 +1645,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                         VarStorage::LocalCell(slot) => {
-                            if init.is_some() || existing.is_none() {
+                            if init.is_some() || !reuse_var {
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 if let Some(expr) = init {
@@ -1616,7 +1689,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 self.cur_mut().next_reg = save;
                             }
                         }
-                        VarStorage::Upvalue(_) => unreachable!(),
+                        VarStorage::Upvalue(idx) => {
+                            if init.is_some() || !reuse_var {
+                                let save = self.cur().next_reg;
+                                let tmp = self.cur_mut().alloc_reg();
+                                if let Some(expr) = init {
+                                    self.compile_expr_into(expr, tmp)?;
+                                } else {
+                                    self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
+                                }
+                                self.cur_mut().emit(Instr::SetUpval { idx, src: tmp });
+                                if sync_export {
+                                    self.emit_live_export_sync(&name, tmp);
+                                }
+                                if is_using {
+                                    let depth = self.cur().scope_depth;
+                                    if self
+                                        .cur()
+                                        .using_scopes
+                                        .last()
+                                        .is_none_or(|(d, _)| *d != depth)
+                                    {
+                                        self.cur_mut().using_scopes.push((depth, Vec::new()));
+                                    }
+                                    let keep_reg = self.cur_mut().alloc_reg();
+                                    self.cur_mut().emit(Instr::Move {
+                                        dst: keep_reg,
+                                        src: tmp,
+                                    });
+                                    self.cur_mut()
+                                        .using_scopes
+                                        .last_mut()
+                                        .unwrap()
+                                        .1
+                                        .push((keep_reg, is_async_using));
+                                } else {
+                                    self.cur_mut().next_reg = save;
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -1671,7 +1782,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             src: val_reg,
                         });
                     } else {
-                        let existing = if is_var {
+                        let sync_export = self.is_module
+                            && self.cur().is_top_level
+                            && (self.cur().scope_depth == 1
+                                || (is_var && self.resolves_to_module_top_binding(&name)));
+                        let existing = if sync_export {
+                            self.resolve_variable(&name)
+                        } else if is_var {
                             self.cur().lookup_local(&name)
                         } else {
                             None
@@ -1686,10 +1803,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         };
                         self.emit_store_storage(storage, val_reg);
-                        let sync_export = self.is_module
-                            && self.cur().is_top_level
-                            && (self.cur().scope_depth == 1
-                                || (is_var && self.resolves_to_module_top_binding(&name)));
                         if sync_export {
                             self.emit_live_export_sync(&name, val_reg);
                         }
@@ -3111,13 +3224,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     src: dst,
                 });
             } else {
-                let sym = cls
-                    .id(self.ast)
-                    .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
-                let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
-                let storage = self.cur_mut().declare_local(cname.clone(), captured);
+                let is_module_top =
+                    self.is_module && self.cur().is_top_level && self.cur().scope_depth == 1;
+                let storage = if is_module_top {
+                    self.resolve_variable(cname).unwrap_or_else(|| {
+                        let sym = cls
+                            .id(self.ast)
+                            .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
+                        let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                        self.cur_mut().declare_local(cname.clone(), captured)
+                    })
+                } else {
+                    let sym = cls
+                        .id(self.ast)
+                        .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
+                    let captured = sym.is_some_and(|s| self.captured_symbols.contains(&s));
+                    self.cur_mut().declare_local(cname.clone(), captured)
+                };
                 self.emit_store_storage(storage, dst);
-                if self.is_module && self.cur().is_top_level && self.cur().scope_depth == 1 {
+                if is_module_top {
                     self.emit_live_export_sync(cname, dst);
                 }
             }

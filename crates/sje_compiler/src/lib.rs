@@ -6,7 +6,9 @@ pub mod optimizer;
 pub mod serialize;
 
 pub use compiler::{CompileError, compile_module_source, compile_source};
-pub use ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+pub use ir::{
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, UpvalueDesc,
+};
 pub use serialize::{decode_module, encode_module};
 
 #[cfg(test)]
@@ -63,7 +65,11 @@ mod tests {
         let esm_bytes = encode_module(&esm);
         let esm_decoded = decode_module(&esm_bytes).unwrap();
         assert_eq!(esm_decoded.strings, esm.strings);
-        assert_eq!(esm_decoded.functions[0].code, esm.functions[0].code);
+        assert_eq!(esm_decoded.module_deps, esm.module_deps);
+        assert_eq!(esm_decoded.functions.len(), esm.functions.len());
+        for (a, b) in esm_decoded.functions.iter().zip(esm.functions.iter()) {
+            assert_eq!(a.code, b.code);
+        }
     }
 
     #[test]

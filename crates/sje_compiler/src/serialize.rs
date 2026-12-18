@@ -1,6 +1,8 @@
 //! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
 
-use crate::ir::{CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, UpvalueDesc};
+use crate::ir::{
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, UpvalueDesc,
+};
 
 const MAGIC: &[u8; 4] = b"SJEC";
 const FORMAT_VERSION: u32 = 1;
@@ -54,6 +56,13 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         encode_function(&mut out, func);
     }
 
+    // Static ES module dependencies
+    write_u32(&mut out, module.module_deps.len() as u32);
+    for dep in &module.module_deps {
+        write_u32(&mut out, dep.spec);
+        out.push(dep.is_json as u8);
+    }
+
     out
 }
 
@@ -102,10 +111,19 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
         functions.push(decode_function(&mut cur)?);
     }
 
+    let dep_count = cur.read_u32()? as usize;
+    let mut module_deps = Vec::with_capacity(dep_count);
+    for _ in 0..dep_count {
+        let spec = cur.read_u32()?;
+        let is_json = cur.read_u8()? != 0;
+        module_deps.push(ModuleDep { spec, is_json });
+    }
+
     Ok(CompiledModule {
         strings,
         constants,
         functions,
+        module_deps,
     })
 }
 

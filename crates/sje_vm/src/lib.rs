@@ -660,5 +660,50 @@ mod tests {
             )],
         );
         assert_eq!(out, "1:10");
+
+        let out = run_esm(
+            "import { y } from './a.mjs'; export default y;",
+            &[
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs'; export function f() { return 1; } export const y = x + 10;",
+                ),
+                (
+                    "b.mjs",
+                    "import { f } from './a.mjs'; export const x = f();",
+                ),
+            ],
+        );
+        assert_eq!(out, "11");
+
+        let out = run_esm_with_gc(
+            "import { aVal } from './a.mjs'; export default aVal;",
+            &[
+                (
+                    "a.mjs",
+                    "import { cVal } from './b.mjs'; export function fnA() { return 7; } export const aVal = cVal + 1;",
+                ),
+                (
+                    "b.mjs",
+                    "export { cVal } from './c.mjs'; export function fnB() { return 20; }",
+                ),
+                (
+                    "c.mjs",
+                    "import { fnA } from './a.mjs'; import { fnB } from './b.mjs'; export const cVal = fnA() + fnB();",
+                ),
+            ],
+            Some(1),
+        );
+        assert_eq!(out, "28");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; console.log('entry');",
+            &[
+                ("a.mjs", "import './c.mjs'; console.log('a');"),
+                ("b.mjs", "import './c.mjs'; console.log('b');"),
+                ("c.mjs", "console.log('c');"),
+            ],
+        );
+        assert_eq!(out, "c\na\nb\nentry");
     }
 }

@@ -2413,6 +2413,16 @@ impl Heap {
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots` and
     /// built-in globals/prototypes. Returns the number of reclaimed heap slots.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
+        self.collect_garbage_with_upvalues(roots, &[])
+    }
+
+    /// Runs a stop-the-world mark-and-sweep collection starting from `roots`,
+    /// active frame `root_upvalues`, and built-in globals/prototypes.
+    pub fn collect_garbage_with_upvalues(
+        &mut self,
+        roots: &[JsValue],
+        root_upvalues: &[UpvalueId],
+    ) -> usize {
         let mut marked_objs = FxHashSet::default();
         let mut marked_arrs = FxHashSet::default();
         let mut marked_funcs = FxHashSet::default();
@@ -2423,8 +2433,16 @@ impl Heap {
         let mut marked_strs = FxHashSet::default();
         let mut marked_bigints = FxHashSet::default();
 
-        let mut worklist: Vec<JsValue> = Vec::with_capacity(roots.len() + self.globals.len() + 20);
+        let mut worklist: Vec<JsValue> =
+            Vec::with_capacity(roots.len() + root_upvalues.len() + self.globals.len() + 20);
         worklist.extend_from_slice(roots);
+        for &uid in root_upvalues {
+            if marked_upvals.insert(uid.0)
+                && let Some(cell) = &self.upvalues[uid.index()]
+            {
+                worklist.push(cell.value);
+            }
+        }
         worklist.extend(self.globals.values().copied());
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
