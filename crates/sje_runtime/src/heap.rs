@@ -1440,6 +1440,26 @@ impl Heap {
         };
     }
 
+    /// Fast path for `Array.prototype.push(val)` on a non-frozen dense array.
+    ///
+    /// Returns the new array length if pushed, or `None` when the array is
+    /// frozen so the caller can fall through to the standard `TypeError` path.
+    #[inline(always)]
+    pub fn array_push_one_fast(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
+        let idx = id.index();
+        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
+        if arr.frozen {
+            return None;
+        }
+        arr.elements.push(val);
+        let len = arr.elements.len();
+        self.fast_arrays[idx] = FastArrayView {
+            data: arr.elements.as_mut_ptr() as *mut u64,
+            len,
+        };
+        Some(len)
+    }
+
     #[inline(always)]
     pub fn get_array(&self, id: ArrId) -> &JsArray {
         self.arrays[id.index()].as_ref().expect("valid ArrId")
