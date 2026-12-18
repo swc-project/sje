@@ -297,6 +297,11 @@ mod tests {
         assert_eq!(out, "a\nb|c|,a\\nb,true,15");
 
         let out = run_js(
+            "function tag(s, v) { return [s, v]; }\nfunction f(v) { return tag`x${v}`; }\nconst a = f(1); const b = f(2); const c = tag`x${3}`;\n[a[0] === b[0], a[0].raw === b[0].raw, a[0] === c[0], a[1], b[1], eval('tag`y${4}`')[0][0]].join(',');",
+        );
+        assert_eq!(out, "true,true,false,1,2,y");
+
+        let out = run_js(
             "const obj = { a: 10, b: 20, [Symbol.unscopables]: { b: true } }; let b = 99; let out = 0; with (obj) { out = a + b; }\nout;",
         );
         assert_eq!(out, "109");

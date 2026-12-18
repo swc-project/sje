@@ -408,6 +408,7 @@ struct ModuleCompiler<'a, 's, B> {
     string_map: FxHashMap<String, u32>,
     constants: Vec<ConstValue>,
     functions: Vec<Option<FunctionProto>>,
+    template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     fn_stack: Vec<FunctionBuilder<B>>,
     /// Symbols that are captured by an inner function and must live in upvalue cells.
     captured_symbols: FxHashSet<SymbolId>,
@@ -443,6 +444,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             string_map: FxHashMap::default(),
             constants: Vec::with_capacity(64),
             functions: Vec::new(),
+            template_sites: Vec::new(),
             fn_stack: Vec::new(),
             captured_symbols,
             known_functions: FxHashMap::default(),
@@ -587,6 +589,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .into_iter()
                 .map(|f| f.expect("finalized function proto"))
                 .collect(),
+            template_sites: self.template_sites,
         }
     }
 
@@ -4864,64 +4867,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|id| self.ast.get_node_in_sub_range(id))
             .collect();
 
-        let raw_arr = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::NewArray {
-            dst: raw_arr,
-            start: 0,
-            count: 0,
-        });
-        let cooked_arr = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::NewArray {
-            dst: cooked_arr,
-            start: 0,
-            count: 0,
-        });
-        let tmp = self.cur_mut().alloc_reg();
+        let mut cooked_ids = Vec::with_capacity(quasis.len());
+        let mut raw_ids = Vec::with_capacity(quasis.len());
         for &q in &quasis {
             let cooked = self
                 .ast
                 .get_wtf8(q.cooked(self.ast))
                 .to_string_lossy()
                 .into_owned();
-            let csid = self.intern_str(&cooked);
-            let ccid = self.add_const(ConstValue::Str(csid));
-            self.cur_mut().emit(Instr::LoadConst {
-                dst: tmp,
-                idx: ccid,
-            });
-            self.cur_mut().emit(Instr::ArrayPush {
-                arr: cooked_arr,
-                val: tmp,
-            });
-
+            cooked_ids.push(self.intern_str(&cooked));
             let raw = self.ast.get_utf8(q.raw(self.ast)).to_owned();
-            let rsid = self.intern_str(&raw);
-            let rcid = self.add_const(ConstValue::Str(rsid));
-            self.cur_mut().emit(Instr::LoadConst {
-                dst: tmp,
-                idx: rcid,
-            });
-            self.cur_mut().emit(Instr::ArrayPush {
-                arr: raw_arr,
-                val: tmp,
-            });
+            raw_ids.push(self.intern_str(&raw));
         }
-        self.cur_mut().emit(Instr::FreezeObject { obj: raw_arr });
-        let raw_key = self.intern_str("raw");
-        let ric = self.cur_mut().alloc_ic();
-        self.cur_mut().emit(Instr::SetProp {
-            obj: cooked_arr,
-            key: raw_key,
-            val: raw_arr,
-            ic: ric,
-        });
-        self.cur_mut().emit(Instr::FreezeObject { obj: cooked_arr });
+        let site_id = self.template_sites.len() as u32;
+        self.template_sites.push((cooked_ids, raw_ids));
 
         let argc = (1 + exprs.len()) as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
-        self.cur_mut().emit(Instr::Move {
+        self.cur_mut().emit(Instr::GetTemplateObject {
             dst: args_start,
-            src: cooked_arr,
+            site_id,
         });
         for (i, e) in exprs.into_iter().enumerate() {
             self.compile_expr_into(e, args_start + 1 + i as u16)?;

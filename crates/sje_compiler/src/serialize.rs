@@ -54,6 +54,19 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         encode_function(&mut out, func);
     }
 
+    // Tagged template sites
+    write_u32(&mut out, module.template_sites.len() as u32);
+    for (cooked, raw) in &module.template_sites {
+        write_u32(&mut out, cooked.len() as u32);
+        for &idx in cooked {
+            write_u32(&mut out, idx);
+        }
+        write_u32(&mut out, raw.len() as u32);
+        for &idx in raw {
+            write_u32(&mut out, idx);
+        }
+    }
+
     out
 }
 
@@ -102,10 +115,27 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
         functions.push(decode_function(&mut cur)?);
     }
 
+    let site_count = cur.read_u32()? as usize;
+    let mut template_sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        let cooked_len = cur.read_u32()? as usize;
+        let mut cooked = Vec::with_capacity(cooked_len);
+        for _ in 0..cooked_len {
+            cooked.push(cur.read_u32()?);
+        }
+        let raw_len = cur.read_u32()? as usize;
+        let mut raw = Vec::with_capacity(raw_len);
+        for _ in 0..raw_len {
+            raw.push(cur.read_u32()?);
+        }
+        template_sites.push((cooked, raw));
+    }
+
     Ok(CompiledModule {
         strings,
         constants,
         functions,
+        template_sites,
     })
 }
 
@@ -677,6 +707,11 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             out.push(112);
             write_u16(out, dst);
         }
+        Instr::GetTemplateObject { dst, site_id } => {
+            out.push(113);
+            write_u16(out, dst);
+            write_u32(out, site_id);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1182,6 +1217,10 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         },
         112 => Instr::AllocPrivateBrand {
             dst: cur.read_u16()?,
+        },
+        113 => Instr::GetTemplateObject {
+            dst: cur.read_u16()?,
+            site_id: cur.read_u32()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

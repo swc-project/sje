@@ -18,6 +18,7 @@ pub struct PreparedModule {
     pub str_ids: Vec<StrId>,
     pub consts: Vec<JsValue>,
     pub ics: Vec<Vec<ShapeIc>>,
+    pub template_cache: Vec<JsValue>,
     pub call_key: StrId,
 }
 
@@ -47,12 +48,14 @@ impl PreparedModule {
             .iter()
             .map(|f| vec![ShapeIc::new(); f.ic_count as usize])
             .collect();
+        let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         let call_key = heap.intern("__call__");
         Self {
             module,
             str_ids,
             consts,
             ics,
+            template_cache,
             call_key,
         }
     }
@@ -313,6 +316,7 @@ impl Vm {
         let str_off = self.prepared.str_ids.len() as u32;
         let const_off = self.prepared.consts.len() as u32;
         let fn_off = self.prepared.module.functions.len() as u32;
+        let site_off = self.prepared.module.template_sites.len() as u32;
 
         let new_str_ids: Vec<StrId> = module.strings.iter().map(|s| heap.intern(s)).collect();
         let new_consts: Vec<JsValue> = module
@@ -336,11 +340,19 @@ impl Vm {
         for func in &mut module.functions {
             func.name_str += str_off;
             for instr in &mut func.code {
-                rebase_instr(instr, str_off, const_off, fn_off);
+                rebase_instr(instr, str_off, const_off, fn_off, site_off);
             }
             self.prepared
                 .ics
                 .push(vec![ShapeIc::new(); func.ic_count as usize]);
+        }
+        for (cooked, raw) in &mut module.template_sites {
+            for idx in cooked {
+                *idx += str_off;
+            }
+            for idx in raw {
+                *idx += str_off;
+            }
         }
 
         self.prepared.str_ids.extend(new_str_ids);
@@ -348,6 +360,14 @@ impl Vm {
         self.prepared.module.strings.extend(module.strings);
         self.prepared.module.constants.extend(module.constants);
         self.prepared.module.functions.extend(module.functions);
+        self.prepared.template_cache.resize(
+            self.prepared.module.template_sites.len() + module.template_sites.len(),
+            JsValue::EMPTY,
+        );
+        self.prepared
+            .module
+            .template_sites
+            .extend(module.template_sites);
         fn_off
     }
 
@@ -1563,6 +1583,45 @@ impl Vm {
                     }
                     Ok(None)
                 }
+                Instr::GetTemplateObject { dst, site_id } => {
+                    let cached = self.prepared.template_cache[site_id as usize];
+                    if cached != JsValue::EMPTY {
+                        self.regs[base + dst as usize] = cached;
+                        Ok(None)
+                    } else {
+                        let (cooked_ids, raw_ids) =
+                            &self.prepared.module.template_sites[site_id as usize];
+                        let cooked_elems: Vec<JsValue> = cooked_ids
+                            .iter()
+                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                            .collect();
+                        let raw_elems: Vec<JsValue> = raw_ids
+                            .iter()
+                            .map(|&idx| JsValue::from_str_id(self.prepared.str_ids[idx as usize]))
+                            .collect();
+                        let raw_aid = heap.alloc_array(raw_elems);
+                        let raw_val = JsValue::from_arr_id(raw_aid);
+                        let cooked_aid = heap.alloc_array(cooked_elems);
+                        let cooked_val = JsValue::from_arr_id(cooked_aid);
+                        let raw_key = heap.intern("raw");
+                        let extra = heap.alloc_object();
+                        heap.get_array_mut(cooked_aid).extra_props = Some(extra);
+                        heap.object_define_own_property(
+                            extra,
+                            PropKey::Str(raw_key),
+                            Some(raw_val),
+                            Some(false),
+                            None,
+                            None,
+                            Some(false),
+                            Some(false),
+                        )?;
+                        heap.object_freeze(extra);
+                        self.prepared.template_cache[site_id as usize] = cooked_val;
+                        self.regs[base + dst as usize] = cooked_val;
+                        Ok(None)
+                    }
+                }
                 Instr::SetHomeObject { func, home } => {
                     if let Some(fid) = self.regs[base + func as usize].as_func_id() {
                         heap.get_closure_mut(fid).home_object =
@@ -2419,6 +2478,11 @@ impl Vm {
         );
         roots.extend_from_slice(&self.regs);
         roots.extend_from_slice(&self.prepared.consts);
+        for &v in &self.prepared.template_cache {
+            if v != JsValue::EMPTY {
+                roots.push(v);
+            }
+        }
         for &oid in self.module_cache.values() {
             roots.push(JsValue::from_obj_id(oid));
         }
@@ -2571,9 +2635,10 @@ fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
     obj
 }
 
-fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
+fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, site_off: u32) {
     match instr {
         Instr::LoadConst { idx, .. } => *idx += const_off,
+        Instr::GetTemplateObject { site_id, .. } => *site_id += site_off,
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }

@@ -50,6 +50,8 @@ mod tests {
 
     #[test]
     fn sjec_binary_roundtrip() {
+        assert!(std::mem::size_of::<Instr>() <= 20);
+
         let src = "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\nsum(100);";
         let module = compile_source(src, "sum.js").unwrap();
         let bytes = encode_module(&module);
@@ -57,6 +59,12 @@ mod tests {
         assert_eq!(decoded.strings, module.strings);
         assert_eq!(decoded.functions.len(), module.functions.len());
         assert_eq!(decoded.functions[1].code, module.functions[1].code);
+
+        let tpl_src = "function tag(s) { return s; }\ntag`a\\nb${1}c`;";
+        let tpl_mod = compile_source(tpl_src, "tpl.js").unwrap();
+        let tpl_decoded = decode_module(&encode_module(&tpl_mod)).unwrap();
+        assert_eq!(tpl_decoded.template_sites, tpl_mod.template_sites);
+        assert_eq!(tpl_decoded.functions[0].code, tpl_mod.functions[0].code);
     }
 
     #[test]

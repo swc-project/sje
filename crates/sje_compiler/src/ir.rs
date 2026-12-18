@@ -376,6 +376,10 @@ pub enum Instr {
     FreezeObject {
         obj: u16,
     },
+    GetTemplateObject {
+        dst: u16,
+        site_id: u32,
+    },
     SetHomeObject {
         func: u16,
         home: u16,
@@ -598,4 +602,6 @@ pub struct CompiledModule {
     pub constants: Vec<ConstValue>,
     /// Function prototypes (`functions[0]` is always the top-level entry).
     pub functions: Vec<FunctionProto>,
+    /// Tagged template literal sites (`(cooked_str_ids, raw_str_ids)`).
+    pub template_sites: Vec<(Vec<u32>, Vec<u32>)>,
 }

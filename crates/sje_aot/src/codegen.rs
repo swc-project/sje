@@ -74,6 +74,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
+            | Instr::GetTemplateObject { .. }
             | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
@@ -1619,6 +1620,7 @@ fn lower_function<M: Module>(
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
+            | Instr::GetTemplateObject { .. }
             | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
