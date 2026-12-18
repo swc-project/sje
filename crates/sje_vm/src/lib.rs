@@ -157,6 +157,13 @@ mod tests {
         );
 
         assert_eq!(
+            run_js(
+                "[0n < true, 1n <= true, 0n <= null, 1n > false, 0n >= null, false < 1n, null <= 0n, 0n < undefined, undefined <= 0n].join(',');"
+            ),
+            "true,true,true,true,true,true,true,false,false"
+        );
+
+        assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
             "TypeError"
         );

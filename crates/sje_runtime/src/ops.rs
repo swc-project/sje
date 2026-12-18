@@ -885,7 +885,7 @@ impl Heap {
             return self.get_bigint(ba) < self.get_bigint(bb);
         }
         if let Some(ba) = a.as_bigint_id() {
-            if let Some(nb) = b.as_number() {
+            if let Some(nb) = b.to_number_fast() {
                 return bigint_cmp_f64(self.get_bigint(ba), nb) == Some(Ordering::Less);
             }
             if let Some(sb) = b.as_str_id() {
@@ -895,7 +895,7 @@ impl Heap {
             return false;
         }
         if let Some(bb) = b.as_bigint_id() {
-            if let Some(na) = a.as_number() {
+            if let Some(na) = a.to_number_fast() {
                 return bigint_cmp_f64(self.get_bigint(bb), na) == Some(Ordering::Greater);
             }
             if let Some(sa) = a.as_str_id() {
@@ -923,7 +923,7 @@ impl Heap {
             return self.get_bigint(ba) <= self.get_bigint(bb);
         }
         if let Some(ba) = a.as_bigint_id() {
-            if let Some(nb) = b.as_number() {
+            if let Some(nb) = b.to_number_fast() {
                 return matches!(
                     bigint_cmp_f64(self.get_bigint(ba), nb),
                     Some(Ordering::Less | Ordering::Equal)
@@ -936,7 +936,7 @@ impl Heap {
             return false;
         }
         if let Some(bb) = b.as_bigint_id() {
-            if let Some(na) = a.as_number() {
+            if let Some(na) = a.to_number_fast() {
                 return matches!(
                     bigint_cmp_f64(self.get_bigint(bb), na),
                     Some(Ordering::Greater | Ordering::Equal)
