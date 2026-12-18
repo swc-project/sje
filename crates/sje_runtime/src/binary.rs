@@ -389,51 +389,7 @@ impl Heap {
             };
             (ta.kind, ta.buffer, ta.byte_offset)
         };
-        let bytes_to_write: [u8; 8] = if kind.is_bigint() {
-            let bi = self.to_bigint_checked(invoker, val)?;
-            match kind {
-                TypedArrayKind::BigInt64 => {
-                    let v = bigint_to_i64_wrap(&bi);
-                    v.to_ne_bytes()
-                }
-                TypedArrayKind::BigUint64 => {
-                    let v = bigint_to_u64_wrap(&bi);
-                    v.to_ne_bytes()
-                }
-                _ => unreachable!(),
-            }
-        } else {
-            let n = self.to_number_checked(invoker, val)?;
-            let mut b = [0u8; 8];
-            match kind {
-                TypedArrayKind::Int8 => b[0] = (f64_to_i32_wrap(n) as i8) as u8,
-                TypedArrayKind::Uint8 => b[0] = f64_to_u32_wrap(n) as u8,
-                TypedArrayKind::Uint8Clamped => b[0] = f64_to_uint8_clamped(n),
-                TypedArrayKind::Int16 => {
-                    b[..2].copy_from_slice(&(f64_to_i32_wrap(n) as i16).to_ne_bytes());
-                }
-                TypedArrayKind::Uint16 => {
-                    b[..2].copy_from_slice(&(f64_to_u32_wrap(n) as u16).to_ne_bytes());
-                }
-                TypedArrayKind::Int32 => {
-                    b[..4].copy_from_slice(&f64_to_i32_wrap(n).to_ne_bytes());
-                }
-                TypedArrayKind::Uint32 => {
-                    b[..4].copy_from_slice(&f64_to_u32_wrap(n).to_ne_bytes());
-                }
-                TypedArrayKind::Float16 => {
-                    b[..2].copy_from_slice(&f64_to_f16_bits(n).to_ne_bytes());
-                }
-                TypedArrayKind::Float32 => {
-                    b[..4].copy_from_slice(&(n as f32).to_ne_bytes());
-                }
-                TypedArrayKind::Float64 => {
-                    b.copy_from_slice(&n.to_ne_bytes());
-                }
-                TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
-            }
-            b
-        };
+        let bytes_to_write = encode_ta_elem(self, invoker, kind, val)?;
 
         let len = self.typed_array_len(ta_oid);
         if idx >= len {
@@ -501,6 +457,53 @@ impl Heap {
             }
             _ => None,
         }
+    }
+}
+
+fn encode_ta_elem(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    kind: TypedArrayKind,
+    val: JsValue,
+) -> JsResult<[u8; 8]> {
+    if kind.is_bigint() {
+        let bi = heap.to_bigint_checked(invoker, val)?;
+        Ok(match kind {
+            TypedArrayKind::BigInt64 => bigint_to_i64_wrap(&bi).to_ne_bytes(),
+            TypedArrayKind::BigUint64 => bigint_to_u64_wrap(&bi).to_ne_bytes(),
+            _ => unreachable!(),
+        })
+    } else {
+        let n = heap.to_number_checked(invoker, val)?;
+        let mut b = [0u8; 8];
+        match kind {
+            TypedArrayKind::Int8 => b[0] = (f64_to_i32_wrap(n) as i8) as u8,
+            TypedArrayKind::Uint8 => b[0] = f64_to_u32_wrap(n) as u8,
+            TypedArrayKind::Uint8Clamped => b[0] = f64_to_uint8_clamped(n),
+            TypedArrayKind::Int16 => {
+                b[..2].copy_from_slice(&(f64_to_i32_wrap(n) as i16).to_ne_bytes());
+            }
+            TypedArrayKind::Uint16 => {
+                b[..2].copy_from_slice(&(f64_to_u32_wrap(n) as u16).to_ne_bytes());
+            }
+            TypedArrayKind::Int32 => {
+                b[..4].copy_from_slice(&f64_to_i32_wrap(n).to_ne_bytes());
+            }
+            TypedArrayKind::Uint32 => {
+                b[..4].copy_from_slice(&f64_to_u32_wrap(n).to_ne_bytes());
+            }
+            TypedArrayKind::Float16 => {
+                b[..2].copy_from_slice(&f64_to_f16_bits(n).to_ne_bytes());
+            }
+            TypedArrayKind::Float32 => {
+                b[..4].copy_from_slice(&(n as f32).to_ne_bytes());
+            }
+            TypedArrayKind::Float64 => {
+                b.copy_from_slice(&n.to_ne_bytes());
+            }
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
+        }
+        Ok(b)
     }
 }
 
@@ -1906,8 +1909,9 @@ fn ta_slice(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) ->
 }
 
 fn ta_fill(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
+    let (oid, kind, len) = require_ta(h, t)?;
     let val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let bytes = encode_ta_elem(h, inv, kind, val)?;
     let start = a
         .get(1)
         .copied()
@@ -1924,8 +1928,22 @@ fn ta_fill(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
         .transpose()?
         .map(|n| clamp_slice_index(n, len))
         .unwrap_or(len);
-    for i in start..end {
-        h.typed_array_set_elem(inv, oid, i, val)?;
+    let Some(cur_len) = h.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
+    let end = end.min(cur_len);
+    let (buf_oid, byte_offset) = match h.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let sz = kind.elem_size();
+    if let Some(ExoticObject::ArrayBuffer(ab)) = h.get_object_mut(buf_oid).exotic_mut() {
+        for i in start..end {
+            let off = byte_offset + i * sz;
+            ab.data[off..off + sz].copy_from_slice(&bytes[..sz]);
+        }
     }
     Ok(t)
 }

@@ -486,6 +486,11 @@ mod tests {
             "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const u = new Uint8Array(b); const s1 = u.subarray(1); const s2 = u.subarray(1, undefined); const s3 = u.subarray(1, 3); b.resize(6); [s1.length, s2.length, s3.length].join(',');",
         );
         assert_eq!(out, "5,5,2");
+
+        let out = run_js(
+            "let n = 0; const a = new Uint8Array(3).fill({ valueOf() { return ++n; } }); let m = 0; new Uint8Array(0).fill({ valueOf() { return ++m; } }); const b = new ArrayBuffer(4); const u = new Uint8Array(b); let detErr = ''; try { u.fill(1, { valueOf() { b.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [a.join(','), n, m, detErr].join('|');",
+        );
+        assert_eq!(out, "1,1,1|1|1|TypeError");
     }
 
     #[test]
