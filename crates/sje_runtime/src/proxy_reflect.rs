@@ -1488,11 +1488,18 @@ impl Heap {
             }
             return Ok(elems[start..clamped_end].to_vec());
         }
-        let mut out = Vec::with_capacity(end.saturating_sub(start));
-        for i in start..end {
-            out.push(self.array_get_index(invoker, aid, i)?);
-        }
-        Ok(out)
+        let root_len = self.temp_roots.len();
+        let res = (|| {
+            let mut out = Vec::with_capacity(end.saturating_sub(start));
+            for i in start..end {
+                let val = self.array_get_index(invoker, aid, i)?;
+                self.temp_roots.push(val);
+                out.push(val);
+            }
+            Ok(out)
+        })();
+        self.temp_roots.truncate(root_len);
+        res
     }
 
     /// Reads all elements `0..len` of array `aid`, honoring indexed accessors
@@ -1751,12 +1758,18 @@ fn extract_array_like(
     let k_len = heap.well_known.length;
     let len_v = heap.get_property_invoker(invoker, val, k_len)?;
     let len = heap.to_uint32_val(len_v) as usize;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let elem = heap.get_element_invoker(invoker, val, JsValue::from_i32(i as i32))?;
-        out.push(elem);
-    }
-    Ok(out)
+    let root_len = heap.temp_roots.len();
+    let res = (|| {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let elem = heap.get_element_invoker(invoker, val, JsValue::from_i32(i as i32))?;
+            heap.temp_roots.push(elem);
+            out.push(elem);
+        }
+        Ok(out)
+    })();
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn reflect_get(

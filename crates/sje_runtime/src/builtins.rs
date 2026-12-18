@@ -2751,28 +2751,36 @@ fn array_splice(
     if heap.get_array(aid).extra_props.is_some() {
         let len = len as usize;
         let item_count = insert.len();
-        let mut removed = Vec::with_capacity(delete_count);
-        for k in 0..delete_count {
-            removed.push(heap.array_get_index(invoker, aid, start + k)?);
-        }
-        if item_count < delete_count {
-            for k in start..(len - delete_count) {
-                let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
-                heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+        let root_len = heap.temp_roots.len();
+        let res = (|| {
+            let mut removed = Vec::with_capacity(delete_count);
+            for k in 0..delete_count {
+                let val = heap.array_get_index(invoker, aid, start + k)?;
+                heap.temp_roots.push(val);
+                removed.push(val);
             }
-            for k in (len - delete_count + item_count..len).rev() {
-                heap.array_delete_index_strict(invoker, aid, k)?;
+            if item_count < delete_count {
+                for k in start..(len - delete_count) {
+                    let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
+                    heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+                }
+                for k in (len - delete_count + item_count..len).rev() {
+                    heap.array_delete_index_strict(invoker, aid, k)?;
+                }
+            } else if item_count > delete_count {
+                for k in (start..(len - delete_count)).rev() {
+                    let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
+                    heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+                }
             }
-        } else if item_count > delete_count {
-            for k in (start..(len - delete_count)).rev() {
-                let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
-                heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
+            for (i, &val) in insert.iter().enumerate() {
+                heap.array_set_index_strict(invoker, aid, start + i, val)?;
             }
-        }
-        for (i, &val) in insert.iter().enumerate() {
-            heap.array_set_index_strict(invoker, aid, start + i, val)?;
-        }
-        heap.array_set_length_strict(aid, len - delete_count + item_count)?;
+            heap.array_set_length_strict(aid, len - delete_count + item_count)?;
+            Ok(removed)
+        })();
+        heap.temp_roots.truncate(root_len);
+        let removed = res?;
         return Ok(JsValue::from_arr_id(heap.alloc_array(removed)));
     }
     if !heap.get_array(aid).length_writable {
@@ -2796,14 +2804,25 @@ fn array_concat(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let aid = require_array(this_val)?;
-    let mut out = heap.array_read_all(invoker, aid)?;
-    for &arg in args {
-        if let Some(other) = arg.as_arr_id() {
-            out.extend(heap.array_read_all(invoker, other)?);
-        } else {
-            out.push(arg);
+    let root_len = heap.temp_roots.len();
+    let res = (|| {
+        let mut out = heap.array_read_all(invoker, aid)?;
+        if !args.is_empty() {
+            heap.temp_roots.extend_from_slice(&out);
+            for &arg in args {
+                if let Some(other) = arg.as_arr_id() {
+                    let items = heap.array_read_all(invoker, other)?;
+                    heap.temp_roots.extend_from_slice(&items);
+                    out.extend(items);
+                } else {
+                    out.push(arg);
+                }
+            }
         }
-    }
+        Ok(out)
+    })();
+    heap.temp_roots.truncate(root_len);
+    let out = res?;
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
 }
 
@@ -3218,9 +3237,16 @@ fn array_flat(
         .filter(|v| !v.is_undefined())
         .map(|v| heap.to_int32_val(v).max(0) as usize)
         .unwrap_or(1);
-    let mut out = Vec::new();
-    let elems = heap.array_read_all(invoker, aid)?;
-    flatten_into(heap, invoker, &elems, depth, &mut out)?;
+    let root_len = heap.temp_roots.len();
+    let res = (|| {
+        let mut out = Vec::new();
+        let elems = heap.array_read_all(invoker, aid)?;
+        heap.temp_roots.extend_from_slice(&elems);
+        flatten_into(heap, invoker, &elems, depth, &mut out)?;
+        Ok(out)
+    })();
+    heap.temp_roots.truncate(root_len);
+    let out = res?;
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
 }
 
@@ -3236,6 +3262,7 @@ fn flatten_into(
             && let Some(sub) = el.as_arr_id()
         {
             let sub_elems = heap.array_read_all(invoker, sub)?;
+            heap.temp_roots.extend_from_slice(&sub_elems);
             flatten_into(heap, invoker, &sub_elems, depth - 1, out)?;
         } else {
             out.push(el);
@@ -3253,28 +3280,35 @@ fn array_sort(
     let aid = require_mutable_array(heap, this_val)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     let mut elems = heap.array_read_all(invoker, aid)?;
-    if let Some(cmp_fn) = cmp {
-        // Stable merge sort with JS comparator.
-        merge_sort_js(&mut elems, heap, invoker, cmp_fn)?;
-    } else {
-        let mut keyed: Vec<(String, JsValue)> = elems
-            .into_iter()
-            .map(|v| (heap.value_to_string(v), v))
-            .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        elems = keyed.into_iter().map(|(_, v)| v).collect();
-    }
-    if heap.array_is_frozen(aid) {
-        return Err(JsError::type_error("Cannot modify frozen array"));
-    }
-    if heap.get_array(aid).extra_props.is_some() {
-        for (i, v) in elems.into_iter().enumerate() {
-            heap.array_set_index_strict(invoker, aid, i, v)?;
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.extend_from_slice(&elems);
+    let sort_res = (|| {
+        if let Some(cmp_fn) = cmp {
+            // Stable merge sort with JS comparator.
+            merge_sort_js(&mut elems, heap, invoker, cmp_fn)?;
+        } else {
+            let mut keyed: Vec<(String, JsValue)> = elems
+                .into_iter()
+                .map(|v| (heap.value_to_string(v), v))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            elems = keyed.into_iter().map(|(_, v)| v).collect();
         }
-    } else {
-        heap.get_array_mut(aid).elements = elems;
-        heap.sync_array_view(aid);
-    }
+        if heap.array_is_frozen(aid) {
+            return Err(JsError::type_error("Cannot modify frozen array"));
+        }
+        if heap.get_array(aid).extra_props.is_some() {
+            for (i, v) in elems.into_iter().enumerate() {
+                heap.array_set_index_strict(invoker, aid, i, v)?;
+            }
+        } else {
+            heap.get_array_mut(aid).elements = elems;
+            heap.sync_array_view(aid);
+        }
+        Ok(())
+    })();
+    heap.temp_roots.truncate(root_len);
+    sort_res?;
     Ok(this_val)
 }
 

@@ -920,16 +920,25 @@ fn array_flat_map(
     let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let len = h.get_array(aid).elements.len();
-    let mut out = Vec::new();
-    for i in 0..len {
-        let v = h.array_read_index(inv, aid, i)?;
-        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
-        if let Some(sub_aid) = mapped.as_arr_id() {
-            out.extend(h.array_read_all(inv, sub_aid)?);
-        } else {
-            out.push(mapped);
+    let root_len = h.temp_roots.len();
+    let res = (|| {
+        let mut out = Vec::new();
+        for i in 0..len {
+            let v = h.array_read_index(inv, aid, i)?;
+            let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+            if let Some(sub_aid) = mapped.as_arr_id() {
+                let items = h.array_read_all(inv, sub_aid)?;
+                h.temp_roots.extend_from_slice(&items);
+                out.extend(items);
+            } else {
+                h.temp_roots.push(mapped);
+                out.push(mapped);
+            }
         }
-    }
+        Ok(out)
+    })();
+    h.temp_roots.truncate(root_len);
+    let out = res?;
     Ok(JsValue::from_arr_id(h.alloc_array(out)))
 }
 
@@ -1029,11 +1038,18 @@ fn array_to_reversed(
     let aid = require_arr(t)?;
     let elems = if h.get_array(aid).extra_props.is_some() {
         let len = h.get_array(aid).elements.len();
-        let mut out = Vec::with_capacity(len);
-        for i in (0..len).rev() {
-            out.push(h.array_get_index(inv, aid, i)?);
-        }
-        out
+        let root_len = h.temp_roots.len();
+        let res = (|| {
+            let mut out = Vec::with_capacity(len);
+            for i in (0..len).rev() {
+                let val = h.array_get_index(inv, aid, i)?;
+                h.temp_roots.push(val);
+                out.push(val);
+            }
+            Ok(out)
+        })();
+        h.temp_roots.truncate(root_len);
+        res?
     } else {
         let mut elems = h.get_array(aid).elements.clone();
         elems.reverse();
@@ -1052,19 +1068,26 @@ fn array_to_sorted(
     let cmp = a.first().copied().filter(|v| !v.is_undefined());
     let mut elems = h.array_read_all(inv, aid)?;
     if let Some(cb) = cmp {
-        for i in 1..elems.len() {
-            let mut j = i;
-            while j > 0 {
-                let r = inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])?;
-                let d = h.to_number(r);
-                if d > 0.0 {
-                    elems.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
+        let root_len = h.temp_roots.len();
+        h.temp_roots.extend_from_slice(&elems);
+        let sort_res = (|| {
+            for i in 1..elems.len() {
+                let mut j = i;
+                while j > 0 {
+                    let r = inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])?;
+                    let d = h.to_number(r);
+                    if d > 0.0 {
+                        elems.swap(j - 1, j);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
+        h.temp_roots.truncate(root_len);
+        sort_res?;
     } else {
         elems.sort_by(|&a, &b| {
             let sa = h.value_to_string(a);
@@ -1096,15 +1119,24 @@ fn array_to_spliced(
     };
     let inserted = if a.len() > 2 { &a[2..] } else { &[] };
     let elems = if h.get_array(aid).extra_props.is_some() {
-        let mut out = Vec::with_capacity(len - del_count + inserted.len());
-        for i in 0..start {
-            out.push(h.array_get_index(inv, aid, i)?);
-        }
-        out.extend_from_slice(inserted);
-        for i in (start + del_count)..len {
-            out.push(h.array_get_index(inv, aid, i)?);
-        }
-        out
+        let root_len = h.temp_roots.len();
+        let res = (|| {
+            let mut out = Vec::with_capacity(len - del_count + inserted.len());
+            for i in 0..start {
+                let val = h.array_get_index(inv, aid, i)?;
+                h.temp_roots.push(val);
+                out.push(val);
+            }
+            out.extend_from_slice(inserted);
+            for i in (start + del_count)..len {
+                let val = h.array_get_index(inv, aid, i)?;
+                h.temp_roots.push(val);
+                out.push(val);
+            }
+            Ok(out)
+        })();
+        h.temp_roots.truncate(root_len);
+        res?
     } else {
         let mut elems = h.get_array(aid).elements.clone();
         elems.splice(start..start + del_count, inserted.iter().copied());
@@ -1133,15 +1165,22 @@ fn array_with(
     let actual = actual as usize;
     let replacement = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let elems = if h.get_array(aid).extra_props.is_some() {
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            if i == actual {
-                out.push(replacement);
-            } else {
-                out.push(h.array_get_index(inv, aid, i)?);
+        let root_len = h.temp_roots.len();
+        let res = (|| {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                if i == actual {
+                    out.push(replacement);
+                } else {
+                    let val = h.array_get_index(inv, aid, i)?;
+                    h.temp_roots.push(val);
+                    out.push(val);
+                }
             }
-        }
-        out
+            Ok(out)
+        })();
+        h.temp_roots.truncate(root_len);
+        res?
     } else {
         let mut elems = h.get_array(aid).elements.clone();
         elems[actual] = replacement;

@@ -2261,6 +2261,26 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { return 7; }, configurable: true }); const vals = []; for (const v of a) vals.push(v); const sum = Reflect.apply((x, y) => x + y, null, a);\n[vals.join(','), sum].join('|');",
         );
         assert_eq!(out, "7,2|9");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-slice-getter' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.slice()[0].x;",
+        );
+        assert_eq!(out, "kept-from-slice-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '0', { get() { return { x: 'kept-from-concat-getter' }; }, configurable: true }); const b = [0]; Reflect.defineProperty(b, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true });\na.concat(b)[0].x;",
+        );
+        assert_eq!(out, "kept-from-concat-getter");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; Reflect.defineProperty(a, '1', { get() { return { x: 'kept-from-to-reversed' }; }, configurable: true }); Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 0; }, configurable: true });\na.toReversed()[0].x;",
+        );
+        assert_eq!(out, "kept-from-to-reversed");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-error' }; wr = new WeakRef(o); return o; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.slice(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "boom,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
