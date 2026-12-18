@@ -57,6 +57,19 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         encode_function(&mut out, func);
     }
 
+    // Tagged template sites
+    write_u32(&mut out, module.template_sites.len() as u32);
+    for (cooked, raw) in &module.template_sites {
+        write_u32(&mut out, cooked.len() as u32);
+        for &idx in cooked {
+            write_u32(&mut out, idx);
+        }
+        write_u32(&mut out, raw.len() as u32);
+        for &idx in raw {
+            write_u32(&mut out, idx);
+        }
+    }
+
     // Static ES module dependencies
     write_u32(&mut out, module.module_deps.len() as u32);
     for dep in &module.module_deps {
@@ -112,6 +125,22 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
         functions.push(decode_function(&mut cur)?);
     }
 
+    let site_count = cur.read_u32()? as usize;
+    let mut template_sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        let cooked_len = cur.read_u32()? as usize;
+        let mut cooked = Vec::with_capacity(cooked_len);
+        for _ in 0..cooked_len {
+            cooked.push(cur.read_u32()?);
+        }
+        let raw_len = cur.read_u32()? as usize;
+        let mut raw = Vec::with_capacity(raw_len);
+        for _ in 0..raw_len {
+            raw.push(cur.read_u32()?);
+        }
+        template_sites.push((cooked, raw));
+    }
+
     let dep_count = cur.read_u32()? as usize;
     let mut module_deps = Vec::with_capacity(dep_count);
     for _ in 0..dep_count {
@@ -124,6 +153,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
         strings,
         constants,
         functions,
+        template_sites,
         module_deps,
     })
 }
@@ -479,32 +509,52 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::GetSuperElem { dst, key } => write_rr(out, 86, dst, key),
         Instr::DefinePrivate {
             obj,
+            brand,
             slot_id,
             val,
             kind,
         } => {
             out.push(87);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
             write_u16(out, val);
             out.push(kind);
         }
-        Instr::GetPrivate { dst, obj, slot_id } => {
+        Instr::GetPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => {
             out.push(88);
             write_u16(out, dst);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
         }
-        Instr::SetPrivate { obj, slot_id, val } => {
+        Instr::SetPrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+        } => {
             out.push(89);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
             write_u16(out, val);
         }
-        Instr::HasPrivate { dst, obj, slot_id } => {
+        Instr::HasPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => {
             out.push(90);
             write_u16(out, dst);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
         }
         Instr::PushWith { obj } => {
@@ -515,18 +565,26 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::GetWithVar {
             dst,
             name,
+            limit,
             has_lexical,
         } => {
             out.push(93);
             write_u16(out, dst);
             write_u32(out, name);
+            write_u16(out, limit);
             out.push(u8::from(has_lexical));
         }
-        Instr::SetWithVar { handled, name, src } => {
+        Instr::SetWithVar {
+            handled,
+            name,
+            src,
+            limit,
+        } => {
             out.push(94);
             write_u16(out, handled);
             write_u32(out, name);
             write_u16(out, src);
+            write_u16(out, limit);
         }
         Instr::Dispose { reg, is_async } => {
             out.push(95);
@@ -680,6 +738,35 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             write_u32(out, name);
             write_u16(out, ns);
             write_u32(out, src_name);
+        }
+        Instr::DefineOwnProp { obj, key, val } => {
+            out.push(110);
+            write_u16(out, obj);
+            write_u32(out, key);
+            write_u16(out, val);
+        }
+        Instr::DefineDataProp { obj, key, val } => {
+            write_rrr(out, 111, obj, key, val);
+        }
+        Instr::ToPropKey { dst, src } => write_rr(out, 112, dst, src),
+        Instr::AllocPrivateBrand { dst } => {
+            out.push(113);
+            write_u16(out, dst);
+        }
+        Instr::GetTemplateObject { dst, site_id } => {
+            out.push(114);
+            write_u16(out, dst);
+            write_u32(out, site_id);
+        }
+        Instr::MakeSuppressedError {
+            dst,
+            error,
+            suppressed,
+        } => {
+            out.push(115);
+            write_u16(out, dst);
+            write_u16(out, error);
+            write_u16(out, suppressed);
         }
         Instr::Nop => out.push(73),
     }
@@ -1071,6 +1158,7 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         },
         87 => Instr::DefinePrivate {
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
             val: cur.read_u16()?,
             kind: cur.read_u8()?,
@@ -1078,16 +1166,19 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         88 => Instr::GetPrivate {
             dst: cur.read_u16()?,
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
         },
         89 => Instr::SetPrivate {
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
             val: cur.read_u16()?,
         },
         90 => Instr::HasPrivate {
             dst: cur.read_u16()?,
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
         },
         91 => Instr::PushWith {
@@ -1097,12 +1188,14 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         93 => Instr::GetWithVar {
             dst: cur.read_u16()?,
             name: cur.read_u32()?,
+            limit: cur.read_u16()?,
             has_lexical: cur.read_u8()? != 0,
         },
         94 => Instr::SetWithVar {
             handled: cur.read_u16()?,
             name: cur.read_u32()?,
             src: cur.read_u16()?,
+            limit: cur.read_u16()?,
         },
         95 => Instr::Dispose {
             reg: cur.read_u16()?,
@@ -1168,6 +1261,32 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
             name: cur.read_u32()?,
             ns: cur.read_u16()?,
             src_name: cur.read_u32()?,
+        },
+        110 => Instr::DefineOwnProp {
+            obj: cur.read_u16()?,
+            key: cur.read_u32()?,
+            val: cur.read_u16()?,
+        },
+        111 => Instr::DefineDataProp {
+            obj: cur.read_u16()?,
+            key: cur.read_u16()?,
+            val: cur.read_u16()?,
+        },
+        112 => Instr::ToPropKey {
+            dst: cur.read_u16()?,
+            src: cur.read_u16()?,
+        },
+        113 => Instr::AllocPrivateBrand {
+            dst: cur.read_u16()?,
+        },
+        114 => Instr::GetTemplateObject {
+            dst: cur.read_u16()?,
+            site_id: cur.read_u32()?,
+        },
+        115 => Instr::MakeSuppressedError {
+            dst: cur.read_u16()?,
+            error: cur.read_u16()?,
+            suppressed: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })

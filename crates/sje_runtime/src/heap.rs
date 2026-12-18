@@ -132,6 +132,7 @@ pub struct NativeFnEntry {
     pub name: StrId,
     pub func: NativeFn,
     pub arity: u16,
+    pub extra_props: Option<ObjId>,
 }
 
 impl std::fmt::Debug for NativeFnEntry {
@@ -252,7 +253,7 @@ pub struct ObjectRareData {
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
     pub symbol_order: Option<Vec<SymId>>,
     pub attrs: Option<FxHashMap<PropKey, PropAttrs>>,
-    pub private_fields: Option<FxHashMap<u32, PrivateSlot>>,
+    pub private_fields: Option<FxHashMap<u64, PrivateSlot>>,
     pub constructor_tag: Option<JsValue>,
     pub exotic: Option<ExoticObject>,
 }
@@ -335,6 +336,7 @@ impl JsObject {
 pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub extra_props: Option<ObjId>,
+    pub frozen: bool,
 }
 
 impl JsArray {
@@ -343,6 +345,7 @@ impl JsArray {
         Self {
             elements,
             extra_props: None,
+            frozen: false,
         }
     }
 }
@@ -378,6 +381,7 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated insertion-ordered JavaScript `Set`.
@@ -386,6 +390,7 @@ pub struct JsSet {
     pub entries: Vec<Option<JsValue>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated JavaScript `Error` object.
@@ -394,6 +399,7 @@ pub struct JsErrorObj {
     pub name: StrId,
     pub message: StrId,
     pub stack: Vec<String>,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated JavaScript `Symbol`.
@@ -1075,11 +1081,11 @@ impl Heap {
     pub fn sync_array_view(&mut self, id: ArrId) {
         let idx = id.index();
         self.fast_arrays[idx] = match &mut self.arrays[idx] {
-            Some(arr) => FastArrayView {
+            Some(arr) if !arr.frozen => FastArrayView {
                 data: arr.elements.as_mut_ptr() as *mut u64,
                 len: arr.elements.len(),
             },
-            None => FastArrayView::default(),
+            _ => FastArrayView::default(),
         };
     }
 
@@ -1156,6 +1162,7 @@ impl Heap {
             name: name_id,
             func,
             arity,
+            extra_props: None,
         });
         id
     }
@@ -1163,6 +1170,11 @@ impl Heap {
     #[inline(always)]
     pub fn native_fn(&self, id: NativeFnId) -> NativeFnEntry {
         self.native_fns[id.index()]
+    }
+
+    #[inline(always)]
+    pub fn native_fn_mut(&mut self, id: NativeFnId) -> &mut NativeFnEntry {
+        &mut self.native_fns[id.index()]
     }
 
     /// Allocates an empty `Map`.
@@ -1218,6 +1230,7 @@ impl Heap {
             name,
             message,
             stack: Vec::new(),
+            extra_props: None,
         };
         if let Some(slot) = self.free_errors.pop() {
             self.errors[slot as usize] = Some(err);
@@ -1232,6 +1245,33 @@ impl Heap {
     #[inline(always)]
     pub fn get_error(&self, id: ErrId) -> &JsErrorObj {
         self.errors[id.index()].as_ref().expect("valid ErrId")
+    }
+
+    #[inline(always)]
+    pub fn get_error_mut(&mut self, id: ErrId) -> &mut JsErrorObj {
+        self.errors[id.index()].as_mut().expect("valid ErrId")
+    }
+
+    /// Allocates a `SuppressedError` object with `.error`, `.suppressed`, `.name`, and `.message`.
+    pub fn alloc_suppressed_error(
+        &mut self,
+        error: JsValue,
+        suppressed: JsValue,
+        message: Option<String>,
+    ) -> JsValue {
+        let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
+        let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
+        let k_name = self.well_known.name;
+        let k_msg = self.well_known.message;
+        let k_err = self.intern("error");
+        let k_sup = self.intern("suppressed");
+        let name_val = JsValue::from_str_id(self.intern("SuppressedError"));
+        let msg_val = JsValue::from_str_id(self.alloc_string(msg));
+        self.set_object_prop(obj, k_name, name_val);
+        self.set_object_prop(obj, k_msg, msg_val);
+        self.set_object_prop(obj, k_err, error);
+        self.set_object_prop(obj, k_sup, suppressed);
+        JsValue::from_obj_id(obj)
     }
 
     /// Allocates a unique `Symbol`.
@@ -1652,6 +1692,191 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
+    /// Defines an own writable, enumerable, configurable data property for a
+    /// string key (`CreateDataPropertyOrThrow`), bypassing inherited setters
+    /// and replacing any existing configurable own accessor.
+    #[inline]
+    pub fn create_data_property_str(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+        value: JsValue,
+    ) -> crate::error::JsResult<()> {
+        if let Some(oid) = target.as_obj_id()
+            && self.get_object(oid).is_fast_shape()
+        {
+            let shape_id = self.get_object(oid).shape_id;
+            if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                self.get_object_mut(oid).slots[slot as usize] = value;
+            } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
+                let obj = self.get_object_mut(oid);
+                obj.shape_id = new_shape;
+                obj.slots.push(value);
+                self.sync_object_view(oid);
+            } else {
+                self.convert_object_to_dict(oid);
+                let rare = self.get_object_mut(oid).rare_mut();
+                rare.dict.as_mut().unwrap().insert(key, value);
+                rare.dict_order.as_mut().unwrap().push(key);
+            }
+            return Ok(());
+        }
+        self.create_data_property(invoker, target, PropKey::Str(key), value)
+    }
+
+    /// Defines an own writable, enumerable, configurable data property
+    /// (`CreateDataPropertyOrThrow`), bypassing inherited setters and replacing
+    /// any existing configurable own accessor.
+    pub fn create_data_property(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+        value: JsValue,
+    ) -> crate::error::JsResult<()> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.get_object(oid).is_fast_shape() {
+                self.force_set_own_raw_value(oid, key, value);
+                return Ok(());
+            }
+            if self.is_proxy_obj(oid) {
+                let desc = self.alloc_object();
+                let k_val = self.intern("value");
+                let k_writ = self.intern("writable");
+                let k_enum = self.intern("enumerable");
+                let k_conf = self.intern("configurable");
+                self.set_object_prop(desc, k_val, value);
+                self.set_object_prop(desc, k_writ, JsValue::TRUE);
+                self.set_object_prop(desc, k_enum, JsValue::TRUE);
+                self.set_object_prop(desc, k_conf, JsValue::TRUE);
+                if !self.proxy_define_property(invoker, oid, key, JsValue::from_obj_id(desc))? {
+                    return Err(crate::error::JsError::type_error(
+                        "'defineProperty' on proxy: trap returned falsish",
+                    ));
+                }
+                return Ok(());
+            }
+            if matches!(
+                self.get_object(oid).exotic(),
+                Some(crate::exotic::ExoticObject::TypedArray(_))
+            ) && let PropKey::Str(s) = key
+                && let Some(num_idx) = canonical_numeric_index_string(self.get_str(s))
+            {
+                let len = self.typed_array_len(oid);
+                if num_idx.is_finite()
+                    && num_idx.fract() == 0.0
+                    && !(num_idx == 0.0 && num_idx.is_sign_negative())
+                    && num_idx >= 0.0
+                    && num_idx < len as f64
+                {
+                    let idx = num_idx as usize;
+                    if idx < len {
+                        return self.typed_array_set_elem(invoker, oid, idx, value);
+                    }
+                }
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define property on TypedArray: invalid index",
+                ));
+            }
+            return self.object_define_own_property(
+                oid,
+                key,
+                Some(value),
+                Some(true),
+                None,
+                None,
+                Some(true),
+                Some(true),
+            );
+        }
+        if let Some(fid) = target.as_func_id() {
+            let extra = match self.get_closure(fid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            if self.get_array(aid).frozen {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define property on frozen array",
+                ));
+            }
+            if let PropKey::Str(s) = key
+                && let Ok(idx) = self.get_str(s).parse::<usize>()
+            {
+                let elems = &mut self.get_array_mut(aid).elements;
+                if idx >= elems.len() {
+                    elems.resize(idx + 1, JsValue::UNDEFINED);
+                }
+                elems[idx] = value;
+                self.sync_array_view(aid);
+                return Ok(());
+            }
+            let extra = match self.get_array(aid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(mid) = target.as_map_id() {
+            let extra = match self.get_map(mid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_map_mut(mid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(sid) = target.as_set_id() {
+            let extra = match self.get_set(sid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_set_mut(sid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(eid) = target.as_err_id() {
+            let extra = match self.get_error(eid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_error_mut(eid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            let extra = match self.native_fn(nid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.native_fn_mut(nid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        Err(crate::error::JsError::type_error(
+            "Cannot define property on non-object",
+        ))
+    }
+
     /// Defines an own property with explicit attributes per `OrdinaryDefineOwnProperty`.
     #[allow(clippy::too_many_arguments)]
     pub fn object_define_own_property(
@@ -1948,6 +2173,21 @@ impl Heap {
         obj.sealed = true;
         obj.frozen = true;
         self.sync_object_view(obj_id);
+    }
+
+    /// Freezes `arr_id` (`Object.freeze` on an array or template object).
+    pub fn array_freeze(&mut self, arr_id: ArrId) {
+        self.get_array_mut(arr_id).frozen = true;
+        if let Some(extra) = self.get_array(arr_id).extra_props {
+            self.object_freeze(extra);
+        }
+        self.sync_array_view(arr_id);
+    }
+
+    /// Returns `true` if `arr_id` is frozen (`Object.isFrozen`).
+    #[inline]
+    pub fn array_is_frozen(&self, arr_id: ArrId) -> bool {
+        self.get_array(arr_id).frozen
     }
 
     /// Returns `true` if `obj_id` is sealed (`Object.isSealed`).
@@ -2290,11 +2530,19 @@ impl Heap {
         None
     }
 
+    /// Allocates a unique runtime private brand ID for a class evaluation.
+    #[inline]
+    pub fn alloc_private_brand(&mut self) -> u32 {
+        let id = self.next_private_brand;
+        self.next_private_brand = self.next_private_brand.wrapping_add(1);
+        id
+    }
+
     /// Defines a private field or method on `target`.
     pub fn define_private_slot(
         &mut self,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         slot: PrivateSlot,
     ) -> JsResult<()> {
         let Some(oid) = self.private_storage_obj(target, true) else {
@@ -2320,7 +2568,7 @@ impl Heap {
     pub fn define_private_accessor(
         &mut self,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         func: JsValue,
         is_setter: bool,
     ) -> JsResult<()> {
@@ -2352,7 +2600,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
     ) -> JsResult<JsValue> {
         let slot = self
             .private_storage_obj(target, false)
@@ -2381,7 +2629,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         value: JsValue,
     ) -> JsResult<()> {
         let Some(oid) = self.private_storage_obj(target, false) else {
@@ -2424,7 +2672,7 @@ impl Heap {
     }
 
     /// Checks `#field in target` ergonomic brand check.
-    pub fn has_private_slot(&mut self, target: JsValue, slot_id: u32) -> JsResult<bool> {
+    pub fn has_private_slot(&mut self, target: JsValue, slot_id: u64) -> JsResult<bool> {
         if !target.is_object_like() {
             return Err(crate::error::JsError::type_error(
                 "Cannot use 'in' operator to search in non-object",
@@ -2667,6 +2915,11 @@ impl Heap {
             }
         }
         worklist.extend(self.globals.values().copied());
+        for nf in &self.native_fns {
+            if let Some(extra) = nf.extra_props {
+                worklist.push(JsValue::from_obj_id(extra));
+            }
+        }
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
         worklist.push(JsValue::from_obj_id(self.protos.array_proto));
@@ -3030,6 +3283,9 @@ impl Heap {
                         continue;
                     }
                     if let Some(map) = &self.maps[mid.index()] {
+                        if let Some(extra) = map.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                         for (k, v) in map.entries.iter().flatten() {
                             worklist.push(*k);
                             worklist.push(*v);
@@ -3040,6 +3296,9 @@ impl Heap {
                         continue;
                     }
                     if let Some(set) = &self.sets[sid.index()] {
+                        if let Some(extra) = set.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                         for v in set.entries.iter().flatten() {
                             worklist.push(*v);
                         }
@@ -3051,6 +3310,9 @@ impl Heap {
                     if let Some(err) = &self.errors[eid.index()] {
                         marked.strs.insert(err.name.0);
                         marked.strs.insert(err.message.0);
+                        if let Some(extra) = err.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                     }
                 }
             }
@@ -3239,6 +3501,19 @@ impl GcMarkSets {
         } else {
             true
         }
+    }
+}
+
+/// Implements ECMA-262 `CanonicalNumericIndexString`.
+fn canonical_numeric_index_string(s: &str) -> Option<f64> {
+    if s == "-0" {
+        return Some(-0.0);
+    }
+    let n = crate::ops::parse_js_number_str(s);
+    if sje_value::format_js_number(n) == s {
+        Some(n)
+    } else {
+        None
     }
 }
 

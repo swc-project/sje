@@ -169,6 +169,9 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
         | Instr::SetProp {
             obj: lhs, val: rhs, ..
         }
+        | Instr::DefineOwnProp {
+            obj: lhs, val: rhs, ..
+        }
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
@@ -176,7 +179,7 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             uses.insert(lhs);
             uses.insert(rhs);
         }
-        Instr::SetElem { obj, key, val } => {
+        Instr::SetElem { obj, key, val } | Instr::DefineDataProp { obj, key, val } => {
             uses.insert(obj);
             uses.insert(key);
             uses.insert(val);
