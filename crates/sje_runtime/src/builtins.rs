@@ -536,6 +536,7 @@ fn suppressed_error_ctor(
         .map(|v| heap.value_to_string(v))
         .unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
     let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+    heap.get_object_mut(obj).is_error = true;
     let k_name = heap.well_known.name;
     let k_msg = heap.well_known.message;
     let k_err = heap.intern("error");
@@ -3946,7 +3947,7 @@ fn object_proto_to_string(
     } else if this_val.is_error()
         || this_val
             .as_obj_id()
-            .is_some_and(|oid| heap.is_error_object(oid))
+            .is_some_and(|oid| heap.is_branded_error(oid))
     {
         "[object Error]"
     } else {

@@ -2421,6 +2421,7 @@ fn promise_any_reject_step(
 
 fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue {
     let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+    heap.get_object_mut(obj).is_error = true;
     let k_name = heap.well_known.name;
     let k_msg = heap.well_known.message;
     let k_errors = heap.intern("errors");

@@ -290,9 +290,18 @@ impl Heap {
         "[object Object]".to_owned()
     }
 
+    /// Returns `true` if `oid` carries a genuine internal error brand (`[[ErrorData]]`).
+    #[inline]
+    pub fn is_branded_error(&self, oid: sje_value::ObjId) -> bool {
+        self.get_object(oid).is_error
+    }
+
     /// Returns `true` if `oid` is an error object (marked with `__is_error__` or
     /// inheriting from `Error.prototype`).
     pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {
+        if self.is_branded_error(oid) {
+            return true;
+        }
         if let Some(k) = self.lookup_intern("__is_error__")
             && self.get_object_prop(oid, k).as_bool() == Some(true)
         {

@@ -452,7 +452,8 @@ mod tests {
         );
         assert_eq!(out, "string|true|0|0");
 
-        let out = run_js("class D extends Date { constructor() { super(0); } }\nnew D().getTime();");
+        let out =
+            run_js("class D extends Date { constructor() { super(0); } }\nnew D().getTime();");
         assert_eq!(out, "0");
 
         let out = run_js(
@@ -589,6 +590,20 @@ mod tests {
             out,
             "Error: boom|Error: boom|TypeError|[object Error]|Symbol(x)"
         );
+
+        let out = run_js("Object.prototype.toString.call(Object.create(Error.prototype));");
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js("Object.prototype.toString.call(Object.create(new Error('boom')));");
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js("Object.prototype.toString.call({ __is_error__: true });");
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js(
+            "[Object.prototype.toString.call(new AggregateError([], 'x')), Object.prototype.toString.call(new SuppressedError(1, 2))].join('|');",
+        );
+        assert_eq!(out, "[object Error]|[object Error]");
 
         let out = run_js(
             "const enc = encodeURIComponent('a b&c=한'); const dec = decodeURIComponent(enc); const uri = encodeURI('https://ex.com/a b?x=1'); [enc, dec, decodeURI(uri)].join('|');",
