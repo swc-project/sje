@@ -215,6 +215,11 @@ mod tests {
 
         let out = run_js("function f(x) { const get = () => x; 99; var x; return get(); }\nf(1);");
         assert_eq!(out, "1");
+
+        let out = run_js(
+            "const log = []; function f(flag) { try { try { return 1; } finally { log.push('inner'); if (flag) return 2; } } finally { log.push('outer'); } }\n[f(true), f(false), log.join(',')].join('|');",
+        );
+        assert_eq!(out, "2|1|inner,outer,inner,outer");
     }
 
     #[test]

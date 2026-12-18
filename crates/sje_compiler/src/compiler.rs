@@ -1187,15 +1187,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_enclosing_finallies(&mut self, min_loop_depth: usize) -> Result<(), CompileError> {
         let mut popped: Vec<FinallyEntry<B>> = Vec::new();
-        while let Some(top) = self.cur().finally_stack.last() {
-            if top.loop_depth >= min_loop_depth {
-                popped.push(self.cur_mut().finally_stack.pop().unwrap());
-            } else {
-                break;
-            }
-        }
         let mut result = Ok(());
-        for entry in &popped {
+        while self
+            .cur()
+            .finally_stack
+            .last()
+            .is_some_and(|top| top.loop_depth >= min_loop_depth)
+        {
+            let entry = self.cur_mut().finally_stack.pop().unwrap();
             self.enter_scope();
             for &s in &entry.stmts {
                 if let Err(e) = self.compile_stmt(s) {
@@ -1204,6 +1203,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.leave_scope();
+            popped.push(entry);
             if result.is_err() {
                 break;
             }
