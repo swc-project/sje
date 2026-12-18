@@ -215,12 +215,58 @@ impl<'a> Utf16Input<'a> {
             Some(u) => String::from_utf16_lossy(&u[start..end]),
         }
     }
+}
+
+/// Accumulates replacement output while preserving raw UTF-16 code units until assembly completes.
+enum ReplaceOutput {
+    Ascii(String),
+    Utf16(Vec<u16>),
+}
+
+impl ReplaceOutput {
+    #[inline]
+    fn for_input(input: &Utf16Input<'_>) -> Self {
+        if input.is_ascii {
+            Self::Ascii(String::with_capacity(input.raw.len()))
+        } else {
+            Self::Utf16(Vec::with_capacity(input.len()))
+        }
+    }
 
     #[inline]
-    fn push_slice_to(&self, start: usize, end: usize, out: &mut String) {
-        match &self.units {
-            None => out.push_str(&self.raw[start..end]),
-            Some(u) => out.push_str(&String::from_utf16_lossy(&u[start..end])),
+    fn push_input_slice(&mut self, input: &Utf16Input<'_>, start: usize, end: usize) {
+        match (self, &input.units) {
+            (Self::Ascii(out), None) => out.push_str(&input.raw[start..end]),
+            (Self::Utf16(out), Some(u)) => out.extend_from_slice(&u[start..end]),
+            (Self::Utf16(out), None) => out.extend(input.raw[start..end].encode_utf16()),
+            (Self::Ascii(out), Some(u)) => out.push_str(&String::from_utf16_lossy(&u[start..end])),
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Ascii(out) => out.push_str(s),
+            Self::Utf16(out) => out.extend(s.encode_utf16()),
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        match self {
+            Self::Ascii(out) => out.push(ch),
+            Self::Utf16(out) => {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
+        }
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Ascii(out) => out,
+            Self::Utf16(units) => String::from_utf16_lossy(&units),
         }
     }
 }
@@ -3018,15 +3064,19 @@ pub fn regexp_sym_replace(
         }
     }
 
-    let mut out = String::with_capacity(input.len());
+    if matches.is_empty() {
+        return Ok(JsValue::from_str_id(input_sid));
+    }
+
+    let mut out = ReplaceOutput::for_input(&u16_input);
     let mut last_end = 0usize;
     for m in matches {
         let (su, eu) = m.captures[0].unwrap_or((0, 0));
         if su < last_end {
             continue;
         }
-        u16_input.push_slice_to(last_end, su, &mut out);
-        let replacement = if is_fn {
+        out.push_input_slice(&u16_input, last_end, su);
+        if is_fn {
             let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
             for cap in &m.captures {
                 if let Some((cs, ce)) = *cap {
@@ -3056,15 +3106,22 @@ pub fn regexp_sym_replace(
             }
             let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
             let rsid = heap.to_string_checked(invoker, r)?;
-            heap.get_str(rsid).to_owned()
+            out.push_str(heap.get_str(rsid));
         } else {
-            expand_replacement_template(&repl_str, &u16_input, su, eu, &m, &compiled.named_groups)
-        };
-        out.push_str(&replacement);
+            expand_replacement_template(
+                &repl_str,
+                &u16_input,
+                su,
+                eu,
+                &m,
+                &compiled.named_groups,
+                &mut out,
+            );
+        }
         last_end = eu;
     }
-    u16_input.push_slice_to(last_end, u16_input.len(), &mut out);
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    out.push_input_slice(&u16_input, last_end, u16_input.len());
+    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
 }
 
 fn expand_replacement_template(
@@ -3074,30 +3131,30 @@ fn expand_replacement_template(
     eu: usize,
     m: &RegExpMatch,
     named_groups: &[(String, Vec<usize>)],
-) -> String {
+    out: &mut ReplaceOutput,
+) {
     let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             match bytes[i + 1] {
                 b'$' => {
-                    out.push('$');
+                    out.push_char('$');
                     i += 2;
                     continue;
                 }
                 b'&' => {
-                    input.push_slice_to(su, eu, &mut out);
+                    out.push_input_slice(input, su, eu);
                     i += 2;
                     continue;
                 }
                 b'`' => {
-                    input.push_slice_to(0, su, &mut out);
+                    out.push_input_slice(input, 0, su);
                     i += 2;
                     continue;
                 }
                 b'\'' => {
-                    input.push_slice_to(eu, input.len(), &mut out);
+                    out.push_input_slice(input, eu, input.len());
                     i += 2;
                     continue;
                 }
@@ -3114,7 +3171,7 @@ fn expand_replacement_template(
                     }
                     if idx > 0 && idx < m.captures.len() {
                         if let Some((cs, ce)) = m.captures[idx] {
-                            input.push_slice_to(cs, ce, &mut out);
+                            out.push_input_slice(input, cs, ce);
                         }
                         i += step;
                         continue;
@@ -3128,7 +3185,7 @@ fn expand_replacement_template(
                                 .iter()
                                 .find_map(|&id| m.captures.get(id).copied().flatten())
                         {
-                            input.push_slice_to(cs, ce, &mut out);
+                            out.push_input_slice(input, cs, ce);
                         }
                         i = i + 2 + close + 1;
                         continue;
@@ -3138,10 +3195,9 @@ fn expand_replacement_template(
             }
         }
         let ch = template[i..].chars().next().unwrap();
-        out.push(ch);
+        out.push_char(ch);
         i += ch.len_utf8();
     }
-    out
 }
 
 pub fn regexp_sym_split(

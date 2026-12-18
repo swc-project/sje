@@ -566,6 +566,18 @@ mod tests {
             run_js("const m = /(?<=(?:a|b)+)c/.exec('aaabac'); [m[0], m.index].join(',')"),
             "c,5"
         );
+
+        assert_eq!(run_js("'😀'.replace(/./g, '$&')"), "😀");
+
+        assert_eq!(run_js("'a😀b'.replace(/./g, '$&')"), "a😀b");
+
+        assert_eq!(run_js("'😀'.replace(/./, '$&')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(.)(.)/, '$1$2')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(?<a>.)(?<b>.)/, '$<a>$<b>')"), "😀");
+
+        assert_eq!(run_js("'😀'.replace(/(?=.)/g, '')"), "😀");
     }
 
     #[test]
