@@ -191,6 +191,15 @@ mod tests {
         assert_eq!(vm, "21,101,bigint");
         assert_eq!(vm, aot);
 
+        // Object literal data properties replace prior accessors and remain AOT-eligible
+        let lit_src = "let hits = 0; const k = 'y'; const o = { get x() { return 1; }, set x(v) { hits++; }, x: 2, set y(v) { hits++; }, [k]: 3 }; [o.x, o.y, hits].join(',');";
+        let lit_mod = compile_source(lit_src, "lit.js").unwrap();
+        let lit_eng = AotEngine::compile(&lit_mod).unwrap();
+        assert!(lit_eng.entry_ptr.is_some());
+        let (vm, aot) = run_both(lit_src);
+        assert_eq!(vm, "2,3,0");
+        assert_eq!(vm, aot);
+
         // Layer 2 syntax, classes, private fields, optional chaining, and try/finally parity
         let (vm, aot) = run_both(
             "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",

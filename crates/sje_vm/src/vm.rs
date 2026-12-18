@@ -1478,6 +1478,20 @@ impl Vm {
                     let v = self.regs[base + val as usize];
                     heap.set_element_invoker(self, target, k, v).map(|()| None)
                 }
+                Instr::DefineOwnProp { obj, key, val } => {
+                    let target = self.regs[base + obj as usize];
+                    let v = self.regs[base + val as usize];
+                    let key_id = self.prepared.str_ids[key as usize];
+                    heap.create_data_property_str(target, key_id, v)
+                        .map(|()| None)
+                }
+                Instr::DefineDataProp { obj, key, val } => {
+                    let target = self.regs[base + obj as usize];
+                    let k = self.regs[base + key as usize];
+                    let v = self.regs[base + val as usize];
+                    let pkey = heap.to_prop_key_invoker(self, k)?;
+                    heap.create_data_property(target, pkey, v).map(|()| None)
+                }
                 Instr::DeleteElem { dst, obj, key } => {
                     let target = self.regs[base + obj as usize];
                     let k = self.regs[base + key as usize];
@@ -2509,6 +2523,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
         | Instr::SetWithVar { name, .. } => *name += str_off,
         Instr::GetProp { key, .. }
         | Instr::SetProp { key, .. }
+        | Instr::DefineOwnProp { key, .. }
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
         Instr::ThrowTypeError { msg } => *msg += str_off,

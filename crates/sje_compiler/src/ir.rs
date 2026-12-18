@@ -340,6 +340,16 @@ pub enum Instr {
         key: u16,
         val: u16,
     },
+    DefineOwnProp {
+        obj: u16,
+        key: u32,
+        val: u16,
+    },
+    DefineDataProp {
+        obj: u16,
+        key: u16,
+        val: u16,
+    },
     DeleteElem {
         dst: u16,
         obj: u16,

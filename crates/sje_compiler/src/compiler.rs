@@ -3054,19 +3054,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if pd.computed(self.ast) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: this_reg,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_str(&fname);
-                        let ic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: this_reg,
                             key: key_id,
                             val: val_reg,
-                            ic,
                         });
                     }
                 }
@@ -3256,19 +3254,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if pd.computed(self.ast) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_str(&fname);
-                        let sic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
-                            ic: sic,
                         });
                     }
                 }
@@ -3351,19 +3347,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if md.computed(self.ast) {
             let key_reg = self.cur_mut().alloc_reg();
             self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            self.cur_mut().emit(Instr::SetElem {
+            self.cur_mut().emit(Instr::DefineDataProp {
                 obj: target_obj,
                 key: key_reg,
                 val: fn_reg,
             });
         } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
             let key_id = self.intern_str(&mname);
-            let mic = self.cur_mut().alloc_ic();
-            self.cur_mut().emit(Instr::SetProp {
+            self.cur_mut().emit(Instr::DefineOwnProp {
                 obj: target_obj,
                 key: key_id,
                 val: fn_reg,
-                ic: mic,
             });
         }
         Ok(())
@@ -5237,7 +5231,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if p.computed(self.ast) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
@@ -5245,17 +5239,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().next_reg = val_reg + 1;
                     } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
                         let key_id = self.intern_str(&kname);
-                        let ic = self.cur_mut().alloc_ic();
-                        self.cur_mut().emit(Instr::SetProp {
+                        self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
-                            ic,
                         });
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::SetElem {
+                        self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,

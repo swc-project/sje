@@ -153,6 +153,24 @@ impl Heap {
         }
     }
 
+    /// Evaluates ECMAScript `ToPropertyKey` with `ToPrimitive` coercion for objects.
+    pub fn to_prop_key_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> JsResult<PropKey> {
+        let key = if val.is_object_like() {
+            self.to_primitive(invoker, val, PrimitiveHint::String)?
+        } else {
+            val
+        };
+        if let Some(sym) = key.as_sym_id() {
+            Ok(PropKey::Sym(sym))
+        } else {
+            Ok(PropKey::Str(self.to_property_key(key)))
+        }
+    }
+
     /// Evaluates ECMAScript `ToNumber`.
     #[inline]
     pub fn to_number(&self, val: JsValue) -> f64 {

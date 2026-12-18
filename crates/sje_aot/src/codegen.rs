@@ -210,6 +210,8 @@ struct HelperIds {
     set_prop: ClFuncId,
     get_elem: ClFuncId,
     set_elem: ClFuncId,
+    define_own_prop: ClFuncId,
+    define_data_prop: ClFuncId,
     delete_elem: ClFuncId,
     object_keys: ClFuncId,
     set_proto: ClFuncId,
@@ -308,6 +310,18 @@ fn declare_helpers<M: Module>(module: &mut M, ptr_ty: types::Type) -> Result<Hel
         set_elem: decl(
             module,
             "sje_rt_set_elem",
+            &[ptr_ty, i64t, i64t, i64t],
+            Some(i64t),
+        )?,
+        define_own_prop: decl(
+            module,
+            "sje_rt_define_own_prop",
+            &[ptr_ty, i64t, i32t, i64t],
+            Some(i64t),
+        )?,
+        define_data_prop: decl(
+            module,
+            "sje_rt_define_data_prop",
             &[ptr_ty, i64t, i64t, i64t],
             Some(i64t),
         )?,
@@ -819,6 +833,8 @@ fn lower_function<M: Module>(
     let h_set_prop = cl_module.declare_func_in_func(helpers.set_prop, b.func);
     let h_get_elem = cl_module.declare_func_in_func(helpers.get_elem, b.func);
     let h_set_elem = cl_module.declare_func_in_func(helpers.set_elem, b.func);
+    let h_define_own_prop = cl_module.declare_func_in_func(helpers.define_own_prop, b.func);
+    let h_define_data_prop = cl_module.declare_func_in_func(helpers.define_data_prop, b.func);
     let h_delete_elem = cl_module.declare_func_in_func(helpers.delete_elem, b.func);
     let h_object_keys = cl_module.declare_func_in_func(helpers.object_keys, b.func);
     let h_set_proto = cl_module.declare_func_in_func(helpers.set_proto, b.func);
@@ -1423,6 +1439,22 @@ fn lower_function<M: Module>(
                     h_set_elem,
                     exc_block,
                 );
+            }
+            Instr::DefineOwnProp { obj, key, val } => {
+                let o = b.use_var(vars[obj as usize]);
+                let k = b.ins().iconst(types::I32, i64::from(key));
+                let v = b.use_var(vars[val as usize]);
+                let call = b.ins().call(h_define_own_prop, &[ctx_val, o, k, v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+            }
+            Instr::DefineDataProp { obj, key, val } => {
+                let o = b.use_var(vars[obj as usize]);
+                let k = b.use_var(vars[key as usize]);
+                let v = b.use_var(vars[val as usize]);
+                let call = b.ins().call(h_define_data_prop, &[ctx_val, o, k, v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
             }
             Instr::DeleteElem { dst, obj, key } => {
                 let o = b.use_var(vars[obj as usize]);

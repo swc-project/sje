@@ -142,6 +142,13 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "let hits = 0; const k = 'y'; const o = { get x() { return 1; }, set x(v) { hits++; }, x: 2, set y(v) { hits++; }, [k]: 3 }; [o.x, o.y, hits, Object.getOwnPropertyDescriptor(o, 'x').value].join(',');"
+            ),
+            "2,3,0,2"
+        );
+
+        assert_eq!(
+            run_js(
                 "const o = {}; Object.defineProperty(o, 'a', { value: 7, writable: false, enumerable: false, configurable: false }); o.a = 99; [o.a, Object.keys(o).length, Object.getOwnPropertyNames(o).join(','), Object.getOwnPropertyDescriptor(o, 'a').writable].join(',');"
             ),
             "7,0,a,false"
@@ -243,6 +250,11 @@ mod tests {
             "class Counter { #n = 0; get val() { return this.#n; } set val(v) { this.#n = v; } #double(x) { return x * 2; } run() { return this.#double(this.#n); } }\nconst c = new Counter(); c.val = 6; [c.val, c.run(), Object.keys(c).length].join(',');",
         );
         assert_eq!(out, "6,12,0");
+
+        let out = run_js(
+            "let hits = 0; class A { set x(v) { hits++; } set y(v) { hits++; } }\nclass B extends A { x = 1; ['y'] = 2; static z = 3; }\nconst b = new B(); [hits, b.x, b.y, B.z, Object.keys(b).join(',')].join('|');",
+        );
+        assert_eq!(out, "0|1|2|3|x,y");
 
         let out = run_js(
             "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",

@@ -112,6 +112,14 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sje_rt_set_prop", sje_rt_set_prop as *const u8),
         ("sje_rt_get_elem", sje_rt_get_elem as *const u8),
         ("sje_rt_set_elem", sje_rt_set_elem as *const u8),
+        (
+            "sje_rt_define_own_prop",
+            sje_rt_define_own_prop as *const u8,
+        ),
+        (
+            "sje_rt_define_data_prop",
+            sje_rt_define_data_prop as *const u8,
+        ),
         ("sje_rt_delete_elem", sje_rt_delete_elem as *const u8),
         ("sje_rt_object_keys", sje_rt_object_keys as *const u8),
         ("sje_rt_set_proto", sje_rt_set_proto as *const u8),
@@ -612,6 +620,41 @@ unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, v
         let res = (*ctx)
             .heap()
             .set_element_invoker(vm, v(obj), v(key), v(val))
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_define_own_prop(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    val: u64,
+) -> u64 {
+    unsafe {
+        let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
+        let res = (*ctx)
+            .heap()
+            .create_data_property_str(v(obj), key, v(val))
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+unsafe extern "C" fn sje_rt_define_data_prop(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    val: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .to_prop_key_invoker(vm, v(key))
+            .and_then(|pk| heap.create_data_property(v(obj), pk, v(val)))
             .map(|()| JsValue::UNDEFINED);
         (*ctx).refresh_views();
         (*ctx).finish(res)

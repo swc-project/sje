@@ -1584,6 +1584,101 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
+    /// Defines an own writable, enumerable, configurable data property for a
+    /// string key (`CreateDataPropertyOrThrow`), bypassing inherited setters
+    /// and replacing any existing configurable own accessor.
+    #[inline]
+    pub fn create_data_property_str(
+        &mut self,
+        target: JsValue,
+        key: StrId,
+        value: JsValue,
+    ) -> crate::error::JsResult<()> {
+        if let Some(oid) = target.as_obj_id()
+            && self.get_object(oid).is_fast_shape()
+        {
+            let shape_id = self.get_object(oid).shape_id;
+            if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                self.get_object_mut(oid).slots[slot as usize] = value;
+            } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
+                let obj = self.get_object_mut(oid);
+                obj.shape_id = new_shape;
+                obj.slots.push(value);
+                self.sync_object_view(oid);
+            } else {
+                self.convert_object_to_dict(oid);
+                let rare = self.get_object_mut(oid).rare_mut();
+                rare.dict.as_mut().unwrap().insert(key, value);
+                rare.dict_order.as_mut().unwrap().push(key);
+            }
+            return Ok(());
+        }
+        self.create_data_property(target, PropKey::Str(key), value)
+    }
+
+    /// Defines an own writable, enumerable, configurable data property
+    /// (`CreateDataPropertyOrThrow`), bypassing inherited setters and replacing
+    /// any existing configurable own accessor.
+    pub fn create_data_property(
+        &mut self,
+        target: JsValue,
+        key: PropKey,
+        value: JsValue,
+    ) -> crate::error::JsResult<()> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.get_object(oid).is_fast_shape() {
+                self.force_set_own_raw_value(oid, key, value);
+                return Ok(());
+            }
+            return self.object_define_own_property(
+                oid,
+                key,
+                Some(value),
+                Some(true),
+                None,
+                None,
+                Some(true),
+                Some(true),
+            );
+        }
+        if let Some(fid) = target.as_func_id() {
+            let extra = match self.get_closure(fid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            if let PropKey::Str(s) = key
+                && let Ok(idx) = self.get_str(s).parse::<usize>()
+            {
+                let elems = &mut self.get_array_mut(aid).elements;
+                if idx >= elems.len() {
+                    elems.resize(idx + 1, JsValue::UNDEFINED);
+                }
+                elems[idx] = value;
+                self.sync_array_view(aid);
+                return Ok(());
+            }
+            let extra = match self.get_array(aid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(JsValue::from_obj_id(extra), key, value);
+        }
+        Err(crate::error::JsError::type_error(
+            "Cannot define property on non-object",
+        ))
+    }
+
     /// Defines an own property with explicit attributes per `OrdinaryDefineOwnProperty`.
     #[allow(clippy::too_many_arguments)]
     pub fn object_define_own_property(
