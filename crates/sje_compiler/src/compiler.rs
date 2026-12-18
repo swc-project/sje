@@ -129,6 +129,12 @@ struct FinallyEntry<B> {
     loop_depth: usize,
 }
 
+struct ReturnUnwindEntry {
+    ret_reg: u16,
+    scope_depth: u32,
+    exit_jumps: Vec<usize>,
+}
+
 struct FunctionBuilder<B> {
     name_str: u32,
     arity: u16,
@@ -152,6 +158,7 @@ struct FunctionBuilder<B> {
     scope_depth: u32,
     loops: Vec<LoopContext>,
     finally_stack: Vec<FinallyEntry<B>>,
+    return_unwind_stack: Vec<ReturnUnwindEntry>,
     using_scopes: Vec<(u32, Vec<(u16, bool)>)>,
     with_depth: u32,
     /// Register holding the last top-level expression statement result (for script eval).
@@ -184,6 +191,7 @@ impl<B> FunctionBuilder<B> {
             scope_depth: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
+            return_unwind_stack: Vec::new(),
             using_scopes: Vec::new(),
             with_depth: 0,
             completion_reg: None,
@@ -1220,6 +1228,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         result
     }
 
+    fn emit_generator_return_exit(&mut self, ret_reg: u16) {
+        if let Some(outer) = self.cur().return_unwind_stack.last() {
+            let outer_ret_reg = outer.ret_reg;
+            let outer_scope_depth = outer.scope_depth;
+            self.emit_active_disposals_above(outer_scope_depth + 1);
+            self.cur_mut().emit(Instr::Move {
+                dst: outer_ret_reg,
+                src: ret_reg,
+            });
+            let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
+            self.cur_mut()
+                .return_unwind_stack
+                .last_mut()
+                .unwrap()
+                .exit_jumps
+                .push(jp);
+        } else {
+            self.emit_active_disposals_above(0);
+            self.cur_mut().emit(Instr::Return { val: ret_reg });
+        }
+    }
+
     fn compile_stmt(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
         match self.ast.stmt_data(stmt) {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
@@ -1376,19 +1406,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 }
-                let iters_to_close: Vec<u16> = self
-                    .cur()
-                    .loops
-                    .iter()
-                    .rev()
-                    .filter_map(|l| l.iter_close)
-                    .collect();
-                for ir in iters_to_close {
-                    self.cur_mut().emit(Instr::IterClose { iter: ir });
+                if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
+                    self.emit_generator_return_exit(dst);
+                } else {
+                    let iters_to_close: Vec<u16> = self
+                        .cur()
+                        .loops
+                        .iter()
+                        .rev()
+                        .filter_map(|l| l.iter_close)
+                        .collect();
+                    for ir in iters_to_close {
+                        self.cur_mut().emit(Instr::IterClose { iter: ir });
+                    }
+                    self.emit_active_disposals_above(0);
+                    self.emit_enclosing_finallies(0)?;
+                    self.cur_mut().emit(Instr::Return { val: dst });
                 }
-                self.emit_active_disposals_above(0);
-                self.emit_enclosing_finallies(0)?;
-                self.cur_mut().emit(Instr::Return { val: dst });
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -1962,6 +1996,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         label: Option<String>,
     ) -> Result<(), CompileError> {
         let is_await = fof.r#await(self.ast);
+        let outer_scope_depth = self.cur().scope_depth;
         self.enter_scope();
         let src_reg = self.cur_mut().alloc_reg();
         let iter_reg = self.cur_mut().alloc_reg();
@@ -2032,6 +2067,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
 
         let body_try_start = self.cur().current_pc();
+        let gen_unwind_pushed = !is_await && self.cur().is_generator;
+        if gen_unwind_pushed {
+            let ret_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
+                ret_reg,
+                scope_depth: outer_scope_depth,
+                exit_jumps: Vec::new(),
+            });
+        }
         self.bind_for_left(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
@@ -2043,6 +2087,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
         self.compile_stmt(fof.body(self.ast))?;
         let body_try_end = self.cur().current_pc();
+
+        let gen_unwind = if gen_unwind_pushed {
+            self.cur_mut().return_unwind_stack.pop()
+        } else {
+            None
+        };
 
         let update_pc = self.cur().current_pc();
         self.cur_mut().emit(Instr::Jump { target: test_pc });
@@ -2060,28 +2110,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
             self.cur_mut().emit(Instr::Throw { val: err_reg });
 
-            if self.cur().is_generator {
+            if let Some(unwind) = gen_unwind {
                 let ret_pc = self.cur().current_pc();
-                let ret_reg = self.cur_mut().alloc_reg();
+                for jp in unwind.exit_jumps {
+                    self.cur_mut().patch_jump(jp, ret_pc);
+                }
                 self.cur_mut().return_handlers.push(ReturnHandler {
                     try_start: body_try_start,
                     try_end: body_try_end,
                     handler_pc: ret_pc,
-                    ret_reg,
+                    ret_reg: unwind.ret_reg,
                 });
-                let iters_to_close: Vec<u16> = self
-                    .cur()
-                    .loops
-                    .iter()
-                    .rev()
-                    .filter_map(|l| l.iter_close)
-                    .collect();
-                for ir in iters_to_close {
-                    self.cur_mut().emit(Instr::IterClose { iter: ir });
-                }
-                self.emit_active_disposals_above(0);
-                self.emit_enclosing_finallies(0)?;
-                self.cur_mut().emit(Instr::Return { val: ret_reg });
+                self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+                self.emit_generator_return_exit(unwind.ret_reg);
             }
         }
 
@@ -2282,6 +2323,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 stmts: stmts.clone(),
                 loop_depth,
             });
+            if self.cur().is_generator {
+                let ret_reg = self.cur_mut().alloc_reg();
+                let scope_depth = self.cur().scope_depth;
+                self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
+                    ret_reg,
+                    scope_depth,
+                    exit_jumps: Vec::new(),
+                });
+            }
         }
 
         let outer_try_start = self.cur().current_pc();
@@ -2334,6 +2384,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         if let Some(stmts) = fin_stmts {
             self.cur_mut().finally_stack.pop();
+            let gen_unwind = if self.cur().is_generator {
+                self.cur_mut().return_unwind_stack.pop()
+            } else {
+                None
+            };
 
             // Normal completion path: execute finally, then jump past exception-rethrow finally.
             self.enter_scope();
@@ -2359,33 +2414,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.leave_scope();
             self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
-            if self.cur().is_generator {
+            if let Some(unwind) = gen_unwind {
                 let ret_finally_pc = self.cur().current_pc();
-                let ret_reg = self.cur_mut().alloc_reg();
+                for jp in unwind.exit_jumps {
+                    self.cur_mut().patch_jump(jp, ret_finally_pc);
+                }
                 self.cur_mut().return_handlers.push(ReturnHandler {
                     try_start: outer_try_start,
                     try_end: outer_try_end,
                     handler_pc: ret_finally_pc,
-                    ret_reg,
+                    ret_reg: unwind.ret_reg,
                 });
                 self.enter_scope();
                 for &s in &stmts {
                     self.compile_stmt(s)?;
                 }
                 self.leave_scope();
-                let iters_to_close: Vec<u16> = self
-                    .cur()
-                    .loops
-                    .iter()
-                    .rev()
-                    .filter_map(|l| l.iter_close)
-                    .collect();
-                for ir in iters_to_close {
-                    self.cur_mut().emit(Instr::IterClose { iter: ir });
-                }
-                self.emit_active_disposals_above(0);
-                self.emit_enclosing_finallies(0)?;
-                self.cur_mut().emit(Instr::Return { val: ret_reg });
+                self.emit_generator_return_exit(unwind.ret_reg);
             }
 
             let done_pc = self.cur().current_pc();
