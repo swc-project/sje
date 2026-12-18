@@ -1553,39 +1553,73 @@ fn map_group_by(
     _: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let items = h.collect_iterable(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let items = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if items.is_nullish() {
+        return Err(JsError::type_error(
+            "Map.groupBy requires an iterable object",
+        ));
+    }
     let cb = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !h.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Map.groupBy callback must be a function",
         ));
     }
+    let record = h.get_iterator_record(inv, items, false)?;
     let mid = h.alloc_map();
-    for (i, item) in items.into_iter().enumerate() {
-        let key = inv.invoke(
-            h,
-            cb,
-            JsValue::UNDEFINED,
-            &[item, JsValue::from_i32(i as i32)],
-        )?;
-        let ck = h.to_collection_key(key);
-        let existing_aid = h
-            .get_map(mid)
-            .index
-            .get(&ck)
-            .and_then(|&slot| h.get_map(mid).entries[slot].and_then(|(_, v)| v.as_arr_id()));
-        if let Some(aid) = existing_aid {
-            h.get_array_mut(aid).elements.push(item);
-            h.sync_array_view(aid);
-        } else {
-            let aid = h.alloc_array(vec![item]);
-            let map = h.get_map_mut(mid);
-            let slot = map.entries.len();
-            map.entries.push(Some((key, JsValue::from_arr_id(aid))));
-            map.index.insert(ck, slot);
-            map.len += 1;
-        }
+    let root_mark = h.temp_roots_mark();
+    h.push_temp_root(record.iterator);
+    if let Some(next_fn) = record.next_method {
+        h.push_temp_root(next_fn);
     }
+    h.push_temp_root(JsValue::from_map_id(mid));
+    let loop_res = (|| -> JsResult<()> {
+        let mut i: u64 = 0;
+        loop {
+            let (item, done) = h.iterator_record_step(inv, record)?;
+            if done {
+                break;
+            }
+            let item_mark = h.temp_roots_mark();
+            h.push_temp_root(item);
+            let step_res = (|| -> JsResult<()> {
+                let key = match inv.invoke(
+                    h,
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[item, JsValue::from_number(i as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        h.iterator_close_on_error(inv, record.iterator, &err);
+                        return Err(err);
+                    }
+                };
+                let ck = h.to_collection_key(key);
+                let existing_aid = h.get_map(mid).index.get(&ck).and_then(|&slot| {
+                    h.get_map(mid).entries[slot].and_then(|(_, v)| v.as_arr_id())
+                });
+                if let Some(aid) = existing_aid {
+                    h.get_array_mut(aid).elements.push(item);
+                    h.sync_array_view(aid);
+                } else {
+                    let aid = h.alloc_array(vec![item]);
+                    let map = h.get_map_mut(mid);
+                    let slot = map.entries.len();
+                    map.entries.push(Some((key, JsValue::from_arr_id(aid))));
+                    map.index.insert(ck, slot);
+                    map.len += 1;
+                }
+                Ok(())
+            })();
+            h.truncate_temp_roots(item_mark);
+            step_res?;
+            i += 1;
+        }
+        Ok(())
+    })();
+    h.truncate_temp_roots(root_mark);
+    loop_res?;
     Ok(JsValue::from_map_id(mid))
 }
 
