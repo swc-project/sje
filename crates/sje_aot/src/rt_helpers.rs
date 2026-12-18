@@ -535,20 +535,22 @@ unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64)
     }
 }
 
-unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u64) {
+unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        if let Some(dst_aid) = v(arr).as_arr_id() {
-            let res = heap.collect_iterable(vm, v(src));
-            if let Ok(items) = res {
+        let res = (|| -> JsResult<JsValue> {
+            if let Some(dst_aid) = v(arr).as_arr_id() {
+                let items = heap.collect_iterable(vm, v(src))?;
                 heap.get_array_mut(dst_aid)
                     .elements
                     .extend_from_slice(&items);
                 heap.sync_array_view(dst_aid);
             }
-            (*ctx).refresh_views();
-        }
+            Ok(JsValue::UNDEFINED)
+        })();
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 

@@ -35,6 +35,19 @@ pub struct ExceptionHandler {
     pub catch_reg: u16,
 }
 
+/// Generator `.return()` cleanup handler table entry for `try...finally` and active `for...of`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReturnHandler {
+    /// Inclusive start PC of the protected region.
+    pub try_start: u32,
+    /// Exclusive end PC of the protected region.
+    pub try_end: u32,
+    /// Target PC of the return cleanup handler.
+    pub handler_pc: u32,
+    /// Register receiving the `.return(val)` completion value.
+    pub ret_reg: u16,
+}
+
 /// Register-based bytecode instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
@@ -593,6 +606,8 @@ pub struct FunctionProto {
     pub ic_count: u32,
     /// Exception handler table for `try`/`catch`.
     pub handlers: Vec<ExceptionHandler>,
+    /// Return cleanup handler table for generator `.return()` unwinding.
+    pub return_handlers: Vec<ReturnHandler>,
     /// Flat instruction stream.
     pub code: Vec<Instr>,
 }
