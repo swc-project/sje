@@ -1949,4 +1949,47 @@ mod tests {
         );
         assert_eq!(out, "true");
     }
+
+    #[test]
+    fn coerced_short_string_gc_rooting() {
+        let out = run_js_with_gc(
+            "({ valueOf() { return 'x'.repeat(2); } }) + ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 1; } });",
+        );
+        assert_eq!(out, "xx1");
+
+        let out = run_js_with_gc(
+            "({ valueOf() { return '1' + '2'; } }) - ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 2; } });",
+        );
+        assert_eq!(out, "10");
+
+        let out = run_js_with_gc(
+            "({ valueOf() { return '1' + '2'; } }) | ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 3; } });",
+        );
+        assert_eq!(out, "15");
+
+        let out = run_js_with_gc(
+            "String.prototype.localeCompare.call({ toString() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return 'ab'; } });",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js_with_gc(
+            "('a' + 'b' + 'a').replaceAll('a', (m, i, s) => { for (let j = 0; j < 64; j++) String(j); return s; });",
+        );
+        assert_eq!(out, "abababa");
+
+        let out = run_js_with_gc(
+            "/a/g[Symbol.replace]({ toString() { return 'a' + 'b' + 'a'; } }, (m, i, s) => { for (let j = 0; j < 64; j++) String(j); return s; });",
+        );
+        assert_eq!(out, "abababa");
+
+        let out = run_js_with_gc(
+            "/z/[Symbol.replace]({ toString() { return 'a' + 'b'; } }, { toString() { for (let i = 0; i < 64; i++) String(i); return 'q'; } });",
+        );
+        assert_eq!(out, "ab");
+
+        let out = run_js_with_gc(
+            "const r = /a/g; r.lastIndex = { valueOf() { for (let i = 0; i < 64; i++) String(i); return 0; } }; r.exec({ toString() { return 'a' + 'b'; } }).input;",
+        );
+        assert_eq!(out, "ab");
+    }
 }

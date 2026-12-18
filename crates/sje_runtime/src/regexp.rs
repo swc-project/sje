@@ -2828,7 +2828,11 @@ fn regexp_exec_internal(
     let k_last = heap.intern("lastIndex");
     let start_u16 = if stateful {
         let li = heap.get_object_prop(re_oid, k_last);
-        let len = to_length(heap.to_number_checked(invoker, li)?);
+        let root_len = heap.temp_roots.len();
+        heap.temp_roots.push(JsValue::from_str_id(input_sid));
+        let num_res = heap.to_number_checked(invoker, li);
+        heap.temp_roots.truncate(root_len);
+        let len = to_length(num_res?);
         if len > input.len() as u64 {
             heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
             return Ok(None);
@@ -3040,97 +3044,103 @@ pub fn regexp_sym_replace(
     };
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let input = heap.get_str(input_sid).to_owned();
-    let u16_input = Utf16Input::new(&input);
-    let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let is_fn = heap.is_callable_val(repl_val);
-    let repl_str = if is_fn {
-        String::new()
-    } else {
-        let sid = heap.to_string_checked(invoker, repl_val)?;
-        heap.get_str(sid).to_owned()
-    };
-
-    let k_last = heap.intern("lastIndex");
-    if compiled.flags.global {
-        heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
-    }
-
-    let mut matches = Vec::new();
-    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
-    {
-        let (su, eu) = m.captures[0].unwrap_or((0, 0));
-        matches.push(m);
-        if !compiled.flags.global {
-            break;
-        }
-        if su == eu {
-            let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&u16_input, cur, full_unicode);
-            heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
-        }
-    }
-
-    if matches.is_empty() {
-        return Ok(JsValue::from_str_id(input_sid));
-    }
-
-    let mut out = ReplaceOutput::for_input(&u16_input);
-    let mut last_end = 0usize;
-    for m in matches {
-        let (su, eu) = m.captures[0].unwrap_or((0, 0));
-        if su < last_end {
-            continue;
-        }
-        out.push_input_slice(&u16_input, last_end, su);
-        if is_fn {
-            let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
-            for cap in &m.captures {
-                if let Some((cs, ce)) = *cap {
-                    cb_args.push(JsValue::from_str_id(
-                        heap.alloc_string(u16_input.slice(cs, ce)),
-                    ));
-                } else {
-                    cb_args.push(JsValue::UNDEFINED);
-                }
-            }
-            cb_args.push(JsValue::from_number(su as f64));
-            cb_args.push(JsValue::from_str_id(input_sid));
-            if !compiled.named_groups.is_empty() {
-                let gobj = heap.alloc_object_with_proto(None);
-                for (name, ids) in &compiled.named_groups {
-                    let mv = ids
-                        .iter()
-                        .find_map(|&id| m.captures.get(id).copied().flatten())
-                        .map(|(cs, ce)| {
-                            JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce)))
-                        })
-                        .unwrap_or(JsValue::UNDEFINED);
-                    let kn = heap.intern(name);
-                    heap.set_object_prop(gobj, kn, mv);
-                }
-                cb_args.push(JsValue::from_obj_id(gobj));
-            }
-            let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
-            let rsid = heap.to_string_checked(invoker, r)?;
-            out.push_str(heap.get_str(rsid));
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(JsValue::from_str_id(input_sid));
+    let res = (|| -> JsResult<JsValue> {
+        let input = heap.get_str(input_sid).to_owned();
+        let u16_input = Utf16Input::new(&input);
+        let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+        let is_fn = heap.is_callable_val(repl_val);
+        let repl_str = if is_fn {
+            String::new()
         } else {
-            expand_replacement_template(
-                &repl_str,
-                &u16_input,
-                su,
-                eu,
-                &m,
-                &compiled.named_groups,
-                &mut out,
-            );
+            let sid = heap.to_string_checked(invoker, repl_val)?;
+            heap.get_str(sid).to_owned()
+        };
+
+        let k_last = heap.intern("lastIndex");
+        if compiled.flags.global {
+            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
         }
-        last_end = eu;
-    }
-    out.push_input_slice(&u16_input, last_end, u16_input.len());
-    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
+
+        let mut matches = Vec::new();
+        let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+        while let Some((m, _)) =
+            regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
+        {
+            let (su, eu) = m.captures[0].unwrap_or((0, 0));
+            matches.push(m);
+            if !compiled.flags.global {
+                break;
+            }
+            if su == eu {
+                let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
+                let next = advance_string_index(&u16_input, cur, full_unicode);
+                heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
+            }
+        }
+
+        if matches.is_empty() {
+            return Ok(JsValue::from_str_id(input_sid));
+        }
+
+        let mut out = ReplaceOutput::for_input(&u16_input);
+        let mut last_end = 0usize;
+        for m in matches {
+            let (su, eu) = m.captures[0].unwrap_or((0, 0));
+            if su < last_end {
+                continue;
+            }
+            out.push_input_slice(&u16_input, last_end, su);
+            if is_fn {
+                let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
+                for cap in &m.captures {
+                    if let Some((cs, ce)) = *cap {
+                        cb_args.push(JsValue::from_str_id(
+                            heap.alloc_string(u16_input.slice(cs, ce)),
+                        ));
+                    } else {
+                        cb_args.push(JsValue::UNDEFINED);
+                    }
+                }
+                cb_args.push(JsValue::from_number(su as f64));
+                cb_args.push(JsValue::from_str_id(input_sid));
+                if !compiled.named_groups.is_empty() {
+                    let gobj = heap.alloc_object_with_proto(None);
+                    for (name, ids) in &compiled.named_groups {
+                        let mv = ids
+                            .iter()
+                            .find_map(|&id| m.captures.get(id).copied().flatten())
+                            .map(|(cs, ce)| {
+                                JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce)))
+                            })
+                            .unwrap_or(JsValue::UNDEFINED);
+                        let kn = heap.intern(name);
+                        heap.set_object_prop(gobj, kn, mv);
+                    }
+                    cb_args.push(JsValue::from_obj_id(gobj));
+                }
+                let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
+                let rsid = heap.to_string_checked(invoker, r)?;
+                out.push_str(heap.get_str(rsid));
+            } else {
+                expand_replacement_template(
+                    &repl_str,
+                    &u16_input,
+                    su,
+                    eu,
+                    &m,
+                    &compiled.named_groups,
+                    &mut out,
+                );
+            }
+            last_end = eu;
+        }
+        out.push_input_slice(&u16_input, last_end, u16_input.len());
+        Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
+    })();
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn expand_replacement_template(

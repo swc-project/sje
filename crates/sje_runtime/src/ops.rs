@@ -462,6 +462,45 @@ impl Heap {
         false
     }
 
+    /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap
+    /// reference in the other operand across each JavaScript invocation.
+    #[inline]
+    fn coerce_primitive_pair(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let a = if a.is_object_like() {
+            if b.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(b);
+                let a_res = self.to_primitive(invoker, a, hint);
+                self.temp_roots.truncate(root_len);
+                a_res?
+            } else {
+                self.to_primitive(invoker, a, hint)?
+            }
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            if a.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(a);
+                let b_res = self.to_primitive(invoker, b, hint);
+                self.temp_roots.truncate(root_len);
+                b_res?
+            } else {
+                self.to_primitive(invoker, b, hint)?
+            }
+        } else {
+            b
+        };
+        Ok((a, b))
+    }
+
     /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.
     #[inline]
     pub fn add_checked(
@@ -473,16 +512,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.add_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Default)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Default)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Default)?;
         if a.is_string() || b.is_string() {
             if a.is_symbol() || b.is_symbol() {
                 return Err(JsError::type_error(
@@ -561,16 +591,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.sub_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let diff = self.get_bigint(ba) - self.get_bigint(bb);
@@ -596,16 +617,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.mul_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let prod = self.get_bigint(ba) * self.get_bigint(bb);
@@ -631,16 +643,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.div_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -670,16 +673,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.rem_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -706,16 +700,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let exp = self.get_bigint(bb);
@@ -796,16 +781,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
                 return Err(JsError::type_error(

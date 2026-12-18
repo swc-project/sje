@@ -1171,7 +1171,11 @@ fn install_extended_string(heap: &mut Heap) {
         }),
         ("localeCompare", 1, |h, inv, t, a| {
             let s1 = h.to_string_checked(inv, t)?;
-            let s2 = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+            let root_len = h.temp_roots.len();
+            h.temp_roots.push(JsValue::from_str_id(s1));
+            let s2_res = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED));
+            h.temp_roots.truncate(root_len);
+            let s2 = s2_res?;
             let ord = match h.get_str(s1).cmp(h.get_str(s2)) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,

@@ -2228,48 +2228,54 @@ fn string_replace_all(
     let search = heap.value_to_string(search_val);
     if heap.is_callable_val(repl_val) {
         let s_val = JsValue::from_str_id(heap.alloc_string(s.clone()));
-        let mut out = String::with_capacity(s.len());
-        let mut last = 0usize;
-        if search.is_empty() {
-            for (i, ch) in s.char_indices() {
+        let root_len = heap.temp_roots.len();
+        heap.temp_roots.push(s_val);
+        let res = (|| -> JsResult<JsValue> {
+            let mut out = String::with_capacity(s.len());
+            let mut last = 0usize;
+            if search.is_empty() {
+                for (i, ch) in s.char_indices() {
+                    let empty = JsValue::from_str_id(heap.well_known.empty);
+                    let r = invoker.invoke(
+                        heap,
+                        repl_val,
+                        JsValue::UNDEFINED,
+                        &[empty, JsValue::from_number(i as f64), s_val],
+                    )?;
+                    let rsid = heap.to_string_checked(invoker, r)?;
+                    out.push_str(heap.get_str(rsid));
+                    out.push(ch);
+                }
                 let empty = JsValue::from_str_id(heap.well_known.empty);
                 let r = invoker.invoke(
                     heap,
                     repl_val,
                     JsValue::UNDEFINED,
-                    &[empty, JsValue::from_number(i as f64), s_val],
+                    &[empty, JsValue::from_number(s.len() as f64), s_val],
                 )?;
                 let rsid = heap.to_string_checked(invoker, r)?;
                 out.push_str(heap.get_str(rsid));
-                out.push(ch);
+            } else {
+                while let Some(rel) = s[last..].find(&search) {
+                    let pos = last + rel;
+                    out.push_str(&s[last..pos]);
+                    let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
+                    let r = invoker.invoke(
+                        heap,
+                        repl_val,
+                        JsValue::UNDEFINED,
+                        &[m_val, JsValue::from_number(pos as f64), s_val],
+                    )?;
+                    let rsid = heap.to_string_checked(invoker, r)?;
+                    out.push_str(heap.get_str(rsid));
+                    last = pos + search.len();
+                }
+                out.push_str(&s[last..]);
             }
-            let empty = JsValue::from_str_id(heap.well_known.empty);
-            let r = invoker.invoke(
-                heap,
-                repl_val,
-                JsValue::UNDEFINED,
-                &[empty, JsValue::from_number(s.len() as f64), s_val],
-            )?;
-            let rsid = heap.to_string_checked(invoker, r)?;
-            out.push_str(heap.get_str(rsid));
-        } else {
-            while let Some(rel) = s[last..].find(&search) {
-                let pos = last + rel;
-                out.push_str(&s[last..pos]);
-                let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
-                let r = invoker.invoke(
-                    heap,
-                    repl_val,
-                    JsValue::UNDEFINED,
-                    &[m_val, JsValue::from_number(pos as f64), s_val],
-                )?;
-                let rsid = heap.to_string_checked(invoker, r)?;
-                out.push_str(heap.get_str(rsid));
-                last = pos + search.len();
-            }
-            out.push_str(&s[last..]);
-        }
-        return Ok(JsValue::from_str_id(heap.alloc_string(out)));
+            Ok(JsValue::from_str_id(heap.alloc_string(out)))
+        })();
+        heap.temp_roots.truncate(root_len);
+        return res;
     }
     let replacement = heap.value_to_string(repl_val);
     let out = s.replace(&search, &replacement);
