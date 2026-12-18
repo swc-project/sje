@@ -1150,17 +1150,30 @@ fn dv_ctor_fn(
     Ok(JsValue::from_obj_id(oid))
 }
 
+fn require_data_view(heap: &Heap, this_val: JsValue) -> JsResult<ObjId> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "DataView method called on non-DataView",
+        ));
+    };
+    if !matches!(
+        heap.get_object(oid).exotic(),
+        Some(ExoticObject::DataView(_))
+    ) {
+        return Err(JsError::type_error(
+            "DataView method called on non-DataView",
+        ));
+    }
+    Ok(oid)
+}
+
 fn dv_read_bytes<const N: usize>(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<([u8; N], bool)> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "DataView method called on non-DataView",
-        ));
-    };
+    let oid = require_data_view(heap, this_val)?;
     let off = parse_byte_len(
         heap,
         invoker,
@@ -1172,7 +1185,7 @@ fn dv_read_bytes<const N: usize>(
             "DataView buffer is detached or out of bounds",
         ));
     };
-    if off + N > dv_len {
+    if off.checked_add(N).is_none_or(|end| end > dv_len) {
         return Err(JsError::range_error(
             "Offset is outside the bounds of the DataView",
         ));
@@ -1189,25 +1202,18 @@ fn dv_read_bytes<const N: usize>(
     Ok((out, le))
 }
 
-fn dv_write_bytes<const N: usize>(
+fn dv_write_at<const N: usize>(
     heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    off_arg: JsValue,
+    oid: ObjId,
+    off: usize,
     bytes: [u8; N],
 ) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "DataView method called on non-DataView",
-        ));
-    };
-    let off = parse_byte_len(heap, invoker, off_arg)?;
     let Some(dv_len) = heap.data_view_byte_len(oid) else {
         return Err(JsError::type_error(
             "DataView buffer is detached or out of bounds",
         ));
     };
-    if off + N > dv_len {
+    if off.checked_add(N).is_none_or(|end| end > dv_len) {
         return Err(JsError::range_error(
             "Offset is outside the bounds of the DataView",
         ));
@@ -1220,6 +1226,42 @@ fn dv_write_bytes<const N: usize>(
         ab.data[base_off + off..base_off + off + N].copy_from_slice(&bytes);
     }
     Ok(JsValue::UNDEFINED)
+}
+
+fn dv_set_number<const N: usize>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    encode: impl FnOnce(f64, bool) -> [u8; N],
+) -> JsResult<JsValue> {
+    let oid = require_data_view(heap, this_val)?;
+    let off = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let n = heap.to_number_checked(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let le = heap.to_boolean(args.get(2).copied().unwrap_or(JsValue::FALSE));
+    dv_write_at(heap, oid, off, encode(n, le))
+}
+
+fn dv_set_bigint<const N: usize>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    encode: impl FnOnce(&BigInt, bool) -> [u8; N],
+) -> JsResult<JsValue> {
+    let oid = require_data_view(heap, this_val)?;
+    let off = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let bi = heap.to_bigint_checked(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let le = heap.to_boolean(args.get(2).copied().unwrap_or(JsValue::FALSE));
+    dv_write_at(heap, oid, off, encode(&bi, le))
 }
 
 fn dv_get_i8(
@@ -1237,14 +1279,7 @@ fn dv_set_i8(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        [f64_to_i32_wrap(n) as u8],
-    )
+    dv_set_number(h, inv, t, a, |n, _| [f64_to_i32_wrap(n) as u8])
 }
 fn dv_get_u8(
     h: &mut Heap,
@@ -1261,14 +1296,7 @@ fn dv_set_u8(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        [f64_to_u32_wrap(n) as u8],
-    )
+    dv_set_number(h, inv, t, a, |n, _| [f64_to_u32_wrap(n) as u8])
 }
 fn dv_get_i16(
     h: &mut Heap,
@@ -1290,18 +1318,10 @@ fn dv_set_i16(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n =
-        f64_to_i32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?)
-            as i16;
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let v = f64_to_i32_wrap(n) as i16;
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_u16(
     h: &mut Heap,
@@ -1323,18 +1343,10 @@ fn dv_set_u16(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n =
-        f64_to_u32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?)
-            as u16;
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let v = f64_to_u32_wrap(n) as u16;
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_i32(
     h: &mut Heap,
@@ -1356,17 +1368,10 @@ fn dv_set_i32(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n =
-        f64_to_i32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?);
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let v = f64_to_i32_wrap(n);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_u32(
     h: &mut Heap,
@@ -1388,17 +1393,10 @@ fn dv_set_u32(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n =
-        f64_to_u32_wrap(h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?);
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let v = f64_to_u32_wrap(n);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_f16(
     h: &mut Heap,
@@ -1420,21 +1418,14 @@ fn dv_set_f16(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    let bits = f64_to_f16_bits(n);
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le {
-        bits.to_le_bytes()
-    } else {
-        bits.to_be_bytes()
-    };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let bits = f64_to_f16_bits(n);
+        if le {
+            bits.to_le_bytes()
+        } else {
+            bits.to_be_bytes()
+        }
+    })
 }
 fn dv_get_f32(
     h: &mut Heap,
@@ -1456,16 +1447,10 @@ fn dv_set_f32(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))? as f32;
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        let v = n as f32;
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_f64(
     h: &mut Heap,
@@ -1487,16 +1472,9 @@ fn dv_set_f64(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_number(h, inv, t, a, |n, le| {
+        if le { n.to_le_bytes() } else { n.to_be_bytes() }
+    })
 }
 fn dv_get_bi64(
     h: &mut Heap,
@@ -1518,17 +1496,10 @@ fn dv_set_bi64(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bi = h.to_bigint_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    let n = bigint_to_i64_wrap(&bi);
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_bigint(h, inv, t, a, |bi, le| {
+        let v = bigint_to_i64_wrap(bi);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 fn dv_get_bu64(
     h: &mut Heap,
@@ -1550,17 +1521,10 @@ fn dv_set_bu64(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let bi = h.to_bigint_checked(inv, a.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    let n = bigint_to_u64_wrap(&bi);
-    let le = h.to_boolean(a.get(2).copied().unwrap_or(JsValue::FALSE));
-    let b = if le { n.to_le_bytes() } else { n.to_be_bytes() };
-    dv_write_bytes(
-        h,
-        inv,
-        t,
-        a.first().copied().unwrap_or(JsValue::UNDEFINED),
-        b,
-    )
+    dv_set_bigint(h, inv, t, a, |bi, le| {
+        let v = bigint_to_u64_wrap(bi);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    })
 }
 
 // ============================================================================

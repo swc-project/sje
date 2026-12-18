@@ -458,6 +458,11 @@ mod tests {
             out,
             "1.0009765625,1.0009765625,1.0009765625,0,5.960464477539063e-8,65504,Infinity,true"
         );
+
+        let out = run_js(
+            "let n = 0; const b = new ArrayBuffer(8); const d = new DataView(b); d.setUint8({ valueOf() { n = 9; return 0; } }, { valueOf() { return n; } }); const u8 = d.getUint8(0); let m = 0n; d.setBigInt64({ valueOf() { m = 42n; return 0; } }, { valueOf() { return m; } }, true); const bi = d.getBigInt64(0, true); let detErr = ''; try { d.setUint8(0, { valueOf() { b.transfer(); return 1; } }); } catch (e) { detErr = e.name; } [u8, bi, detErr].join(',');",
+        );
+        assert_eq!(out, "9,42,TypeError");
     }
 
     #[test]
