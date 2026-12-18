@@ -1,0 +1,130 @@
+:root {
+  --rp-c-brand: #ca4113;
+  --rp-c-brand-dark: #b93a0f;
+  --rp-c-brand-darker: #a13109;
+  --rp-c-brand-light: #ff9265;
+  --rp-c-brand-lighter: #ffd8c7;
+  --rp-c-brand-tint: #ff6e321a;
+  --rp-home-background-bg: none;
+  --rp-home-hero-title-bg: linear-gradient(110deg, #ff762c, #ee421b);
+  --rp-home-hero-button-bg: #c43c11;
+  --rp-home-feature-bg: var(--rp-c-bg);
+  --rp-radius-large: 0.75rem;
+}
+
+:root.rp-dark {
+  --rp-c-brand: var(--rp-c-brand-light);
+}
+
+body .rp-home-hero {
+  align-items: center;
+  margin: 2.5rem auto;
+}
+
+body .rp-home-hero .rp-home-hero__container {
+  flex: 1;
+  gap: 1.5rem;
+}
+
+body .rp-home-hero .rp-home-hero__title {
+  font-size: clamp(4rem, 7vw, 6rem);
+  font-weight: 850;
+  letter-spacing: -0.035em;
+  line-height: 1;
+}
+
+body .rp-home-hero .rp-home-hero__subtitle {
+  max-width: 17ch;
+  font-size: clamp(2.1rem, 3.6vw, 3.25rem);
+  letter-spacing: -0.035em;
+  font-weight: 700;
+  line-height: 1.1;
+  margin-top: 0.75rem;
+  text-wrap: balance;
+}
+
+body .rp-home-hero__tagline {
+  max-width: 46ch;
+  line-height: 1.55;
+  font-size: 1.125rem;
+}
+
+body .rp-home-hero__actions {
+  flex-direction: row;
+  gap: 0.75rem;
+  width: auto;
+}
+
+body .rp-home-hero__action {
+  padding: 0 1.25rem;
+}
+
+body .rp-home-hero__image-img {
+  width: 100%;
+  height: auto;
+}
+
+body .rp-home-feature {
+  padding: 0.75rem 2.5rem;
+}
+
+body .rp-home-feature__card {
+  backdrop-filter: none;
+  padding: 1.6rem;
+  border-radius: 1rem;
+}
+
+body .rp-home-feature__icon {
+  background: var(--rp-c-brand-tint);
+  border: none;
+  border-radius: 0.75rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  margin-bottom: 0.5rem;
+}
+
+body .rp-home-feature__title {
+  font-size: 1.125rem;
+}
+
+body .rp-home-feature__detail {
+  line-height: 1.65;
+  font-weight: 400;
+  font-size: 0.95rem;
+}
+
+body .rp-home-footer__message {
+  color: var(--rp-c-text-2);
+}
+
+body .rp-home-footer__message a:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 1000px) {
+  body .rp-home-hero {
+    margin: 0 auto 2rem;
+  }
+
+  body .rp-home-hero__image {
+    max-width: min(80vw, 22rem);
+  }
+
+  body .rp-home-feature__item {
+    width: 100%;
+  }
+}
+
+@media (max-width: 600px) {
+  body .rp-home-feature {
+    padding: 0.75rem 1.25rem;
+  }
+
+  body .rp-home-hero__tagline {
+    font-size: 1rem;
+  }
+
+  body .rp-home-hero__action {
+    padding: 0 1rem;
+  }
+}
