@@ -132,6 +132,7 @@ pub struct NativeFnEntry {
     pub name: StrId,
     pub func: NativeFn,
     pub arity: u16,
+    pub extra_props: Option<ObjId>,
 }
 
 impl std::fmt::Debug for NativeFnEntry {
@@ -380,6 +381,7 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated insertion-ordered JavaScript `Set`.
@@ -388,6 +390,7 @@ pub struct JsSet {
     pub entries: Vec<Option<JsValue>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated JavaScript `Error` object.
@@ -396,6 +399,7 @@ pub struct JsErrorObj {
     pub name: StrId,
     pub message: StrId,
     pub stack: Vec<String>,
+    pub extra_props: Option<ObjId>,
 }
 
 /// Heap-allocated JavaScript `Symbol`.
@@ -1155,6 +1159,7 @@ impl Heap {
             name: name_id,
             func,
             arity,
+            extra_props: None,
         });
         id
     }
@@ -1162,6 +1167,11 @@ impl Heap {
     #[inline(always)]
     pub fn native_fn(&self, id: NativeFnId) -> NativeFnEntry {
         self.native_fns[id.index()]
+    }
+
+    #[inline(always)]
+    pub fn native_fn_mut(&mut self, id: NativeFnId) -> &mut NativeFnEntry {
+        &mut self.native_fns[id.index()]
     }
 
     /// Allocates an empty `Map`.
@@ -1217,6 +1227,7 @@ impl Heap {
             name,
             message,
             stack: Vec::new(),
+            extra_props: None,
         };
         if let Some(slot) = self.free_errors.pop() {
             self.errors[slot as usize] = Some(err);
@@ -1231,6 +1242,11 @@ impl Heap {
     #[inline(always)]
     pub fn get_error(&self, id: ErrId) -> &JsErrorObj {
         self.errors[id.index()].as_ref().expect("valid ErrId")
+    }
+
+    #[inline(always)]
+    pub fn get_error_mut(&mut self, id: ErrId) -> &mut JsErrorObj {
+        self.errors[id.index()].as_mut().expect("valid ErrId")
     }
 
     /// Allocates a unique `Symbol`.
@@ -1782,6 +1798,50 @@ impl Heap {
                 None => {
                     let id = self.alloc_object();
                     self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(mid) = target.as_map_id() {
+            let extra = match self.get_map(mid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_map_mut(mid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(sid) = target.as_set_id() {
+            let extra = match self.get_set(sid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_set_mut(sid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(eid) = target.as_err_id() {
+            let extra = match self.get_error(eid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_error_mut(eid).extra_props = Some(id);
+                    id
+                }
+            };
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            let extra = match self.native_fn(nid).extra_props {
+                Some(e) => e,
+                None => {
+                    let id = self.alloc_object();
+                    self.native_fn_mut(nid).extra_props = Some(id);
                     id
                 }
             };
@@ -2689,6 +2749,11 @@ impl Heap {
             }
         }
         worklist.extend(self.globals.values().copied());
+        for nf in &self.native_fns {
+            if let Some(extra) = nf.extra_props {
+                worklist.push(JsValue::from_obj_id(extra));
+            }
+        }
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
         worklist.push(JsValue::from_obj_id(self.protos.array_proto));
@@ -3047,6 +3112,9 @@ impl Heap {
                         continue;
                     }
                     if let Some(map) = &self.maps[mid.index()] {
+                        if let Some(extra) = map.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                         for (k, v) in map.entries.iter().flatten() {
                             worklist.push(*k);
                             worklist.push(*v);
@@ -3057,6 +3125,9 @@ impl Heap {
                         continue;
                     }
                     if let Some(set) = &self.sets[sid.index()] {
+                        if let Some(extra) = set.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                         for v in set.entries.iter().flatten() {
                             worklist.push(*v);
                         }
@@ -3068,6 +3139,9 @@ impl Heap {
                     if let Some(err) = &self.errors[eid.index()] {
                         marked.strs.insert(err.name.0);
                         marked.strs.insert(err.message.0);
+                        if let Some(extra) = err.extra_props {
+                            worklist.push(JsValue::from_obj_id(extra));
+                        }
                     }
                 }
             }

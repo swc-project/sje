@@ -302,6 +302,11 @@ mod tests {
         assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,TypeError");
 
         let out = run_js(
+            "const sym = Symbol('tag');\nclass AM { constructor() { return new Map(); } }\nclass BM extends AM { x = 1; [sym] = 'ok'; }\nconst m = new BM();\nclass AS { constructor() { return new Set([10]); } }\nclass BS extends AS { x = 3; }\nconst s = new BS();\nclass AE { constructor() { return new Error('boom'); } }\nclass BE extends AE { code = 500; }\nconst e = new BE();\n[m.size, m.x, m[sym], 'x' in m, sym in m, s.size, s.x, e.message, e.code].join(',');",
+        );
+        assert_eq!(out, "0,1,ok,true,true,1,3,boom,500");
+
+        let out = run_js(
             "let n = 0; class C { [++n] = 1; } const a = new C(); const b = new C(); [n, Object.keys(a)[0], Object.keys(b)[0]].join(',');",
         );
         assert_eq!(out, "1,1,1");
