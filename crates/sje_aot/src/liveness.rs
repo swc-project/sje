@@ -31,6 +31,16 @@ impl RegSetTable {
         &mut self.words[start..start + self.stride]
     }
 
+    /// Returns `true` if register `reg` is set in row `pc`, or conservatively
+    /// returns `true` when the table is empty (uncomputed).
+    #[inline]
+    pub(crate) fn contains_or_unknown(&self, pc: usize, reg: u16) -> bool {
+        if self.stride == 0 {
+            return true;
+        }
+        slice_contains(self.row(pc), reg)
+    }
+
     /// Iterates the registers in row `pc` below `num_regs`, in ascending order.
     #[inline]
     pub(crate) fn iter_row(&self, pc: usize, num_regs: usize) -> RegSetIter<'_> {
@@ -462,27 +472,37 @@ fn forward_must_into<F>(
     }
 }
 
-/// Reusable scratch storage for [`LivenessScratch::call_roots`].
+/// Reusable scratch storage for [`LivenessScratch::analyze`].
 #[derive(Default)]
 pub(crate) struct LivenessScratch {
     uses: RegSetTable,
     defs: Vec<InstrDef>,
     live_in: RegSetTable,
     live_out: RegSetTable,
+    call_roots: RegSetTable,
     buf: Vec<u64>,
 }
 
 impl LivenessScratch {
-    /// For each instruction, computes the registers that must be rooted during
-    /// a runtime call it makes: the registers it reads and the registers live
-    /// after it, except the registers that cannot hold a heap reference or
-    /// still hold an unchanged argument (which the caller roots for the
-    /// duration of the call).
-    pub(crate) fn call_roots(
+    /// Computes backward register liveness (`live_out`) and/or runtime-call GC
+    /// root sets (`call_roots`) for `proto`, sharing the backward liveness pass
+    /// and reusing scratch allocations across functions and compilations.
+    ///
+    /// Returns `(call_roots, live_out)`. When `need_live_out` is `false`,
+    /// `live_out` is empty (`stride == 0`), so [`RegSetTable::contains_or_unknown`]
+    /// conservatively returns `true`.
+    pub(crate) fn analyze(
         &mut self,
         proto: &FunctionProto,
         constants: &[ConstValue],
-    ) -> &RegSetTable {
+        need_call_roots: bool,
+        need_live_out: bool,
+    ) -> (Option<&RegSetTable>, &RegSetTable) {
+        if !need_call_roots && !need_live_out {
+            self.live_out.reset_zeroed(0, 0);
+            return (None, &self.live_out);
+        }
+
         let code = &proto.code;
         let num_regs = proto.num_regs as usize;
         let stride = num_regs.div_ceil(64);
@@ -521,8 +541,18 @@ impl LivenessScratch {
             }
         }
 
+        if !need_call_roots {
+            return (None, &self.live_out);
+        }
+
         // Start with registers read by the instruction or live after it.
-        slice_union_with(&mut self.live_out.words, &self.uses.words);
+        // Keep `self.live_out` intact when `need_live_out` is true by working in `self.call_roots`.
+        self.call_roots.words.clear();
+        self.call_roots
+            .words
+            .extend_from_slice(&self.live_out.words);
+        self.call_roots.stride = stride;
+        slice_union_with(&mut self.call_roots.words, &self.uses.words);
 
         // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
         // Registers other than the parameters start as `undefined`.
@@ -538,7 +568,7 @@ impl LivenessScratch {
                 transfer_non_heap(instr, self.defs[pc], constants, known);
             },
         );
-        for (out_w, &nh_w) in self.live_out.words.iter_mut().zip(&self.live_in.words) {
+        for (out_w, &nh_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
             *out_w &= !nh_w;
         }
 
@@ -556,10 +586,14 @@ impl LivenessScratch {
                 transfer_args(instr, self.defs[pc], args);
             },
         );
-        for (out_w, &arg_w) in self.live_out.words.iter_mut().zip(&self.live_in.words) {
+        for (out_w, &arg_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
             *out_w &= !arg_w;
         }
 
-        &self.live_out
+        if !need_live_out {
+            self.live_out.reset_zeroed(0, 0);
+        }
+
+        (Some(&self.call_roots), &self.live_out)
     }
 }
