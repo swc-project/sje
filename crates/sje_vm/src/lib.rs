@@ -35,6 +35,23 @@ mod tests {
         }
     }
 
+    fn run_js_with_temp_root_gc(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = 8;
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections > 0);
+        assert_eq!(heap.temp_roots_mark(), 0);
+        heap.value_to_string(val)
+    }
+
+    fn run_js_err_name(src: &str) -> String {
+        run_js(&format!(
+            "let err = ''; try {{ {src} }} catch (e) {{ err = e.name; }}\nerr;"
+        ))
+    }
+
     fn run_js_err(src: &str) -> String {
         run_js(&format!("try {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"))
     }
@@ -147,6 +164,54 @@ mod tests {
 
         assert_eq!(run_js("let x = 10n; x++; x += 5n; (x << 2n) | 1n;"), "65");
 
+        assert_eq!(run_js("[1n].includes(1n + 0n);"), "true");
+
+        assert_eq!(run_js("[1n].includes(2n + 0n);"), "false");
+
+        let out = run_js("BigInt(2 ** 128) === 340282366920938463463374607431768211456n;");
+        assert_eq!(out, "true");
+
+        let out = run_js("BigInt(-(2 ** 128)) === -340282366920938463463374607431768211456n;");
+        assert_eq!(out, "true");
+
+        assert_eq!(run_js("BigInt.asUintN(NaN, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(-0.5, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(undefined, 1n);"), "0");
+
+        assert_eq!(run_js("BigInt.asIntN(2 ** 53 - 1, -1n);"), "-1");
+
+        assert_eq!(run_js("BigInt.asUintN(2 ** 53 - 1, 1n);"), "1");
+
+        assert_eq!(run_js_err_name("BigInt.asIntN(-1, 1n);"), "RangeError");
+
+        assert_eq!(run_js_err_name("BigInt.asIntN(2 ** 53, 1n);"), "RangeError");
+
+        let out = run_js_err_name("BigInt.asIntN(Infinity, 1n);");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("BigInt.asUintN(2 ** 53, 1n);");
+        assert_eq!(out, "RangeError");
+
+        assert_eq!(run_js("0n < true;"), "true");
+
+        assert_eq!(run_js("1n <= true;"), "true");
+
+        assert_eq!(run_js("0n <= null;"), "true");
+
+        assert_eq!(run_js("1n > false;"), "true");
+
+        assert_eq!(run_js("0n >= null;"), "true");
+
+        assert_eq!(run_js("false < 1n;"), "true");
+
+        assert_eq!(run_js("null <= 0n;"), "true");
+
+        assert_eq!(run_js("0n < undefined;"), "false");
+
+        assert_eq!(run_js("undefined <= 0n;"), "false");
+
         assert_eq!(
             run_js("let caught = ''; try { 1n + 1; } catch (e) { caught = e.name; }\ncaught;"),
             "TypeError"
@@ -159,12 +224,39 @@ mod tests {
             "true,k,k,99,[object Custom],2"
         );
 
+        let run_tag = |obj: &str| {
+            run_js(&format!(
+                "let c = ''; try {{ c = Object.prototype.toString.call({obj}); }} catch (e) {{ c = e; }}\nc;"
+            ))
+        };
+
+        let out = run_tag("{ get [Symbol.toStringTag]() { throw 7; } }");
+        assert_eq!(out, "7");
+
+        let out = run_tag("{ [Symbol.toStringTag]: 42 }");
+        assert_eq!(out, "[object Object]");
+
         assert_eq!(
             run_js(
                 "const obj = { _v: 1, get v() { return this._v * 2; }, set v(x) { this._v = x + 1; } }; obj.v = 10; obj.v;"
             ),
             "22"
         );
+
+        let proto_get = |ctor: &str, key: &str, getter: &str, expr: &str| {
+            run_js(&format!(
+                "const k = {key}; Object.defineProperty({ctor}.prototype, k, {{ get() {{ return {getter}; }} }}); {expr};"
+            ))
+        };
+
+        let out = proto_get("Array", "'first'", "this[0]", "[7].first");
+        assert_eq!(out, "7");
+
+        let out = proto_get("String", "'first'", "this[0]", "'hi'.first");
+        assert_eq!(out, "h");
+
+        let out = proto_get("Array", "Symbol('k')", "this.length", "[1, 2, 3][k]");
+        assert_eq!(out, "3");
 
         assert_eq!(
             run_js(
@@ -179,6 +271,51 @@ mod tests {
             ),
             "7,0,a,false"
         );
+
+        let run_def_fail = |props: &str| {
+            run_js(&format!(
+                "const s = Symbol('s'); const o = {{}}; try {{ Object.defineProperties(o, {props}); }} catch (e) {{}}\nObject.hasOwn(o, 'a');"
+            ))
+        };
+
+        let out = run_def_fail("{ a: { value: 1 }, b: { get: 0 } }");
+        assert_eq!(out, "false");
+
+        let out = run_def_fail("{ a: { value: 1 }, b: { value: 2, get() { return 3; } } }");
+        assert_eq!(out, "false");
+
+        let out = run_def_fail("{ a: { value: 1 }, [s]: { get: 0 } }");
+        assert_eq!(out, "false");
+
+        let def_ok = |props: &str| {
+            run_js(&format!(
+                "const s = Symbol('s'); const o = {{}}; Object.defineProperties(o, {{ {props} }}); [o.a, o[s]].join(',');"
+            ))
+        };
+
+        let out = def_ok("a: { value: 1, enumerable: true }, [s]: { value: 2, enumerable: true }");
+        assert_eq!(out, "1,2");
+
+        let def_gc = |a: &str, tail: &str| {
+            run_js_with_temp_root_gc(&format!(
+                "const o = {{ x: 42 }}; Object.defineProperties(o, {{ a: {{ {a} }}, b: {{ get value() {{ for (let i = 0; i < 64; i++) ({{ junk: i }}); return 2; }} }} }}); {tail};"
+            ))
+        };
+
+        let out = def_gc("get value() { return { tag: 'alive' }; }", "o.a.tag");
+        assert_eq!(out, "alive");
+
+        let out = def_gc("get get() { return function(){ return this.x; }; }", "o.a");
+        assert_eq!(out, "42");
+
+        let def_gc_throw = |a: &str| {
+            run_js_with_temp_root_gc(&format!(
+                "const o = {{}}; try {{ Object.defineProperties(o, {{ a: {{ {a} }}, b: {{ get value() {{ for (let i = 0; i < 64; i++) ({{ junk: i }}); throw 1; }} }} }}); }} catch (e) {{}}\nObject.hasOwn(o, 'a');"
+            ))
+        };
+
+        let out = def_gc_throw("get value() { return { tag: 'x' }; }");
+        assert_eq!(out, "false");
 
         assert_eq!(
             run_js(
@@ -200,6 +337,96 @@ mod tests {
             ),
             "1-3|2-4"
         );
+
+        let group_arr = |init: &str, fn_call: &str, body: &str, tail: &str| {
+            run_js(&format!(
+                "const a = {init}; {fn_call}(a, x => {{ if (x === 1) {{ {body} }} return 'k'; }}){tail}.join(',');"
+            ))
+        };
+
+        let out = group_arr("[1]", "Object.groupBy", "a.push(2);", ".k");
+        assert_eq!(out, "1,2");
+
+        let out = group_arr("[1, 2, 3]", "Object.groupBy", "a.pop(); a[1] = 20;", ".k");
+        assert_eq!(out, "1,20");
+
+        let group_close = |expr: &str| {
+            run_js(&format!(
+                "let closed = false; const it = {{ [Symbol.iterator]() {{ let i = 0; return {{ next() {{ return i++ < 3 ? {{ value: i, done: false }} : {{ value: undefined, done: true }}; }}, return() {{ closed = true; return {{ value: undefined, done: true }}; }} }}; }} }}; try {{ {expr}; }} catch (e) {{}}\nclosed;"
+            ))
+        };
+
+        let out = group_close("Object.groupBy(it, () => { throw 1; })");
+        assert_eq!(out, "true");
+
+        let out = group_arr("[1]", "Map.groupBy", "a.push(2);", ".get('k')");
+        assert_eq!(out, "1,2");
+
+        let run_mut_next = |expr: &str| {
+            run_js(&format!(
+                "let it; const cb = () => {{ it.next = () => ({{ value: undefined, done: true }}); return 'k'; }}; const src = {{ [Symbol.iterator]() {{ let i = 0; it = {{ next() {{ return i < 2 ? {{ value: ++i, done: false }} : {{ value: undefined, done: true }}; }} }}; return it; }} }}; {expr}"
+            ))
+        };
+
+        let out = run_mut_next("Map.groupBy(src, cb).get('k').join(',');");
+        assert_eq!(out, "1,2");
+
+        let out = run_mut_next("Object.groupBy(src, cb).k.join(',');");
+        assert_eq!(out, "1,2");
+
+        let run_next_reads = |expr: &str| {
+            run_js(&format!(
+                "let reads = 0; const src = {{ [Symbol.iterator]() {{ let i = 0; const fn = () => (i < 2 ? {{ value: ++i, done: false }} : {{ value: undefined, done: true }}); return {{ get next() {{ reads++; return fn; }} }}; }} }}; {expr}; reads;"
+            ))
+        };
+
+        let out = run_next_reads("Object.groupBy(src, () => 'k')");
+        assert_eq!(out, "1");
+
+        let obj_group_gc = |cb: &str| {
+            run_js_with_temp_root_gc(&format!(
+                "function gc() {{ const k = []; for (let j = 0; j < 64; j++) k.push({{ j }}); }}\n\
+                 const it = {{ [Symbol.iterator]() {{ let i = 0; return {{ next() {{ return i < 2 ? {{ value: {{ id: ++i }}, done: false }} : {{ value: undefined, done: true }}; }} }}; }} }}; Object.groupBy(it, {cb}).k.map(o => o.id).join(',');"
+            ))
+        };
+
+        let out = obj_group_gc("() => ({ toString() { gc(); return 'k'; } })");
+        assert_eq!(out, "1,2");
+
+        let out = obj_group_gc("() => ({ [Symbol.toPrimitive]() { gc(); return 'k'; } })");
+        assert_eq!(out, "1,2");
+
+        let map_group_gc = |cb: &str| {
+            run_js_with_temp_root_gc(&format!(
+                "function gc() {{ const k = []; for (let j = 0; j < 64; j++) k.push({{ j }}); }}\n\
+                 const it = {{ [Symbol.iterator]() {{ let i = 0; return {{ next() {{ return i < 2 ? {{ value: {{ id: ++i }}, done: false }} : {{ value: undefined, done: true }}; }} }}; }} }}; Map.groupBy(it, {cb}).get('k').map(o => o.id).join(',');"
+            ))
+        };
+
+        let out = map_group_gc("() => { gc(); return 'k'; }");
+        assert_eq!(out, "1,2");
+
+        let close_gc = |fn_name: &str, cb: &str| {
+            run_js_with_temp_root_gc(&format!(
+                "let closed = false; let got = ''; function gc() {{ const k = []; for (let j = 0; j < 64; j++) k.push({{ tag: 'junk-' + j }}); }}\n\
+                 const it = {{ [Symbol.iterator]() {{ let i = 0; return {{ next() {{ return i++ < 2 ? {{ value: {{ id: i }}, done: false }} : {{ value: undefined, done: true }}; }}, return() {{ closed = true; gc(); return {{ value: undefined, done: true }}; }} }}; }} }}; try {{ {fn_name}(it, {cb}); }} catch (e) {{ got = e.tag ?? String(e); }}\nclosed + ':' + got;"
+            ))
+        };
+
+        let obj_close_gc = |cb: &str| close_gc("Object.groupBy", cb);
+        let map_close_gc = |cb: &str| close_gc("Map.groupBy", cb);
+
+        let out = obj_close_gc("() => ({ toString() { gc(); throw 1; } })");
+        assert_eq!(out, "true:1");
+
+        let out = obj_close_gc("() => { throw { tag: 'cb-err' }; }");
+        assert_eq!(out, "true:cb-err");
+
+        let out = obj_close_gc("() => ({ toString() { throw { tag: 'key-err' }; } })");
+        assert_eq!(out, "true:key-err");
+
+        let out = map_close_gc("() => { throw { tag: 'map-err' }; }");
+        assert_eq!(out, "true:map-err");
     }
 
     #[test]
@@ -561,6 +788,27 @@ mod tests {
             "const orig = Iterator.prototype.next; Iterator.prototype.next = function() { const r = orig.call(this); return r.done ? r : { value: r.value * 10, done: false }; }; [...[1, 2]].join(',');",
         );
         assert_eq!(out, "10,20");
+
+        let out = run_js("Iterator.from({ next: () => ({ value: 7, done: true }) }).next().value;");
+        assert_eq!(out, "7");
+
+        let out = run_js("Iterator.from({ next: () => ({ value: 42, done: true }) }).next().done;");
+        assert_eq!(out, "true");
+
+        let run_done_val = |expr: &str| {
+            run_js(&format!(
+                "let v = 0; const it = {{ next: () => ({{ done: true, get value() {{ v++; return 42; }} }}) }}; {expr}; v;"
+            ))
+        };
+
+        let out = run_done_val("Iterator.from(it).next().value");
+        assert_eq!(out, "1");
+
+        let out = run_done_val("Object.groupBy(Iterator.from(it), () => 'k')");
+        assert_eq!(out, "0");
+
+        let out = run_done_val("Object.groupBy({ [Symbol.iterator]: () => it }, () => 'k')");
+        assert_eq!(out, "0");
     }
 
     #[test]
