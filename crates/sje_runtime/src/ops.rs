@@ -12,6 +12,17 @@ use crate::{
     shape::ShapeIc,
 };
 
+/// Boxes a non-negative length or index without an `f64` round-trip when it
+/// fits in an inline `i32`.
+#[inline(always)]
+pub fn from_usize_len(len: usize) -> JsValue {
+    if len <= i32::MAX as usize {
+        JsValue::from_i32(len as i32)
+    } else {
+        JsValue::from_f64(len as f64)
+    }
+}
+
 /// Hint passed to ECMAScript `ToPrimitive` (`Symbol.toPrimitive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveHint {
@@ -1116,22 +1127,24 @@ impl Heap {
         pkey: PropKey,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<JsValue> {
-        if self.is_proxy_obj(obj_id) {
-            return self.proxy_get(invoker, obj_id, pkey, receiver);
-        }
-        if let PropKey::Str(key) = pkey
-            && matches!(
-                self.get_object(obj_id).exotic(),
-                Some(
-                    crate::exotic::ExoticObject::ArrayBuffer(_)
-                        | crate::exotic::ExoticObject::DataView(_)
-                        | crate::exotic::ExoticObject::TypedArray(_)
+        if self.get_object(obj_id).has_exotic() {
+            if self.is_proxy_obj(obj_id) {
+                return self.proxy_get(invoker, obj_id, pkey, receiver);
+            }
+            if let PropKey::Str(key) = pkey
+                && matches!(
+                    self.get_object(obj_id).exotic(),
+                    Some(
+                        crate::exotic::ExoticObject::ArrayBuffer(_)
+                            | crate::exotic::ExoticObject::DataView(_)
+                            | crate::exotic::ExoticObject::TypedArray(_)
+                    )
                 )
-            )
-        {
-            let ks = self.get_str(key).to_owned();
-            if let Some(val) = self.binary_get_prop(obj_id, &ks) {
-                return Ok(val);
+            {
+                let ks = self.get_str(key).to_owned();
+                if let Some(val) = self.binary_get_prop(obj_id, &ks) {
+                    return Ok(val);
+                }
             }
         }
         let mut cur = Some(obj_id);
@@ -1140,7 +1153,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found = match pkey {
                 PropKey::Str(key) => {
-                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                    if let Some(dict) = obj.dict() {
                         dict.get(&key).copied().map(|v| (v, None))
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
@@ -1159,10 +1172,7 @@ impl Heap {
                     .map(|v| (v, None)),
             };
             if let Some((val, cache_info)) = found {
-                if let Some(attrs) = obj
-                    .rare()
-                    .and_then(|r| r.attrs.as_ref())
-                    .and_then(|a| a.get(&pkey).copied())
+                if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey).copied())
                     && let PropKind::Accessor { get, .. } = attrs.kind
                 {
                     if get.is_callable() {
@@ -1177,6 +1187,7 @@ impl Heap {
                 return Ok(val);
             }
             if let PropKey::Str(key) = pkey
+                && obj.has_exotic()
                 && matches!(
                     obj.exotic(),
                     Some(crate::exotic::ExoticObject::ModuleNamespace(_))
@@ -1396,7 +1407,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if key == self.well_known.length {
                 let len = self.get_array(aid).elements.len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.array_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1426,7 +1437,7 @@ impl Heap {
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
                 let len = self.get_string(sid).utf16_len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.string_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1561,7 +1572,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_map(mid).len as f64));
+                return Ok(from_usize_len(self.get_map(mid).len));
             }
             if let Some(&method) = self.map_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1582,7 +1593,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_set(sid).len as f64));
+                return Ok(from_usize_len(self.get_set(sid).len));
             }
             if let Some(&method) = self.set_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1670,6 +1681,55 @@ impl Heap {
         value: JsValue,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<()> {
+        if let PropKey::Str(key) = pkey {
+            let obj = self.get_object(obj_id);
+            if obj.is_fast_shape() {
+                let shape_id = obj.shape_id;
+                if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    if let Some(cache) = ic {
+                        cache.shape_id = shape_id;
+                        cache.slot = slot;
+                    }
+                    return Ok(());
+                }
+                let first_proto = obj.prototype;
+                let mut cur = first_proto;
+                let mut proto_needs_check = false;
+                while let Some(pid) = cur {
+                    let p = self.get_object(pid);
+                    if p.may_intercept_proto_set() {
+                        proto_needs_check = true;
+                        break;
+                    }
+                    cur = p.prototype;
+                }
+                if proto_needs_check
+                    && let Some(pid) = first_proto
+                    && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
+                {
+                    match attrs.kind {
+                        PropKind::Accessor { set, .. } => {
+                            if set.is_callable() {
+                                invoker.invoke(
+                                    self,
+                                    set,
+                                    JsValue::from_obj_id(obj_id),
+                                    &[value],
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: false } => {
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: true } => {}
+                    }
+                }
+                self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
+                return Ok(());
+            }
+        }
         let receiver = JsValue::from_obj_id(obj_id);
         if self.is_proxy_obj(obj_id) {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
