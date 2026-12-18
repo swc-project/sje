@@ -753,4 +753,78 @@ mod tests {
         );
         assert_eq!(out, "77:true");
     }
+
+    fn run_js_with_gc(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.alloc_since_gc = 0;
+        heap.gc_threshold = 24;
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections >= 2);
+        if !heap.captured_output().is_empty() {
+            heap.captured_output().join("\n")
+        } else {
+            heap.value_to_string(val)
+        }
+    }
+
+    #[test]
+    fn weak_map_ephemeron_gc() {
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 'non-interned-prefix-' + 'weakmap-value'); })(); for (let i = 0; i < 64; i++) { const junk = 'reused-string-slot-padding-' + i; }\nwm.get(k);",
+        );
+        assert_eq!(out, "non-interned-prefix-weakmap-value");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 9007199254740993n + 100n); })(); for (let i = 0; i < 64; i++) { const junk = 10000000000000000n + BigInt(i); }\nwm.get(k).toString();",
+        );
+        assert_eq!(out, "9007199254741093");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { let x = 10; wm.set(k, { get v() { return x; }, set v(n) { x = n; } }); })(); for (let i = 0; i < 64; i++) { const junk = { a: i }; }\nwm.get(k).v = 42; wm.get(k).v;",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_with_gc(
+            "class Box { #secret; constructor(v) { this.#secret = v; } read() { return this.#secret; } }\nconst wm = new WeakMap(); const k = {}; (function () { wm.set(k, new Box('ephemeron-private-field-payload')); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\nwm.get(k).read();",
+        );
+        assert_eq!(out, "ephemeron-private-field-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; const sym = Symbol('s'); (function () { const o = {}; o[sym] = 'ephemeron-symbol-prop-payload'; wm.set(k, o); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\nwm.get(k)[sym];",
+        );
+        assert_eq!(out, "ephemeron-symbol-prop-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { let n = 5; const tag = { label: 'ephemeron-upvalue-object' }; wm.set(k, () => tag.label + ':' + (++n)); })(); for (let i = 0; i < 64; i++) { const junk = { label: 'overwritten-' + i }; }\nwm.get(k)();",
+        );
+        assert_eq!(out, "ephemeron-upvalue-object:6");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { const m = new Map(); m.set('a', { v: 'ephemeron-map-entry-payload' }); wm.set(k, m); })(); for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; }\nwm.get(k).get('a').v;",
+        );
+        assert_eq!(out, "ephemeron-map-entry-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); const k = {}; (function () { const s = new Set(); s.add('ephemeron-set-entry-payload'); wm.set(k, s); })(); for (let i = 0; i < 64; i++) { const junk = 'junk-string-slot-fill-' + i; }\n[...wm.get(k)][0];",
+        );
+        assert_eq!(out, "ephemeron-set-entry-payload");
+
+        let out = run_js_with_gc(
+            "const wm1 = new WeakMap(); const wm2 = new WeakMap(); const k1 = {}; (function () { const k2 = {}; wm1.set(k1, k2); wm2.set(k2, { msg: 'ephemeron-chain-payload-ok' }); })(); for (let i = 0; i < 64; i++) { const junk = { msg: 'overwritten-' + i }; }\nwm2.get(wm1.get(k1)).msg;",
+        );
+        assert_eq!(out, "ephemeron-chain-payload-ok");
+
+        let out = run_js_with_gc(
+            "const wm1 = new WeakMap(); const k1 = {}; (function () { const inner = new WeakMap(); inner.set(k1, { msg: 'ephemeron-nested-wm-payload' }); wm1.set(k1, inner); })(); for (let i = 0; i < 64; i++) { const junk = { msg: 'overwritten-' + i }; }\nwm1.get(k1).get(k1).msg;",
+        );
+        assert_eq!(out, "ephemeron-nested-wm-payload");
+
+        let out = run_js_with_gc(
+            "const wm = new WeakMap(); let wr; (function () { const deadKey = {}; const deadVal = { tag: 'should-collect' }; wm.set(deadKey, deadVal); wr = new WeakRef(deadVal); })(); for (let i = 0; i < 64; i++) { const junk = { tag: 'fill-' + i }; }\nwr.deref() === undefined;",
+        );
+        assert_eq!(out, "true");
+    }
 }
