@@ -593,7 +593,7 @@ impl JsValue {
     }
 
     /// Evaluates strict equality (`===`) without heap access when possible.
-    /// Returns `None` only when both operands are strings with different IDs.
+    /// Returns `None` only for distinct string or `BigInt` IDs.
     #[inline(always)]
     pub fn strict_eq_fast(self, rhs: Self) -> Option<bool> {
         if self.0 == rhs.0 {
