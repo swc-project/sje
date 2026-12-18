@@ -1590,6 +1590,7 @@ impl Heap {
     #[inline]
     pub fn create_data_property_str(
         &mut self,
+        invoker: &mut dyn JsInvoker,
         target: JsValue,
         key: StrId,
         value: JsValue,
@@ -1613,7 +1614,7 @@ impl Heap {
             }
             return Ok(());
         }
-        self.create_data_property(target, PropKey::Str(key), value)
+        self.create_data_property(invoker, target, PropKey::Str(key), value)
     }
 
     /// Defines an own writable, enumerable, configurable data property
@@ -1621,6 +1622,7 @@ impl Heap {
     /// any existing configurable own accessor.
     pub fn create_data_property(
         &mut self,
+        invoker: &mut dyn JsInvoker,
         target: JsValue,
         key: PropKey,
         value: JsValue,
@@ -1628,6 +1630,23 @@ impl Heap {
         if let Some(oid) = target.as_obj_id() {
             if self.get_object(oid).is_fast_shape() {
                 self.force_set_own_raw_value(oid, key, value);
+                return Ok(());
+            }
+            if self.is_proxy_obj(oid) {
+                let desc = self.alloc_object();
+                let k_val = self.intern("value");
+                let k_writ = self.intern("writable");
+                let k_enum = self.intern("enumerable");
+                let k_conf = self.intern("configurable");
+                self.set_object_prop(desc, k_val, value);
+                self.set_object_prop(desc, k_writ, JsValue::TRUE);
+                self.set_object_prop(desc, k_enum, JsValue::TRUE);
+                self.set_object_prop(desc, k_conf, JsValue::TRUE);
+                if !self.proxy_define_property(invoker, oid, key, JsValue::from_obj_id(desc))? {
+                    return Err(crate::error::JsError::type_error(
+                        "'defineProperty' on proxy: trap returned falsish",
+                    ));
+                }
                 return Ok(());
             }
             return self.object_define_own_property(
@@ -1650,7 +1669,7 @@ impl Heap {
                     id
                 }
             };
-            return self.create_data_property(JsValue::from_obj_id(extra), key, value);
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
         }
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(s) = key
@@ -1672,7 +1691,7 @@ impl Heap {
                     id
                 }
             };
-            return self.create_data_property(JsValue::from_obj_id(extra), key, value);
+            return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
         }
         Err(crate::error::JsError::type_error(
             "Cannot define property on non-object",

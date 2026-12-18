@@ -1502,7 +1502,7 @@ impl Vm {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
                     let key_id = self.prepared.str_ids[key as usize];
-                    heap.create_data_property_str(target, key_id, v)
+                    heap.create_data_property_str(self, target, key_id, v)
                         .map(|()| None)
                 }
                 Instr::DefineDataProp { obj, key, val } => {
@@ -1510,7 +1510,7 @@ impl Vm {
                     let k = self.regs[base + key as usize];
                     let v = self.regs[base + val as usize];
                     heap.to_prop_key_invoker(self, k)
-                        .and_then(|pkey| heap.create_data_property(target, pkey, v))
+                        .and_then(|pkey| heap.create_data_property(self, target, pkey, v))
                         .map(|()| None)
                 }
                 Instr::ToPropKey { dst, src } => {

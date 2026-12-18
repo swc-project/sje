@@ -634,9 +634,10 @@ unsafe extern "C" fn sje_rt_define_own_prop(
 ) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
-        let res = (*ctx)
-            .heap()
-            .create_data_property_str(v(obj), key, v(val))
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .create_data_property_str(vm, v(obj), key, v(val))
             .map(|()| JsValue::UNDEFINED);
         (*ctx).refresh_views();
         (*ctx).finish(res)
@@ -654,7 +655,7 @@ unsafe extern "C" fn sje_rt_define_data_prop(
         let vm = (*ctx).vm();
         let res = heap
             .to_prop_key_invoker(vm, v(key))
-            .and_then(|pk| heap.create_data_property(v(obj), pk, v(val)))
+            .and_then(|pk| heap.create_data_property(vm, v(obj), pk, v(val)))
             .map(|()| JsValue::UNDEFINED);
         (*ctx).refresh_views();
         (*ctx).finish(res)

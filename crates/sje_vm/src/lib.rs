@@ -257,6 +257,21 @@ mod tests {
         assert_eq!(out, "0|1|2|3|x,y");
 
         let out = run_js(
+            "const target = {}; class A { constructor() { return new Proxy(target, {}); } }\nclass B extends A { x = 1; ['y'] = 2; }\nconst b = new B(); [b.x, b.y, target.x, target.y].join(',');",
+        );
+        assert_eq!(out, "1,2,1,2");
+
+        let out = run_js(
+            "const log = []; class A { constructor() { return new Proxy({}, { defineProperty(t, k, d) { log.push(k + ':' + d.value + ':' + d.writable + ':' + d.enumerable + ':' + d.configurable); return Reflect.defineProperty(t, k, d); } }); } }\nclass B extends A { x = 10; ['y'] = 20; }\nconst b = new B(); [b.x, b.y, log.join('|')].join(';');",
+        );
+        assert_eq!(out, "10;20;x:10:true:true:true|y:20:true:true:true");
+
+        let out = run_js(
+            "class A { constructor() { return new Proxy({}, { defineProperty() { return false; } }); } }\nclass B extends A { x = 1; }\nlet err = ''; try { new B(); } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
             "let n = 0; class C { [++n] = 1; } const a = new C(); const b = new C(); [n, Object.keys(a)[0], Object.keys(b)[0]].join(',');",
         );
         assert_eq!(out, "1,1,1");
