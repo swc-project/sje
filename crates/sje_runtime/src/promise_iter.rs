@@ -410,9 +410,40 @@ impl Heap {
         Ok(p)
     }
 
+    /// Settles any `Atomics.waitAsync` waiters whose deadline has expired with `"timed-out"`.
+    pub fn sweep_expired_atomic_waiters(&mut self) {
+        if self.atomic_waiters.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut expired = Vec::new();
+        self.atomic_waiters.retain(|w| {
+            if w.deadline.is_some_and(|d| d <= now) {
+                expired.push(w.promise);
+                false
+            } else {
+                true
+            }
+        });
+        if !expired.is_empty() {
+            let timed_out = JsValue::from_str_id(self.intern("timed-out"));
+            for p in expired {
+                self.fulfill_promise_direct(p, timed_out);
+            }
+        }
+    }
+
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
-        while let Some(task) = self.microtasks.pop_front() {
+        self.sweep_expired_atomic_waiters();
+        loop {
+            let Some(task) = self.microtasks.pop_front() else {
+                self.sweep_expired_atomic_waiters();
+                if self.microtasks.is_empty() {
+                    break;
+                }
+                continue;
+            };
             match task {
                 Microtask::Invoke {
                     callee,

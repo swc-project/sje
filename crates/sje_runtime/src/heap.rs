@@ -572,6 +572,8 @@ pub struct Heap {
     pub next_private_brand: u32,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
+    /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
+    pub atomic_waiters: Vec<crate::binary::AtomicWaiter>,
 
     /// Optional captured stdout lines for testing.
     pub captured_output: Option<Vec<String>>,
@@ -799,6 +801,7 @@ impl Heap {
             function_methods: FxHashMap::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
+            atomic_waiters: Vec::new(),
             captured_output: None,
             timers: FxHashMap::default(),
             start_time: Instant::now(),
@@ -2374,6 +2377,11 @@ impl Heap {
         let mut live_weak_sets: Vec<ObjId> = Vec::new();
         let mut live_weak_refs: Vec<ObjId> = Vec::new();
         let mut live_fin_regs: Vec<ObjId> = Vec::new();
+
+        for w in &self.atomic_waiters {
+            worklist.push(JsValue::from_obj_id(w.buffer));
+            worklist.push(JsValue::from_obj_id(w.promise));
+        }
 
         for mt in &self.microtasks {
             match mt {

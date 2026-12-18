@@ -2,6 +2,8 @@
 //! `DataView` (including ES2025 `Float16`), all 12 `TypedArray`s (including `Float16Array`
 //! and ES2025 `Uint8Array` base64/hex methods), and `Atomics` (including `Atomics.pause`).
 
+use std::time::{Duration, Instant};
+
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use sje_value::{JsValue, ObjId};
@@ -95,6 +97,15 @@ impl TypedArrayKind {
                 | Self::BigUint64
         )
     }
+}
+
+/// Pending asynchronous waiter registered by `Atomics.waitAsync`.
+#[derive(Clone, Copy, Debug)]
+pub struct AtomicWaiter {
+    pub buffer: ObjId,
+    pub byte_offset: usize,
+    pub promise: ObjId,
+    pub deadline: Option<Instant>,
 }
 
 /// Internal slots of a `TypedArray`.
@@ -3187,32 +3198,136 @@ fn atomics_wait(
             "Atomics.wait requires an Int32Array or BigInt64Array",
         ));
     }
+    let buf_oid = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => ta.buffer,
+        _ => unreachable!(),
+    };
+    let is_shared = matches!(
+        heap.get_object(buf_oid).exotic(),
+        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
+    );
+    if !is_shared {
+        return Err(JsError::type_error(
+            "Atomics.wait requires a SharedArrayBuffer",
+        ));
+    }
     let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let exp_i64 = if kind == TypedArrayKind::BigInt64 {
+        bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
+    } else {
+        f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?) as i64
+    };
+    let timeout_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
+    let _ = heap.to_number_checked(invoker, timeout_val)?;
     let cur = heap.typed_array_get_elem(oid, idx);
     let equal = if kind == TypedArrayKind::BigInt64 {
-        bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, cur)?)
-            == bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
+        let cur_bi = cur
+            .as_bigint_id()
+            .map(|id| heap.get_bigint(id).clone())
+            .unwrap_or_default();
+        bigint_to_i64_wrap(&cur_bi) == exp_i64
     } else {
-        f64_to_i32_wrap(heap.to_number(cur))
-            == f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?)
+        f64_to_i32_wrap(heap.to_number(cur)) as i64 == exp_i64
     };
     let status = if !equal { "not-equal" } else { "timed-out" };
     Ok(JsValue::from_str_id(heap.intern(status)))
 }
 
-fn atomics_wait_async(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let status = atomics_wait(heap, invoker, this_val, args)?;
+fn make_wait_async_result(heap: &mut Heap, is_async: bool, value: JsValue) -> JsValue {
     let obj = heap.alloc_object_with_capacity(2);
     let k_async = heap.intern("async");
     let k_value = heap.intern("value");
-    heap.set_object_prop(obj, k_async, JsValue::FALSE);
-    heap.set_object_prop(obj, k_value, status);
-    Ok(JsValue::from_obj_id(obj))
+    heap.set_object_prop(obj, k_async, JsValue::from_bool(is_async));
+    heap.set_object_prop(obj, k_value, value);
+    JsValue::from_obj_id(obj)
+}
+
+fn atomics_wait_async(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        return Err(JsError::type_error(
+            "Atomics.waitAsync requires an Int32Array or BigInt64Array",
+        ));
+    }
+    let (buf_oid, ta_byte_offset) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let is_shared = matches!(
+        heap.get_object(buf_oid).exotic(),
+        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
+    );
+    if !is_shared {
+        return Err(JsError::type_error(
+            "Atomics.waitAsync requires a SharedArrayBuffer",
+        ));
+    }
+    let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let exp_i64 = if kind == TypedArrayKind::BigInt64 {
+        bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
+    } else {
+        f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?) as i64
+    };
+    let timeout_arg = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
+    let timeout_ms = if timeout_arg.is_undefined() {
+        f64::INFINITY
+    } else {
+        let q = heap.to_number_checked(invoker, timeout_arg)?;
+        if q.is_nan() {
+            f64::INFINITY
+        } else {
+            q.max(0.0)
+        }
+    };
+    let Some(cur_len) = heap.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
+    if idx >= cur_len {
+        return Err(JsError::range_error("Atomics index out of bounds"));
+    }
+    let cur = heap.typed_array_get_elem(oid, idx);
+    let equal = if kind == TypedArrayKind::BigInt64 {
+        let cur_bi = cur
+            .as_bigint_id()
+            .map(|id| heap.get_bigint(id).clone())
+            .unwrap_or_default();
+        bigint_to_i64_wrap(&cur_bi) == exp_i64
+    } else {
+        f64_to_i32_wrap(heap.to_number(cur)) as i64 == exp_i64
+    };
+    if !equal {
+        let val = JsValue::from_str_id(heap.intern("not-equal"));
+        return Ok(make_wait_async_result(heap, false, val));
+    }
+    if timeout_ms == 0.0 {
+        let val = JsValue::from_str_id(heap.intern("timed-out"));
+        return Ok(make_wait_async_result(heap, false, val));
+    }
+    let deadline = if timeout_ms.is_finite() && timeout_ms < 1e15 {
+        Instant::now().checked_add(Duration::from_secs_f64(timeout_ms / 1000.0))
+    } else {
+        None
+    };
+    let promise = heap.alloc_promise();
+    let byte_offset = ta_byte_offset + idx * kind.elem_size();
+    heap.atomic_waiters.push(AtomicWaiter {
+        buffer: buf_oid,
+        byte_offset,
+        promise,
+        deadline,
+    });
+    Ok(make_wait_async_result(
+        heap,
+        true,
+        JsValue::from_obj_id(promise),
+    ))
 }
 
 fn atomics_notify(
@@ -3221,13 +3336,56 @@ fn atomics_notify(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (_, kind, _) = validate_atomic_access(heap, invoker, args)?;
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
     if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
         return Err(JsError::type_error(
             "Atomics.notify requires an Int32Array or BigInt64Array",
         ));
     }
-    Ok(JsValue::from_i32(0))
+    let count = match args.get(2).copied() {
+        None => usize::MAX,
+        Some(v) if v.is_undefined() => usize::MAX,
+        Some(v) => {
+            let n = heap.to_number_checked(invoker, v)?;
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if !n.is_finite() {
+                usize::MAX
+            } else {
+                n.trunc().min(usize::MAX as f64) as usize
+            }
+        }
+    };
+    let (buf_oid, ta_byte_offset) = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let is_shared = matches!(
+        heap.get_object(buf_oid).exotic(),
+        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
+    );
+    if !is_shared || count == 0 {
+        return Ok(JsValue::from_i32(0));
+    }
+    heap.sweep_expired_atomic_waiters();
+    let target_offset = ta_byte_offset + idx * kind.elem_size();
+    let mut woken = Vec::new();
+    heap.atomic_waiters.retain(|w| {
+        if woken.len() < count && w.buffer == buf_oid && w.byte_offset == target_offset {
+            woken.push(w.promise);
+            false
+        } else {
+            true
+        }
+    });
+    let woken_count = woken.len();
+    if !woken.is_empty() {
+        let ok_val = JsValue::from_str_id(heap.intern("ok"));
+        for p in woken {
+            heap.fulfill_promise_direct(p, ok_val);
+        }
+    }
+    Ok(JsValue::from_number(woken_count as f64))
 }
 
 fn atomics_pause(

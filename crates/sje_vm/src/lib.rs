@@ -532,6 +532,19 @@ mod tests {
             "const u8 = new Uint8Array([1]); const r1 = Atomics.compareExchange(u8, 0, 257, 9); const i16 = new Int16Array([-1]); const r2 = Atomics.compareExchange(i16, 0, 65535, 42); let calls = 0; const r3 = Atomics.compareExchange(u8, 0, 2, { valueOf() { calls++; return 5; } }); [r1, u8[0], r2, i16[0], r3, calls].join(',');",
         );
         assert_eq!(out, "1,9,-1,42,9,1");
+
+        let out = run_js(
+            "const sab = new SharedArrayBuffer(8); const ia = new Int32Array(sab); const r1 = Atomics.waitAsync(ia, 0, 0, 1000); const r2 = Atomics.waitAsync(ia, 0, 0); const rMis = Atomics.waitAsync(ia, 0, 1); const rZero = Atomics.waitAsync(ia, 0, 0, 0); const rNeg = Atomics.waitAsync(ia, 0, 0, -5); let nonSharedErr = ''; try { Atomics.waitAsync(new Int32Array(new ArrayBuffer(4)), 0, 0); } catch (e) { nonSharedErr = e.name; } const n0 = Atomics.notify(new Int32Array(new ArrayBuffer(4)), 0); const n1 = Atomics.notify(ia, 0, 1); const n2 = Atomics.notify(ia, 0); Promise.all([r1.value, r2.value]).then(vals => console.log([r1.async, r2.async, rMis.async, rMis.value, rZero.async, rZero.value, rNeg.async, rNeg.value, nonSharedErr, n0, n1, n2, vals.join(':')].join(',')));",
+        );
+        assert_eq!(
+            out,
+            "true,true,false,not-equal,false,timed-out,false,timed-out,TypeError,0,1,1,ok:ok"
+        );
+
+        let out = run_js(
+            "const sab = new SharedArrayBuffer(8); const ia = new Int32Array(sab); const ia2 = new Int32Array(sab, 4); const order = []; const w1 = Atomics.waitAsync(ia, 0, 0); const w2 = Atomics.waitAsync(ia, 0, 0); const w3 = Atomics.waitAsync(ia, 1, 0); w1.value.then(v => order.push('1:' + v)); w2.value.then(v => order.push('2:' + v)); w3.value.then(v => order.push('3:' + v)); Atomics.notify(ia, 0, 1); Atomics.notify(ia2, 0, 1); Atomics.notify(ia, 0, 1); Promise.all([w1.value, w2.value, w3.value]).then(() => console.log(order.join(',')));",
+        );
+        assert_eq!(out, "1:ok,3:ok,2:ok");
     }
 
     #[test]
