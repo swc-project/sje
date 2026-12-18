@@ -74,6 +74,19 @@ pub trait JsInvoker {
         ))
     }
 
+    fn finish_async_gen_return(
+        &mut self,
+        _heap: &mut Heap,
+        _gen_obj: ObjId,
+        _promise_id: ObjId,
+        _val: JsValue,
+        _is_rejected: bool,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "async generators require an active VM",
+        ))
+    }
+
     fn construct_value(
         &mut self,
         heap: &mut Heap,
@@ -529,6 +542,17 @@ pub struct NativeRootFrame {
     pub len: usize,
 }
 
+/// Original built-in iterator method IDs used to guard fast-path iteration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuiltinIterFns {
+    pub arr_values: Option<NativeFnId>,
+    pub str_iter: Option<NativeFnId>,
+    pub map_entries: Option<NativeFnId>,
+    pub set_values: Option<NativeFnId>,
+    pub builtin_iter_next: Option<NativeFnId>,
+    pub next_key: Option<StrId>,
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -584,6 +608,7 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    pub builtin_iter_fns: BuiltinIterFns,
 
     /// Next unique runtime brand ID for private class fields.
     pub next_private_brand: u32,
@@ -604,7 +629,7 @@ pub struct Heap {
     pub alloc_since_gc: usize,
     pub gc_threshold: usize,
     pub gc_collections: usize,
-    /// Temporary GC roots held across native calls that may re-enter JS.
+    /// Temporary runtime GC roots held across reentrant JS invocations.
     temp_roots: Vec<JsValue>,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
@@ -819,6 +844,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
             captured_output: None,
@@ -2592,6 +2618,10 @@ impl Heap {
                         PromiseReaction::ResumeAsync {
                             gen_obj,
                             promise_id: p,
+                        }
+                        | PromiseReaction::AsyncGenReturn {
+                            gen_obj,
+                            promise_id: p,
                         } => {
                             worklist.push(JsValue::from_obj_id(*gen_obj));
                             worklist.push(JsValue::from_obj_id(*p));
@@ -2685,6 +2715,10 @@ impl Heap {
                                         if let Some(pp) = g.pending_promise {
                                             worklist.push(JsValue::from_obj_id(pp));
                                         }
+                                        for req in &g.async_queue {
+                                            worklist.push(req.val);
+                                            worklist.push(JsValue::from_obj_id(req.promise_id));
+                                        }
                                     }
                                     ExoticObject::Promise(p) => {
                                         match p.status {
@@ -2710,6 +2744,10 @@ impl Heap {
                                                     ));
                                                 }
                                                 PromiseReaction::ResumeAsync {
+                                                    gen_obj,
+                                                    promise_id,
+                                                }
+                                                | PromiseReaction::AsyncGenReturn {
                                                     gen_obj,
                                                     promise_id,
                                                 } => {
