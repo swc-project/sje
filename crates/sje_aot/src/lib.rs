@@ -415,4 +415,51 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn float_and_remainder_fast_path_parity() {
+        let (vm, aot) = run_both(
+            "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }\nmandelbrot(32);",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function mixed(a, b) { return [a + b, a - b, a * b, a / b, a + 1, a - 1, -a, -0.0 + -0.0, a < b, a <= b, a > b, a >= b].join(','); }\nmixed(3, 1.5);",
+        );
+        assert_eq!(vm, "4.5,1.5,4.5,2,4,2,-3,0,false,false,true,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function specials(x) { const inf = 1 / 0; const ninf = -1 / 0; const nan = 0 / 0; const nz = -x; return [inf, ninf, nan, Object.is(nz, -0), Object.is(0 * -5 + 0.0 - 0.0, -0), nan < 1, nan <= 1, nan > 1, nan >= 1, nan < nan, -0.0 < 0, -0.0 <= 0].join(','); }\nspecials(0);",
+        );
+        assert_eq!(
+            vm,
+            "Infinity,-Infinity,NaN,true,false,false,false,false,false,false,false,true"
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function floatLoop() { let s = 0; for (let x = 0.5; x < 5; x = x + 1) s = s + x; return s; }\nfloatLoop();",
+        );
+        assert_eq!(vm, "12.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function remCases(min, n1, a, b, c) { return [Object.is(min % n1, -0), Object.is(a % b, -0), Object.is(4 % -2, 0), -5 % 2, 5 % -2, 5 % 0, c % 2].join(','); }\nremCases(-2147483648, -1, -4, 2, 5.5);",
+        );
+        assert_eq!(vm, "true,true,true,-1,1,NaN,1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const arr = [10, 20, 30]; function f() { let k = 1.5 - 0.5; return arr[k + 1]; }\nf();",
+        );
+        assert_eq!(vm, "30");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function fallback(x, o) { const half = x / 2; return ['v:' + half, half + o].join('|'); }\nfallback(5, { valueOf() { return 1.5; } });",
+        );
+        assert_eq!(vm, "v:2.5|4");
+        assert_eq!(vm, aot);
+    }
 }
