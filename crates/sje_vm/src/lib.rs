@@ -35,6 +35,21 @@ mod tests {
         }
     }
 
+    fn run_js_gc(src: &str, gc_threshold: usize) -> (String, usize) {
+        let module = compile_source(src, "test_gc.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = gc_threshold;
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        let out = if !heap.captured_output().is_empty() {
+            heap.captured_output().join("\n")
+        } else {
+            heap.value_to_string(val)
+        };
+        (out, heap.gc_collections)
+    }
+
     #[test]
     fn arithmetic_control_flow_and_recursion() {
         assert_eq!(run_js("1 + 2 * 3 - 4 / 2"), "5");
@@ -392,6 +407,27 @@ mod tests {
             "async function* agen() { yield await Promise.resolve(10); yield await Promise.resolve(20); yield await Promise.resolve(30); }\n(async () => { let s = 0; for await (const x of agen()) s += x; console.log(s); })();",
         );
         assert_eq!(out, "60");
+
+        let (out, gcs) = run_js_gc(
+            "async function f() { for (let i = 0; i < 500; i++) { const x = { i }; } return 42; }\nf().then(v => console.log(v));",
+            100,
+        );
+        assert_eq!(out, "42");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc(
+            "async function f() { for (let i = 0; i < 300; i++) { const x = { i }; } const a = await Promise.resolve(20); for (let i = 0; i < 300; i++) { const y = { i }; } return a + 22; }\nf().then(v => console.log(v));",
+            100,
+        );
+        assert_eq!(out, "42");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc(
+            "async function* g() { for (let i = 0; i < 300; i++) { const x = { i }; } yield 7; for (let i = 0; i < 300; i++) { const y = { i }; } return 9; }\nconst it = g(); it.next().then(a => it.next().then(b => console.log(a.value + ',' + b.value + ',' + b.done)));",
+            100,
+        );
+        assert_eq!(out, "7,9,true");
+        assert!(gcs > 0);
     }
 
     #[test]
