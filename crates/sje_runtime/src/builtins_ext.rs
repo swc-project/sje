@@ -325,9 +325,12 @@ fn install_full_date(heap: &mut Heap) {
     let ctor = heap.alloc_object();
     let proto_key = heap.well_known.prototype;
     let call_key = heap.intern("__call__");
+    let construct_key = heap.intern("__construct__");
     heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
+    let call_fn = heap.register_native_fn("Date", 7, date_call);
     let ctor_fn = heap.register_native_fn("Date", 7, date_ctor);
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.set_object_prop(ctor, construct_key, JsValue::from_native_fn_id(ctor_fn));
     install_method(heap, ctor, "now", 0, date_static_now);
     install_method(heap, ctor, "UTC", 7, date_static_utc);
     install_method(heap, ctor, "parse", 1, date_static_parse);
@@ -344,6 +347,16 @@ fn require_date(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, f64)> {
         return Err(JsError::type_error("Date method requires a Date receiver"));
     };
     Ok((oid, *ms))
+}
+
+fn date_call(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let s = format_utc_string(now_epoch_ms());
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
 fn date_ctor(

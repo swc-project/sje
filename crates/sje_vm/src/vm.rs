@@ -19,6 +19,7 @@ pub struct PreparedModule {
     pub consts: Vec<JsValue>,
     pub ics: Vec<Vec<ShapeIc>>,
     pub call_key: StrId,
+    pub construct_key: StrId,
 }
 
 impl PreparedModule {
@@ -48,12 +49,14 @@ impl PreparedModule {
             .map(|f| vec![ShapeIc::new(); f.ic_count as usize])
             .collect();
         let call_key = heap.intern("__call__");
+        let construct_key = heap.intern("__construct__");
         Self {
             module,
             str_ids,
             consts,
             ics,
             call_key,
+            construct_key,
         }
     }
 }
@@ -1948,6 +1951,21 @@ impl Vm {
                         }
                     {
                         Err(JsError::type_error("Target is not a constructor"))
+                    } else if let Some(oid) = callee_val.as_obj_id()
+                        && let Some(nid) = heap
+                            .get_object_prop(oid, self.prepared.construct_key)
+                            .as_native_fn_id()
+                    {
+                        self.dispatch_call_from_regs(
+                            heap,
+                            JsValue::from_native_fn_id(nid),
+                            JsValue::UNDEFINED,
+                            base + args_start as usize,
+                            argc as usize,
+                            base + dst as usize,
+                            None,
+                        )
+                        .map(|()| None)
                     } else {
                         // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
                         self.dispatch_call_from_regs(
@@ -2835,10 +2853,21 @@ impl JsInvoker for Vm {
                 Some(inst),
             );
         }
-        if let Some(oid) = target.as_obj_id()
-            && heap.is_proxy_obj(oid)
-        {
-            return heap.proxy_construct(self, oid, args, target);
+        if let Some(oid) = target.as_obj_id() {
+            if heap.is_proxy_obj(oid) {
+                return heap.proxy_construct(self, oid, args, target);
+            }
+            let no_ctor = heap.intern("__no_construct__");
+            if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
+            if let Some(nid) = heap
+                .get_object_prop(oid, self.prepared.construct_key)
+                .as_native_fn_id()
+            {
+                let func = heap.native_fn(nid).func;
+                return func(heap, self, JsValue::UNDEFINED, args);
+            }
         }
         self.invoke(heap, target, JsValue::UNDEFINED, args)
     }

@@ -448,6 +448,11 @@ mod tests {
         );
 
         let out = run_js(
+            "[typeof Date(0), Date(0).length > 0, new Date(0).getTime(), Reflect.construct(Date, [0]).getTime()].join('|');",
+        );
+        assert_eq!(out, "string|true|0|0");
+
+        let out = run_js(
             "const sp = Math.sumPrecise([1e20, 0.1, -1e20]); [sp, Math.f16round(1.337), Math.cosh(0), Math.sinh(0), Math.expm1(0), Math.log1p(0)].join(',');",
         );
         assert_eq!(out, "0.1,1.3369140625,1,0,0,0");
