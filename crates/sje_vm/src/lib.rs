@@ -413,6 +413,37 @@ mod tests {
         assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('ABC')"), "false");
 
         assert_eq!(run_js("/(?i:a(?s:b))c/.test('aBC')"), "false");
+
+        assert_eq!(
+            run_js("const re = /a/g; re[Symbol.replace] = () => 'custom'; 'a'.replaceAll(re, 'b')"),
+            "custom"
+        );
+
+        assert_eq!(
+            run_js("const re = /a/g; re[Symbol.matchAll] = () => ['ok']; 'a'.matchAll(re)[0]"),
+            "ok"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; let err = ''; try { 'a'.replaceAll(re, 'b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re[Symbol.replace] = 123; let err = ''; try { 'a'.replaceAll(re, 'b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; re[Symbol.matchAll] = 123; let err = ''; try { 'a'.matchAll(re); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
     }
 
     #[test]
