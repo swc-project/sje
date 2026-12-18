@@ -16,9 +16,11 @@ To run the entire script in the VM, use `--engine=vm`.
 sje run hello.js --engine=vm
 ```
 
+The VM runs all [ES modules](./modules.md). SJE ignores `--engine` for a module.
+
 ## Save and run bytecode
 
-Use `compile` to save the bytecode. Use the `.sjec` extension so that `run` recognizes the file as bytecode.
+Use `compile` to save the bytecode of a script. Use the `.sjec` extension so that `run` recognizes the file as bytecode.
 
 ```sh
 sje compile hello.js -o hello.sjec
@@ -41,6 +43,7 @@ sje run hello.sjec --engine=vm --profile
 
 Look for `compile` when you run source and `load` when you run bytecode.
 The AOT profile also reports `codegen` time and the number of functions compiled to native code.
+For an ES module, the profile reports only `compile` and `exec` time.
 
 ## Emit a native object file
 

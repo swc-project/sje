@@ -31,6 +31,7 @@ export default defineConfig({
           text: 'Guide',
           items: [
             { text: 'Getting started', link: '/guide/getting-started' },
+            { text: 'Modules', link: '/guide/modules' },
             { text: 'Compilation', link: '/guide/compilation' },
             { text: 'Compatibility', link: '/guide/compatibility' },
           ],
