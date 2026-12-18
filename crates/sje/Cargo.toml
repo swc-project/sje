@@ -10,6 +10,7 @@ repository.workspace  = true
 version               = "0.0.0"
 
 [dependencies]
+sje_aot      = { workspace = true }
 sje_compiler = { workspace = true }
 sje_malloc   = { workspace = true }
 sje_runtime  = { workspace = true }

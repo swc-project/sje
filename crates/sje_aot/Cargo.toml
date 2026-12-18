@@ -1,0 +1,22 @@
+[package]
+description = "Cranelift native AOT and in-memory compiler backend for SJE"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_aot"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+cranelift-codegen  = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit      = { workspace = true }
+cranelift-module   = { workspace = true }
+cranelift-native   = { workspace = true }
+cranelift-object   = { workspace = true }
+sje_compiler       = { workspace = true }
+sje_runtime        = { workspace = true }
+sje_value          = { workspace = true }
+sje_vm             = { workspace = true }
