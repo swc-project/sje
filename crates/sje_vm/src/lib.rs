@@ -493,6 +493,15 @@ mod tests {
         );
         assert_eq!(out, "TypeError");
 
+        let out = run_js("[Symbol('x')].toSorted().length;");
+        assert_eq!(out, "1");
+
+        let out = run_js("[undefined, Symbol('x')].toSorted().map(v => typeof v).join(',');");
+        assert_eq!(out, "symbol,undefined");
+
+        let out = run_js("[{ toString() { throw new Error('boom'); } }].toSorted().length;");
+        assert_eq!(out, "1");
+
         let out = run_js(
             "Array.fromAsync([Promise.resolve(1), Promise.resolve(2)], x => x * 10).then(r => console.log(r.join(',')));",
         );

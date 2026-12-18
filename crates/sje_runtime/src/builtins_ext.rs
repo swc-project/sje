@@ -1186,23 +1186,52 @@ fn array_to_sorted(
             }
         }
     } else {
-        let mut defined: Vec<(JsValue, String)> = Vec::with_capacity(elems.len());
+        let mut defined: Vec<JsValue> = Vec::with_capacity(elems.len());
         let mut undef_count = 0usize;
         for v in elems {
             if v.is_undefined() || v.is_empty() {
                 undef_count += 1;
             } else {
-                let sid = h.to_string_checked(inv, v)?;
-                defined.push((v, h.get_str(sid).to_owned()));
+                defined.push(v);
             }
         }
-        defined.sort_by(|(_, a), (_, b)| a.encode_utf16().cmp(b.encode_utf16()));
-        let mut sorted: Vec<JsValue> = Vec::with_capacity(defined.len() + undef_count);
-        sorted.extend(defined.into_iter().map(|(v, _)| v));
-        sorted.resize(sorted.len() + undef_count, JsValue::UNDEFINED);
-        elems = sorted;
+        merge_sort_default(&mut defined, h, inv)?;
+        defined.resize(defined.len() + undef_count, JsValue::UNDEFINED);
+        elems = defined;
     }
     Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+}
+
+fn merge_sort_default(
+    slice: &mut [JsValue],
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+) -> JsResult<()> {
+    let n = slice.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mid = n / 2;
+    merge_sort_default(&mut slice[..mid], h, inv)?;
+    merge_sort_default(&mut slice[mid..], h, inv)?;
+    let mut merged = Vec::with_capacity(n);
+    let (mut i, mut j) = (0, mid);
+    while i < mid && j < n {
+        let sx = h.to_string_checked(inv, slice[i])?;
+        let x_str = h.get_str(sx).to_owned();
+        let sy = h.to_string_checked(inv, slice[j])?;
+        if x_str.encode_utf16().cmp(h.get_str(sy).encode_utf16()) != std::cmp::Ordering::Greater {
+            merged.push(slice[i]);
+            i += 1;
+        } else {
+            merged.push(slice[j]);
+            j += 1;
+        }
+    }
+    merged.extend_from_slice(&slice[i..mid]);
+    merged.extend_from_slice(&slice[j..n]);
+    slice.copy_from_slice(&merged);
+    Ok(())
 }
 
 fn array_to_spliced(
