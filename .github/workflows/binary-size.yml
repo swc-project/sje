@@ -1,0 +1,220 @@
+name: Binary Size
+
+# Builds the release binaries of the merge commit and of its first parent, and
+# reports the size difference in a pull request comment. The comment is kept up
+# to date: later runs edit the same comment.
+
+on:
+  pull_request:
+    types: ["opened", "reopened", "synchronize"]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: binary-size-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  binary-size:
+    name: Compare binary sizes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Packages whose release binary has the same name as the package.
+      BINARIES: sje
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare shared build directory
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/binary-size-target" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain and cache
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          target: x86_64-unknown-linux-gnu
+          cache-save-if: false
+          cache-key: binary-size
+          cache-workspaces: ". -> ${{ runner.temp }}/binary-size-target"
+
+      - name: Keep the same Rust toolchain for base and merge
+        run: echo "RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Compare the merge commit with its first parent. For a stacked pull
+      # request, GitHub merges the full stack into the latest default branch,
+      # so the base branch commit can be on an older default branch. The first
+      # parent contains the same default branch commits, so the comparison
+      # shows only the changes of this pull request.
+      - name: Resolve base revision
+        env:
+          COMPARE_SHA: ${{ github.sha }}
+        run: echo "BASE_SHA=$(git rev-parse --verify "${COMPARE_SHA}^1^{commit}")" >> "$GITHUB_ENV"
+
+      - name: Measure base binaries
+        id: base
+        run: |
+          git checkout --detach "$BASE_SHA"
+          packages=()
+          for binary in $BINARIES; do
+            if [[ -f "crates/$binary/Cargo.toml" ]]; then
+              packages+=(-p "$binary")
+            fi
+          done
+          if [[ ${#packages[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          cargo build --release --locked --target "$TARGET" "${packages[@]}"
+          for binary in $BINARIES; do
+            if [[ ! -f "crates/$binary/Cargo.toml" ]]; then
+              continue
+            fi
+            bytes=$(stat --format=%s "$CARGO_TARGET_DIR/$TARGET/release/$binary")
+            echo "$binary=$bytes" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Measure merge binaries
+        id: merge
+        env:
+          COMPARE_SHA: ${{ github.sha }}
+        run: |
+          git checkout --force --detach "$COMPARE_SHA"
+          packages=()
+          for binary in $BINARIES; do
+            if [[ -f "crates/$binary/Cargo.toml" ]]; then
+              packages+=(-p "$binary")
+            fi
+          done
+          if [[ ${#packages[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          cargo build --release --locked --target "$TARGET" "${packages[@]}"
+          for binary in $BINARIES; do
+            if [[ ! -f "crates/$binary/Cargo.toml" ]]; then
+              continue
+            fi
+            bytes=$(stat --format=%s "$CARGO_TARGET_DIR/$TARGET/release/$binary")
+            echo "$binary=$bytes" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Render binary size report
+        id: report
+        if: always() && !cancelled()
+        env:
+          BUILD_RESULT: ${{ job.status }}
+          BASE_SIZES: ${{ toJSON(steps.base.outputs) }}
+          MERGE_SIZES: ${{ toJSON(steps.merge.outputs) }}
+          COMPARE_SHA: ${{ github.sha }}
+        run: |
+          node <<'NODE'
+          const { appendFileSync, writeFileSync } = require("node:fs");
+          const { join } = require("node:path");
+          const lines = [
+            "<!-- binary-size-diff -->",
+            "## Binary size diff",
+            "",
+            "Linux x64 GNU · release profile · uncompressed, stripped binaries.",
+            "",
+            `Merge: \`${process.env.COMPARE_SHA}\`; base: \`${process.env.BASE_SHA}\`.`,
+            "",
+          ];
+          if (process.env.BUILD_RESULT === "success") {
+            const base = JSON.parse(process.env.BASE_SIZES);
+            const merge = JSON.parse(process.env.MERGE_SIZES);
+            const binaries = process.env.BINARIES.trim().split(/\s+/);
+            const validSizes = sizes => sizes && typeof sizes === "object" && !Array.isArray(sizes) &&
+              Object.entries(sizes).every(([binary, value]) => {
+                const bytes = Number(value);
+                return binaries.includes(binary) && typeof value === "string" &&
+                  Number.isSafeInteger(bytes) && bytes > 0 && String(bytes) === value;
+              });
+            if (!validSizes(base) || !validSizes(merge)) {
+              throw new Error("Invalid binary size measurements");
+            }
+            const formatSize = bytes => `${(bytes / 1024).toLocaleString("en-US", {
+              minimumFractionDigits: 2, maximumFractionDigits: 2,
+            })} KiB`;
+            lines.push(
+              "| Binary | Merge | Base | Change (bytes) | Change (%) |",
+              "| --- | ---: | ---: | ---: | ---: |",
+            );
+            for (const binary of binaries) {
+              const hasBase = Object.hasOwn(base, binary);
+              const hasMerge = Object.hasOwn(merge, binary);
+              if (!hasBase && !hasMerge) continue;
+              if (!hasBase) {
+                lines.push(`| \`${binary}\` | ${formatSize(Number(merge[binary]))} | — | New | — |`);
+                continue;
+              }
+              if (!hasMerge) {
+                lines.push(`| \`${binary}\` | — | ${formatSize(Number(base[binary]))} | Removed | — |`);
+                continue;
+              }
+              const before = Number(base[binary]);
+              const after = Number(merge[binary]);
+              const delta = after - before;
+              const sign = delta > 0 ? "+" : "";
+              const status = delta > 0 ? "🔴" : delta < 0 ? "🟢" : "⚪";
+              lines.push(
+                `| \`${binary}\` | ${formatSize(after)} | ${formatSize(before)} ` +
+                `| ${sign}${delta.toLocaleString("en-US")} | ${sign}${(delta / before * 100).toFixed(3)}% ${status} |`,
+              );
+            }
+          } else {
+            lines.push("⚠️ Binary size comparison unavailable. See the workflow log.");
+          }
+          const body = lines.join("\n") + "\n";
+          writeFileSync(join(process.env.RUNNER_TEMP, "binary-size-comment.md"), body);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, body);
+          NODE
+
+      # A pull request from a fork gets a read-only token, so only the job
+      # summary shows its report.
+      - name: Publish binary size diff to pull request
+        if: >-
+          always() && !cancelled() && steps.report.outcome == 'success' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          comment="$RUNNER_TEMP/binary-size-comment.md"
+          if [[ ! -s "$comment" ]]
+          then
+            exit 1
+          fi
+          current_head="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq '.head.sha')"
+          if [[ "$current_head" != "$PR_HEAD_SHA" ]]
+          then
+            echo 'Skipping report for an outdated PR revision.'
+            exit 0
+          fi
+          comment_id="$(
+            gh api --paginate --slurp \
+              "repos/$GH_REPO/issues/$PR_NUMBER/comments?per_page=100" | \
+              jq -r \
+              'flatten | map(select(.user.login == "github-actions[bot]" and (.body | contains("<!-- binary-size-diff -->")))) | first | .id // empty'
+          )"
+          if [[ -n "$comment_id" ]]
+          then
+            gh api --method PATCH \
+              "repos/$GH_REPO/issues/comments/$comment_id" \
+              -F body=@"$comment"
+          else
+            gh api --method POST \
+              "repos/$GH_REPO/issues/$PR_NUMBER/comments" \
+              -F body=@"$comment"
+          fi
