@@ -476,10 +476,23 @@ mod tests {
         );
         assert_eq!(out, "4,3,2,1|1,9,4|1,2,3,99|3|2|8|1,2,3,4");
 
+        let out =
+            run_js("[1, 2].findLast((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; });");
+        assert_eq!(out, "9");
+
         let out = run_js(
-            "[[1, 2].findLast((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; }), [1, 2].findLastIndex((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; }), [1, 2].flatMap((v, i, a) => { if (i === 0) a[1] = 8; return [v]; }).join(','), [1, 2].flatMap((v, i, a) => { if (i === 0) a.pop(); return [v]; }).join(',')].join('|');",
+            "[1, 2].findLastIndex((v, i, a) => { if (i === 1) a[0] = 9; return v === 9; });",
         );
-        assert_eq!(out, "9|0|1,8|1");
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "[1, 2].flatMap((v, i, a) => { if (i === 0) a[1] = 8; return [v]; }).join(',');",
+        );
+        assert_eq!(out, "1,8");
+
+        let out =
+            run_js("[1, 2].flatMap((v, i, a) => { if (i === 0) a.pop(); return [v]; }).join(',');");
+        assert_eq!(out, "1");
 
         let out = run_js(
             "[{toString(){return 'b'}},{toString(){return 'a'}}].toSorted().map(x => x.toString()).join(',');",
