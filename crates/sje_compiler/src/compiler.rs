@@ -3081,7 +3081,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if has_private_members {
             let synth_id = self.next_synth_id;
             self.next_synth_id += 1;
-            let brand_var = format!("__priv_brand_{synth_id}");
+            let brand_var = format!("<priv_brand:{synth_id}>");
             let storage = self
                 .cur_mut()
                 .declare_local_with_const(brand_var.clone(), true, true);
@@ -3147,7 +3147,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                     let synth_id = self.next_synth_id;
                     self.next_synth_id += 1;
-                    let synth_name = format!("__cls_key_{synth_id}");
+                    let synth_name = format!("<cls_key:{synth_id}>");
                     let storage =
                         self.cur_mut()
                             .declare_local_with_const(synth_name.clone(), true, true);

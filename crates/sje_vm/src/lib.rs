@@ -312,6 +312,19 @@ mod tests {
         assert_eq!(out, "true,false,false,true");
 
         let out = run_js(
+            "let __priv_brand_0 = 42; class C { #x = __priv_brand_0; read() { return this.#x; } }\nnew C().read();",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js("let __cls_key_0 = 99; class C { ['k'] = __cls_key_0; }\nnew C().k;");
+        assert_eq!(out, "99");
+
+        let out = run_js(
+            "let __priv_brand_0 = 10; let __cls_key_1 = 20; class C { #x = __priv_brand_0; ['y'] = __cls_key_1; read() { return this.#x + this.y; } }\nnew C().read();",
+        );
+        assert_eq!(out, "30");
+
+        let out = run_js(
             "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",
         );
         assert_eq!(out, "false,true");
