@@ -35,6 +35,10 @@ mod tests {
         }
     }
 
+    fn run_js_err(src: &str) -> String {
+        run_js(&format!("try {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"))
+    }
+
     #[test]
     fn arithmetic_control_flow_and_recursion() {
         assert_eq!(run_js("1 + 2 * 3 - 4 / 2"), "5");
@@ -497,13 +501,27 @@ mod tests {
         );
         assert_eq!(out, "7,7|RangeError|false|1,1,2,3");
 
-        let out = run_js(
-            "const bad = ['AA==junk', 'AA=', 'AA===', 'AAA==', '=', 'A=']; const res = bad.map(s => { try { Uint8Array.fromBase64(s); return 'ok'; } catch (e) { return e.name; } }); const ok1 = Uint8Array.fromBase64('AA= =  ').join(','); const dst = new Uint8Array(3); const r = dst.setFromBase64('SGVsbG8='); [res.join(':'), ok1, r.read, r.written, dst.join(',')].join('|');",
-        );
         assert_eq!(
-            out,
-            "SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError:SyntaxError|0|4|3|72,101,108"
+            run_js_err("Uint8Array.fromBase64('AA==junk')"),
+            "SyntaxError"
         );
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('AA=')"), "SyntaxError");
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('AA===')"), "SyntaxError");
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('AAA==')"), "SyntaxError");
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('=')"), "SyntaxError");
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('A=')"), "SyntaxError");
+
+        assert_eq!(run_js("Uint8Array.fromBase64('AA= =  ').join(',')"), "0");
+
+        let out = run_js(
+            "const dst = new Uint8Array(3); const r = dst.setFromBase64('SGVsbG8='); [r.read, r.written, dst.join(',')].join('|');",
+        );
+        assert_eq!(out, "4|3|72,101,108");
 
         let out = run_js(
             "const a = new Uint8Array([1]); a['01'] = 7; a['+0'] = 8; let side = 0; a['-1'] = { valueOf() { side++; return 9; } }; a['1.5'] = 2; a['-0'] = 3; a['NaN'] = 4; ['0' in a, '01' in a, '+0' in a, '-1' in a, '1.5' in a, '-0' in a, 'NaN' in a, a[0], a['01'], a['+0'], a['-1'], a['1.5'], side].join(',');",
