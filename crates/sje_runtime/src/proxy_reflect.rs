@@ -1219,7 +1219,7 @@ impl Heap {
             }
             cur = self.get_object(p).prototype();
         }
-        self.get_object_mut(oid).set_prototype(new_proto);
+        self.set_object_prototype(oid, new_proto);
         Ok(true)
     }
 
