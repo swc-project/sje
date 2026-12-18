@@ -696,6 +696,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ExoticObject::BoundNative {
                 func: ta_ctor_dispatch,
                 state: ctor_state,
+                is_constructor: true,
             },
         );
         heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
@@ -709,6 +710,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ExoticObject::BoundNative {
                 func: ta_static_from,
                 state: ctor_state,
+                is_constructor: false,
             },
         );
         let of_fn = heap.alloc_exotic_object(
@@ -716,6 +718,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ExoticObject::BoundNative {
                 func: ta_static_of,
                 state: ctor_state,
+                is_constructor: false,
             },
         );
         let k_from = heap.intern("from");

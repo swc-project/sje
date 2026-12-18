@@ -1770,6 +1770,7 @@ fn install_extended_errors_and_uri(heap: &mut Heap) {
             ExoticObject::BoundNative {
                 func: error_ctor_with_cause,
                 state,
+                is_constructor: true,
             },
         );
         heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(err_proto));
@@ -2093,44 +2094,15 @@ fn function_bind(
     } else {
         Vec::new()
     };
-    let state = heap.alloc_object_with_capacity(3);
-    let k_target = heap.intern("__bound_target__");
-    let k_this = heap.intern("__bound_this__");
-    let k_args = heap.intern("__bound_args__");
-    let args_arr = heap.alloc_array(bound_args);
-    heap.set_object_prop(state, k_target, this_val);
-    heap.set_object_prop(state, k_this, bound_this);
-    heap.set_object_prop(state, k_args, JsValue::from_arr_id(args_arr));
     let bound_obj = heap.alloc_exotic_object(
         Some(heap.protos.function_proto),
-        ExoticObject::BoundNative {
-            func: bound_function_invoke,
-            state,
-        },
+        ExoticObject::BoundFunction(Box::new(crate::exotic::BoundFunctionState {
+            target: this_val,
+            bound_this,
+            bound_args,
+        })),
     );
     Ok(JsValue::from_obj_id(bound_obj))
-}
-
-fn bound_function_invoke(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
-    call_args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(soid) = state_val.as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let k_target = heap.intern("__bound_target__");
-    let k_this = heap.intern("__bound_this__");
-    let k_args = heap.intern("__bound_args__");
-    let target = heap.get_object_prop(soid, k_target);
-    let bound_this = heap.get_object_prop(soid, k_this);
-    let mut final_args = match heap.get_object_prop(soid, k_args).as_arr_id() {
-        Some(aid) => heap.get_array(aid).elements.clone(),
-        None => Vec::new(),
-    };
-    final_args.extend_from_slice(call_args);
-    invoker.invoke(heap, target, bound_this, &final_args)
 }
 
 fn function_to_string(

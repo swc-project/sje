@@ -127,6 +127,14 @@ pub enum IteratorHelperState {
     },
 }
 
+/// State of a bound function exotic object created by `Function.prototype.bind`.
+#[derive(Clone, Debug)]
+pub struct BoundFunctionState {
+    pub target: JsValue,
+    pub bound_this: JsValue,
+    pub bound_args: Vec<JsValue>,
+}
+
 /// Exotic internal slots attached to specialized ECMAScript objects.
 ///
 /// Any object carrying `ExoticObject` sets `FastObjectView.flags = 1`, keeping
@@ -165,7 +173,10 @@ pub enum ExoticObject {
     BoundNative {
         func: crate::heap::NativeFn,
         state: ObjId,
+        is_constructor: bool,
     },
+    /// Bound function exotic object created by `Function.prototype.bind`.
+    BoundFunction(Box<BoundFunctionState>),
     /// Compiled ECMAScript `RegExp` object.
     RegExp(Box<crate::regexp::RegExpState>),
     /// ECMAScript `Proxy` exotic object.

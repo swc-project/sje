@@ -718,6 +718,25 @@ mod tests {
             "const errs = []; for (const fn of [() => Reflect.construct(() => {}, []), () => Reflect.construct(function() {}, [], () => {}), () => Reflect.construct(function() {}, [], Symbol), () => Reflect.construct({}, [])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\nerrs.join(',');",
         );
         assert_eq!(out, "TypeError,TypeError,TypeError,TypeError");
+
+        let out =
+            run_js("function F() { return { x: 1 }; }\nReflect.construct(F.bind(null), []).x;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function F(a, b) { this.sum = a + b; this.isN = new.target === N; } function N() {} const o = Reflect.construct(F.bind({ tag: 'ignored' }, 10), [5], N);\n[o.sum, o.isN, Object.getPrototypeOf(o) === N.prototype].join(',');",
+        );
+        assert_eq!(out, "15,true,true");
+
+        let out = run_js(
+            "function F(a) { this.a = a; this.isF = new.target === F; } const o = new (F.bind(null, 7))();\n[o.a, o.isF, o instanceof F].join(',');",
+        );
+        assert_eq!(out, "7,true,true");
+
+        let out = run_js(
+            "const rev = Proxy.revocable({}, {}).revoke; const errs = []; for (const fn of [() => Reflect.construct((() => {}).bind(null), []), () => Reflect.construct(rev, []), () => Reflect.construct(Uint8Array.from, [[]])]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\n[errs.join(','), Reflect.construct(Error, ['boom']).message, Reflect.construct(Uint8Array, [3]).length].join('|');",
+        );
+        assert_eq!(out, "TypeError,TypeError,TypeError|boom|3");
     }
 
     fn run_js_with_gc(src: &str) -> String {

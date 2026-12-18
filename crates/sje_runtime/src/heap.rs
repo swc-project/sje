@@ -2271,7 +2271,11 @@ impl Heap {
         }
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {
-                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                Some(
+                    ExoticObject::PromiseResolver { .. }
+                    | ExoticObject::BoundNative { .. }
+                    | ExoticObject::BoundFunction(_),
+                ) => {
                     return true;
                 }
                 Some(ExoticObject::Proxy(p)) => {
@@ -2299,7 +2303,13 @@ impl Heap {
                 Some(ExoticObject::Proxy(p)) => {
                     return !p.revoked && self.is_constructor_val(p.target);
                 }
-                Some(ExoticObject::PromiseResolver { .. } | ExoticObject::BoundNative { .. }) => {
+                Some(ExoticObject::BoundFunction(bf)) => {
+                    return self.is_constructor_val(bf.target);
+                }
+                Some(ExoticObject::BoundNative { is_constructor, .. }) => {
+                    return *is_constructor;
+                }
+                Some(ExoticObject::PromiseResolver { .. }) => {
                     return false;
                 }
                 _ => {}
@@ -2602,6 +2612,13 @@ impl Heap {
                                     }
                                     ExoticObject::BoundNative { state, .. } => {
                                         worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::BoundFunction(bf) => {
+                                        worklist.push(bf.target);
+                                        worklist.push(bf.bound_this);
+                                        for &arg in &bf.bound_args {
+                                            worklist.push(arg);
+                                        }
                                     }
                                     ExoticObject::RegExp(_) => {}
                                     ExoticObject::Proxy(p) => {

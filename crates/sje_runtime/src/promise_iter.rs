@@ -1894,6 +1894,7 @@ fn promise_proto_finally(
             ExoticObject::BoundNative {
                 func: promise_finally_wrapper,
                 state,
+                is_constructor: false,
             },
         );
         JsValue::from_obj_id(bound)
@@ -1938,6 +1939,7 @@ fn promise_finally_wrapper(
         ExoticObject::BoundNative {
             func: promise_finally_passthrough,
             state: pass_state,
+            is_constructor: false,
         },
     );
     heap.attach_promise_reaction(
@@ -2075,6 +2077,7 @@ fn promise_static_all(
             ExoticObject::BoundNative {
                 func: promise_all_step,
                 state: h_state,
+                is_constructor: false,
             },
         );
         let dummy = heap.alloc_promise();
@@ -2170,6 +2173,7 @@ fn promise_static_all_settled(
                 ExoticObject::BoundNative {
                     func: promise_all_settled_step,
                     state: h_state,
+                    is_constructor: false,
                 },
             );
             JsValue::from_obj_id(bound)
@@ -2321,6 +2325,7 @@ fn promise_static_any(
             ExoticObject::BoundNative {
                 func: promise_any_reject_step,
                 state: h_state,
+                is_constructor: false,
             },
         );
         let dummy = heap.alloc_promise();

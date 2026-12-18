@@ -1167,6 +1167,7 @@ fn proxy_revocable(
         ExoticObject::BoundNative {
             func: proxy_revoke_action,
             state: p_oid,
+            is_constructor: false,
         },
     );
     let res = heap.alloc_object_with_capacity(2);

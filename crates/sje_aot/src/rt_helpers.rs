@@ -825,14 +825,29 @@ unsafe extern "C" fn sje_rt_construct(
                 Err(e) => Err(e),
             }
         } else if let Some(oid) = callee_val.as_obj_id()
-            && heap.is_proxy_obj(oid)
+            && matches!(
+                heap.get_object(oid).exotic(),
+                Some(
+                    sje_runtime::ExoticObject::Proxy(_)
+                        | sje_runtime::ExoticObject::BoundFunction(_)
+                )
+            )
         {
-            heap.proxy_construct(vm, oid, args, callee_val)
+            vm.construct_value_with_new_target(heap, callee_val, args, callee_val)
         } else if let Some(oid) = callee_val.as_obj_id()
-            && {
+            && (matches!(
+                heap.get_object(oid).exotic(),
+                Some(
+                    sje_runtime::ExoticObject::PromiseResolver { .. }
+                        | sje_runtime::ExoticObject::BoundNative {
+                            is_constructor: false,
+                            ..
+                        }
+                )
+            ) || {
                 let no_ctor = heap.intern("__no_construct__");
                 heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
-            }
+            })
         {
             Err(JsError::type_error("Target is not a constructor"))
         } else {
