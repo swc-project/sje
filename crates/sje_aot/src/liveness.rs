@@ -3,88 +3,163 @@
 //! live after it, except the registers that cannot hold a heap reference and
 //! the registers that still hold an argument, which the caller roots.
 
-use sje_compiler::{FunctionProto, Instr};
+use sje_compiler::{ConstValue, FunctionProto, Instr};
 
-/// Fixed-size register bit set.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RegSet {
+/// Flat table of fixed-size register bit sets, one row per bytecode instruction.
+pub(crate) struct RegSetTable {
     words: Vec<u64>,
+    stride: usize,
 }
 
-impl RegSet {
-    fn new(num_regs: usize) -> Self {
+impl RegSetTable {
+    pub(crate) fn empty() -> Self {
         Self {
-            words: vec![0; num_regs.div_ceil(64)],
+            words: Vec::new(),
+            stride: 0,
         }
     }
 
-    fn insert(&mut self, reg: u16) {
-        let reg = reg as usize;
-        if let Some(word) = self.words.get_mut(reg / 64) {
-            *word |= 1 << (reg % 64);
+    fn zeroed(rows: usize, stride: usize) -> Self {
+        Self {
+            words: vec![0; rows * stride],
+            stride,
         }
     }
 
-    fn contains(&self, reg: u16) -> bool {
-        let reg = reg as usize;
-        self.words
-            .get(reg / 64)
-            .is_some_and(|word| word & (1 << (reg % 64)) != 0)
+    #[inline]
+    fn row(&self, idx: usize) -> &[u64] {
+        let start = idx * self.stride;
+        &self.words[start..start + self.stride]
     }
 
-    fn set(&mut self, reg: u16, value: bool) {
-        let reg = reg as usize;
-        if let Some(word) = self.words.get_mut(reg / 64) {
-            if value {
-                *word |= 1 << (reg % 64);
-            } else {
-                *word &= !(1 << (reg % 64));
-            }
+    #[inline]
+    fn row_mut(&mut self, idx: usize) -> &mut [u64] {
+        let start = idx * self.stride;
+        &mut self.words[start..start + self.stride]
+    }
+
+    /// Iterates the registers in row `pc` below `num_regs`, in ascending order.
+    #[inline]
+    pub(crate) fn iter_row(&self, pc: usize, num_regs: usize) -> RegSetIter<'_> {
+        let row = self.row(pc);
+        let current = row.first().copied().unwrap_or(0);
+        RegSetIter {
+            words: row,
+            word_idx: 0,
+            current,
+            num_regs,
         }
-    }
-
-    fn insert_all(&mut self) {
-        self.words.fill(u64::MAX);
-    }
-
-    fn difference_with(&mut self, other: &RegSet) {
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a &= !*b;
-        }
-    }
-
-    fn intersect_with(&mut self, other: &RegSet) {
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a &= *b;
-        }
-    }
-
-    fn union_with(&mut self, other: &RegSet) {
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a |= *b;
-        }
-    }
-
-    /// Iterates the registers in the set below `num_regs`, in ascending order.
-    pub(crate) fn iter(&self, num_regs: usize) -> impl Iterator<Item = usize> + '_ {
-        self.words.iter().enumerate().flat_map(move |(w, &word)| {
-            (0..64)
-                .filter(move |bit| word & (1 << bit) != 0)
-                .map(move |bit| w * 64 + bit)
-                .filter(move |&reg| reg < num_regs)
-        })
     }
 }
 
-/// Adds the registers that instruction `instr` reads and writes to `uses` and
-/// `defs`.
-///
-/// Returns `false` for an instruction that native code never lowers. Such an
-/// instruction reads every register, which keeps the analyses conservative.
-fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
-    let range = |set: &mut RegSet, start: u16, count: u16| {
+/// Ascending iterator over set register bits in one row of [`RegSetTable`].
+pub(crate) struct RegSetIter<'a> {
+    words: &'a [u64],
+    word_idx: usize,
+    current: u64,
+    num_regs: usize,
+}
+
+impl Iterator for RegSetIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.current == 0 {
+            self.word_idx += 1;
+            if self.word_idx >= self.words.len() {
+                return None;
+            }
+            self.current = self.words[self.word_idx];
+        }
+        let tz = self.current.trailing_zeros() as usize;
+        self.current &= self.current - 1;
+        let reg = self.word_idx * 64 + tz;
+        if reg < self.num_regs {
+            Some(reg)
+        } else {
+            self.current = 0;
+            self.word_idx = self.words.len();
+            None
+        }
+    }
+}
+
+#[inline]
+fn slice_insert(words: &mut [u64], reg: u16) {
+    let reg = reg as usize;
+    if let Some(word) = words.get_mut(reg / 64) {
+        *word |= 1 << (reg % 64);
+    }
+}
+
+#[inline]
+fn slice_contains(words: &[u64], reg: u16) -> bool {
+    let reg = reg as usize;
+    words
+        .get(reg / 64)
+        .is_some_and(|word| word & (1 << (reg % 64)) != 0)
+}
+
+#[inline]
+fn slice_set(words: &mut [u64], reg: u16, value: bool) {
+    let reg = reg as usize;
+    if let Some(word) = words.get_mut(reg / 64) {
+        if value {
+            *word |= 1 << (reg % 64);
+        } else {
+            *word &= !(1 << (reg % 64));
+        }
+    }
+}
+
+#[inline]
+fn slice_union_with(dst: &mut [u64], src: &[u64]) {
+    for (a, &b) in dst.iter_mut().zip(src) {
+        *a |= b;
+    }
+}
+
+#[inline]
+fn slice_intersect_with(dst: &mut [u64], src: &[u64]) -> bool {
+    let mut changed = false;
+    for (a, &b) in dst.iter_mut().zip(src) {
+        let next = *a & b;
+        if next != *a {
+            *a = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[inline]
+fn slice_copy_from(dst: &mut [u64], src: &[u64]) -> bool {
+    let mut changed = false;
+    for (a, &b) in dst.iter_mut().zip(src) {
+        if *a != b {
+            *a = b;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Register definition effect of one bytecode instruction.
+#[derive(Clone, Copy)]
+enum InstrDef {
+    None,
+    Reg(u16),
+    /// Instruction that native code never lowers; treated conservatively.
+    Unknown,
+}
+
+/// Records the registers that `instr` reads into `uses` and returns its
+/// register definition effect.
+fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
+    let range = |set: &mut [u64], start: u16, count: u16| {
         for r in start..start.saturating_add(count) {
-            set.insert(r);
+            slice_insert(set, r);
         }
     };
     match instr {
@@ -97,7 +172,7 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
         | Instr::LoadThis { dst }
         | Instr::GetGlobal { dst, .. }
         | Instr::NewObject { dst, .. }
-        | Instr::MakeClosure { dst, .. } => defs.insert(dst),
+        | Instr::MakeClosure { dst, .. } => InstrDef::Reg(dst),
         Instr::Move { dst, src }
         | Instr::Neg { dst, src }
         | Instr::BitNot { dst, src }
@@ -109,10 +184,13 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
         | Instr::SubIntImm { dst, lhs: src, .. }
         | Instr::GetProp { dst, obj: src, .. }
         | Instr::ObjectKeys { dst, obj: src } => {
-            uses.insert(src);
-            defs.insert(dst);
+            slice_insert(uses, src);
+            InstrDef::Reg(dst)
         }
-        Instr::SetGlobal { src, .. } => uses.insert(src),
+        Instr::SetGlobal { src, .. } => {
+            slice_insert(uses, src);
+            InstrDef::None
+        }
         Instr::Add { dst, lhs, rhs }
         | Instr::Sub { dst, lhs, rhs }
         | Instr::Mul { dst, lhs, rhs }
@@ -145,22 +223,25 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             obj: lhs,
             key: rhs,
         } => {
-            uses.insert(lhs);
-            uses.insert(rhs);
-            defs.insert(dst);
+            slice_insert(uses, lhs);
+            slice_insert(uses, rhs);
+            InstrDef::Reg(dst)
         }
         Instr::Inc { reg } | Instr::Dec { reg } => {
-            uses.insert(reg);
-            defs.insert(reg);
+            slice_insert(uses, reg);
+            InstrDef::Reg(reg)
         }
-        Instr::Jump { .. } | Instr::Nop => {}
+        Instr::Jump { .. } | Instr::Nop => InstrDef::None,
         Instr::JumpIfFalse { cond: reg, .. }
         | Instr::JumpIfTrue { cond: reg, .. }
         | Instr::JumpIfNullish { val: reg, .. }
         | Instr::JumpIfNotNullish { val: reg, .. }
         | Instr::LtIntImmJumpFalse { lhs: reg, .. }
         | Instr::Return { val: reg }
-        | Instr::Throw { val: reg } => uses.insert(reg),
+        | Instr::Throw { val: reg } => {
+            slice_insert(uses, reg);
+            InstrDef::None
+        }
         Instr::LtJumpFalse { lhs, rhs, .. }
         | Instr::LeJumpFalse { lhs, rhs, .. }
         | Instr::ArrayPush { arr: lhs, val: rhs }
@@ -176,22 +257,25 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             obj: lhs,
             proto: rhs,
         } => {
-            uses.insert(lhs);
-            uses.insert(rhs);
+            slice_insert(uses, lhs);
+            slice_insert(uses, rhs);
+            InstrDef::None
         }
         Instr::SetElem { obj, key, val } | Instr::DefineDataProp { obj, key, val } => {
-            uses.insert(obj);
-            uses.insert(key);
-            uses.insert(val);
+            slice_insert(uses, obj);
+            slice_insert(uses, key);
+            slice_insert(uses, val);
+            InstrDef::None
         }
         Instr::DefineAccessor { obj, key, func, .. } => {
-            uses.insert(obj);
-            uses.insert(key);
-            uses.insert(func);
+            slice_insert(uses, obj);
+            slice_insert(uses, key);
+            slice_insert(uses, func);
+            InstrDef::None
         }
         Instr::NewArray { dst, start, count } => {
             range(uses, start, count);
-            defs.insert(dst);
+            InstrDef::Reg(dst)
         }
         Instr::CallKnown {
             dst,
@@ -200,7 +284,7 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             ..
         } => {
             range(uses, args_start, argc);
-            defs.insert(dst);
+            InstrDef::Reg(dst)
         }
         Instr::Call {
             dst,
@@ -221,9 +305,9 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             argc,
             ..
         } => {
-            uses.insert(callee);
+            slice_insert(uses, callee);
             range(uses, args_start, argc);
-            defs.insert(dst);
+            InstrDef::Reg(dst)
         }
         Instr::CallSpread {
             dst,
@@ -231,20 +315,20 @@ fn uses_and_defs(instr: Instr, uses: &mut RegSet, defs: &mut RegSet) -> bool {
             this_reg,
             args_arr,
         } => {
-            uses.insert(callee);
-            uses.insert(this_reg);
-            uses.insert(args_arr);
-            defs.insert(dst);
+            slice_insert(uses, callee);
+            slice_insert(uses, this_reg);
+            slice_insert(uses, args_arr);
+            InstrDef::Reg(dst)
         }
         _ => {
-            uses.insert_all();
-            return false;
+            uses.fill(u64::MAX);
+            InstrDef::Unknown
         }
     }
-    true
 }
 
 /// Successor program counters of the instruction at `pc`.
+#[inline]
 fn successors(code: &[Instr], pc: usize) -> [Option<usize>; 2] {
     let next = (pc + 1 < code.len()).then_some(pc + 1);
     match code[pc] {
@@ -263,9 +347,23 @@ fn successors(code: &[Instr], pc: usize) -> [Option<usize>; 2] {
 
 /// Updates `known`, the registers known to hold a number, boolean,
 /// `undefined`, or `null`, for the effect of `instr`.
-fn transfer_non_heap(instr: Instr, known: &mut RegSet) {
-    let numeric = |known: &RegSet, a: u16, b: u16| known.contains(a) || known.contains(b);
+fn transfer_non_heap(instr: Instr, def: InstrDef, constants: &[ConstValue], known: &mut [u64]) {
+    let numeric =
+        |known: &[u64], a: u16, b: u16| slice_contains(known, a) || slice_contains(known, b);
     match instr {
+        Instr::LoadConst { dst, idx } => {
+            let non_heap = matches!(
+                constants.get(idx as usize),
+                Some(
+                    ConstValue::Int(_)
+                        | ConstValue::Float(_)
+                        | ConstValue::Bool(_)
+                        | ConstValue::Null
+                        | ConstValue::Undefined
+                )
+            );
+            slice_set(known, dst, non_heap);
+        }
         Instr::LoadInt { dst, .. }
         | Instr::LoadUndef { dst }
         | Instr::LoadNull { dst }
@@ -283,7 +381,7 @@ fn transfer_non_heap(instr: Instr, known: &mut RegSet) {
         | Instr::Gt { dst, .. }
         | Instr::Ge { dst, .. }
         | Instr::In { dst, .. }
-        | Instr::InstanceOf { dst, .. } => known.set(dst, true),
+        | Instr::InstanceOf { dst, .. } => slice_set(known, dst, true),
         // A numeric operator yields a Number or a BigInt. With a non-heap
         // operand it yields a Number, or throws for a BigInt operand.
         Instr::Sub { dst, lhs, rhs }
@@ -297,162 +395,147 @@ fn transfer_non_heap(instr: Instr, known: &mut RegSet) {
         | Instr::Shl { dst, lhs, rhs }
         | Instr::Shr { dst, lhs, rhs } => {
             let value = numeric(known, lhs, rhs);
-            known.set(dst, value);
+            slice_set(known, dst, value);
         }
         // `+` concatenates when an operand converts to a string.
         Instr::Add { dst, lhs, rhs } => {
-            let value = known.contains(lhs) && known.contains(rhs);
-            known.set(dst, value);
+            let value = slice_contains(known, lhs) && slice_contains(known, rhs);
+            slice_set(known, dst, value);
         }
         Instr::Move { dst, src }
         | Instr::AddIntImm { dst, lhs: src, .. }
         | Instr::Neg { dst, src }
         | Instr::BitNot { dst, src }
         | Instr::ToNumber { dst, src } => {
-            let value = known.contains(src);
-            known.set(dst, value);
+            let value = slice_contains(known, src);
+            slice_set(known, dst, value);
         }
         // `++` and `--` keep a Number a Number.
         Instr::Inc { .. } | Instr::Dec { .. } => {}
-        _ => {
-            let mut uses = RegSet::new(0);
-            let mut defs = RegSet::new(known.words.len() * 64);
-            if uses_and_defs(instr, &mut uses, &mut defs) {
-                known.difference_with(&defs);
-            } else {
-                known.words.fill(0);
-            }
-        }
+        _ => match def {
+            InstrDef::None => {}
+            InstrDef::Reg(r) => slice_set(known, r, false),
+            InstrDef::Unknown => known.fill(0),
+        },
     }
 }
 
 /// Updates `args`, the registers known to hold an unchanged argument, for the
 /// effect of `instr`.
-fn transfer_args(instr: Instr, args: &mut RegSet) {
+fn transfer_args(instr: Instr, def: InstrDef, args: &mut [u64]) {
     match instr {
         Instr::Move { dst, src } => {
-            let value = args.contains(src);
-            args.set(dst, value);
+            let value = slice_contains(args, src);
+            slice_set(args, dst, value);
         }
-        _ => {
-            let mut uses = RegSet::new(0);
-            let mut defs = RegSet::new(args.words.len() * 64);
-            if uses_and_defs(instr, &mut uses, &mut defs) {
-                args.difference_with(&defs);
-            } else {
-                args.words.fill(0);
-            }
-        }
+        _ => match def {
+            InstrDef::None => {}
+            InstrDef::Reg(r) => slice_set(args, r, false),
+            InstrDef::Unknown => args.fill(0),
+        },
     }
 }
 
-/// Solves a forward "known on every path" analysis: `entry` holds before the
-/// first instruction, and `transfer` applies the effect of one instruction.
-/// Returns the facts that hold before each instruction.
-fn forward_must(
-    proto: &FunctionProto,
-    entry: RegSet,
-    transfer: fn(Instr, &mut RegSet),
-) -> Vec<RegSet> {
-    let code = &proto.code;
-    let mut all = RegSet::new(proto.num_regs as usize);
-    all.insert_all();
-    let mut state_in = vec![all; code.len()];
+/// Solves a forward "known on every path" analysis in place into `state_in`:
+/// `entry` holds before the first instruction, and `transfer` applies the
+/// effect of one instruction.
+fn forward_must_into<F>(
+    code: &[Instr],
+    state_in: &mut RegSetTable,
+    entry: &[u64],
+    scratch: &mut [u64],
+    mut transfer: F,
+) where
+    F: FnMut(usize, Instr, &mut [u64]),
+{
     if code.is_empty() {
-        return state_in;
+        return;
     }
-    state_in[0] = entry;
+    state_in.words.fill(u64::MAX);
+    state_in.row_mut(0).copy_from_slice(entry);
 
     let mut changed = true;
     while changed {
         changed = false;
-        for pc in 0..code.len() {
-            let mut out = state_in[pc].clone();
-            transfer(code[pc], &mut out);
+        for (pc, &instr) in code.iter().enumerate() {
+            scratch.copy_from_slice(state_in.row(pc));
+            transfer(pc, instr, scratch);
             for succ in successors(code, pc).into_iter().flatten() {
-                if let Some(next) = state_in.get_mut(succ) {
-                    let before = next.clone();
-                    next.intersect_with(&out);
-                    if *next != before {
-                        changed = true;
-                    }
+                if succ < code.len() && slice_intersect_with(state_in.row_mut(succ), scratch) {
+                    changed = true;
                 }
             }
         }
     }
-    state_in
-}
-
-/// For each instruction, the registers that need no root before it runs.
-///
-/// A register needs no root when it holds a number, boolean, `undefined`, or
-/// `null`, or when it still holds an argument. Native functions run only as the
-/// module entry, which has no parameters, or through a direct call from another
-/// native function. That caller roots the arguments before the call and does
-/// not change its root frame until the call returns.
-fn rootless_regs(proto: &FunctionProto) -> Vec<RegSet> {
-    let num_regs = proto.num_regs as usize;
-    // Registers other than the parameters start as `undefined`.
-    let mut undefined = RegSet::new(num_regs);
-    for r in proto.arity..proto.num_regs {
-        undefined.insert(r);
-    }
-    let mut params = RegSet::new(num_regs);
-    for r in 0..proto.arity.min(proto.num_regs) {
-        params.insert(r);
-    }
-    let mut rootless = forward_must(proto, undefined, transfer_non_heap);
-    let args = forward_must(proto, params, transfer_args);
-    for (set, args) in rootless.iter_mut().zip(&args) {
-        set.union_with(args);
-    }
-    rootless
 }
 
 /// For each instruction, the registers that must be rooted during a runtime
 /// call it makes: the registers it reads and the registers live after it,
-/// except the registers that need no root (see [`rootless_regs`]).
-pub(crate) fn call_roots(proto: &FunctionProto) -> Vec<RegSet> {
+/// except the registers that cannot hold a heap reference or still hold an
+/// unchanged argument (which the caller roots for the duration of the call).
+pub(crate) fn call_roots(proto: &FunctionProto, constants: &[ConstValue]) -> RegSetTable {
     let code = &proto.code;
     let num_regs = proto.num_regs as usize;
-    let mut uses = Vec::with_capacity(code.len());
+    let stride = num_regs.div_ceil(64);
+    let mut uses = RegSetTable::zeroed(code.len(), stride);
     let mut defs = Vec::with_capacity(code.len());
-    for &instr in code {
-        let mut u = RegSet::new(num_regs);
-        let mut d = RegSet::new(num_regs);
-        uses_and_defs(instr, &mut u, &mut d);
-        uses.push(u);
-        defs.push(d);
+    for (pc, &instr) in code.iter().enumerate() {
+        defs.push(uses_and_def(instr, uses.row_mut(pc)));
     }
 
-    let empty = RegSet::new(num_regs);
-    let mut live_in = vec![empty.clone(); code.len()];
-    let mut live_out = vec![empty; code.len()];
+    let mut live_in = RegSetTable::zeroed(code.len(), stride);
+    let mut live_out = RegSetTable::zeroed(code.len(), stride);
+    let mut buf = vec![0u64; stride * 2];
+    let (entry, scratch) = buf.split_at_mut(stride);
+
     let mut changed = true;
     while changed {
         changed = false;
         for pc in (0..code.len()).rev() {
-            let mut out = RegSet::new(num_regs);
+            let out = live_out.row_mut(pc);
+            out.fill(0);
             for succ in successors(code, pc).into_iter().flatten() {
-                if let Some(set) = live_in.get(succ) {
-                    out.union_with(set);
+                if succ < code.len() {
+                    slice_union_with(out, live_in.row(succ));
                 }
             }
-            let mut inn = out.clone();
-            inn.difference_with(&defs[pc]);
-            inn.union_with(&uses[pc]);
-            if inn != live_in[pc] {
-                live_in[pc] = inn;
+            scratch.copy_from_slice(out);
+            if let InstrDef::Reg(r) = defs[pc] {
+                slice_set(scratch, r, false);
+            }
+            slice_union_with(scratch, uses.row(pc));
+            if slice_copy_from(live_in.row_mut(pc), scratch) {
                 changed = true;
             }
-            live_out[pc] = out;
         }
     }
 
-    let rootless = rootless_regs(proto);
-    for ((out, u), known) in live_out.iter_mut().zip(&uses).zip(&rootless) {
-        out.union_with(u);
-        out.difference_with(known);
+    // Start with registers read by the instruction or live after it.
+    slice_union_with(&mut live_out.words, &uses.words);
+
+    // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
+    // Registers other than the parameters start as `undefined`.
+    for r in proto.arity..proto.num_regs {
+        slice_insert(entry, r);
     }
+    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, known| {
+        transfer_non_heap(instr, defs[pc], constants, known);
+    });
+    for (out_w, &nh_w) in live_out.words.iter_mut().zip(&live_in.words) {
+        *out_w &= !nh_w;
+    }
+
+    // Exclude registers known to still hold an unchanged argument.
+    entry.fill(0);
+    for r in 0..proto.arity.min(proto.num_regs) {
+        slice_insert(entry, r);
+    }
+    forward_must_into(code, &mut live_in, entry, scratch, |pc, instr, args| {
+        transfer_args(instr, defs[pc], args);
+    });
+    for (out_w, &arg_w) in live_out.words.iter_mut().zip(&live_in.words) {
+        *out_w &= !arg_w;
+    }
+
     live_out
 }

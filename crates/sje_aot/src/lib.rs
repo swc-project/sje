@@ -13,7 +13,7 @@ use sje_vm::Vm;
 
 use crate::{
     codegen::{build_host_isa, compile_to_cranelift},
-    rt_helpers::{AotContext, EXCEPTION_SENTINEL, runtime_symbols},
+    rt_helpers::{AotContext, EXCEPTION_SENTINEL, lookup_runtime_symbol},
 };
 
 /// Native execution engine backed by Cranelift-compiled machine code with
@@ -30,9 +30,7 @@ impl AotEngine {
     pub fn compile(module: &CompiledModule) -> Result<Self, String> {
         let isa = build_host_isa(cfg!(target_arch = "x86_64"))?;
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        for (name, ptr) in runtime_symbols() {
-            builder.symbol(name, ptr);
-        }
+        builder.symbol_lookup_fn(Box::new(lookup_runtime_symbol));
         let mut jit = JITModule::new(builder);
         let fn_ids = compile_to_cranelift(module, &mut jit)?;
         jit.finalize_definitions().map_err(|e| e.to_string())?;
