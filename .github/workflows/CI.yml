@@ -10,29 +10,98 @@ on:
 permissions:
   contents: read
 
+# The Rust jobs split the package arguments of the `changes` job into words
+# with bash. Use bash also on Windows.
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  # Selects the jobs and Cargo packages that the change needs to check. For a
+  # pull request, the script compares the merge commit with its first parent,
+  # the base branch. Other events check everything. See
+  # .github/scripts/ci-changes.mjs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+      cargo-args: ${{ steps.select.outputs.cargo-args }}
+      scripts: ${{ steps.select.outputs.scripts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # The script runs `cargo metadata --no-deps`, which works with the stable
+      # toolchain of the runner. This skips the install of the toolchain in
+      # rust-toolchain.toml.
+      - id: select
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          ALL: ${{ github.event_name != 'pull_request' }}
+        run: |
+          if [ "$ALL" = true ]; then
+            node .github/scripts/ci-changes.mjs --all
+          else
+            node .github/scripts/ci-changes.mjs --base HEAD^1
+          fi
+
+  scripts:
+    name: Test CI scripts
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test .github/scripts/*.test.mjs
+
   cargo-fmt:
     name: Cargo fmt
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2v1
         with:
           components: rustfmt
-      - run: cargo fmt --all -- --check
+      - env:
+          CARGO_ARGS: ${{ needs.changes.outputs.cargo-args }}
+        run: |
+          read -ra args <<< "$CARGO_ARGS"
+          cargo fmt "${args[@]}" -- --check
 
   cargo-clippy:
     name: Cargo clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2v1
         with:
           components: clippy
-      - run: cargo clippy --all --all-targets -- -D warnings
+      - env:
+          CARGO_ARGS: ${{ needs.changes.outputs.cargo-args }}
+        run: |
+          read -ra args <<< "$CARGO_ARGS"
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
 
+  # cargo-shear checks the dependencies of every package, so it checks the
+  # whole workspace when any package changes.
   cargo-shear:
     name: Cargo shear
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -45,6 +114,8 @@ jobs:
 
   cargo-check:
     name: Check
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -57,10 +128,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2v1
       - name: Run cargo check for all targets
-        run: cargo check --all --all-targets
+        env:
+          CARGO_ARGS: ${{ needs.changes.outputs.cargo-args }}
+        run: |
+          read -ra args <<< "$CARGO_ARGS"
+          cargo check "${args[@]}" --all-targets
 
   cargo-test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -72,12 +149,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2v1
       - name: Run tests
-        run: cargo test --workspace --locked
+        env:
+          CARGO_ARGS: ${{ needs.changes.outputs.cargo-args }}
+        run: |
+          read -ra args <<< "$CARGO_ARGS"
+          cargo test "${args[@]}" --locked
 
   ci-done:
     name: CI Done
     if: always()
     needs:
+      - changes
+      - scripts
       - cargo-fmt
       - cargo-clippy
       - cargo-shear
@@ -85,6 +168,9 @@ jobs:
       - cargo-test
     runs-on: ubuntu-latest
     steps:
+      # A job that the change does not need is skipped, and a skipped job
+      # passes. The `changes` job must succeed: when it fails, every job that
+      # needs it is skipped.
       - name: Fail if a required job did not succeed
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        if: ${{ needs.changes.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
