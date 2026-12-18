@@ -124,6 +124,7 @@ struct LoopContext {
 struct FinallyEntry<B> {
     stmts: Vec<Stmt<B>>,
     loop_depth: usize,
+    try_depth: usize,
 }
 
 struct FunctionBuilder<B> {
@@ -148,6 +149,7 @@ struct FunctionBuilder<B> {
     scope_depth: u32,
     loops: Vec<LoopContext>,
     finally_stack: Vec<FinallyEntry<B>>,
+    try_exclusions: Vec<Vec<(u32, u32)>>,
     using_scopes: Vec<(u32, Vec<(u16, bool)>)>,
     with_depth: u32,
     /// Register holding the last top-level expression statement result (for script eval).
@@ -179,6 +181,7 @@ impl<B> FunctionBuilder<B> {
             scope_depth: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
+            try_exclusions: Vec::new(),
             using_scopes: Vec::new(),
             with_depth: 0,
             completion_reg: None,
@@ -222,6 +225,59 @@ impl<B> FunctionBuilder<B> {
     #[inline]
     fn current_pc(&self) -> u32 {
         self.code.len() as u32
+    }
+
+    fn push_handlers_excluding(
+        &mut self,
+        start: u32,
+        end: u32,
+        catch_pc: u32,
+        catch_reg: u16,
+        exclusions: &[(u32, u32)],
+    ) {
+        if start >= end {
+            return;
+        }
+        let mut ranges: Vec<(u32, u32)> = exclusions
+            .iter()
+            .filter_map(|&(ex_s, ex_e)| {
+                let s = ex_s.max(start);
+                let e = ex_e.min(end);
+                (s < e).then_some((s, e))
+            })
+            .collect();
+        if ranges.is_empty() {
+            self.handlers.push(ExceptionHandler {
+                try_start: start,
+                try_end: end,
+                catch_pc,
+                catch_reg,
+            });
+            return;
+        }
+        ranges.sort_unstable();
+        let mut cursor = start;
+        for (ex_s, ex_e) in ranges {
+            if ex_s > cursor {
+                self.handlers.push(ExceptionHandler {
+                    try_start: cursor,
+                    try_end: ex_s,
+                    catch_pc,
+                    catch_reg,
+                });
+            }
+            if ex_e > cursor {
+                cursor = ex_e;
+            }
+        }
+        if cursor < end {
+            self.handlers.push(ExceptionHandler {
+                try_start: cursor,
+                try_end: end,
+                catch_pc,
+                catch_reg,
+            });
+        }
     }
 
     fn patch_jump(&mut self, jump_pc: usize, target: u32) {
@@ -1195,6 +1251,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|top| top.loop_depth >= min_loop_depth)
         {
             let entry = self.cur_mut().finally_stack.pop().unwrap();
+            let fin_start = self.cur().current_pc();
             self.enter_scope();
             for &s in &entry.stmts {
                 if let Err(e) = self.compile_stmt(s) {
@@ -1203,6 +1260,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.leave_scope();
+            let fin_end = self.cur().current_pc();
+            let cur = self.cur_mut();
+            for ex in &mut cur.try_exclusions[entry.try_depth..] {
+                ex.push((fin_start, fin_end));
+            }
             popped.push(entry);
             if result.is_err() {
                 break;
@@ -2242,11 +2304,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .collect()
         });
 
+        let try_depth = self.cur().try_exclusions.len();
+        self.cur_mut().try_exclusions.push(Vec::new());
+
         if let Some(ref stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
             self.cur_mut().finally_stack.push(FinallyEntry {
                 stmts: stmts.clone(),
                 loop_depth,
+                try_depth,
             });
         }
 
@@ -2270,12 +2336,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let catch_pc = self.cur().current_pc();
             let catch_reg = self.cur_mut().alloc_reg();
 
-            self.cur_mut().handlers.push(ExceptionHandler {
+            let catch_exclusions = self.cur().try_exclusions[try_depth].clone();
+            self.cur_mut().push_handlers_excluding(
                 try_start,
                 try_end,
                 catch_pc,
                 catch_reg,
-            });
+                &catch_exclusions,
+            );
 
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
@@ -2297,6 +2365,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let outer_try_end = self.cur().current_pc();
+        let exclusions = self.cur_mut().try_exclusions.pop().unwrap();
 
         if let Some(stmts) = fin_stmts {
             self.cur_mut().finally_stack.pop();
@@ -2312,12 +2381,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // Abrupt exception path: catch any uncaught throw from try/catch, run finally, then rethrow.
             let exc_finally_pc = self.cur().current_pc();
             let exc_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().handlers.push(ExceptionHandler {
-                try_start: outer_try_start,
-                try_end: outer_try_end,
-                catch_pc: exc_finally_pc,
-                catch_reg: exc_reg,
-            });
+            self.cur_mut().push_handlers_excluding(
+                outer_try_start,
+                outer_try_end,
+                exc_finally_pc,
+                exc_reg,
+                &exclusions,
+            );
             self.enter_scope();
             for &s in &stmts {
                 self.compile_stmt(s)?;

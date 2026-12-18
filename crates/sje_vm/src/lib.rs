@@ -220,6 +220,16 @@ mod tests {
             "const log = []; function f(flag) { try { try { return 1; } finally { log.push('inner'); if (flag) return 2; } } finally { log.push('outer'); } }\n[f(true), f(false), log.join(',')].join('|');",
         );
         assert_eq!(out, "2|1|inner,outer,inner,outer");
+
+        let out = run_js(
+            "let n = 0; function f() { try { return 1; } catch (e) { n += 100; } finally { n++; throw 'boom'; } }\nlet caught = ''; try { f(); } catch (e) { caught = e; }\n[n, caught].join(',');",
+        );
+        assert_eq!(out, "1,boom");
+
+        let out = run_js(
+            "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "outer-fin,caught:err");
     }
 
     #[test]
