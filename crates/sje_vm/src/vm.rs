@@ -2082,10 +2082,8 @@ impl Vm {
                     let v = self.regs[base + obj as usize];
                     if let Some(oid) = v.as_obj_id() {
                         heap.object_freeze(oid);
-                    } else if let Some(aid) = v.as_arr_id()
-                        && let Some(extra) = heap.get_array(aid).extra_props
-                    {
-                        heap.object_freeze(extra);
+                    } else if let Some(aid) = v.as_arr_id() {
+                        heap.array_freeze(aid);
                     }
                     Ok(None)
                 }
@@ -2122,7 +2120,8 @@ impl Vm {
                             Some(false),
                             Some(false),
                         )?;
-                        heap.object_freeze(extra);
+                        heap.array_freeze(raw_aid);
+                        heap.array_freeze(cooked_aid);
                         self.prepared.template_cache[site_id as usize] = cooked_val;
                         self.regs[base + dst as usize] = cooked_val;
                         Ok(None)

@@ -2535,13 +2535,22 @@ fn require_array(this_val: JsValue) -> JsResult<sje_value::ArrId> {
         .ok_or_else(|| JsError::type_error("Array method requires an Array receiver"))
 }
 
+#[inline]
+fn require_mutable_array(heap: &Heap, this_val: JsValue) -> JsResult<sje_value::ArrId> {
+    let aid = require_array(this_val)?;
+    if heap.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
+    }
+    Ok(aid)
+}
+
 fn array_push(
     heap: &mut Heap,
     _: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
     let len = elems.len();
@@ -2555,7 +2564,7 @@ fn array_pop(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     let popped = heap
         .get_array_mut(aid)
         .elements
@@ -2571,7 +2580,7 @@ fn array_shift(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
     let res = if elems.is_empty() {
         JsValue::UNDEFINED
@@ -2588,7 +2597,7 @@ fn array_unshift(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
     let len = elems.len();
@@ -2669,6 +2678,9 @@ fn array_splice(
             .clamp(0, (len as usize - start) as i32) as usize
     };
     let insert = if args.len() > 2 { &args[2..] } else { &[] };
+    if heap.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
+    }
     let removed: Vec<JsValue> = heap
         .get_array_mut(aid)
         .elements
@@ -2726,7 +2738,7 @@ fn array_reverse(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     heap.get_array_mut(aid).elements.reverse();
     Ok(this_val)
 }
@@ -3065,6 +3077,9 @@ fn array_fill(
     };
     let start = resolve(args.get(1).copied(), 0);
     let end = resolve(args.get(2).copied(), len);
+    if heap.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
+    }
     if start < end {
         heap.get_array_mut(aid).elements[start..end].fill(val);
     }
@@ -3108,7 +3123,7 @@ fn array_sort(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let aid = require_mutable_array(heap, this_val)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     let mut elems = heap.get_array(aid).elements.clone();
     if let Some(cmp_fn) = cmp {
@@ -3121,6 +3136,9 @@ fn array_sort(
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         elems = keyed.into_iter().map(|(_, v)| v).collect();
+    }
+    if heap.array_is_frozen(aid) {
+        return Err(JsError::type_error("Cannot modify frozen array"));
     }
     heap.get_array_mut(aid).elements = elems;
     heap.sync_array_view(aid);
@@ -3623,6 +3641,8 @@ fn object_freeze(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(oid) = target.as_obj_id() {
         heap.object_freeze(oid);
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_freeze(aid);
     }
     Ok(target)
 }
@@ -3634,9 +3654,13 @@ fn object_is_frozen(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let frozen = target
-        .as_obj_id()
-        .is_none_or(|oid| heap.object_is_frozen(oid));
+    let frozen = if let Some(oid) = target.as_obj_id() {
+        heap.object_is_frozen(oid)
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_is_frozen(aid)
+    } else {
+        true
+    };
     Ok(JsValue::from_bool(frozen))
 }
 
@@ -3660,9 +3684,13 @@ fn object_is_sealed(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let sealed = target
-        .as_obj_id()
-        .is_none_or(|oid| heap.object_is_sealed(oid));
+    let sealed = if let Some(oid) = target.as_obj_id() {
+        heap.object_is_sealed(oid)
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_is_frozen(aid)
+    } else {
+        true
+    };
     Ok(JsValue::from_bool(sealed))
 }
 
@@ -3700,6 +3728,8 @@ fn object_is_extensible(
         } else {
             heap.get_object(oid).extensible
         }
+    } else if let Some(aid) = target.as_arr_id() {
+        !heap.array_is_frozen(aid)
     } else {
         false
     };

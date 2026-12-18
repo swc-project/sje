@@ -335,6 +335,7 @@ impl JsObject {
 pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub extra_props: Option<ObjId>,
+    pub frozen: bool,
 }
 
 impl JsArray {
@@ -343,6 +344,7 @@ impl JsArray {
         Self {
             elements,
             extra_props: None,
+            frozen: false,
         }
     }
 }
@@ -1072,11 +1074,11 @@ impl Heap {
     pub fn sync_array_view(&mut self, id: ArrId) {
         let idx = id.index();
         self.fast_arrays[idx] = match &mut self.arrays[idx] {
-            Some(arr) => FastArrayView {
+            Some(arr) if !arr.frozen => FastArrayView {
                 data: arr.elements.as_mut_ptr() as *mut u64,
                 len: arr.elements.len(),
             },
-            None => FastArrayView::default(),
+            _ => FastArrayView::default(),
         };
     }
 
@@ -1759,6 +1761,11 @@ impl Heap {
             return self.create_data_property(invoker, JsValue::from_obj_id(extra), key, value);
         }
         if let Some(aid) = target.as_arr_id() {
+            if self.get_array(aid).frozen {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define property on frozen array",
+                ));
+            }
             if let PropKey::Str(s) = key
                 && let Ok(idx) = self.get_str(s).parse::<usize>()
             {
@@ -2001,6 +2008,21 @@ impl Heap {
         obj.sealed = true;
         obj.frozen = true;
         self.sync_object_view(obj_id);
+    }
+
+    /// Freezes `arr_id` (`Object.freeze` on an array or template object).
+    pub fn array_freeze(&mut self, arr_id: ArrId) {
+        self.get_array_mut(arr_id).frozen = true;
+        if let Some(extra) = self.get_array(arr_id).extra_props {
+            self.object_freeze(extra);
+        }
+        self.sync_array_view(arr_id);
+    }
+
+    /// Returns `true` if `arr_id` is frozen (`Object.isFrozen`).
+    #[inline]
+    pub fn array_is_frozen(&self, arr_id: ArrId) -> bool {
+        self.get_array(arr_id).frozen
     }
 
     /// Returns `true` if `obj_id` is sealed (`Object.isSealed`).

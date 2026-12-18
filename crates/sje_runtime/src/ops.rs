@@ -1459,6 +1459,9 @@ impl Heap {
         }
 
         if let Some(aid) = target.as_arr_id() {
+            if self.get_array(aid).frozen {
+                return Ok(());
+            }
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
                     let new_len = self.to_uint32_val(value) as usize;
@@ -1573,6 +1576,9 @@ impl Heap {
         {
             let i = idx as usize;
             let arr = self.get_array_mut(aid);
+            if arr.frozen {
+                return Ok(());
+            }
             if i < arr.elements.len() {
                 arr.elements[i] = value;
             } else {
@@ -1700,13 +1706,29 @@ impl Heap {
             }
             return true;
         }
-        if let Some(aid) = target.as_arr_id()
-            && let Some(idx) = key.as_i32()
-            && idx >= 0
-        {
-            let arr = self.get_array_mut(aid);
-            if (idx as usize) < arr.elements.len() {
-                arr.elements[idx as usize] = JsValue::UNDEFINED;
+        if let Some(aid) = target.as_arr_id() {
+            if self.get_array(aid).frozen {
+                return false;
+            }
+            if let Some(idx) = key.as_i32()
+                && idx >= 0
+            {
+                let arr = self.get_array_mut(aid);
+                if (idx as usize) < arr.elements.len() {
+                    arr.elements[idx as usize] = JsValue::UNDEFINED;
+                }
+                return true;
+            }
+            let key_id = self.to_property_key(key);
+            if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
+                let arr = self.get_array_mut(aid);
+                if idx < arr.elements.len() {
+                    arr.elements[idx] = JsValue::UNDEFINED;
+                }
+                return true;
+            }
+            if let Some(extra) = self.get_array(aid).extra_props {
+                return self.delete_object_prop(extra, key_id);
             }
             return true;
         }
