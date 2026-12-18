@@ -678,11 +678,21 @@ impl Heap {
         if !self.is_callable_val(target) {
             return Err(JsError::type_error("Proxy target is not callable"));
         }
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "apply")? {
-            let args_arr = JsValue::from_arr_id(self.alloc_array(args.to_vec()));
-            return invoker.invoke(self, trap, handler, &[target, this_arg, args_arr]);
-        }
-        invoker.invoke(self, target, this_arg, args)
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(target);
+        self.temp_roots.push(handler);
+        self.temp_roots.push(this_arg);
+        self.temp_roots.extend_from_slice(args);
+        let res = (|| {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "apply")? {
+                let args_arr = JsValue::from_arr_id(self.alloc_array(args.to_vec()));
+                self.temp_roots.push(args_arr);
+                return invoker.invoke(self, trap, handler, &[target, this_arg, args_arr]);
+            }
+            invoker.invoke(self, target, this_arg, args)
+        })();
+        self.temp_roots.truncate(root_len);
+        res
     }
 
     /// Dispatches `[[Construct]]` through a `Proxy` `construct` trap.
@@ -699,17 +709,27 @@ impl Heap {
         if !self.is_constructor_val(target) {
             return Err(JsError::type_error("Proxy target is not a constructor"));
         }
-        if let Some(trap) = self.get_proxy_trap(invoker, handler, "construct")? {
-            let args_arr = JsValue::from_arr_id(self.alloc_array(args.to_vec()));
-            let res = invoker.invoke(self, trap, handler, &[target, args_arr, new_target])?;
-            if !res.is_object_like() {
-                return Err(JsError::type_error(
-                    "'construct' on proxy: trap returned non-object",
-                ));
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(target);
+        self.temp_roots.push(handler);
+        self.temp_roots.push(new_target);
+        self.temp_roots.extend_from_slice(args);
+        let res = (|| {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "construct")? {
+                let args_arr = JsValue::from_arr_id(self.alloc_array(args.to_vec()));
+                self.temp_roots.push(args_arr);
+                let res = invoker.invoke(self, trap, handler, &[target, args_arr, new_target])?;
+                if !res.is_object_like() {
+                    return Err(JsError::type_error(
+                        "'construct' on proxy: trap returned non-object",
+                    ));
+                }
+                return Ok(res);
             }
-            return Ok(res);
-        }
-        invoker.construct_value_with_new_target(self, target, args, new_target)
+            invoker.construct_value_with_new_target(self, target, args, new_target)
+        })();
+        self.temp_roots.truncate(root_len);
+        res
     }
 
     /// Dispatches `[[OwnPropertyKeys]]` through a `Proxy` `ownKeys` trap.
@@ -1727,7 +1747,11 @@ fn reflect_apply(
         return Err(JsError::type_error("Reflect.apply target is not callable"));
     }
     let call_args = extract_array_like(heap, invoker, arg_list)?;
-    invoker.invoke(heap, target, this_arg, &call_args)
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.extend_from_slice(&call_args);
+    let res = invoker.invoke(heap, target, this_arg, &call_args);
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn reflect_construct(
@@ -1754,7 +1778,11 @@ fn reflect_construct(
     };
     let arg_list = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let call_args = extract_array_like(heap, invoker, arg_list)?;
-    invoker.construct_value_with_new_target(heap, target, &call_args, new_target)
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.extend_from_slice(&call_args);
+    let res = invoker.construct_value_with_new_target(heap, target, &call_args, new_target);
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn extract_array_like(

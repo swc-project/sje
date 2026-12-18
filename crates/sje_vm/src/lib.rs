@@ -2649,6 +2649,26 @@ mod tests {
             "const a = [0, 0]; let wr; Reflect.defineProperty(a, '0', { get() { const o = { x: 'released-on-flat-error' }; wr = new WeakRef(o); return [o]; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { throw new Error('boom'); }, configurable: true }); let err = ''; try { a.flat(); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { x: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
         );
         assert_eq!(out, "boom,true");
+
+        let out = run_js_with_gc(
+            "const nt = new Proxy(function () {}, { get() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return Object.prototype; } });\nReflect.construct(function (x) { this.x = x; }, { length: 1, get 0() { return { v: 'kept-construct-arg' }; } }, nt).x.v;",
+        );
+        assert_eq!(out, "kept-construct-arg");
+
+        let out = run_js_with_gc(
+            "let wr; const nt = new Proxy(function () {}, { get() { throw new Error('nt-boom'); } }); let err = ''; try { Reflect.construct(function () {}, { length: 1, get 0() { const o = { v: 'released-construct-arg' }; wr = new WeakRef(o); return o; } }, nt); } catch (e) { err = e.message; } for (let i = 0; i < 64; i++) { const junk = { v: 'fill-' + i }; }\n[err, wr.deref() === undefined].join(',');",
+        );
+        assert_eq!(out, "nt-boom,true");
+
+        let out = run_js_with_gc(
+            "const target = new Proxy((x) => x.v, { get apply() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return undefined; } });\nReflect.apply(target, null, { length: 1, get 0() { return { v: 'kept-apply-arg' }; } });",
+        );
+        assert_eq!(out, "kept-apply-arg");
+
+        let out = run_js_with_gc(
+            "const trap = new Proxy((t, thisArg, argList) => argList[0].v, { get apply() { for (let i = 0; i < 64; i++) { const junk = { v: 'overwritten-' + i }; } return undefined; } }); const p = new Proxy(() => {}, { apply: trap });\np({ v: 'kept-proxy-trap-args' });",
+        );
+        assert_eq!(out, "kept-proxy-trap-args");
     }
 
     fn run_js_with_gc(src: &str) -> String {

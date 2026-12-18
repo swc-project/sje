@@ -3585,7 +3585,11 @@ impl JsInvoker for Vm {
             let has_super = heap.get_closure(fid).super_ctor.is_some();
             let field_init = heap.get_closure(fid).field_init;
             if !has_super && let Some(fi) = field_init {
-                self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])?;
+                let root_mark = heap.temp_roots_mark();
+                heap.push_temp_root(JsValue::from_obj_id(inst));
+                let init_res = self.invoke(heap, fi, JsValue::from_obj_id(inst), &[]);
+                heap.truncate_temp_roots(root_mark);
+                init_res?;
             }
             if new_target == target {
                 return self.call_proto(
@@ -3664,11 +3668,12 @@ impl JsInvoker for Vm {
             && let Some(inst_oid) = inst.as_obj_id()
             && !heap.is_proxy_obj(inst_oid)
         {
+            let root_mark = heap.temp_roots_mark();
+            heap.push_temp_root(inst);
             let proto_key = heap.well_known.prototype;
-            if let Some(pid) = heap
-                .get_property_invoker(self, new_target, proto_key)?
-                .as_obj_id()
-            {
+            let proto_res = heap.get_property_invoker(self, new_target, proto_key);
+            heap.truncate_temp_roots(root_mark);
+            if let Some(pid) = proto_res?.as_obj_id() {
                 heap.get_object_mut(inst_oid).prototype = Some(pid);
             }
         }

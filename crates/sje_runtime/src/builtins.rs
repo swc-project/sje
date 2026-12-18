@@ -4968,7 +4968,11 @@ fn function_apply(
         Some(aid) => heap.array_read_all(invoker, aid)?,
         None => Vec::new(),
     };
-    invoker.invoke(heap, this_val, recv, &call_args)
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.extend_from_slice(&call_args);
+    let res = invoker.invoke(heap, this_val, recv, &call_args);
+    heap.temp_roots.truncate(root_len);
+    res
 }
 
 fn function_bind(
