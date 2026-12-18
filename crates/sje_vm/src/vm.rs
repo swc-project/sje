@@ -1610,38 +1610,66 @@ impl Vm {
                         None
                     })
                 }
+                Instr::AllocPrivateBrand { dst } => {
+                    let brand = heap.alloc_private_brand();
+                    self.regs[base + dst as usize] = JsValue::from_i32(brand as i32);
+                    Ok(None)
+                }
                 Instr::DefinePrivate {
                     obj,
+                    brand,
                     slot_id,
                     val,
                     kind,
                 } => {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
                     let res = match kind {
-                        0 => heap.define_private_slot(target, slot_id, PrivateSlot::Data(v)),
-                        1 => heap.define_private_slot(target, slot_id, PrivateSlot::Method(v)),
-                        2 => heap.define_private_accessor(target, slot_id, v, false),
-                        _ => heap.define_private_accessor(target, slot_id, v, true),
+                        0 => heap.define_private_slot(target, key, PrivateSlot::Data(v)),
+                        1 => heap.define_private_slot(target, key, PrivateSlot::Method(v)),
+                        2 => heap.define_private_accessor(target, key, v, false),
+                        _ => heap.define_private_accessor(target, key, v, true),
                     };
                     res.map(|()| None)
                 }
-                Instr::GetPrivate { dst, obj, slot_id } => {
+                Instr::GetPrivate {
+                    dst,
+                    obj,
+                    brand,
+                    slot_id,
+                } => {
                     let target = self.regs[base + obj as usize];
-                    heap.get_private_slot(self, target, slot_id).map(|v| {
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.get_private_slot(self, target, key).map(|v| {
                         self.regs[base + dst as usize] = v;
                         None
                     })
                 }
-                Instr::SetPrivate { obj, slot_id, val } => {
+                Instr::SetPrivate {
+                    obj,
+                    brand,
+                    slot_id,
+                    val,
+                } => {
                     let target = self.regs[base + obj as usize];
                     let v = self.regs[base + val as usize];
-                    heap.set_private_slot(self, target, slot_id, v)
-                        .map(|()| None)
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.set_private_slot(self, target, key, v).map(|()| None)
                 }
-                Instr::HasPrivate { dst, obj, slot_id } => {
+                Instr::HasPrivate {
+                    dst,
+                    obj,
+                    brand,
+                    slot_id,
+                } => {
                     let target = self.regs[base + obj as usize];
-                    heap.has_private_slot(target, slot_id).map(|b| {
+                    let brand_id = self.regs[base + brand as usize].as_i32().unwrap_or(0) as u32;
+                    let key = ((brand_id as u64) << 32) | (slot_id as u64);
+                    heap.has_private_slot(target, key).map(|b| {
                         self.regs[base + dst as usize] = JsValue::from_bool(b);
                         None
                     })

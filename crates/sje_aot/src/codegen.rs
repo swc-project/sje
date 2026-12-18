@@ -81,6 +81,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }
@@ -1625,6 +1626,7 @@ fn lower_function<M: Module>(
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }

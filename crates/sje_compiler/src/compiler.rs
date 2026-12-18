@@ -397,8 +397,8 @@ struct ModuleCompiler<'a, 's, B> {
     known_functions_by_name: FxHashMap<String, (SymbolId, u32)>,
     /// Top-level `const` bindings that throw TypeError on reassignment.
     const_globals: FxHashSet<String>,
-    /// Lexically nested class private name tables (`#name -> unique slot_id`).
-    private_scopes: Vec<FxHashMap<String, u32>>,
+    /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
+    private_scopes: Vec<(String, FxHashMap<String, u32>)>,
     next_private_slot: u32,
     /// Whether this compilation unit is an ES Module.
     is_module: bool,
@@ -437,22 +437,91 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn resolve_private_slot(&self, name: &str) -> Option<u32> {
-        for scope in self.private_scopes.iter().rev() {
+    fn resolve_private_slot(&self, name: &str) -> Option<(String, u32)> {
+        for (brand_var, scope) in self.private_scopes.iter().rev() {
             if let Some(&slot) = scope.get(name) {
-                return Some(slot);
+                return Some((brand_var.clone(), slot));
             }
         }
         None
     }
 
+    fn resolve_private_or_err(&self, pname: &str) -> Result<(String, u32), CompileError> {
+        self.resolve_private_slot(pname)
+            .ok_or_else(|| CompileError {
+                message: format!(
+                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
+                ),
+            })
+    }
+
     fn alloc_private_slot(&mut self, name: &str) -> u32 {
         let id = self.next_private_slot;
         self.next_private_slot += 1;
-        if let Some(top) = self.private_scopes.last_mut() {
+        if let Some((_, top)) = self.private_scopes.last_mut() {
             top.insert(name.to_owned(), id);
         }
         id
+    }
+
+    fn emit_define_private(&mut self, obj: u16, pname: &str, val: u16, kind: u8) {
+        let (brand_var, slot_id) = self.resolve_private_slot(pname).unwrap();
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::DefinePrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+            kind,
+        });
+        self.cur_mut().next_reg = save;
+    }
+
+    fn emit_get_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::GetPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    fn emit_set_private(&mut self, obj: u16, pname: &str, val: u16) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::SetPrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    fn emit_has_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+        let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
+        let save = self.cur().next_reg;
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, &brand_var);
+        self.cur_mut().emit(Instr::HasPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     fn is_const_binding(&self, name: &str) -> bool {
@@ -2936,7 +3005,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Capture outer declaration scope before entering any synthetic class scope so the
         // class binding remains visible after the synthetic scope is left.
         let outer_is_global = self.cur().is_top_level && self.cur().scope_depth == 0;
-        let decl_storage = if bind_decl && !outer_is_global && let Some(ref cname) = name {
+        let decl_storage = if bind_decl
+            && !outer_is_global
+            && let Some(ref cname) = name
+        {
             let sym = cls
                 .id(self.ast)
                 .and_then(|id| self.semantic.symbol_of(id.node_id().into_raw()));
@@ -2946,19 +3018,81 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None
         };
 
-        let has_computed_keys = elements.iter().any(|&elem| match self.ast.class_element_data(elem) {
-            ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
-            ClassElementData::MethodDefinition(md) => {
-                md.kind(self.ast) != MethodDefinitionKind::Constructor && md.computed(self.ast)
-            }
-            _ => false,
-        });
-        let entered_class_scope = has_computed_keys;
+        let has_computed_keys =
+            elements
+                .iter()
+                .any(|&elem| match self.ast.class_element_data(elem) {
+                    ClassElementData::PropertyDefinition(pd) => pd.computed(self.ast),
+                    ClassElementData::MethodDefinition(md) => {
+                        md.kind(self.ast) != MethodDefinitionKind::Constructor
+                            && md.computed(self.ast)
+                    }
+                    _ => false,
+                });
+        let has_private_members =
+            elements
+                .iter()
+                .any(|&elem| match self.ast.class_element_data(elem) {
+                    ClassElementData::MethodDefinition(md) => {
+                        !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
+                    }
+                    ClassElementData::PropertyDefinition(pd) => {
+                        !pd.computed(self.ast) && self.private_key_name(pd.key(self.ast)).is_some()
+                    }
+                    _ => false,
+                });
+        let entered_class_scope = has_computed_keys || has_private_members;
         if entered_class_scope {
             self.enter_scope();
         }
 
         let save = self.cur().next_reg;
+
+        // Allocate a fresh runtime private brand per class evaluation if this class declares private members.
+        if has_private_members {
+            let synth_id = self.next_synth_id;
+            self.next_synth_id += 1;
+            let brand_var = format!("__priv_brand_{synth_id}");
+            let storage = self
+                .cur_mut()
+                .declare_local_with_const(brand_var.clone(), true, true);
+            let VarStorage::LocalCell(slot) = storage else {
+                unreachable!()
+            };
+            let brand_save = self.cur().next_reg;
+            let brand_reg = self.cur_mut().alloc_reg();
+            self.cur_mut()
+                .emit(Instr::AllocPrivateBrand { dst: brand_reg });
+            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+            self.cur_mut().emit(Instr::SetLocalCell {
+                slot,
+                src: brand_reg,
+            });
+            self.cur_mut().next_reg = brand_save;
+
+            self.private_scopes.push((brand_var, FxHashMap::default()));
+            for &elem in &elements {
+                match self.ast.class_element_data(elem) {
+                    ClassElementData::MethodDefinition(md) => {
+                        if !md.computed(self.ast)
+                            && let Some(pname) = self.private_key_name(md.key(self.ast))
+                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                        {
+                            self.alloc_private_slot(&pname);
+                        }
+                    }
+                    ClassElementData::PropertyDefinition(pd) => {
+                        if !pd.computed(self.ast)
+                            && let Some(pname) = self.private_key_name(pd.key(self.ast))
+                            && !self.private_scopes.last().unwrap().1.contains_key(&pname)
+                        {
+                            self.alloc_private_slot(&pname);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Evaluate heritage (`extends`) before computed element keys (ECMA-262).
         let super_reg = if let Some(super_cls) = cls.super_class(self.ast) {
@@ -2985,14 +3119,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let synth_id = self.next_synth_id;
                     self.next_synth_id += 1;
                     let synth_name = format!("__cls_key_{synth_id}");
-                    let storage = self
-                        .cur_mut()
-                        .declare_local_with_const(synth_name.clone(), true, true);
+                    let storage =
+                        self.cur_mut()
+                            .declare_local_with_const(synth_name.clone(), true, true);
                     let VarStorage::LocalCell(slot) = storage else {
                         unreachable!()
                     };
                     self.cur_mut().emit(Instr::ReboxLocalCell { slot });
-                    self.cur_mut().emit(Instr::SetLocalCell { slot, src: key_reg });
+                    self.cur_mut()
+                        .emit(Instr::SetLocalCell { slot, src: key_reg });
                     self.cur_mut().next_reg = key_save;
                     computed_field_keys.insert(elem_idx, synth_name);
                 }
@@ -3007,30 +3142,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         src: key_reg,
                     });
                     computed_method_keys.insert(elem_idx, key_reg);
-                }
-                _ => {}
-            }
-        }
-
-        // Push a fresh private scope for this class body and pre-register all `#private` names.
-        self.private_scopes.push(FxHashMap::default());
-        for &elem in &elements {
-            match self.ast.class_element_data(elem) {
-                ClassElementData::MethodDefinition(md) => {
-                    if !md.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(md.key(self.ast))
-                        && self.private_scopes.last().unwrap().get(&pname).is_none()
-                    {
-                        self.alloc_private_slot(&pname);
-                    }
-                }
-                ClassElementData::PropertyDefinition(pd) => {
-                    if !pd.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                        && self.private_scopes.last().unwrap().get(&pname).is_none()
-                    {
-                        self.alloc_private_slot(&pname);
-                    }
                 }
                 _ => {}
             }
@@ -3114,7 +3225,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 // Install instance private methods & accessors first.
                 for md in &instance_private_methods {
                     let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let slot_id = self.resolve_private_slot(&pname).unwrap();
                     let mproto = self.compile_function_into(md.value(self.ast), None, false)?;
                     let mreg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::MakeClosure {
@@ -3126,12 +3236,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         MethodDefinitionKind::Set => 3u8,
                         _ => 1u8,
                     };
-                    self.cur_mut().emit(Instr::DefinePrivate {
-                        obj: this_reg,
-                        slot_id,
-                        val: mreg,
-                        kind,
-                    });
+                    self.emit_define_private(this_reg, &pname, mreg, kind);
                 }
 
                 // Initialize instance fields (public and private).
@@ -3145,13 +3250,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        let slot_id = self.resolve_private_slot(&pname).unwrap();
-                        self.cur_mut().emit(Instr::DefinePrivate {
-                            obj: this_reg,
-                            slot_id,
-                            val: val_reg,
-                            kind: 0,
-                        });
+                        self.emit_define_private(this_reg, &pname, val_reg, 0);
                     } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.emit_load_lexical_var(key_reg, key_var);
@@ -3272,18 +3371,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                let slot_id = self.resolve_private_slot(&pname).unwrap();
                 let kind = match md.kind(self.ast) {
                     MethodDefinitionKind::Get => 2u8,
                     MethodDefinitionKind::Set => 3u8,
                     _ => 1u8,
                 };
-                self.cur_mut().emit(Instr::DefinePrivate {
-                    obj: dst,
-                    slot_id,
-                    val: fn_reg,
-                    kind,
-                });
+                self.emit_define_private(dst, &pname, fn_reg, kind);
             } else {
                 self.emit_install_class_method(
                     dst,
@@ -3347,13 +3440,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        let slot_id = self.resolve_private_slot(&pname).unwrap();
-                        self.cur_mut().emit(Instr::DefinePrivate {
-                            obj: dst,
-                            slot_id,
-                            val: val_reg,
-                            kind: 0,
-                        });
+                        self.emit_define_private(dst, &pname, val_reg, 0);
                     } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.emit_load_lexical_var(key_reg, key_var);
@@ -3413,7 +3500,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
-        self.private_scopes.pop();
+        if has_private_members {
+            self.private_scopes.pop();
+        }
         if entered_class_scope {
             self.leave_scope();
         }
@@ -3927,16 +4016,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let ExprData::PrivateIdentifier(pi) = self.ast.expr_data(left_expr)
         {
             let pname = self.ast.get_utf8(pi.name(self.ast)).to_owned();
-            let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                message: format!("SyntaxError: Private field '#{pname}' must be declared in an enclosing class"),
-            })?;
             let save = self.cur().next_reg;
             let rhs = self.compile_operand(right_expr)?;
-            self.cur_mut().emit(Instr::HasPrivate {
-                dst,
-                obj: rhs,
-                slot_id,
-            });
+            self.emit_has_private(dst, rhs, &pname)?;
             self.cur_mut().next_reg = save;
             return Ok(());
         }
@@ -4080,16 +4162,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: val_reg,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(val_reg, obj_reg, &pname)?;
                     if !prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
@@ -4098,11 +4171,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         Instr::Dec { reg: val_reg }
                     });
-                    self.cur_mut().emit(Instr::SetPrivate {
-                        obj: obj_reg,
-                        slot_id,
-                        val: val_reg,
-                    });
+                    self.emit_set_private(obj_reg, &pname, val_reg)?;
                     if prefix {
                         self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                     }
@@ -4226,32 +4295,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: cur_reg,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(cur_reg, obj_reg, &pname)?;
                     if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
                         self.compile_expr_into(right, dst)?;
-                        self.cur_mut().emit(Instr::SetPrivate {
-                            obj: obj_reg,
-                            slot_id,
-                            val: dst,
-                        });
+                        self.emit_set_private(obj_reg, &pname, dst)?;
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
                         self.emit_compound_op(op, dst, cur_reg, right)?;
-                        self.cur_mut().emit(Instr::SetPrivate {
-                            obj: obj_reg,
-                            slot_id,
-                            val: dst,
-                        });
+                        self.emit_set_private(obj_reg, &pname, dst)?;
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
@@ -4460,16 +4512,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::SetPrivate {
-                        obj: obj_reg,
-                        slot_id,
-                        val: val_reg,
-                    });
+                    self.emit_set_private(obj_reg, &pname, val_reg)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
@@ -4536,16 +4579,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !mem.computed(self.ast)
             && let Some(pname) = self.private_key_name(mem.property(self.ast))
         {
-            let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                message: format!(
-                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                ),
-            })?;
-            self.cur_mut().emit(Instr::GetPrivate {
-                dst,
-                obj: obj_reg,
-                slot_id,
-            });
+            self.emit_get_private(dst, obj_reg, &pname)?;
         } else if !mem.computed(self.ast)
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
@@ -4615,16 +4649,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst,
-                        obj: obj_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(dst, obj_reg, &pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
                 {
@@ -4665,17 +4690,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !mem.computed(self.ast)
                         && let Some(pname) = self.private_key_name(mem.property(self.ast))
                     {
-                        let slot_id =
-                            self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                                message: format!(
-                                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                                ),
-                            })?;
-                        self.cur_mut().emit(Instr::GetPrivate {
-                            dst: callee_reg,
-                            obj: this_reg,
-                            slot_id,
-                        });
+                        self.emit_get_private(callee_reg, this_reg, &pname)?;
                     } else if !mem.computed(self.ast)
                         && let Some(key_name) =
                             self.static_property_key_name(mem.property(self.ast))
@@ -5120,16 +5135,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
-                    let slot_id = self.resolve_private_slot(&pname).ok_or_else(|| CompileError {
-                        message: format!(
-                            "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                        ),
-                    })?;
-                    self.cur_mut().emit(Instr::GetPrivate {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        slot_id,
-                    });
+                    self.emit_get_private(callee_reg, this_reg, &pname)?;
                 } else if !mem.computed(self.ast)
                     && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
                 {

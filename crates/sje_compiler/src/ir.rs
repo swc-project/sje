@@ -401,8 +401,12 @@ pub enum Instr {
         dst: u16,
         key: u16,
     },
+    AllocPrivateBrand {
+        dst: u16,
+    },
     DefinePrivate {
         obj: u16,
+        brand: u16,
         slot_id: u32,
         val: u16,
         kind: u8,
@@ -410,16 +414,19 @@ pub enum Instr {
     GetPrivate {
         dst: u16,
         obj: u16,
+        brand: u16,
         slot_id: u32,
     },
     SetPrivate {
         obj: u16,
+        brand: u16,
         slot_id: u32,
         val: u16,
     },
     HasPrivate {
         dst: u16,
         obj: u16,
+        brand: u16,
         slot_id: u32,
     },
     PushWith {

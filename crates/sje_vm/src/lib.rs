@@ -272,6 +272,16 @@ mod tests {
         assert_eq!(out, "0,10,20");
 
         let out = run_js(
+            "function make() { return class { #x = 1; static has(o) { return #x in o; } static read(o) { return o.#x; } }; }\nconst A = make(); const B = make(); const a = new A(); let err = ''; try { B.read(a); } catch (e) { err = e.name; }\n[A.has(a), B.has(a), A.read(a), err].join(',');",
+        );
+        assert_eq!(out, "true,false,1,TypeError");
+
+        let out = run_js(
+            "const cs = []; for (let i = 0; i < 2; i++) { cs.push(class { #v = i; static has(o) { return #v in o; } }); }\nconst a = new cs[0](); const b = new cs[1](); [cs[0].has(a), cs[0].has(b), cs[1].has(a), cs[1].has(b)].join(',');",
+        );
+        assert_eq!(out, "true,false,false,true");
+
+        let out = run_js(
             "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",
         );
         assert_eq!(out, "false,true");

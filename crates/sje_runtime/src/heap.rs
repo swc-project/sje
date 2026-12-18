@@ -239,7 +239,7 @@ pub struct ObjectRareData {
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
     pub symbol_order: Option<Vec<SymId>>,
     pub attrs: Option<FxHashMap<PropKey, PropAttrs>>,
-    pub private_fields: Option<FxHashMap<u32, PrivateSlot>>,
+    pub private_fields: Option<FxHashMap<u64, PrivateSlot>>,
     pub constructor_tag: Option<JsValue>,
     pub exotic: Option<ExoticObject>,
 }
@@ -2162,11 +2162,19 @@ impl Heap {
         None
     }
 
+    /// Allocates a unique runtime private brand ID for a class evaluation.
+    #[inline]
+    pub fn alloc_private_brand(&mut self) -> u32 {
+        let id = self.next_private_brand;
+        self.next_private_brand = self.next_private_brand.wrapping_add(1);
+        id
+    }
+
     /// Defines a private field or method on `target`.
     pub fn define_private_slot(
         &mut self,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         slot: PrivateSlot,
     ) -> JsResult<()> {
         let Some(oid) = self.private_storage_obj(target, true) else {
@@ -2192,7 +2200,7 @@ impl Heap {
     pub fn define_private_accessor(
         &mut self,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         func: JsValue,
         is_setter: bool,
     ) -> JsResult<()> {
@@ -2224,7 +2232,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
     ) -> JsResult<JsValue> {
         let slot = self
             .private_storage_obj(target, false)
@@ -2253,7 +2261,7 @@ impl Heap {
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,
-        slot_id: u32,
+        slot_id: u64,
         value: JsValue,
     ) -> JsResult<()> {
         let Some(oid) = self.private_storage_obj(target, false) else {
@@ -2296,7 +2304,7 @@ impl Heap {
     }
 
     /// Checks `#field in target` ergonomic brand check.
-    pub fn has_private_slot(&mut self, target: JsValue, slot_id: u32) -> JsResult<bool> {
+    pub fn has_private_slot(&mut self, target: JsValue, slot_id: u64) -> JsResult<bool> {
         if !target.is_object_like() {
             return Err(crate::error::JsError::type_error(
                 "Cannot use 'in' operator to search in non-object",

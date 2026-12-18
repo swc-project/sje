@@ -439,32 +439,52 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
         Instr::GetSuperElem { dst, key } => write_rr(out, 86, dst, key),
         Instr::DefinePrivate {
             obj,
+            brand,
             slot_id,
             val,
             kind,
         } => {
             out.push(87);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
             write_u16(out, val);
             out.push(kind);
         }
-        Instr::GetPrivate { dst, obj, slot_id } => {
+        Instr::GetPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => {
             out.push(88);
             write_u16(out, dst);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
         }
-        Instr::SetPrivate { obj, slot_id, val } => {
+        Instr::SetPrivate {
+            obj,
+            brand,
+            slot_id,
+            val,
+        } => {
             out.push(89);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
             write_u16(out, val);
         }
-        Instr::HasPrivate { dst, obj, slot_id } => {
+        Instr::HasPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => {
             out.push(90);
             write_u16(out, dst);
             write_u16(out, obj);
+            write_u16(out, brand);
             write_u32(out, slot_id);
         }
         Instr::PushWith { obj } => {
@@ -645,6 +665,10 @@ fn encode_instr(out: &mut Vec<u8>, instr: Instr) {
             write_rrr(out, 110, obj, key, val);
         }
         Instr::ToPropKey { dst, src } => write_rr(out, 111, dst, src),
+        Instr::AllocPrivateBrand { dst } => {
+            out.push(112);
+            write_u16(out, dst);
+        }
         Instr::Nop => out.push(73),
     }
 }
@@ -1035,6 +1059,7 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         },
         87 => Instr::DefinePrivate {
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
             val: cur.read_u16()?,
             kind: cur.read_u8()?,
@@ -1042,16 +1067,19 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         88 => Instr::GetPrivate {
             dst: cur.read_u16()?,
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
         },
         89 => Instr::SetPrivate {
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
             val: cur.read_u16()?,
         },
         90 => Instr::HasPrivate {
             dst: cur.read_u16()?,
             obj: cur.read_u16()?,
+            brand: cur.read_u16()?,
             slot_id: cur.read_u32()?,
         },
         91 => Instr::PushWith {
@@ -1141,6 +1169,9 @@ fn decode_instr(cur: &mut Reader<'_>) -> Result<Instr, String> {
         111 => Instr::ToPropKey {
             dst: cur.read_u16()?,
             src: cur.read_u16()?,
+        },
+        112 => Instr::AllocPrivateBrand {
+            dst: cur.read_u16()?,
         },
         _ => return Err(format!("unknown instruction opcode {op}")),
     })
