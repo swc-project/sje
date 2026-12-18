@@ -1298,6 +1298,16 @@ mod tests {
             "const a = [1]; const r = { tag: 'recv' }; Reflect.defineProperty(a, '0', { get() { return this; }, enumerable: true, configurable: true }); const p = new Proxy(a, {});\n[Reflect.get(a, '0', r) === r, p[0] === p].join(',');",
         );
         assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "function F() {} const p = new Proxy(F, {}); const proto = { tag: 'ok' };\n[Reflect.set(p, 'prototype', proto), F.prototype === proto, Reflect.getOwnPropertyDescriptor(F, 'prototype').configurable].join(',');",
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_js(
+            "function F(a, b) {} Reflect.defineProperty(F, 'tag', { value: 1, writable: true, enumerable: false, configurable: false }); const p = new Proxy(F, {}); const ok = Reflect.set(p, 'tag', 2); const d = Reflect.getOwnPropertyDescriptor(F, 'tag');\n[ok, F.tag, d.enumerable, d.configurable, Reflect.getOwnPropertyDescriptor(F, 'name').value, Reflect.getOwnPropertyDescriptor(F, 'length').value].join(',');",
+        );
+        assert_eq!(out, "true,2,false,false,F,2");
     }
 
     fn run_js_with_gc(src: &str) -> String {

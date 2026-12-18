@@ -947,6 +947,68 @@ impl Heap {
             }
             return Ok(JsValue::UNDEFINED);
         }
+        if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.prototype {
+                    let proto = self.closure_prototype(fid);
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_obj_id(proto),
+                        true,
+                        false,
+                        false,
+                    )));
+                }
+                if s == self.well_known.name {
+                    let name = self.get_closure(fid).name;
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_str_id(name),
+                        false,
+                        false,
+                        true,
+                    )));
+                }
+                if s == self.well_known.length {
+                    let arity = self.get_closure(fid).arity;
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_i32(arity as i32),
+                        false,
+                        false,
+                        true,
+                    )));
+                }
+            }
+            if let Some(extra) = self.get_closure(fid).extra_props {
+                return self.get_own_property_descriptor_val(
+                    invoker,
+                    JsValue::from_obj_id(extra),
+                    key,
+                );
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            if let PropKey::Str(s) = key {
+                if s == self.well_known.name {
+                    let name = self.native_fn(nid).name;
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_str_id(name),
+                        false,
+                        false,
+                        true,
+                    )));
+                }
+                if s == self.well_known.length {
+                    let arity = self.native_fn(nid).arity;
+                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
+                        JsValue::from_i32(arity as i32),
+                        false,
+                        false,
+                        true,
+                    )));
+                }
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
         let Some(oid) = target.as_obj_id() else {
             return Ok(JsValue::UNDEFINED);
         };
