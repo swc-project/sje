@@ -128,7 +128,7 @@ impl Heap {
         {
             return self.proxy_get(invoker, toid, key, receiver);
         }
-        self.get_prop_key_invoker(invoker, target, key)
+        self.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
     }
 
     fn validate_proxy_get_result(
@@ -1504,25 +1504,7 @@ fn reflect_get(
     require_object_arg(target, "get")?;
     let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let receiver = args.get(2).copied().unwrap_or(target);
-    if let Some(oid) = target.as_obj_id()
-        && heap.is_proxy_obj(oid)
-    {
-        return heap.proxy_get(invoker, oid, key, receiver);
-    }
-    if receiver != target
-        && let Some(oid) = target.as_obj_id()
-        && let Some((_, attrs, val)) = heap.lookup_prop_in_chain(oid, key)
-    {
-        if let PropKind::Accessor { get, .. } = attrs.kind {
-            return if heap.is_callable_val(get) {
-                invoker.invoke(heap, get, receiver, &[])
-            } else {
-                Ok(JsValue::UNDEFINED)
-            };
-        }
-        return Ok(val);
-    }
-    heap.get_prop_key_invoker(invoker, target, key)
+    heap.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
 }
 
 fn reflect_set(

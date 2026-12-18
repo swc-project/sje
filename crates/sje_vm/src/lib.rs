@@ -1042,6 +1042,16 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 2, configurable: false }); Reflect.defineProperty(a, '1', { value: 3, configurable: true }); a.length = 0;\n[a.length, a[0], a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
         );
         assert_eq!(out, "1,2,true,true");
+
+        let out = run_js(
+            "const a = [1, 20]; Reflect.defineProperty(a, '0', { get() { return [this === a, this.length, this[1]].join(':'); }, enumerable: true, configurable: true });\na[0];",
+        );
+        assert_eq!(out, "true:2:20");
+
+        let out = run_js(
+            "const a = [1]; const r = { tag: 'recv' }; Reflect.defineProperty(a, '0', { get() { return this; }, enumerable: true, configurable: true }); const p = new Proxy(a, {});\n[Reflect.get(a, '0', r) === r, p[0] === p].join(',');",
+        );
+        assert_eq!(out, "true,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
