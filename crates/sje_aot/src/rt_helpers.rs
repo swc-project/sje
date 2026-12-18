@@ -3,7 +3,8 @@
 use std::slice;
 
 use sje_runtime::{
-    FastArrayView, FastObjectView, Heap, JsClosure, JsError, JsInvoker, JsResult, ShapeIc,
+    FastArrayView, FastObjectView, Heap, JsClosure, JsError, JsInvoker, JsResult, NativeRootFrame,
+    ShapeIc,
 };
 use sje_value::{JsValue, StrId};
 use sje_vm::Vm;
@@ -33,6 +34,8 @@ pub struct AotContext {
     pub fast_objects_ptr: *const FastObjectView,
     /// Offset 6 * ptr_bytes
     pub ics_ptrs: *const *mut ShapeIc,
+    /// Offset 7 * ptr_bytes: head of the heap's native GC root frame list.
+    pub native_roots_head: *mut *const NativeRootFrame,
     pub last_error: Option<JsError>,
 }
 
