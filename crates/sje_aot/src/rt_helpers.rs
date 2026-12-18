@@ -3,8 +3,8 @@
 use std::slice;
 
 use sje_runtime::{
-    FastArrayView, FastObjectView, Heap, JsClosure, JsError, JsInvoker, JsResult, NativeRootFrame,
-    PropKey, ShapeIc,
+    FastArrayView, FastObjectView, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult,
+    NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, StrId};
 use sje_vm::Vm;
@@ -673,15 +673,17 @@ unsafe extern "C" fn sje_rt_get_prop(
         if let Some(oid) = recv.as_obj_id() {
             let pid = proto_id as usize;
             let ic_i = ic_idx as usize;
-            if let Some(val) = vm.prepared.ic_ext[pid][ic_i].get_proto_prop_fast(heap, oid) {
+            if let Some(val) = vm.prepared.vm_ics[pid][ic_i].get_proto_prop_fast(heap, oid) {
                 return val.raw_bits();
             }
             let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
-            let mut ic = vm.prepared.ics[pid][ic_i];
+            let mut ic = ShapeIc::new();
             let res = heap.get_property_ic_invoker(vm, recv, key, &mut ic);
-            vm.prepared.ics[pid][ic_i] = ic;
             if res.is_ok() {
-                vm.prepared.ic_ext[pid][ic_i].try_populate_proto_read(heap, oid, key, &ic);
+                if ic.shape_id != IC_UNINITIALIZED {
+                    vm.prepared.ics[pid][ic_i] = ic;
+                }
+                vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
             }
             (*ctx).refresh_views();
             return (*ctx).finish(res);
@@ -717,7 +719,7 @@ unsafe extern "C" fn sje_rt_set_prop(
         if let Some(oid) = target.as_obj_id() {
             let pid = proto_id as usize;
             let ic_i = ic_idx as usize;
-            if vm.prepared.ic_ext[pid][ic_i].set_transition_prop_fast(heap, oid, value) {
+            if vm.prepared.vm_ics[pid][ic_i].set_transition_prop_fast(heap, oid, value) {
                 return JsValue::UNDEFINED.raw_bits();
             }
             let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
@@ -725,16 +727,17 @@ unsafe extern "C" fn sje_rt_set_prop(
                 let obj_ref = heap.get_object(oid);
                 obj_ref.is_fast_shape().then_some(obj_ref.shape_id)
             };
-            let mut ic = vm.prepared.ics[pid][ic_i];
+            let mut ic = ShapeIc::new();
             let res = heap
                 .set_property_ic_invoker(vm, target, key, value, &mut ic)
                 .map(|()| JsValue::UNDEFINED);
-            vm.prepared.ics[pid][ic_i] = ic;
-            if res.is_ok()
-                && let Some(from_shape) = pre_state
-            {
-                vm.prepared.ic_ext[pid][ic_i]
-                    .try_populate_transition_store(heap, oid, from_shape, key);
+            if res.is_ok() {
+                if ic.shape_id != IC_UNINITIALIZED {
+                    vm.prepared.ics[pid][ic_i] = ic;
+                }
+                if let Some(from_shape) = pre_state {
+                    vm.prepared.vm_ics[pid][ic_i].update_write(heap, oid, from_shape, key, &ic);
+                }
             }
             (*ctx).refresh_views();
             return (*ctx).finish(res);
@@ -851,7 +854,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
         if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
-            (*ctx).heap().get_object_mut(oid).prototype = Some(pid);
+            (*ctx).heap().set_object_prototype(oid, Some(pid));
         }
     }
 }
@@ -1063,21 +1066,18 @@ unsafe extern "C" fn sje_rt_call_method(
                 let vm = (*ctx).vm();
                 let pid = proto_id as usize;
                 let ic_i = ic_idx as usize;
-                let ic_ref = &vm.prepared.ics[pid][ic_i];
-                if let Some(m) = heap
-                    .get_object_prop_ic_fast(oid, ic_ref)
-                    .or_else(|| vm.prepared.ic_ext[pid][ic_i].get_proto_prop_fast(heap, oid))
-                {
+                if let Some(m) = vm.prepared.vm_ics[pid][ic_i].get_prop_fast(heap, oid) {
                     (m, false)
                 } else {
                     let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
-                    let mut ic = *ic_ref;
+                    let mut ic = ShapeIc::new();
                     let res = heap.get_property_ic_invoker(vm, recv, key, &mut ic);
-                    vm.prepared.ics[pid][ic_i] = ic;
                     match res {
                         Ok(m) => {
-                            vm.prepared.ic_ext[pid][ic_i]
-                                .try_populate_proto_read(heap, oid, key, &ic);
+                            if ic.shape_id != IC_UNINITIALIZED {
+                                vm.prepared.ics[pid][ic_i] = ic;
+                            }
+                            vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
                             (m, true)
                         }
                         Err(e) => {
