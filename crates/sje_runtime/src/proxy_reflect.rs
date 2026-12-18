@@ -1,7 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
-use sje_value::{JsValue, ObjId, format_js_number};
+use sje_value::{ArrId, JsValue, ObjId, format_js_number};
 
 use crate::{
     error::{JsError, JsResult},
@@ -483,11 +483,7 @@ impl Heap {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.length {
                     let new_len = self.to_uint32_val(val) as usize;
-                    self.get_array_mut(aid)
-                        .elements
-                        .resize(new_len, JsValue::UNDEFINED);
-                    self.sync_array_view(aid);
-                    return Ok(true);
+                    return Ok(self.set_array_length(aid, new_len));
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     if let Some(extra) = self.get_array(aid).extra_props
@@ -1109,32 +1105,7 @@ impl Heap {
                     }
                     if let Some(v) = value {
                         let requested_len = self.to_uint32_val(v) as usize;
-                        let mut final_len = requested_len;
-                        let mut truncated_all = true;
-                        if let Some(extra) = self.get_array(aid).extra_props {
-                            let mut indices: Vec<(usize, sje_value::StrId)> = self
-                                .object_own_all_keys(extra)
-                                .into_iter()
-                                .filter_map(|k| {
-                                    parse_canonical_array_index(self.get_str(k))
-                                        .filter(|&i| i >= requested_len)
-                                        .map(|i| (i, k))
-                                })
-                                .collect();
-                            indices.sort_by_key(|a| std::cmp::Reverse(a.0));
-                            for (i, k) in indices {
-                                if !self.delete_object_prop(extra, k) {
-                                    final_len = i + 1;
-                                    truncated_all = false;
-                                    break;
-                                }
-                            }
-                        }
-                        self.get_array_mut(aid)
-                            .elements
-                            .resize(final_len, JsValue::UNDEFINED);
-                        self.sync_array_view(aid);
-                        if !truncated_all {
+                        if !self.set_array_length(aid, requested_len) {
                             return Ok(false);
                         }
                     }
@@ -1276,6 +1247,40 @@ impl Heap {
                 .is_ok());
         }
         Ok(false)
+    }
+
+    /// Sets an array's `length` using descriptor-aware truncation.
+    ///
+    /// Deletes configurable element descriptors at or above `requested_len` in
+    /// descending index order and stops before any non-configurable element,
+    /// returning `false` if truncation stopped early.
+    pub(crate) fn set_array_length(&mut self, aid: ArrId, requested_len: usize) -> bool {
+        let mut final_len = requested_len;
+        let mut truncated_all = true;
+        if let Some(extra) = self.get_array(aid).extra_props {
+            let mut indices: Vec<(usize, sje_value::StrId)> = self
+                .object_own_all_keys(extra)
+                .into_iter()
+                .filter_map(|k| {
+                    parse_canonical_array_index(self.get_str(k))
+                        .filter(|&i| i >= requested_len)
+                        .map(|i| (i, k))
+                })
+                .collect();
+            indices.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (i, k) in indices {
+                if !self.delete_object_prop(extra, k) {
+                    final_len = i + 1;
+                    truncated_all = false;
+                    break;
+                }
+            }
+        }
+        self.get_array_mut(aid)
+            .elements
+            .resize(final_len, JsValue::UNDEFINED);
+        self.sync_array_view(aid);
+        truncated_all
     }
 }
 

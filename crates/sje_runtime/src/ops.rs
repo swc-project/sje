@@ -1444,10 +1444,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
                     let new_len = self.to_uint32_val(value) as usize;
-                    self.get_array_mut(aid)
-                        .elements
-                        .resize(new_len, JsValue::UNDEFINED);
-                    self.sync_array_view(aid);
+                    let _ = self.set_array_length(aid, new_len);
                     return Ok(());
                 }
                 if let Ok(idx) = self.get_str(key).parse::<usize>() {

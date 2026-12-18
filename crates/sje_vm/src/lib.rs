@@ -1032,6 +1032,16 @@ mod tests {
             "const a = [1, 2]; Reflect.defineProperty(a, '0', { get() { a.length = 0; return 1; }, enumerable: true, configurable: true });\nObject.entries(a).map((e) => e.join(':')).join(',');",
         );
         assert_eq!(out, "0:1");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 2, configurable: false }); Reflect.defineProperty(a, '1', { value: 3, configurable: true });\n[Reflect.set(a, 'length', 0), a.length, a[0], a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "false,1,2,true,true");
+
+        let out = run_js(
+            "const a = [1, 2]; Reflect.defineProperty(a, '0', { value: 2, configurable: false }); Reflect.defineProperty(a, '1', { value: 3, configurable: true }); a.length = 0;\n[a.length, a[0], a[1] === undefined, Reflect.getOwnPropertyDescriptor(a, '1') === undefined].join(',');",
+        );
+        assert_eq!(out, "1,2,true,true");
     }
 
     fn run_js_with_gc(src: &str) -> String {
