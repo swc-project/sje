@@ -476,6 +476,11 @@ mod tests {
             "let e1 = '', e2 = '', e3 = ''; try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]() { throw new Error('stop'); } }); } catch (e) { e1 = e.message; } try { new Uint8Array({ length: 1, 0: 7, get [Symbol.iterator]() { throw new Error('getter'); } }); } catch (e) { e2 = e.message; } try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]: 42 }); } catch (e) { e3 = e.name; } [e1, e2, e3, new Uint8Array({ length: 2, 0: 7, 1: 9 }).join(',')].join('|');",
         );
         assert_eq!(out, "stop|getter|TypeError|7,9");
+
+        let out = run_js(
+            "const ctx = { mul: 3 }; const a = Uint8Array.from({ length: 2, 0: 7, 1: 4 }, function(v, i) { return v * this.mul + i; }, ctx); let cbErr = '', nullErr = ''; try { Uint8Array.from([], 123); } catch (e) { cbErr = e.name; } try { Uint8Array.from(null); } catch (e) { nullErr = e.name; } [Uint8Array.from({ length: 1, 0: 7 }).join(','), a.join(','), cbErr, nullErr].join('|');",
+        );
+        assert_eq!(out, "7|21,13|TypeError|TypeError");
     }
 
     #[test]

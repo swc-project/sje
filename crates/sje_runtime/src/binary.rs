@@ -1720,7 +1720,19 @@ fn ta_static_from(
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
     let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let mut items = heap.collect_iterable(invoker, src)?;
+    if let Some(cb) = map_fn
+        && !heap.is_callable_val(cb)
+    {
+        return Err(JsError::type_error(
+            "TypedArray.from mapping callback is not a function",
+        ));
+    }
+    if src.is_nullish() {
+        return Err(JsError::type_error(
+            "Cannot convert undefined or null to object",
+        ));
+    }
+    let mut items = collect_iterable_or_array_like(heap, invoker, src)?;
     if let Some(cb) = map_fn {
         for (i, item) in items.iter_mut().enumerate() {
             *item = invoker.invoke(heap, cb, this_arg, &[*item, JsValue::from_i32(i as i32)])?;
