@@ -1,5 +1,6 @@
 //! Register bytecode VM for SJE.
 
+mod packed;
 mod vm;
 
 pub use vm::{PreparedFuncMeta, PreparedModule, Vm, VmIc};
@@ -3670,6 +3671,324 @@ mod tests {
         );
         assert_eq!(out, "310");
         assert!(gcs > 0);
+    }
+
+    #[test]
+    fn packed_bytecode_lowering_and_specialization() {
+        use crate::packed::{
+            OP_CALL_PUSH_1, OP_GE_JUMP_FALSE_FWD, OP_GET_LENGTH, OP_GT_INT_IMM_JUMP_FALSE_FWD,
+            OP_GT_JUMP_FALSE_FWD, OP_JUMP_BACK, OP_JUMP_FWD, OP_ORIG, PackedInstr,
+        };
+
+        assert_eq!(std::mem::size_of::<PackedInstr>(), 8);
+
+        let prepare_ops = |src: &str| -> (Vec<Vec<u8>>, bool) {
+            let module = compile_source(src, "packed_test.js").unwrap();
+            let mut heap = Heap::new();
+            let vm = Vm::new(module, &mut heap);
+            let aligned = vm.prepared.packed_code.len() == vm.prepared.module.functions.len()
+                && vm
+                    .prepared
+                    .packed_code
+                    .iter()
+                    .zip(&vm.prepared.module.functions)
+                    .all(|(p, f)| p.len() == f.code.len());
+            let ops = vm
+                .prepared
+                .packed_code
+                .iter()
+                .map(|code| code.iter().map(|i| i.op()).collect())
+                .collect();
+            (ops, aligned)
+        };
+
+        let has_op = |ops: &[Vec<u8>], target: u8| ops.iter().any(|f| f.contains(&target));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(x) { let s = 0; for (let i = 0; i < 10; i++) { if (x > 4) s += 1; } return s; }\nf(5);",
+        );
+        assert!(aligned);
+        assert!(has_op(&ops, OP_GT_INT_IMM_JUMP_FALSE_FWD));
+        assert!(has_op(&ops, OP_JUMP_BACK));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(a, b) { let r = 0; if (a > b) r = 1; else r = 2; return r; }\nf(3, 2);",
+        );
+        assert!(aligned);
+        assert!(has_op(&ops, OP_GT_JUMP_FALSE_FWD));
+        assert!(has_op(&ops, OP_JUMP_FWD));
+
+        let (ops, aligned) =
+            prepare_ops("function f(a, b) { if (a >= b) return 1; return 0; }\nf(2, 2);");
+        assert!(aligned);
+        assert!(has_op(&ops, OP_GE_JUMP_FALSE_FWD));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(a, b) { const gt = a > b; if (gt) { return gt; } return gt; }\n[f(5, 2), f(1, 2)].join(',');",
+        );
+        assert!(aligned);
+        assert!(!has_op(&ops, OP_GT_JUMP_FALSE_FWD));
+        assert!(!has_op(&ops, OP_GT_INT_IMM_JUMP_FALSE_FWD));
+
+        let run_live_gt = |call: &str| {
+            run_js(&format!(
+                "function f(a, b) {{ const gt = a > b; if (gt) return 'T:' + gt; return 'F:' + gt; }}\n{call}"
+            ))
+        };
+
+        let out = run_live_gt("f(5, 2)");
+        assert_eq!(out, "T:true");
+
+        let out = run_live_gt("f(1, 2)");
+        assert_eq!(out, "F:false");
+
+        let out = run_live_gt("f(NaN, 2)");
+        assert_eq!(out, "F:false");
+
+        let run_live_imm = |call: &str| {
+            run_js(&format!(
+                "function f(x) {{ const gt = x > 4; if (gt) return 'T:' + gt; return 'F:' + gt; }}\n{call}"
+            ))
+        };
+
+        let out = run_live_imm("f(5)");
+        assert_eq!(out, "T:true");
+
+        let out = run_live_imm("f(4)");
+        assert_eq!(out, "F:false");
+
+        let out = run_live_imm("f(NaN)");
+        assert_eq!(out, "F:false");
+
+        let run_try_gt = |call: &str| {
+            run_js(&format!(
+                "function f(a, b) {{ let gt = false; try {{ gt = a > b; if (gt) throw 'hit'; }} catch (e) {{ return e + ':' + gt; }} return 'ok:' + gt; }}\n{call}"
+            ))
+        };
+
+        let out = run_try_gt("f(5, 2)");
+        assert_eq!(out, "hit:true");
+
+        let out = run_try_gt("f(1, 2)");
+        assert_eq!(out, "ok:false");
+
+        let run_gt_imm = |arg: &str| {
+            run_js(&format!(
+                "function gtImm(x) {{ if (x > 4) return 1; return 0; }}\ngtImm({arg})"
+            ))
+        };
+
+        let out = run_gt_imm("5");
+        assert_eq!(out, "1");
+
+        let out = run_gt_imm("4.5");
+        assert_eq!(out, "1");
+
+        let out = run_gt_imm("4");
+        assert_eq!(out, "0");
+
+        let out = run_gt_imm("NaN");
+        assert_eq!(out, "0");
+
+        let out = run_gt_imm("Infinity");
+        assert_eq!(out, "1");
+
+        let out = run_gt_imm("-Infinity");
+        assert_eq!(out, "0");
+
+        let out = run_gt_imm("'5'");
+        assert_eq!(out, "1");
+
+        let out = run_gt_imm("5n");
+        assert_eq!(out, "1");
+
+        let run_gt = |args: &str| {
+            run_js(&format!(
+                "function gtReg(a, b) {{ if (a > b) return 1; return 0; }}\ngtReg({args})"
+            ))
+        };
+
+        let out = run_gt("NaN, 1");
+        assert_eq!(out, "0");
+
+        let out = run_gt("1, NaN");
+        assert_eq!(out, "0");
+
+        let out = run_gt("NaN, NaN");
+        assert_eq!(out, "0");
+
+        let out = run_gt("3, 2");
+        assert_eq!(out, "1");
+
+        let run_ge = |args: &str| {
+            run_js(&format!(
+                "function geReg(a, b) {{ if (a >= b) return 1; return 0; }}\ngeReg({args})"
+            ))
+        };
+
+        let out = run_ge("NaN, 0");
+        assert_eq!(out, "0");
+
+        let out = run_ge("0, NaN");
+        assert_eq!(out, "0");
+
+        let out = run_ge("0, 0");
+        assert_eq!(out, "1");
+
+        let out = run_ge("-1, 0");
+        assert_eq!(out, "0");
+
+        let (ops, aligned) =
+            prepare_ops("function f(t, x) { return t.push(x); }\nconst a = []; f(a, 1);");
+        assert!(aligned);
+        assert!(has_op(&ops, OP_CALL_PUSH_1));
+
+        let run_push = |body: &str| {
+            run_js(&format!(
+                "function doPush(target, x) {{ return target.push(x); }}\n{body}"
+            ))
+        };
+
+        let out = run_push("const a = [];\nconst r = doPush(a, 3);\n`${r},${a[0]}`");
+        assert_eq!(out, "1,3");
+
+        let out = run_push(
+            "const o = { items: [], push(x) { this.items.push(x * 10); return 100 + x; } };\nconst r = doPush(o, 4);\n`${r},${o.items[0]}`",
+        );
+        assert_eq!(out, "104,40");
+
+        let out = run_push(
+            "Array.prototype.push = function(x) { this.last = x; return 200 + x; };\nconst o = Object.create(Array.prototype);\nconst r = doPush(o, 5);\n`${r},${o.last}`",
+        );
+        assert_eq!(out, "205,5");
+
+        let out = run_push(
+            "let err = '';\ntry { doPush(Object.freeze([1]), 2); } catch (e) { err = e.name; }\nerr",
+        );
+        assert_eq!(out, "TypeError");
+
+        let (ops, aligned) = prepare_ops("function len(x) { return x.length; }\nlen([1, 2]);");
+        assert!(aligned);
+        assert!(has_op(&ops, OP_GET_LENGTH));
+
+        let run_len =
+            |expr: &str| run_js(&format!("function len(x) {{ return x.length; }}\n{expr}"));
+
+        let out = run_len("len([])");
+        assert_eq!(out, "0");
+
+        let out = run_len("len([1, 2, 3])");
+        assert_eq!(out, "3");
+
+        let out = run_len("len('')");
+        assert_eq!(out, "0");
+
+        let out = run_len("len('hello')");
+        assert_eq!(out, "5");
+
+        let out = run_len("len('😀')");
+        assert_eq!(out, "2");
+
+        let out = run_len("len({ length: 42 })");
+        assert_eq!(out, "42");
+
+        let out = run_len("len({ get length() { return 77; } })");
+        assert_eq!(out, "77");
+
+        let out = run_len("len(Object.create({ length: 88 }))");
+        assert_eq!(out, "88");
+
+        let out = run_len("len(new Uint8Array(5))");
+        assert_eq!(out, "5");
+
+        let out = run_len("function f() { return len(arguments); }\nf(1, 2, 3, 4)");
+        assert_eq!(out, "4");
+
+        let out = run_len("let err = '';\ntry { len(null); } catch (e) { err = e.name; }\nerr");
+        assert_eq!(out, "TypeError");
+
+        let (ops, aligned) = prepare_ops("const r = /ab+/g;\nr.test('abb');");
+        assert!(aligned);
+        assert!(has_op(&ops, OP_ORIG));
+
+        let out = run_js("const r = /ab+/g;\ntypeof r");
+        assert_eq!(out, "object");
+
+        let out = run_js("const r = /ab+/g;\nr.test('abb')");
+        assert_eq!(out, "true");
+
+        let out = run_js("2 ** 5");
+        assert_eq!(out, "32");
+
+        let out = run_js("'a' in { a: 1 }");
+        assert_eq!(out, "true");
+
+        let wide_src = {
+            let mut decls =
+                String::from("function add1(x) { return x + 1; }\nfunction wide(seed) {\n");
+            for i in 0..270 {
+                decls.push_str(&format!("let v{i} = seed + {i};\n"));
+            }
+            decls.push_str("let sum = 0;\nfor (let i = 0; i < 3; i++) {\nif (v265 > 260) { sum += v0 + v255 + v269; }\n}\nconst obj = { x: v268 };\nconst called = add1(v267);\nconst arr = [];\narr.push(v266);\nreturn [sum, obj.x, v260 - v259, v261 * 2, called, arr[0]].join(',');\n}\nwide(10);");
+            decls
+        };
+        let (ops, aligned) = prepare_ops(&wide_src);
+        assert!(aligned);
+        assert!(has_op(&ops, OP_ORIG));
+        let out = run_js(&wide_src);
+        assert_eq!(out, "1662,278,1,542,278,276");
+
+        let run_gen = |driver: &str| {
+            run_js(&format!(
+                "function* gen(limit) {{ const log = []; try {{ for (let i = 0; i < limit; i++) {{ if (i > 1) log.push('gt:' + i); const sent = yield i * 10; log.push('s:' + sent); }} }} catch (e) {{ log.push('catch:' + e); yield -1; }} finally {{ log.push('fin'); }} return log.join('|'); }}\n{driver}"
+            ))
+        };
+
+        let out = run_gen(
+            "const g = gen(4);\n[g.next().value, g.next('a').value, g.next('b').value, g.next('c').value, g.next('d').value].join(',')",
+        );
+        assert_eq!(out, "0,10,20,30,s:a|s:b|gt:2|s:c|gt:3|s:d|fin");
+
+        let out = run_gen(
+            "const g = gen(4);\n[g.next().value, g.return('stop').value, g.next().done].join(',')",
+        );
+        assert_eq!(out, "0,stop,true");
+
+        let out = run_gen(
+            "const g = gen(4);\n[g.next().value, g.throw('boom').value, g.next().value].join(',')",
+        );
+        assert_eq!(out, "0,-1,catch:boom|fin");
+
+        let run_aligned = |src: &str| -> (String, bool) {
+            let module = compile_source(src, "eval_packed.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let val = vm.run(&mut heap).unwrap();
+            let aligned = vm.prepared.packed_code.len() == vm.prepared.module.functions.len()
+                && vm
+                    .prepared
+                    .packed_code
+                    .iter()
+                    .zip(&vm.prepared.module.functions)
+                    .all(|(p, f)| p.len() == f.code.len());
+            (heap.value_to_string(val), aligned)
+        };
+
+        let (out, aligned) = run_aligned(
+            "eval('const a = []; for (let i = 0; i < 6; i++) { if (i > 2) a.push(i); } a.length + \":\" + a.join(\"-\")')",
+        );
+        assert!(aligned);
+        assert_eq!(out, "3:3-4-5");
+
+        let (out, aligned) =
+            run_aligned("new Function('x', 'if (x > 4) return x * 2; return x;')(5)");
+        assert!(aligned);
+        assert_eq!(out, "10");
+
+        let (out, aligned) =
+            run_aligned("new Function('x', 'if (x > 4) return x * 2; return x;')(3)");
+        assert!(aligned);
+        assert_eq!(out, "3");
     }
 
     #[test]

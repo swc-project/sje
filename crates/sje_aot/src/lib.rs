@@ -1341,6 +1341,64 @@ mod tests {
         assert!(gcs > 0);
     }
 
+    #[test]
+    fn aot_proto_read_and_transition_store_ic() {
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",
+        );
+        assert_eq!(vm, "15,30,14,28");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(v) { this.v = v; }\nBox.prototype.tag = 10;\nfunction readTag(b) { return b.tag; }\nconst b = new Box(1);\nconst a = readTag(b) + readTag(b);\nBox.prototype.tag = 20;\nconst c = readTag(b);\nb.tag = 30;\nconst d = readTag(b);\n[a, c, d].join(',');",
+        );
+        assert_eq!(vm, "20,20,30");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function ProtoDel() {}\nProtoDel.prototype.m = function() { return 1; };\nfunction callM(o) { return typeof o.m === 'function' ? o.m() : -1; }\nconst p = new ProtoDel();\nconst a = callM(p) + callM(p);\ndelete ProtoDel.prototype.m;\nconst b = callM(p);\n[a, b].join(',');",
+        );
+        assert_eq!(vm, "2,-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Holder(v) { this.v = v; }\nHolder.prototype.read = function() { return this.v; };\nfunction callRead(h) { return h.read(); }\nfunction getRead(h) { return h.read; }\nconst h = new Holder(3);\nconst r1 = callRead(h) + callRead(h);\nconst alt = { read: function() { return this.v * 10; } };\nObject.setPrototypeOf(h, alt);\nconst r2 = callRead(h);\nglobalThis.gets = 0;\nObject.defineProperty(alt, 'read', { get: function() { globalThis.gets++; return function() { return this.v * 100; }; } });\nconst r3 = callRead(h);\nconst r4 = getRead(h).call(h);\n[r1, r2, r3, r4, globalThis.gets].join(',');",
+        );
+        assert_eq!(vm, "6,30,300,300,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Pair(x, y) { this.x = x; this.y = y; }\nconst a = new Pair(1, 2);\nconst b = new Pair(3, 4);\nglobalThis.setterHits = 0;\nObject.defineProperty(Pair.prototype, 'x', { set: function(v) { globalThis.setterHits += v; }, get: function() { return -1; } });\nconst c = new Pair(5, 6);\n[a.x, b.x, c.x, c.y, globalThis.setterHits, c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "1,3,-1,6,5,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function FrozenProto(x, y) { this.x = x; this.y = y; }\nconst a = new FrozenProto(1, 2);\nconst b = new FrozenProto(3, 4);\nFrozenProto.prototype.x = 99;\nObject.freeze(FrozenProto.prototype);\nconst c = new FrozenProto(5, 6);\n[a.x, b.x, c.x, c.y, c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "1,3,99,6,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Wide(n) { this.a = n; this.b = n + 1; this.c = n + 2; this.d = n + 3; this.e = n + 4; this.f = n + 5; }\nfunction sumWide(w) { return w.a + w.b + w.c + w.d + w.e + w.f; }\nlet total = 0;\nfor (let i = 0; i < 10; i++) total += sumWide(new Wide(i));\ntotal;",
+        );
+        assert_eq!(vm, "420");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function strMethods(s) { return s.indexOf('b') + s.toUpperCase().length + s.toLowerCase().split(',').join(':').length; }\nstrMethods('a,b,c');",
+        );
+        assert_eq!(vm, "12");
+        assert_eq!(vm, aot);
+
+        let (out, heap) = run_all_native_with_gc_threshold(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction readTag(o) { return o.tag; }\nfunction run(n) { let p = new Point(0, 0); const d = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(d); return p.x + p.y; }\nlet total = run(40);\nfor (let i = 0; i < 20; i++) { let proto = { tag: i }; let inst = Object.create(proto); total += readTag(inst); proto = null; inst = null; }\ntotal;",
+            1,
+        );
+        assert_eq!(out, "310");
+        assert!(heap.gc_collections > 0);
+    }
+
     fn run_both_pure_i32(src: &str) -> (String, String) {
         run_both_with(src, |module, engine| {
             assert_all_native(module, engine);
