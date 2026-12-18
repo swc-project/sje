@@ -4,6 +4,11 @@
 
 - Private (`publish = false`) Rust crates use version `0.0.0`.
 
+## SIMD
+
+- Write SIMD code with the [`fearless_simd`](https://crates.io/crates/fearless_simd) crate.
+  Do not use `core::arch` or `std::arch` intrinsics, `std::simd`, or other SIMD crates directly.
+
 ## Testing
 
 ### Adding Rust Unit Tests
