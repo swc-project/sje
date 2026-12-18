@@ -293,6 +293,17 @@ mod tests {
             "const m = new Map([['a', 1], ['b', 2]]); const pairs = []; for (const [k, v] of m) pairs.push(k + '=' + v); pairs.join(',');",
         );
         assert_eq!(out, "a=1,b=2");
+
+        let out = run_js("function* g() { return 7; }\nconst [x = 9] = g(); x;");
+        assert_eq!(out, "9");
+
+        let out = run_js("function* g() { return 7; }\nconst [y] = g(); String(y);");
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "function* g() { yield 1; return 7; }\nlet a, b, c; [a, b = 9, c] = g(); [a, b, String(c)].join(',');",
+        );
+        assert_eq!(out, "1,9,undefined");
     }
 
     #[test]

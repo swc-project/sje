@@ -1686,7 +1686,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         dst_done: done_reg,
                         iter: iter_reg,
                     });
-                    let after_step = self.cur_mut().emit(Instr::Jump { target: 0 });
+                    let after_step = self.cur_mut().emit(Instr::JumpIfFalse {
+                        cond: done_reg,
+                        target: 0,
+                    });
                     let done_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip_step, done_pc);
                     self.cur_mut().emit(Instr::LoadUndef { dst: item_reg });
