@@ -598,5 +598,31 @@ mod tests {
             Some(1),
         );
         assert_eq!(out, "1");
+
+        let out = run_esm(
+            "import { load, loadEval, metaUrl } from './lib/helper.mjs'; const a = await load(); const b = await loadEval(); export default [a.from, b.from, metaUrl()].join('|');",
+            &[
+                ("dep.mjs", "export const from = 'root';"),
+                ("lib/dep.mjs", "export const from = 'lib';"),
+                (
+                    "lib/helper.mjs",
+                    "export function load() { return import('./dep.mjs'); } export function loadEval() { return eval(\"import('./dep.mjs')\"); } export function metaUrl() { return import.meta.url; }",
+                ),
+            ],
+        );
+        assert_eq!(out, "lib|lib|lib/helper.mjs");
+
+        let out = run_esm(
+            "import { later } from './lib/helper.mjs'; Promise.resolve().then(() => later().then(v => console.log(v)));",
+            &[
+                ("dep.mjs", "export const from = 'root';"),
+                ("lib/dep.mjs", "export const from = 'lib';"),
+                (
+                    "lib/helper.mjs",
+                    "export async function later() { const m = await import('./dep.mjs'); return m.from + ':' + import.meta.url; }",
+                ),
+            ],
+        );
+        assert_eq!(out, "lib:lib/helper.mjs");
     }
 }

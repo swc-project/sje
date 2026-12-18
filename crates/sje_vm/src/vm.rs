@@ -125,6 +125,7 @@ pub struct Vm {
     regs: Vec<JsValue>,
     frames: Vec<CallFrame>,
     module_cache: HashMap<String, ObjId>,
+    module_key_by_ns: HashMap<ObjId, String>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: HashMap<String, String>,
     module_stack: Vec<String>,
@@ -139,6 +140,7 @@ impl Vm {
             regs: Vec::with_capacity(4096),
             frames: Vec::with_capacity(128),
             module_cache: HashMap::new(),
+            module_key_by_ns: HashMap::new(),
             module_meta: HashMap::new(),
             virtual_modules: HashMap::new(),
             module_stack: Vec::new(),
@@ -160,11 +162,13 @@ impl Vm {
         let key = self.canonical_entry_key(entry_path);
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
+        self.module_key_by_ns.insert(ns, key.clone());
         self.module_stack.push(key.clone());
         let res = self.call_module_proto(heap, 0, ns);
         self.module_stack.pop();
         if let Err(err) = res {
             self.module_cache.remove(&key);
+            self.module_key_by_ns.remove(&ns);
             return Err(err);
         }
         if !heap.microtasks.is_empty() {
@@ -193,11 +197,22 @@ impl Vm {
             .unwrap_or_else(|_| entry_path.to_owned())
     }
 
+    fn current_module_key(&self) -> Option<&str> {
+        for frame in self.frames.iter().rev() {
+            if let Some(ns) = frame.module_exports()
+                && let Some(key) = self.module_key_by_ns.get(&ns)
+            {
+                return Some(key.as_str());
+            }
+        }
+        self.module_stack.last().map(String::as_str)
+    }
+
     fn resolve_module_key(&self, spec: &str) -> String {
         if self.virtual_modules.contains_key(spec) || self.module_cache.contains_key(spec) {
             return spec.to_owned();
         }
-        if let Some(referrer) = self.module_stack.last()
+        if let Some(referrer) = self.current_module_key()
             && (spec.starts_with("./") || spec.starts_with("../"))
         {
             let joined = normalize_relative_spec(referrer, spec);
@@ -251,11 +266,13 @@ impl Vm {
         };
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
+        self.module_key_by_ns.insert(ns, key.clone());
         if is_json || key.ends_with(".json") {
             let parsed = match sje_runtime::json::json_parse(heap, &source) {
                 Ok(v) => v,
                 Err(e) => {
                     self.module_cache.remove(&key);
+                    self.module_key_by_ns.remove(&ns);
                     return Err(e);
                 }
             };
@@ -267,6 +284,7 @@ impl Vm {
             Ok(m) => m,
             Err(e) => {
                 self.module_cache.remove(&key);
+                self.module_key_by_ns.remove(&ns);
                 return Err(JsError::syntax_error(e.message));
             }
         };
@@ -276,6 +294,7 @@ impl Vm {
         self.module_stack.pop();
         if let Err(err) = res {
             self.module_cache.remove(&key);
+            self.module_key_by_ns.remove(&ns);
             return Err(err);
         }
         Ok(ns)
@@ -2133,9 +2152,8 @@ impl Vm {
                 }
                 Instr::LoadImportMeta { dst } => {
                     let key = self
-                        .module_stack
-                        .last()
-                        .cloned()
+                        .current_module_key()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "<module>".to_owned());
                     let meta_oid = if let Some(&oid) = self.module_meta.get(&key) {
                         oid
