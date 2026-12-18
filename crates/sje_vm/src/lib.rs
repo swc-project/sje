@@ -822,6 +822,16 @@ mod tests {
         );
         assert_eq!(out, "true,true,fi,true");
 
+        let out = run_js_with_gc(
+            "String.prototype.normalize.call({ toString() { return 'x'.repeat(32); } }, { toString() { for (let i = 0; i < 64; i++) { const junk = 'y'.repeat(32) + i; } return 'NFC'; } });",
+        );
+        assert_eq!(out, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+
+        let out = run_js_with_gc(
+            "String.prototype.normalize.call({ toString() { return 'e\\u0301'.repeat(16); } }, { toString() { for (let i = 0; i < 64; i++) { const junk = 'z'.repeat(32) + i; } return 'NFC'; } }) === '\\u00e9'.repeat(16);",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js(
             "[(9.99).toPrecision(2), (99.9).toPrecision(2), (0.000000999).toPrecision(2), (-9.99).toPrecision(2), (5).toPrecision(1)].join('|');",
         );

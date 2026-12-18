@@ -1532,7 +1532,10 @@ fn install_extended_string(heap: &mut Heap) {
             let sid = h.to_string_checked(inv, t)?;
             let form = match a.first().copied() {
                 Some(f) if !f.is_undefined() => {
-                    let fsid = h.to_string_checked(inv, f)?;
+                    let root_mark = h.push_gc_root(JsValue::from_str_id(sid));
+                    let fsid_res = h.to_string_checked(inv, f);
+                    h.truncate_gc_roots(root_mark);
+                    let fsid = fsid_res?;
                     h.get_str(fsid).to_owned()
                 }
                 _ => "NFC".to_owned(),
