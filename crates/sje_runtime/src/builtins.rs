@@ -25,6 +25,7 @@ pub fn install_builtins(heap: &mut Heap) {
     register_global_fn(heap, "isFinite", 1, global_is_finite);
     register_global_fn(heap, "parseInt", 2, global_parse_int);
     register_global_fn(heap, "parseFloat", 1, global_parse_float);
+    register_global_fn(heap, "eval", 1, global_eval);
     register_global_fn(heap, "Boolean", 1, builtin_boolean);
 
     install_symbol(heap);
@@ -41,6 +42,7 @@ pub fn install_builtins(heap: &mut Heap) {
     install_date_and_performance(heap);
     install_errors(heap);
     install_function_methods(heap);
+    install_disposable_stacks(heap);
 }
 
 fn register_global_fn(heap: &mut Heap, name: &str, arity: u16, func: NativeFn) {
@@ -413,6 +415,7 @@ fn install_errors(heap: &mut Heap) {
     register_global_fn(heap, "ReferenceError", 1, reference_error_ctor);
     register_global_fn(heap, "RangeError", 1, range_error_ctor);
     register_global_fn(heap, "SyntaxError", 1, syntax_error_ctor);
+    register_global_fn(heap, "SuppressedError", 3, suppressed_error_ctor);
 }
 
 fn install_function_methods(heap: &mut Heap) {
@@ -426,6 +429,317 @@ fn install_function_methods(heap: &mut Heap) {
     heap.function_methods.insert(k_call, call_id);
     heap.function_methods.insert(k_apply, apply_id);
     heap.function_methods.insert(k_bind, bind_id);
+
+    let fn_ctor_obj = heap.alloc_object();
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(fn_ctor_obj, proto_key, JsValue::from_obj_id(proto));
+    let call_fn = heap.register_native_fn("Function", 1, builtin_function_ctor);
+    let call_key = heap.intern("__call__");
+    heap.set_object_prop(fn_ctor_obj, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.set_global("Function", JsValue::from_obj_id(fn_ctor_obj));
+}
+
+fn install_disposable_stacks(heap: &mut Heap) {
+    let proto = heap.alloc_object();
+    install_method_on_obj(heap, proto, "use", 1, disposable_stack_use);
+    install_method_on_obj(heap, proto, "adopt", 2, disposable_stack_adopt);
+    install_method_on_obj(heap, proto, "defer", 1, disposable_stack_defer);
+    install_method_on_obj(heap, proto, "dispose", 0, disposable_stack_dispose);
+    install_method_on_obj(heap, proto, "move", 0, disposable_stack_move);
+    let dispose_sym = heap.well_known_symbols.dispose;
+    let k_dispose = heap.intern("dispose");
+    let disp_fn = heap.get_object_prop(proto, k_dispose);
+    heap.set_object_symbol_prop(proto, dispose_sym, disp_fn);
+
+    let ctor = heap.alloc_object();
+    let proto_key = heap.well_known.prototype;
+    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
+    let call_fn = heap.register_native_fn("DisposableStack", 0, disposable_stack_ctor);
+    let call_key = heap.intern("__call__");
+    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.set_global("DisposableStack", JsValue::from_obj_id(ctor));
+
+    // AsyncDisposableStack shares the same stack mechanics with asyncDispose alias.
+    let aproto = heap.alloc_object();
+    install_method_on_obj(heap, aproto, "use", 1, disposable_stack_use);
+    install_method_on_obj(heap, aproto, "adopt", 2, disposable_stack_adopt);
+    install_method_on_obj(heap, aproto, "defer", 1, disposable_stack_defer);
+    install_method_on_obj(heap, aproto, "disposeAsync", 0, disposable_stack_dispose);
+    install_method_on_obj(heap, aproto, "move", 0, disposable_stack_move);
+    let adispose_sym = heap.well_known_symbols.async_dispose;
+    let k_dispose_async = heap.intern("disposeAsync");
+    let adisp_fn = heap.get_object_prop(aproto, k_dispose_async);
+    heap.set_object_symbol_prop(aproto, adispose_sym, adisp_fn);
+
+    let actor = heap.alloc_object();
+    heap.set_object_prop(actor, proto_key, JsValue::from_obj_id(aproto));
+    let acall_fn = heap.register_native_fn("AsyncDisposableStack", 0, async_disposable_stack_ctor);
+    heap.set_object_prop(actor, call_key, JsValue::from_native_fn_id(acall_fn));
+    heap.set_global("AsyncDisposableStack", JsValue::from_obj_id(actor));
+}
+
+fn global_eval(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(sid) = arg.as_str_id() else {
+        return Ok(arg);
+    };
+    let code = heap.get_str(sid).to_owned();
+    invoker.eval_source(heap, &code)
+}
+
+fn builtin_function_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (params, body) = if args.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let mut p = Vec::with_capacity(args.len() - 1);
+        for &a in &args[..args.len() - 1] {
+            p.push(heap.value_to_string(a));
+        }
+        let b = heap.value_to_string(*args.last().unwrap());
+        (p.join(","), b)
+    };
+    let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    invoker.eval_source(heap, &src)
+}
+
+fn suppressed_error_ctor(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let err = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let suppressed = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let msg = args
+        .get(2)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| heap.value_to_string(v))
+        .unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
+    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+    let k_name = heap.well_known.name;
+    let k_msg = heap.well_known.message;
+    let k_err = heap.intern("error");
+    let k_sup = heap.intern("suppressed");
+    let name_val = JsValue::from_str_id(heap.intern("SuppressedError"));
+    let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
+    heap.set_object_prop(obj, k_name, name_val);
+    heap.set_object_prop(obj, k_msg, msg_val);
+    heap.set_object_prop(obj, k_err, err);
+    heap.set_object_prop(obj, k_sup, suppressed);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn disposable_stack_ctor(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let k_ctor = heap.intern("DisposableStack");
+    let ctor_val = heap.get_global(k_ctor).unwrap_or(JsValue::UNDEFINED);
+    let proto = ctor_val.as_obj_id().and_then(|c| {
+        heap.get_object_prop(c, heap.well_known.prototype)
+            .as_obj_id()
+    });
+    let obj = heap.alloc_object_with_proto(proto);
+    let items = heap.alloc_array(Vec::new());
+    let k_items = heap.intern("__dispose_items__");
+    let k_disposed = heap.intern("disposed");
+    heap.set_object_prop(obj, k_items, JsValue::from_arr_id(items));
+    heap.set_object_prop(obj, k_disposed, JsValue::FALSE);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn async_disposable_stack_ctor(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let k_ctor = heap.intern("AsyncDisposableStack");
+    let ctor_val = heap.get_global(k_ctor).unwrap_or(JsValue::UNDEFINED);
+    let proto = ctor_val.as_obj_id().and_then(|c| {
+        heap.get_object_prop(c, heap.well_known.prototype)
+            .as_obj_id()
+    });
+    let obj = heap.alloc_object_with_proto(proto);
+    let items = heap.alloc_array(Vec::new());
+    let k_items = heap.intern("__dispose_items__");
+    let k_disposed = heap.intern("disposed");
+    heap.set_object_prop(obj, k_items, JsValue::from_arr_id(items));
+    heap.set_object_prop(obj, k_disposed, JsValue::FALSE);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn disposable_stack_use(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid DisposableStack receiver"));
+    };
+    let k_disposed = heap.intern("disposed");
+    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
+        return Err(JsError::reference_error(
+            "DisposableStack is already disposed",
+        ));
+    }
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !val.is_nullish() {
+        let k_items = heap.intern("__dispose_items__");
+        if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
+            let entry = heap.alloc_array(vec![JsValue::ZERO, val, JsValue::UNDEFINED]);
+            heap.get_array_mut(aid)
+                .elements
+                .push(JsValue::from_arr_id(entry));
+            heap.sync_array_view(aid);
+        }
+    }
+    Ok(val)
+}
+
+fn disposable_stack_adopt(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid DisposableStack receiver"));
+    };
+    let k_disposed = heap.intern("disposed");
+    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
+        return Err(JsError::reference_error(
+            "DisposableStack is already disposed",
+        ));
+    }
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let on_dispose = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !on_dispose.is_callable() {
+        return Err(JsError::type_error("onDispose must be a function"));
+    }
+    let k_items = heap.intern("__dispose_items__");
+    if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
+        let entry = heap.alloc_array(vec![JsValue::ONE, val, on_dispose]);
+        heap.get_array_mut(aid)
+            .elements
+            .push(JsValue::from_arr_id(entry));
+        heap.sync_array_view(aid);
+    }
+    Ok(val)
+}
+
+fn disposable_stack_defer(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid DisposableStack receiver"));
+    };
+    let k_disposed = heap.intern("disposed");
+    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
+        return Err(JsError::reference_error(
+            "DisposableStack is already disposed",
+        ));
+    }
+    let on_dispose = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !on_dispose.is_callable() {
+        return Err(JsError::type_error("onDispose must be a function"));
+    }
+    let k_items = heap.intern("__dispose_items__");
+    if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
+        let entry = heap.alloc_array(vec![JsValue::from_i32(2), JsValue::UNDEFINED, on_dispose]);
+        heap.get_array_mut(aid)
+            .elements
+            .push(JsValue::from_arr_id(entry));
+        heap.sync_array_view(aid);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn disposable_stack_dispose(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid DisposableStack receiver"));
+    };
+    let k_disposed = heap.intern("disposed");
+    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    heap.set_object_prop(oid, k_disposed, JsValue::TRUE);
+    let k_items = heap.intern("__dispose_items__");
+    let entries = if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
+        let list = std::mem::take(&mut heap.get_array_mut(aid).elements);
+        heap.sync_array_view(aid);
+        list
+    } else {
+        Vec::new()
+    };
+    for entry in entries.into_iter().rev() {
+        let Some(eid) = entry.as_arr_id() else {
+            continue;
+        };
+        let parts = heap.get_array(eid).elements.clone();
+        let kind = parts.first().and_then(|v| v.as_i32()).unwrap_or(0);
+        let val = parts.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+        let cb = parts.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+        match kind {
+            0 => heap.dispose_resource(invoker, val, false)?,
+            1 => {
+                invoker.invoke(heap, cb, JsValue::UNDEFINED, &[val])?;
+            }
+            _ => {
+                invoker.invoke(heap, cb, JsValue::UNDEFINED, &[])?;
+            }
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn disposable_stack_move(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Invalid DisposableStack receiver"));
+    };
+    let k_disposed = heap.intern("disposed");
+    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
+        return Err(JsError::reference_error(
+            "DisposableStack is already disposed",
+        ));
+    }
+    let new_stack = disposable_stack_ctor(heap, invoker, JsValue::UNDEFINED, &[])?;
+    let k_items = heap.intern("__dispose_items__");
+    let items = heap.get_object_prop(oid, k_items);
+    if let Some(new_oid) = new_stack.as_obj_id() {
+        heap.set_object_prop(new_oid, k_items, items);
+    }
+    let empty = heap.alloc_array(Vec::new());
+    heap.set_object_prop(oid, k_items, JsValue::from_arr_id(empty));
+    heap.set_object_prop(oid, k_disposed, JsValue::TRUE);
+    Ok(new_stack)
 }
 
 // --- Global functions ---

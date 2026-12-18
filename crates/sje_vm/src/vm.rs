@@ -2,8 +2,10 @@
 
 use std::hint::cold_path;
 
-use sje_compiler::{CompiledModule, ConstValue, Instr};
-use sje_runtime::{Heap, JsClosure, JsError, JsInvoker, JsResult, ShapeIc, UpvalueId};
+use sje_compiler::{CompiledModule, ConstValue, Instr, compile_source};
+use sje_runtime::{
+    Heap, JsClosure, JsError, JsInvoker, JsResult, PrivateSlot, PropKey, ShapeIc, UpvalueId,
+};
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use smallvec::SmallVec;
 
@@ -63,6 +65,10 @@ struct CallFrame {
     ret_dst: Option<usize>,
     local_cells: SmallVec<[UpvalueId; 4]>,
     construct_obj: Option<ObjId>,
+    new_target: JsValue,
+    arguments_obj: Option<ObjId>,
+    #[allow(clippy::box_collection)]
+    with_stack: Option<Box<Vec<ObjId>>>,
 }
 
 /// High-performance register bytecode virtual machine.
@@ -81,6 +87,51 @@ impl Vm {
             regs: Vec::with_capacity(4096),
             frames: Vec::with_capacity(128),
         }
+    }
+
+    /// Appends another compiled module (from `eval()`, `Function()`, or ES modules)
+    /// into `self.prepared`, rebasing all string/constant/function indices, and
+    /// returns the appended module's entry `proto_id`.
+    pub fn append_module(&mut self, mut module: CompiledModule, heap: &mut Heap) -> u32 {
+        let str_off = self.prepared.str_ids.len() as u32;
+        let const_off = self.prepared.consts.len() as u32;
+        let fn_off = self.prepared.module.functions.len() as u32;
+
+        let new_str_ids: Vec<StrId> = module.strings.iter().map(|s| heap.intern(s)).collect();
+        let new_consts: Vec<JsValue> = module
+            .constants
+            .iter()
+            .map(|c| match *c {
+                ConstValue::Int(i) => JsValue::from_i32(i),
+                ConstValue::Float(f) => JsValue::from_f64(f),
+                ConstValue::Str(idx) => JsValue::from_str_id(new_str_ids[idx as usize]),
+                ConstValue::Bool(b) => JsValue::from_bool(b),
+                ConstValue::Null => JsValue::NULL,
+                ConstValue::Undefined => JsValue::UNDEFINED,
+                ConstValue::BigInt(idx) => {
+                    let bi = sje_runtime::ops::parse_js_bigint_str(&module.strings[idx as usize])
+                        .expect("valid compiled BigInt literal");
+                    JsValue::from_bigint_id(heap.alloc_bigint(bi))
+                }
+            })
+            .collect();
+
+        for func in &mut module.functions {
+            func.name_str += str_off;
+            for instr in &mut func.code {
+                rebase_instr(instr, str_off, const_off, fn_off);
+            }
+            self.prepared
+                .ics
+                .push(vec![ShapeIc::new(); func.ic_count as usize]);
+        }
+
+        self.prepared.str_ids.extend(new_str_ids);
+        self.prepared.consts.extend(new_consts);
+        self.prepared.module.strings.extend(module.strings);
+        self.prepared.module.constants.extend(module.constants);
+        self.prepared.module.functions.extend(module.functions);
+        fn_off
     }
 
     /// Executes the module's top-level entry (`functions[0]`) and returns its completion value.
@@ -167,6 +218,19 @@ impl Vm {
             }
         }
 
+        let arguments_obj = if proto.uses_arguments {
+            Some(alloc_arguments_obj(heap, args))
+        } else {
+            None
+        };
+        let new_target = if construct_obj.is_some() {
+            closure_id
+                .map(JsValue::from_func_id)
+                .unwrap_or(JsValue::UNDEFINED)
+        } else {
+            JsValue::UNDEFINED
+        };
+
         self.frames.push(CallFrame {
             proto_id,
             closure_id,
@@ -176,6 +240,9 @@ impl Vm {
             ret_dst,
             local_cells,
             construct_obj,
+            new_target,
+            arguments_obj,
+            with_stack: None,
         });
         Ok(())
     }
@@ -228,6 +295,24 @@ impl Vm {
             }
         }
 
+        let arguments_obj = if proto.uses_arguments {
+            let arg_slice: SmallVec<[JsValue; 8]> = self.regs
+                [caller_args_start..caller_args_start + argc]
+                .iter()
+                .copied()
+                .collect();
+            Some(alloc_arguments_obj(heap, &arg_slice))
+        } else {
+            None
+        };
+        let new_target = if construct_obj.is_some() {
+            closure_id
+                .map(JsValue::from_func_id)
+                .unwrap_or(JsValue::UNDEFINED)
+        } else {
+            JsValue::UNDEFINED
+        };
+
         self.frames.push(CallFrame {
             proto_id,
             closure_id,
@@ -237,6 +322,9 @@ impl Vm {
             ret_dst,
             local_cells,
             construct_obj,
+            new_target,
+            arguments_obj,
+            with_stack: None,
         });
         Ok(())
     }
@@ -298,6 +386,35 @@ impl Vm {
                             )))
                         }
                     }
+                }
+                Instr::GetGlobalOrUndef { dst, name } => {
+                    let key = self.prepared.str_ids[name as usize];
+                    self.regs[base + dst as usize] =
+                        heap.get_global(key).unwrap_or(JsValue::UNDEFINED);
+                    Ok(None)
+                }
+                Instr::ReboxLocalCell { slot } => {
+                    let old_uid = self.frames[frame_idx].local_cells[slot as usize];
+                    let val = heap.get_upvalue(old_uid);
+                    let new_uid = heap.alloc_upvalue(val);
+                    self.frames[frame_idx].local_cells[slot as usize] = new_uid;
+                    Ok(None)
+                }
+                Instr::LoadNewTarget { dst } => {
+                    self.regs[base + dst as usize] = self.frames[frame_idx].new_target;
+                    Ok(None)
+                }
+                Instr::LoadArguments { dst } => {
+                    let obj = match self.frames[frame_idx].arguments_obj {
+                        Some(id) => id,
+                        None => {
+                            let id = alloc_arguments_obj(heap, &[]);
+                            self.frames[frame_idx].arguments_obj = Some(id);
+                            id
+                        }
+                    };
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(obj);
+                    Ok(None)
                 }
                 Instr::SetGlobal { name, src } => {
                     let key = self.prepared.str_ids[name as usize];
@@ -696,11 +813,9 @@ impl Vm {
                     })
                 }
                 Instr::InstanceOf { dst, lhs, rhs } => {
-                    let b = heap.instance_of(
-                        self.regs[base + lhs as usize],
-                        self.regs[base + rhs as usize],
-                    );
-                    b.map(|res| {
+                    let a = self.regs[base + lhs as usize];
+                    let b = self.regs[base + rhs as usize];
+                    heap.instance_of_invoker(self, a, b).map(|res| {
                         self.regs[base + dst as usize] = JsValue::from_bool(res);
                         None
                     })
@@ -936,6 +1051,230 @@ impl Vm {
                     }
                     Ok(None)
                 }
+                Instr::FreezeObject { obj } => {
+                    let v = self.regs[base + obj as usize];
+                    if let Some(oid) = v.as_obj_id() {
+                        heap.object_freeze(oid);
+                    } else if let Some(aid) = v.as_arr_id()
+                        && let Some(extra) = heap.get_array(aid).extra_props
+                    {
+                        heap.object_freeze(extra);
+                    }
+                    Ok(None)
+                }
+                Instr::SetHomeObject { func, home } => {
+                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                        heap.get_closure_mut(fid).home_object =
+                            Some(self.regs[base + home as usize]);
+                    }
+                    Ok(None)
+                }
+                Instr::SetSuperCtor { func, super_ctor } => {
+                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                        let sc = self.regs[base + super_ctor as usize];
+                        heap.get_closure_mut(fid).super_ctor = Some(sc);
+                    }
+                    Ok(None)
+                }
+                Instr::SetFieldInit { func, init_fn } => {
+                    if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                        let fi = self.regs[base + init_fn as usize];
+                        heap.get_closure_mut(fid).field_init = Some(fi);
+                    }
+                    Ok(None)
+                }
+                Instr::SuperCall {
+                    dst,
+                    args_start,
+                    argc,
+                } => self
+                    .eval_super_call(heap, frame_idx, base, args_start, argc)
+                    .map(|val| {
+                        self.regs[base + dst as usize] = val;
+                        None
+                    }),
+                Instr::GetSuperProp { dst, key } => {
+                    let key_id = self.prepared.str_ids[key as usize];
+                    self.eval_super_get(heap, frame_idx, PropKey::Str(key_id))
+                        .map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                }
+                Instr::GetSuperElem { dst, key } => {
+                    let k_val = self.regs[base + key as usize];
+                    let pkey = heap.to_prop_key(k_val);
+                    self.eval_super_get(heap, frame_idx, pkey).map(|v| {
+                        self.regs[base + dst as usize] = v;
+                        None
+                    })
+                }
+                Instr::DefinePrivate {
+                    obj,
+                    slot_id,
+                    val,
+                    kind,
+                } => {
+                    let target = self.regs[base + obj as usize];
+                    let v = self.regs[base + val as usize];
+                    let res = match kind {
+                        0 => heap.define_private_slot(target, slot_id, PrivateSlot::Data(v)),
+                        1 => heap.define_private_slot(target, slot_id, PrivateSlot::Method(v)),
+                        2 => heap.define_private_accessor(target, slot_id, v, false),
+                        _ => heap.define_private_accessor(target, slot_id, v, true),
+                    };
+                    res.map(|()| None)
+                }
+                Instr::GetPrivate { dst, obj, slot_id } => {
+                    let target = self.regs[base + obj as usize];
+                    heap.get_private_slot(self, target, slot_id).map(|v| {
+                        self.regs[base + dst as usize] = v;
+                        None
+                    })
+                }
+                Instr::SetPrivate { obj, slot_id, val } => {
+                    let target = self.regs[base + obj as usize];
+                    let v = self.regs[base + val as usize];
+                    heap.set_private_slot(self, target, slot_id, v)
+                        .map(|()| None)
+                }
+                Instr::HasPrivate { dst, obj, slot_id } => {
+                    let target = self.regs[base + obj as usize];
+                    heap.has_private_slot(target, slot_id).map(|b| {
+                        self.regs[base + dst as usize] = JsValue::from_bool(b);
+                        None
+                    })
+                }
+                Instr::PushWith { obj } => {
+                    let v = self.regs[base + obj as usize];
+                    if v.is_nullish() {
+                        Err(JsError::type_error(
+                            "Cannot convert undefined or null to object",
+                        ))
+                    } else if let Some(oid) = v.as_obj_id() {
+                        self.frames[frame_idx]
+                            .with_stack
+                            .get_or_insert_with(|| Box::new(Vec::new()))
+                            .push(oid);
+                        Ok(None)
+                    } else {
+                        let empty = heap.alloc_object();
+                        self.frames[frame_idx]
+                            .with_stack
+                            .get_or_insert_with(|| Box::new(Vec::new()))
+                            .push(empty);
+                        Ok(None)
+                    }
+                }
+                Instr::PopWith => {
+                    if let Some(ws) = &mut self.frames[frame_idx].with_stack {
+                        ws.pop();
+                    }
+                    Ok(None)
+                }
+                Instr::GetWithVar {
+                    dst,
+                    name,
+                    has_lexical,
+                } => {
+                    let key_id = self.prepared.str_ids[name as usize];
+                    let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
+                        .with_stack
+                        .as_deref()
+                        .map(|v| v.iter().rev().copied().collect())
+                        .unwrap_or_default();
+                    let mut found_oid = None;
+                    let unscopables_sym = heap.well_known_symbols.unscopables;
+                    for oid in with_objs {
+                        if heap.has_object_prop(oid, key_id) {
+                            let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
+                            let blocked = if unscopables.is_object_like() {
+                                heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
+                                    .is_ok_and(|u| heap.to_boolean(u))
+                            } else {
+                                false
+                            };
+                            if !blocked {
+                                found_oid = Some(oid);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(oid) = found_oid {
+                        heap.get_prop_key_invoker(
+                            self,
+                            JsValue::from_obj_id(oid),
+                            PropKey::Str(key_id),
+                        )
+                        .map(|v| {
+                            self.regs[base + dst as usize] = v;
+                            None
+                        })
+                    } else if has_lexical {
+                        Ok(None)
+                    } else {
+                        match heap.get_global(key_id) {
+                            Some(v) => {
+                                self.regs[base + dst as usize] = v;
+                                Ok(None)
+                            }
+                            None => Err(JsError::reference_error(format!(
+                                "{} is not defined",
+                                heap.get_str(key_id)
+                            ))),
+                        }
+                    }
+                }
+                Instr::SetWithVar { handled, name, src } => {
+                    let key_id = self.prepared.str_ids[name as usize];
+                    let val = self.regs[base + src as usize];
+                    let with_objs: SmallVec<[ObjId; 4]> = self.frames[frame_idx]
+                        .with_stack
+                        .as_deref()
+                        .map(|v| v.iter().rev().copied().collect())
+                        .unwrap_or_default();
+                    let mut found_oid = None;
+                    let unscopables_sym = heap.well_known_symbols.unscopables;
+                    for oid in with_objs {
+                        if heap.has_object_prop(oid, key_id) {
+                            let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
+                            let blocked = if unscopables.is_object_like() {
+                                heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
+                                    .is_ok_and(|u| heap.to_boolean(u))
+                            } else {
+                                false
+                            };
+                            if !blocked {
+                                found_oid = Some(oid);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(oid) = found_oid {
+                        heap.set_prop_key_invoker(
+                            self,
+                            JsValue::from_obj_id(oid),
+                            PropKey::Str(key_id),
+                            val,
+                        )
+                        .map(|()| {
+                            self.regs[base + handled as usize] = JsValue::TRUE;
+                            None
+                        })
+                    } else {
+                        self.regs[base + handled as usize] = JsValue::FALSE;
+                        Ok(None)
+                    }
+                }
+                Instr::Dispose { reg, is_async } => {
+                    let res_val = self.regs[base + reg as usize];
+                    heap.dispose_resource(self, res_val, is_async)
+                        .map(|()| None)
+                }
+                Instr::ThrowTypeError { msg } => {
+                    let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
+                    Err(JsError::type_error(text))
+                }
                 Instr::MakeClosure {
                     dst,
                     proto_id: child_id,
@@ -967,6 +1306,9 @@ impl Vm {
                         bound_this,
                         is_arrow: child.is_arrow,
                         extra_props: None,
+                        home_object: None,
+                        super_ctor: None,
+                        field_init: None,
                     });
                     self.regs[base + dst as usize] = JsValue::from_func_id(fid);
                     Ok(None)
@@ -999,6 +1341,26 @@ impl Vm {
                         heap,
                         callee_val,
                         JsValue::UNDEFINED,
+                        base + args_start as usize,
+                        argc as usize,
+                        base + dst as usize,
+                        None,
+                    )
+                    .map(|()| None)
+                }
+                Instr::CallWithThis {
+                    dst,
+                    callee,
+                    this_reg,
+                    args_start,
+                    argc,
+                } => {
+                    let callee_val = self.regs[base + callee as usize];
+                    let recv = self.regs[base + this_reg as usize];
+                    self.dispatch_call_from_regs(
+                        heap,
+                        callee_val,
+                        recv,
                         base + args_start as usize,
                         argc as usize,
                         base + dst as usize,
@@ -1068,16 +1430,28 @@ impl Vm {
                     if let Some(fid) = callee_val.as_func_id() {
                         let proto_obj = heap.closure_prototype(fid);
                         let inst = heap.alloc_object_with_proto(Some(proto_obj));
-                        self.dispatch_call_from_regs(
-                            heap,
-                            callee_val,
-                            JsValue::from_obj_id(inst),
-                            base + args_start as usize,
-                            argc as usize,
-                            base + dst as usize,
-                            Some(inst),
-                        )
-                        .map(|()| None)
+                        let has_super = heap.get_closure(fid).super_ctor.is_some();
+                        let field_init = heap.get_closure(fid).field_init;
+                        let init_res = if !has_super && let Some(fi) = field_init {
+                            self.invoke(heap, fi, JsValue::from_obj_id(inst), &[])
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        match init_res {
+                            Ok(()) => self
+                                .dispatch_call_from_regs(
+                                    heap,
+                                    callee_val,
+                                    JsValue::from_obj_id(inst),
+                                    base + args_start as usize,
+                                    argc as usize,
+                                    base + dst as usize,
+                                    Some(inst),
+                                )
+                                .map(|()| None),
+                            Err(e) => Err(e),
+                        }
                     } else if let Some(oid) = callee_val.as_obj_id()
                         && {
                             let no_ctor = heap.intern("__no_construct__");
@@ -1211,7 +1585,6 @@ impl Vm {
             let handlers = &self.prepared.module.functions[proto_id].handlers;
             if let Some(handler) = handlers
                 .iter()
-                .rev()
                 .find(|h| fault_pc >= h.try_start && fault_pc < h.try_end)
             {
                 let base = self.frames[idx].base;
@@ -1231,11 +1604,20 @@ impl Vm {
         roots.extend_from_slice(&self.prepared.consts);
         for f in &self.frames {
             roots.push(f.this_val);
+            roots.push(f.new_target);
             if let Some(cid) = f.closure_id {
                 roots.push(JsValue::from_func_id(cid));
             }
             if let Some(oid) = f.construct_obj {
                 roots.push(JsValue::from_obj_id(oid));
+            }
+            if let Some(arg_oid) = f.arguments_obj {
+                roots.push(JsValue::from_obj_id(arg_oid));
+            }
+            if let Some(ws) = &f.with_stack {
+                for &oid in ws.iter() {
+                    roots.push(JsValue::from_obj_id(oid));
+                }
             }
             for &uid in &f.local_cells {
                 roots.push(heap.get_upvalue(uid));
@@ -1243,9 +1625,148 @@ impl Vm {
         }
         heap.collect_garbage(&roots);
     }
+
+    fn eval_super_call(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        base: usize,
+        args_start: u16,
+        argc: u16,
+    ) -> JsResult<JsValue> {
+        let Some(fid) = self.frames[frame_idx].closure_id else {
+            return Err(JsError::reference_error("super() outside constructor"));
+        };
+        let super_ctor = heap.get_closure(fid).super_ctor;
+        let field_init = heap.get_closure(fid).field_init;
+        let Some(sc) = super_ctor else {
+            return Err(JsError::type_error("Super constructor is not defined"));
+        };
+        let args: Vec<JsValue> = if argc == u16::MAX {
+            match self.regs[base + args_start as usize].as_arr_id() {
+                Some(aid) => heap.get_array(aid).elements.clone(),
+                None => Vec::new(),
+            }
+        } else {
+            self.regs[base + args_start as usize..base + args_start as usize + argc as usize]
+                .to_vec()
+        };
+        let cur_this = self.frames[frame_idx].this_val;
+        let cur_construct = self.frames[frame_idx].construct_obj;
+        let res_val = if let Some(sfid) = sc.as_func_id() {
+            let s_proto_id = heap.get_closure(sfid).proto_id;
+            let s_super = heap.get_closure(sfid).super_ctor;
+            let s_field_init = heap.get_closure(sfid).field_init;
+            if s_super.is_none()
+                && let Some(fi) = s_field_init
+            {
+                self.invoke(heap, fi, cur_this, &[])?;
+            }
+            self.call_proto(heap, s_proto_id, Some(sfid), cur_this, &args, cur_construct)?
+        } else {
+            self.invoke(heap, sc, cur_this, &args)?
+        };
+        let effective_this = if res_val.is_object_like() {
+            self.frames[frame_idx].this_val = res_val;
+            if let Some(oid) = res_val.as_obj_id() {
+                self.frames[frame_idx].construct_obj = Some(oid);
+            }
+            res_val
+        } else {
+            cur_this
+        };
+        if let Some(fi) = field_init {
+            self.invoke(heap, fi, effective_this, &[])?;
+        }
+        Ok(effective_this)
+    }
+
+    fn eval_super_get(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        pkey: PropKey,
+    ) -> JsResult<JsValue> {
+        let Some(fid) = self.frames[frame_idx].closure_id else {
+            return Err(JsError::reference_error("super property outside method"));
+        };
+        let home = heap.get_closure(fid).home_object;
+        let receiver = self.frames[frame_idx].this_val;
+        let super_obj = match home {
+            Some(h) if h.is_object() => heap
+                .get_object(h.as_obj_id().unwrap())
+                .prototype
+                .map(JsValue::from_obj_id),
+            Some(h) if h.is_function() => heap.get_closure(h.as_func_id().unwrap()).super_ctor,
+            _ => None,
+        };
+        let Some(super_target) = super_obj else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        if let Some(soid) = super_target.as_obj_id() {
+            if let Some((_, attrs, raw)) = heap.lookup_prop_in_chain(soid, pkey) {
+                if let sje_runtime::PropKind::Accessor { get, .. } = attrs.kind {
+                    if get.is_callable() {
+                        return self.invoke(heap, get, receiver, &[]);
+                    }
+                    return Ok(JsValue::UNDEFINED);
+                }
+                return Ok(raw);
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        heap.get_prop_key_invoker(self, super_target, pkey)
+    }
+}
+
+fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
+    let obj = heap.alloc_object();
+    for (i, &v) in args.iter().enumerate() {
+        let k = heap.intern(&i.to_string());
+        heap.set_object_prop(obj, k, v);
+    }
+    let len_key = heap.well_known.length;
+    let _ = heap.object_define_own_property(
+        obj,
+        PropKey::Str(len_key),
+        Some(JsValue::from_i32(args.len() as i32)),
+        Some(true),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    );
+    obj
+}
+
+fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32) {
+    match instr {
+        Instr::LoadConst { idx, .. } => *idx += const_off,
+        Instr::GetGlobal { name, .. }
+        | Instr::GetGlobalOrUndef { name, .. }
+        | Instr::SetGlobal { name, .. }
+        | Instr::GetWithVar { name, .. }
+        | Instr::SetWithVar { name, .. } => *name += str_off,
+        Instr::GetProp { key, .. }
+        | Instr::SetProp { key, .. }
+        | Instr::CallMethod { key, .. }
+        | Instr::GetSuperProp { key, .. } => *key += str_off,
+        Instr::ThrowTypeError { msg } => *msg += str_off,
+        Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
+            *proto_id += fn_off;
+        }
+        _ => {}
+    }
 }
 
 impl JsInvoker for Vm {
+    fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        let module =
+            compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
+        let entry_proto = self.append_module(module, heap);
+        let global_this = JsValue::from_obj_id(heap.global_obj);
+        self.call_proto(heap, entry_proto, None, global_this, &[], None)
+    }
     fn invoke(
         &mut self,
         heap: &mut Heap,

@@ -53,15 +53,41 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
         || proto.num_local_cells > 0
         || !proto.upvalues.is_empty()
         || proto.has_rest
+        || proto.uses_arguments
         || proto.arity > MAX_DIRECT_ARITY
     {
         return false;
     }
     for instr in &proto.code {
-        if let Instr::MakeClosure { proto_id, .. } = *instr
-            && !module.functions[proto_id as usize].upvalues.is_empty()
-        {
-            return false;
+        match *instr {
+            Instr::MakeClosure { proto_id, .. }
+                if !module.functions[proto_id as usize].upvalues.is_empty() =>
+            {
+                return false;
+            }
+            Instr::GetGlobalOrUndef { .. }
+            | Instr::ReboxLocalCell { .. }
+            | Instr::LoadNewTarget { .. }
+            | Instr::LoadArguments { .. }
+            | Instr::FreezeObject { .. }
+            | Instr::SetHomeObject { .. }
+            | Instr::SetSuperCtor { .. }
+            | Instr::SetFieldInit { .. }
+            | Instr::SuperCall { .. }
+            | Instr::GetSuperProp { .. }
+            | Instr::GetSuperElem { .. }
+            | Instr::DefinePrivate { .. }
+            | Instr::GetPrivate { .. }
+            | Instr::SetPrivate { .. }
+            | Instr::HasPrivate { .. }
+            | Instr::PushWith { .. }
+            | Instr::PopWith
+            | Instr::GetWithVar { .. }
+            | Instr::SetWithVar { .. }
+            | Instr::Dispose { .. }
+            | Instr::ThrowTypeError { .. }
+            | Instr::CallWithThis { .. } => return false,
+            _ => {}
         }
     }
     true
@@ -1538,8 +1564,30 @@ fn lower_function<M: Module>(
             Instr::GetUpval { .. }
             | Instr::SetUpval { .. }
             | Instr::GetLocalCell { .. }
-            | Instr::SetLocalCell { .. } => {
-                unreachable!("upvalue instructions excluded by is_native_eligible")
+            | Instr::SetLocalCell { .. }
+            | Instr::GetGlobalOrUndef { .. }
+            | Instr::ReboxLocalCell { .. }
+            | Instr::LoadNewTarget { .. }
+            | Instr::LoadArguments { .. }
+            | Instr::FreezeObject { .. }
+            | Instr::SetHomeObject { .. }
+            | Instr::SetSuperCtor { .. }
+            | Instr::SetFieldInit { .. }
+            | Instr::SuperCall { .. }
+            | Instr::GetSuperProp { .. }
+            | Instr::GetSuperElem { .. }
+            | Instr::DefinePrivate { .. }
+            | Instr::GetPrivate { .. }
+            | Instr::SetPrivate { .. }
+            | Instr::HasPrivate { .. }
+            | Instr::PushWith { .. }
+            | Instr::PopWith
+            | Instr::GetWithVar { .. }
+            | Instr::SetWithVar { .. }
+            | Instr::Dispose { .. }
+            | Instr::ThrowTypeError { .. }
+            | Instr::CallWithThis { .. } => {
+                unreachable!("VM-only instructions excluded by is_native_eligible")
             }
             Instr::Nop => {}
         }

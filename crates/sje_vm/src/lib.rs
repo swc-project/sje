@@ -168,4 +168,102 @@ mod tests {
             "1-3|2-4"
         );
     }
+
+    #[test]
+    fn control_flow_scoping_and_operators() {
+        let out = run_js(
+            "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",
+        );
+        assert_eq!(out, "1,tf");
+
+        let out = run_js(
+            "let log = ''; for (let i = 0; i < 3; i++) { try { if (i === 1) break; log += i; } finally { log += 'F'; } }\nlog;",
+        );
+        assert_eq!(out, "0FF");
+
+        let out = run_js(
+            "let log = ''; try { try { throw 'boom'; } finally { log += 'inner;'; } } catch (e) { log += e; }\nlog;",
+        );
+        assert_eq!(out, "inner;boom");
+
+        let out = run_js(
+            "let hits = 0; const bump = () => ++hits; const o = null; const a = o?.x.y(bump()); const b = o?.[bump()]; [a, b, hits].join(',');",
+        );
+        assert_eq!(out, ",,0");
+
+        let out = run_js(
+            "let hits = 0; let a = 0; let b = 1; let c = null; a &&= ++hits; b ||= ++hits; c ??= 42; [a, b, c, hits].join(',');",
+        );
+        assert_eq!(out, "0,1,42,0");
+
+        let out = run_js("typeof neverDeclaredBefore;");
+        assert_eq!(out, "undefined");
+
+        let out =
+            run_js("const x = 1; let err = ''; try { x = 2; } catch (e) { err = e.name; }\nerr;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function f() { let before = v; var v = 9; return [before, v].join(','); }\nf();",
+        );
+        assert_eq!(out, ",9");
+
+        let out = run_js(
+            "const fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1,2");
+    }
+
+    #[test]
+    fn classes_private_fields_and_semantics() {
+        let out = run_js(
+            "class Base { #secret = 10; constructor(x) { this.x = x; } getSecret() { return this.#secret; } static check(o) { return #secret in o; } greet() { return 'hi:' + this.x; } }\nclass Sub extends Base { static tag = 'S'; static { Sub.tag += '!'; } constructor(x, y) { super(x); this.y = y; } greet() { return super.greet() + '+' + this.y; } }\nconst s = new Sub(2, 3); [s.greet(), s.getSecret(), Base.check(s), Base.check({}), Sub.tag, s instanceof Base, s instanceof Sub].join(',');",
+        );
+        assert_eq!(out, "hi:2+3,10,true,false,S!,true,true");
+
+        let out = run_js(
+            "class Counter { #n = 0; get val() { return this.#n; } set val(v) { this.#n = v; } #double(x) { return x * 2; } run() { return this.#double(this.#n); } }\nconst c = new Counter(); c.val = 6; [c.val, c.run(), Object.keys(c).length].join(',');",
+        );
+        assert_eq!(out, "6,12,0");
+
+        let out = run_js(
+            "function Foo() { return new.target === Foo; }\n[Foo(), new Foo() instanceof Foo].join(',');",
+        );
+        assert_eq!(out, "false,true");
+
+        let out = run_js(
+            "function sum() { let t = 0; for (let i = 0; i < arguments.length; i++) t += arguments[i]; return t; }\nsum(1, 2, 3, 4);",
+        );
+        assert_eq!(out, "10");
+
+        let out = run_js(
+            "function tag(strs, a, b) { return [strs.join('|'), strs.raw[0], Object.isFrozen(strs), a + b].join(','); }\ntag`a\\nb${10}c${5}`;",
+        );
+        assert_eq!(out, "a\nb|c|,a\\nb,true,15");
+
+        let out = run_js(
+            "const obj = { a: 10, b: 20, [Symbol.unscopables]: { b: true } }; let b = 99; let out = 0; with (obj) { out = a + b; }\nout;",
+        );
+        assert_eq!(out, "109");
+
+        let out = run_js(
+            "const f = new Function('a', 'b', 'return a * b + 1'); [eval('2 + 3 * 4'), f(6, 7)].join(',');",
+        );
+        assert_eq!(out, "14,43");
+
+        let out = run_js(
+            "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); }\nlog.join(',');",
+        );
+        assert_eq!(out, "body,b,a");
+
+        let out = run_js(
+            "const log = []; const ds = new DisposableStack(); ds.defer(() => log.push('first')); ds.defer(() => log.push('second')); ds.dispose(); [log.join(','), ds.disposed].join('|');",
+        );
+        assert_eq!(out, "second,first|true");
+
+        let out = run_js(
+            "const Custom = { [Symbol.hasInstance](x) { return x && x.magic === 7; } }; [{ magic: 7 } instanceof Custom, { magic: 1 } instanceof Custom].join(',');",
+        );
+        assert_eq!(out, "true,false");
+    }
 }

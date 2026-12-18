@@ -187,6 +187,13 @@ mod tests {
         );
         assert_eq!(vm, "21,101,bigint");
         assert_eq!(vm, aot);
+
+        // Layer 2 syntax, classes, private fields, optional chaining, and try/finally parity
+        let (vm, aot) = run_both(
+            "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",
+        );
+        assert_eq!(vm, "5,,undefined");
+        assert_eq!(vm, aot);
     }
 
     #[test]

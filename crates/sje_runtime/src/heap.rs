@@ -26,6 +26,12 @@ pub trait JsInvoker {
         this_val: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue>;
+
+    fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
+        Err(crate::JsError::error(
+            "dynamic evaluation is not available without an active VM",
+        ))
+    }
 }
 
 /// No-op invoker used when only non-callback runtime operations are exercised.
@@ -163,6 +169,14 @@ impl Default for PropAttrs {
     }
 }
 
+/// Private class member storage entry (`#field`, `#method`, `get #x`, `set #x`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateSlot {
+    Data(JsValue),
+    Method(JsValue),
+    Accessor { get: JsValue, set: JsValue },
+}
+
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 #[derive(Clone, Debug)]
 pub struct JsObject {
@@ -174,6 +188,7 @@ pub struct JsObject {
     pub symbol_props: Option<Box<FxHashMap<SymId, JsValue>>>,
     pub symbol_order: Option<Box<Vec<SymId>>>,
     pub attrs: Option<Box<FxHashMap<PropKey, PropAttrs>>>,
+    pub private_fields: Option<Box<FxHashMap<u32, PrivateSlot>>>,
     pub extensible: bool,
     pub sealed: bool,
     pub frozen: bool,
@@ -192,6 +207,7 @@ impl JsObject {
             symbol_props: None,
             symbol_order: None,
             attrs: None,
+            private_fields: None,
             extensible: true,
             sealed: false,
             frozen: false,
@@ -210,6 +226,7 @@ impl JsObject {
             symbol_props: None,
             symbol_order: None,
             attrs: None,
+            private_fields: None,
             extensible: true,
             sealed: false,
             frozen: false,
@@ -256,6 +273,9 @@ pub struct JsClosure {
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
     pub extra_props: Option<ObjId>,
+    pub home_object: Option<JsValue>,
+    pub super_ctor: Option<JsValue>,
+    pub field_init: Option<JsValue>,
 }
 
 /// Hashable key implementing ECMAScript `SameValueZero` for `Map` and `Set`.
@@ -459,6 +479,9 @@ pub struct Heap {
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
 
+    /// Next unique runtime brand ID for private class fields.
+    pub next_private_brand: u32,
+
     /// Optional captured stdout lines for testing.
     pub captured_output: Option<Vec<String>>,
     /// Active `console.time` timers.
@@ -638,6 +661,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            next_private_brand: 1,
             captured_output: None,
             timers: FxHashMap::default(),
             start_time: Instant::now(),
@@ -1838,6 +1862,178 @@ impl Heap {
             .collect()
     }
 
+    /// Ensures `target` has an underlying `ObjId` for private field storage.
+    fn private_storage_obj(&mut self, target: JsValue, create: bool) -> Option<ObjId> {
+        if let Some(oid) = target.as_obj_id() {
+            return Some(oid);
+        }
+        if let Some(fid) = target.as_func_id() {
+            if let Some(extra) = self.get_closure(fid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_closure_mut(fid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if let Some(aid) = target.as_arr_id() {
+            if let Some(extra) = self.get_array(aid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_array_mut(aid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Defines a private field or method on `target`.
+    pub fn define_private_slot(
+        &mut self,
+        target: JsValue,
+        slot_id: u32,
+        slot: PrivateSlot,
+    ) -> JsResult<()> {
+        let Some(oid) = self.private_storage_obj(target, true) else {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define private member on primitive value",
+            ));
+        };
+        let map = self
+            .get_object_mut(oid)
+            .private_fields
+            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+        if map.contains_key(&slot_id) {
+            return Err(crate::error::JsError::type_error(
+                "Cannot declare same private member twice",
+            ));
+        }
+        map.insert(slot_id, slot);
+        Ok(())
+    }
+
+    /// Defines or merges a private getter/setter accessor on `target`.
+    pub fn define_private_accessor(
+        &mut self,
+        target: JsValue,
+        slot_id: u32,
+        func: JsValue,
+        is_setter: bool,
+    ) -> JsResult<()> {
+        let Some(oid) = self.private_storage_obj(target, true) else {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define private accessor on primitive value",
+            ));
+        };
+        let map = self
+            .get_object_mut(oid)
+            .private_fields
+            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+        let (mut get, mut set) = match map.get(&slot_id).copied() {
+            Some(PrivateSlot::Accessor { get, set }) => (get, set),
+            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+        };
+        if is_setter {
+            set = func;
+        } else {
+            get = func;
+        }
+        map.insert(slot_id, PrivateSlot::Accessor { get, set });
+        Ok(())
+    }
+
+    /// Reads a private member from `target`, invoking a private getter if present.
+    pub fn get_private_slot(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        slot_id: u32,
+    ) -> JsResult<JsValue> {
+        let slot = self
+            .private_storage_obj(target, false)
+            .and_then(|oid| self.get_object(oid).private_fields.as_ref())
+            .and_then(|m| m.get(&slot_id).copied());
+        match slot {
+            Some(PrivateSlot::Data(v) | PrivateSlot::Method(v)) => Ok(v),
+            Some(PrivateSlot::Accessor { get, .. }) => {
+                if get.is_callable() {
+                    invoker.invoke(self, get, target, &[])
+                } else {
+                    Err(crate::error::JsError::type_error(
+                        "Private member was defined without a getter",
+                    ))
+                }
+            }
+            None => Err(crate::error::JsError::type_error(
+                "Cannot read private member from an object whose class did not declare it",
+            )),
+        }
+    }
+
+    /// Writes a private member on `target`, invoking a private setter if present.
+    pub fn set_private_slot(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        slot_id: u32,
+        value: JsValue,
+    ) -> JsResult<()> {
+        let Some(oid) = self.private_storage_obj(target, false) else {
+            return Err(crate::error::JsError::type_error(
+                "Cannot write private member to an object whose class did not declare it",
+            ));
+        };
+        let slot = self
+            .get_object(oid)
+            .private_fields
+            .as_ref()
+            .and_then(|m| m.get(&slot_id).copied());
+        match slot {
+            Some(PrivateSlot::Data(_)) => {
+                self.get_object_mut(oid)
+                    .private_fields
+                    .as_mut()
+                    .unwrap()
+                    .insert(slot_id, PrivateSlot::Data(value));
+                Ok(())
+            }
+            Some(PrivateSlot::Method(_)) => Err(crate::error::JsError::type_error(
+                "Private method is not writable",
+            )),
+            Some(PrivateSlot::Accessor { set, .. }) => {
+                if set.is_callable() {
+                    invoker.invoke(self, set, target, &[value])?;
+                    Ok(())
+                } else {
+                    Err(crate::error::JsError::type_error(
+                        "Private member was defined without a setter",
+                    ))
+                }
+            }
+            None => Err(crate::error::JsError::type_error(
+                "Cannot write private member to an object whose class did not declare it",
+            )),
+        }
+    }
+
+    /// Checks `#field in target` ergonomic brand check.
+    pub fn has_private_slot(&mut self, target: JsValue, slot_id: u32) -> JsResult<bool> {
+        if !target.is_object_like() {
+            return Err(crate::error::JsError::type_error(
+                "Cannot use 'in' operator to search in non-object",
+            ));
+        }
+        Ok(self
+            .private_storage_obj(target, false)
+            .and_then(|oid| self.get_object(oid).private_fields.as_ref())
+            .is_some_and(|m| m.contains_key(&slot_id)))
+    }
+
     /// Returns the lazily initialized `.prototype` object of a JS closure.
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         if let Some(proto) = self.get_closure(func_id).prototype {
@@ -1932,6 +2128,17 @@ impl Heap {
                             }
                         }
                     }
+                    if let Some(privs) = &obj.private_fields {
+                        for p in privs.values() {
+                            match *p {
+                                PrivateSlot::Data(v) | PrivateSlot::Method(v) => worklist.push(v),
+                                PrivateSlot::Accessor { get, set } => {
+                                    worklist.push(get);
+                                    worklist.push(set);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(aid) = val.as_arr_id() {
                 if !marked_arrs.insert(aid.0) {
@@ -1957,6 +2164,15 @@ impl Heap {
                     }
                     if let Some(extra) = cl.extra_props {
                         worklist.push(JsValue::from_obj_id(extra));
+                    }
+                    if let Some(home) = cl.home_object {
+                        worklist.push(home);
+                    }
+                    if let Some(sc) = cl.super_ctor {
+                        worklist.push(sc);
+                    }
+                    if let Some(fi) = cl.field_init {
+                        worklist.push(fi);
                     }
                     for &uid in &cl.upvalues {
                         if marked_upvals.insert(uid.0)

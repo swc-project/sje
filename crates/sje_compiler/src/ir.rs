@@ -72,6 +72,10 @@ pub enum Instr {
         dst: u16,
         name: u32,
     },
+    GetGlobalOrUndef {
+        dst: u16,
+        name: u32,
+    },
     SetGlobal {
         name: u32,
         src: u16,
@@ -91,6 +95,15 @@ pub enum Instr {
     SetLocalCell {
         slot: u16,
         src: u16,
+    },
+    ReboxLocalCell {
+        slot: u16,
+    },
+    LoadNewTarget {
+        dst: u16,
+    },
+    LoadArguments {
+        dst: u16,
     },
 
     // Arithmetic & bitwise
@@ -346,6 +359,76 @@ pub enum Instr {
         func: u16,
         is_setter: bool,
     },
+    FreezeObject {
+        obj: u16,
+    },
+    SetHomeObject {
+        func: u16,
+        home: u16,
+    },
+    SetSuperCtor {
+        func: u16,
+        super_ctor: u16,
+    },
+    SetFieldInit {
+        func: u16,
+        init_fn: u16,
+    },
+    SuperCall {
+        dst: u16,
+        args_start: u16,
+        argc: u16,
+    },
+    GetSuperProp {
+        dst: u16,
+        key: u32,
+    },
+    GetSuperElem {
+        dst: u16,
+        key: u16,
+    },
+    DefinePrivate {
+        obj: u16,
+        slot_id: u32,
+        val: u16,
+        kind: u8,
+    },
+    GetPrivate {
+        dst: u16,
+        obj: u16,
+        slot_id: u32,
+    },
+    SetPrivate {
+        obj: u16,
+        slot_id: u32,
+        val: u16,
+    },
+    HasPrivate {
+        dst: u16,
+        obj: u16,
+        slot_id: u32,
+    },
+    PushWith {
+        obj: u16,
+    },
+    PopWith,
+    GetWithVar {
+        dst: u16,
+        name: u32,
+        has_lexical: bool,
+    },
+    SetWithVar {
+        handled: u16,
+        name: u32,
+        src: u16,
+    },
+    Dispose {
+        reg: u16,
+        is_async: bool,
+    },
+    ThrowTypeError {
+        msg: u32,
+    },
 
     // Closures, calls & exceptions
     MakeClosure {
@@ -355,6 +438,13 @@ pub enum Instr {
     Call {
         dst: u16,
         callee: u16,
+        args_start: u16,
+        argc: u16,
+    },
+    CallWithThis {
+        dst: u16,
+        callee: u16,
+        this_reg: u16,
         args_start: u16,
         argc: u16,
     },
@@ -404,6 +494,8 @@ pub struct FunctionProto {
     pub has_rest: bool,
     /// Whether this function is an arrow function (lexical `this`).
     pub is_arrow: bool,
+    /// Whether this function references the `arguments` object.
+    pub uses_arguments: bool,
     /// Total registers in this function's frame.
     pub num_regs: u16,
     /// Number of heap upvalue cells allocated when entering this function.
