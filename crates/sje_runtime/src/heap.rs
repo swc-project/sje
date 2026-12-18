@@ -337,17 +337,23 @@ impl JsObject {
         if cap <= INLINE_OBJECT_SLOTS {
             Self::new(prototype)
         } else {
-            let mut rare = Box::new(ObjectRareData::default());
-            rare.spilled_slots = Some(Vec::with_capacity(cap));
-            Self {
-                shape_id: ShapeTable::EMPTY_SHAPE_ID,
-                prototype_raw: encode_prototype(prototype),
-                flags: 0,
-                inline_len: SPILLED_SLOTS_SENTINEL,
-                is_error: false,
-                inline_slots: [JsValue::UNDEFINED; INLINE_OBJECT_SLOTS],
-                rare: Some(rare),
-            }
+            Self::with_capacity_spilled(prototype, cap)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_capacity_spilled(prototype: Option<ObjId>, cap: usize) -> Self {
+        let mut rare = Box::new(ObjectRareData::default());
+        rare.spilled_slots = Some(Vec::with_capacity(cap));
+        Self {
+            shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            prototype_raw: encode_prototype(prototype),
+            flags: 0,
+            inline_len: SPILLED_SLOTS_SENTINEL,
+            is_error: false,
+            inline_slots: [JsValue::UNDEFINED; INLINE_OBJECT_SLOTS],
+            rare: Some(rare),
         }
     }
 
@@ -381,7 +387,8 @@ impl JsObject {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn get_slot_spilled(&self, slot: usize) -> JsValue {
         self.rare
             .as_deref()
@@ -400,7 +407,8 @@ impl JsObject {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn set_slot_spilled(&mut self, slot: usize, value: JsValue) {
         self.rare
             .as_deref_mut()
@@ -457,7 +465,8 @@ impl JsObject {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn spilled_slots_slice(&self) -> &[JsValue] {
         self.rare
             .as_deref()
@@ -479,11 +488,17 @@ impl JsObject {
         if !self.is_spilled() {
             self.inline_slots.as_mut_ptr() as *mut u64
         } else {
-            self.rare
-                .as_deref_mut()
-                .and_then(|r| r.spilled_slots.as_mut())
-                .map_or(core::ptr::null_mut(), |v| v.as_mut_ptr() as *mut u64)
+            self.spilled_slots_mut_ptr()
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spilled_slots_mut_ptr(&mut self) -> *mut u64 {
+        self.rare
+            .as_deref_mut()
+            .and_then(|r| r.spilled_slots.as_mut())
+            .map_or(core::ptr::null_mut(), |v| v.as_mut_ptr() as *mut u64)
     }
 
     /// Clears all shape-mode property slots (called when transitioning to dictionary mode).
@@ -1512,23 +1527,29 @@ impl Heap {
             };
             ObjId(slot)
         } else {
-            let old_cap = self.objects.capacity();
-            let idx = self.objects.len();
-            self.objects.push(Some(obj));
-            let slots = self.objects[idx]
-                .as_mut()
-                .expect("just pushed object")
-                .slots_mut_ptr();
-            self.fast_objects.push(FastObjectView {
-                slots,
-                shape_id,
-                flags: 0,
-            });
-            if self.objects.capacity() != old_cap {
-                self.refresh_all_inline_object_views();
-            }
-            ObjId(idx as u32)
+            self.alloc_object_push(obj)
         }
+    }
+
+    #[inline(never)]
+    fn alloc_object_push(&mut self, obj: JsObject) -> ObjId {
+        let shape_id = obj.shape_id;
+        let old_cap = self.objects.capacity();
+        let idx = self.objects.len();
+        self.objects.push(Some(obj));
+        let slots = self.objects[idx]
+            .as_mut()
+            .expect("just pushed object")
+            .slots_mut_ptr();
+        self.fast_objects.push(FastObjectView {
+            slots,
+            shape_id,
+            flags: 0,
+        });
+        if self.objects.capacity() != old_cap {
+            self.refresh_all_inline_object_views();
+        }
+        ObjId(idx as u32)
     }
 
     /// Re-points every live inline-slot object's `FastObjectView::slots` after

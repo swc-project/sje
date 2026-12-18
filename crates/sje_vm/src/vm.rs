@@ -5125,7 +5125,7 @@ impl VmIc {
     }
 
     /// Looks up a cached 1-hop prototype-chain data property without walking the chain.
-    #[inline(always)]
+    #[inline]
     pub fn get_proto_prop_fast(&self, heap: &Heap, oid: ObjId) -> Option<JsValue> {
         if let Self::ProtoRead {
             gc_epoch,
@@ -5200,7 +5200,7 @@ impl VmIc {
 
     /// Applies a cached fast-shape property-addition transition in place,
     /// updating both `JsObject` and `Heap::fast_objects[oid]`.
-    #[inline(always)]
+    #[inline]
     pub fn set_transition_prop_fast(&self, heap: &mut Heap, oid: ObjId, value: JsValue) -> bool {
         if let Self::TransitionStore {
             proto_set_version,
