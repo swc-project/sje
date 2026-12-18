@@ -697,6 +697,21 @@ mod tests {
         assert_eq!(out, "28");
 
         let out = run_esm(
+            "import * as ns from './barrel.mjs'; const before = [Object.getOwnPropertyDescriptor(ns, 'x').value, Reflect.getOwnPropertyDescriptor(ns, 'starVal').value, Object.getOwnPropertyDescriptors(ns).x.value].join(','); ns.inc(); const after = [Object.getOwnPropertyDescriptor(ns, 'x').value, Object.getOwnPropertyDescriptors(ns).starVal.value].join(','); export default before + '|' + after;",
+            &[
+                (
+                    "leaf.mjs",
+                    "export let x = 1; export let starVal = 10; export function inc() { x += 1; starVal += 10; }",
+                ),
+                (
+                    "barrel.mjs",
+                    "export { x } from './leaf.mjs'; export * from './leaf.mjs';",
+                ),
+            ],
+        );
+        assert_eq!(out, "1,10,1|2,20");
+
+        let out = run_esm(
             "import './a.mjs'; import './b.mjs'; console.log('entry');",
             &[
                 ("a.mjs", "import './c.mjs'; console.log('a');"),

@@ -1791,7 +1791,8 @@ impl Heap {
         Ok(())
     }
 
-    /// Reads the raw stored slot value for an own property on `obj_id`.
+    /// Reads the raw stored slot value for an own property on `obj_id`,
+    /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         match key {
@@ -1803,6 +1804,11 @@ impl Heap {
                         .lookup_slot(obj.shape_id, s)
                         .map(|slot| obj.slots[slot as usize])
                 }
+                .or_else(|| {
+                    matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
+                        .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
+                        .flatten()
+                })
             }
             PropKey::Sym(sym) => obj
                 .rare()
