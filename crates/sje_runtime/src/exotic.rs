@@ -184,6 +184,8 @@ pub enum ExoticObject {
     DataView(Box<crate::binary::DataViewState>),
     /// ECMAScript `TypedArray` (all 12 element types).
     TypedArray(Box<crate::binary::TypedArrayState>),
+    /// ECMAScript `Date` storing UTC epoch milliseconds (`f64::NAN` for Invalid Date).
+    Date(f64),
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

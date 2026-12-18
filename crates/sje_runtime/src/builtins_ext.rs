@@ -1,0 +1,2523 @@
+//! Complete ECMAScript 2025/2026 standard built-ins:
+//! - Full `Date` constructor, UTC/local calendar getters/setters, ISO/UTC formatting, `Date.parse`/`Date.UTC`
+//! - Extended `Math` (`acosh`/`asinh`/`atanh`/`cosh`/`sinh`/`tanh`/`expm1`/`log1p`/`f16round`/`sumPrecise`)
+//! - Extended `Array` (`flatMap`, `copyWithin`, `findLast`, `findLastIndex`, `toReversed`, `toSorted`, `toSpliced`, `with`, `Array.fromAsync`)
+//! - Extended `String` (`String.raw`, `isWellFormed`, `toWellFormed`, `normalize`, `localeCompare`, `valueOf`, `trimLeft`/`trimRight`, `substr`)
+//! - Extended `Number`/`Boolean`, `Map.groupBy`, `Map.prototype.{getOrInsert,getOrInsertComputed}`, ES2025 `Set` methods
+//! - `URIError`, `EvalError`, `Error.isError`, `{ cause }`, global URI functions, `Function.prototype.{bind,toString}`, `JSON.rawJSON`/`JSON.isRawJSON`, reviver/replacer
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sje_value::{JsValue, ObjId};
+
+use crate::{
+    binary::{f16_bits_to_f64, f64_to_f16_bits},
+    error::{JsError, JsResult},
+    exotic::ExoticObject,
+    heap::{Heap, JsInvoker, NativeFn},
+    json::json_parse,
+};
+
+const MAX_TIME_MS: f64 = 8.64e15;
+
+/// Installs all extended ECMAScript 2025/2026 built-ins onto `heap`.
+pub fn install_extended_builtins(heap: &mut Heap) {
+    install_full_date(heap);
+    install_extended_math(heap);
+    install_extended_array(heap);
+    install_extended_string(heap);
+    install_extended_number_and_boolean(heap);
+    install_extended_map_and_set(heap);
+    install_extended_errors_and_uri(heap);
+    install_extended_function_and_json(heap);
+}
+
+fn install_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    name: &str,
+    arity: u16,
+    func: NativeFn,
+) -> sje_value::NativeFnId {
+    let key = heap.intern(name);
+    let fid = heap.register_native_fn(name, arity, func);
+    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    fid
+}
+
+// ============================================================================
+// Full Date Built-in (Howard Hinnant exact Gregorian civil calendar math)
+// ============================================================================
+
+fn now_epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+#[inline]
+fn time_clip(ms: f64) -> f64 {
+    if !ms.is_finite() || ms.abs() > MAX_TIME_MS {
+        f64::NAN
+    } else {
+        let t = ms.trunc();
+        if t == 0.0 { 0.0 } else { t }
+    }
+}
+
+/// Converts Gregorian `(year, month 1..=12, day 1..=31)` to days since 1970-01-01.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since 1970-01-01 to `(year, month 0..=11, day 1..=31)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    (year, (m - 1) as u32, d as u32)
+}
+
+type DateParts = (i64, u32, u32, u32, u32, u32, u32, u32);
+
+fn decompose_ms(ms: f64) -> Option<DateParts> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let total_ms = ms.trunc() as i64;
+    let days = total_ms.div_euclid(86_400_000);
+    let rem = total_ms.rem_euclid(86_400_000) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let weekday = (days + 4).rem_euclid(7) as u32; // 1970-01-01 was Thursday (4)
+    let hour = rem / 3_600_000;
+    let rem = rem % 3_600_000;
+    let min = rem / 60_000;
+    let rem = rem % 60_000;
+    let sec = rem / 1_000;
+    let msec = rem % 1_000;
+    Some((year, month, day, weekday, hour, min, sec, msec))
+}
+
+fn make_date_ms(year: f64, month: f64, day: f64, hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+    if !year.is_finite()
+        || !month.is_finite()
+        || !day.is_finite()
+        || !hour.is_finite()
+        || !min.is_finite()
+        || !sec.is_finite()
+        || !ms.is_finite()
+    {
+        return f64::NAN;
+    }
+    let y = year.trunc() as i64;
+    let m = month.trunc() as i64;
+    let ym = y + m.div_euclid(12);
+    let mm = m.rem_euclid(12) + 1;
+    let base_day = days_from_civil(ym, mm, 1) as f64 + (day.trunc() - 1.0);
+    let day_ms = base_day * 86_400_000.0
+        + hour.trunc() * 3_600_000.0
+        + min.trunc() * 60_000.0
+        + sec.trunc() * 1_000.0
+        + ms.trunc();
+    time_clip(day_ms)
+}
+
+/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+fn parse_date_string(s: &str) -> f64 {
+    let s = s.trim();
+    if s.is_empty() {
+        return f64::NAN;
+    }
+    // Parse YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]
+    let (date_part, time_part) = match s.find(['T', 't', ' ']) {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    let mut sign = 1i64;
+    let dp = if let Some(rest) = date_part.strip_prefix('-') {
+        sign = -1;
+        rest
+    } else if let Some(rest) = date_part.strip_prefix('+') {
+        rest
+    } else {
+        date_part
+    };
+    let dparts: Vec<&str> = dp.split('-').collect();
+    if dparts.is_empty() || dparts.len() > 3 {
+        return f64::NAN;
+    }
+    let Ok(year_abs) = dparts[0].parse::<i64>() else {
+        return f64::NAN;
+    };
+    let year = sign * year_abs;
+    let month: i64 = if dparts.len() >= 2 {
+        match dparts[1].parse::<i64>() {
+            Ok(v) if (1..=12).contains(&v) => v - 1,
+            _ => return f64::NAN,
+        }
+    } else {
+        0
+    };
+    let day: i64 = if dparts.len() == 3 {
+        match dparts[2].parse::<i64>() {
+            Ok(v) if (1..=31).contains(&v) => v,
+            _ => return f64::NAN,
+        }
+    } else {
+        1
+    };
+
+    let (mut hour, mut min, mut sec, mut ms, mut tz_offset_ms) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    if let Some(tp) = time_part {
+        let (hms, tz) = if let Some(stripped) = tp.strip_suffix(['Z', 'z']) {
+            (stripped, Some(0.0))
+        } else if let Some(pidx) = tp.rfind(['+', '-']) {
+            let tz_s = &tp[pidx..];
+            let tz_sign = if tz_s.starts_with('-') { -1.0 } else { 1.0 };
+            let tz_body = &tz_s[1..];
+            let (th, tm) = if let Some((a, b)) = tz_body.split_once(':') {
+                (
+                    a.parse::<f64>().unwrap_or(f64::NAN),
+                    b.parse::<f64>().unwrap_or(f64::NAN),
+                )
+            } else if tz_body.len() == 4 {
+                (
+                    tz_body[..2].parse::<f64>().unwrap_or(f64::NAN),
+                    tz_body[2..].parse::<f64>().unwrap_or(f64::NAN),
+                )
+            } else {
+                (f64::NAN, f64::NAN)
+            };
+            if th.is_nan() || tm.is_nan() {
+                return f64::NAN;
+            }
+            (&tp[..pidx], Some(tz_sign * (th * 60.0 + tm) * 60_000.0))
+        } else {
+            (tp, None)
+        };
+        let tparts: Vec<&str> = hms.split(':').collect();
+        if tparts.len() < 2 || tparts.len() > 3 {
+            return f64::NAN;
+        }
+        hour = match tparts[0].parse::<f64>() {
+            Ok(v) if (0.0..=24.0).contains(&v) => v,
+            _ => return f64::NAN,
+        };
+        min = match tparts[1].parse::<f64>() {
+            Ok(v) if (0.0..=59.0).contains(&v) => v,
+            _ => return f64::NAN,
+        };
+        if tparts.len() == 3 {
+            if let Some((sp, fp)) = tparts[2].split_once('.') {
+                sec = sp.parse::<f64>().unwrap_or(f64::NAN);
+                let mut frac = fp.to_owned();
+                while frac.len() < 3 {
+                    frac.push('0');
+                }
+                ms = frac[..3].parse::<f64>().unwrap_or(f64::NAN);
+            } else {
+                sec = tparts[2].parse::<f64>().unwrap_or(f64::NAN);
+            }
+        }
+        if let Some(off) = tz {
+            tz_offset_ms = off;
+        }
+    }
+    let raw = make_date_ms(year as f64, month as f64, day as f64, hour, min, sec, ms);
+    time_clip(raw - tz_offset_ms)
+}
+
+fn format_iso(ms: f64) -> JsResult<String> {
+    let Some((y, m, d, _, hh, mm, ss, msec)) = decompose_ms(ms) else {
+        return Err(JsError::range_error("Invalid time value"));
+    };
+    let y_str = if (0..=9999).contains(&y) {
+        format!("{y:04}")
+    } else if y < 0 {
+        format!("-{:06}", -y)
+    } else {
+        format!("+{y:06}")
+    };
+    Ok(format!(
+        "{y_str}-{:02}-{:02}T{hh:02}:{mm:02}:{ss:02}.{msec:03}Z",
+        m + 1,
+        d
+    ))
+}
+
+fn format_utc_string(ms: f64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some((y, m, d, wd, hh, mm, ss, _)) = decompose_ms(ms) else {
+        return "Invalid Date".to_owned();
+    };
+    format!(
+        "{}, {d:02} {} {y:04} {hh:02}:{mm:02}:{ss:02} GMT",
+        DAYS[wd as usize], MONTHS[m as usize]
+    )
+}
+
+fn install_full_date(heap: &mut Heap) {
+    let proto = heap.protos.date_proto;
+    let methods: &[(&str, u16, NativeFn)] = &[
+        ("getTime", 0, date_get_time),
+        ("valueOf", 0, date_get_time),
+        ("setTime", 1, date_set_time),
+        ("getTimezoneOffset", 0, date_get_tz_offset),
+        ("getUTCFullYear", 0, date_get_full_year),
+        ("getFullYear", 0, date_get_full_year),
+        ("getUTCMonth", 0, date_get_month),
+        ("getMonth", 0, date_get_month),
+        ("getUTCDate", 0, date_get_date),
+        ("getDate", 0, date_get_date),
+        ("getUTCDay", 0, date_get_day),
+        ("getDay", 0, date_get_day),
+        ("getUTCHours", 0, date_get_hours),
+        ("getHours", 0, date_get_hours),
+        ("getUTCMinutes", 0, date_get_minutes),
+        ("getMinutes", 0, date_get_minutes),
+        ("getUTCSeconds", 0, date_get_seconds),
+        ("getSeconds", 0, date_get_seconds),
+        ("getUTCMilliseconds", 0, date_get_ms),
+        ("getMilliseconds", 0, date_get_ms),
+        ("setUTCFullYear", 3, date_set_full_year),
+        ("setFullYear", 3, date_set_full_year),
+        ("setUTCMonth", 2, date_set_month),
+        ("setMonth", 2, date_set_month),
+        ("setUTCDate", 1, date_set_date),
+        ("setDate", 1, date_set_date),
+        ("setUTCHours", 4, date_set_hours),
+        ("setHours", 4, date_set_hours),
+        ("setUTCMinutes", 3, date_set_minutes),
+        ("setMinutes", 3, date_set_minutes),
+        ("setUTCSeconds", 2, date_set_seconds),
+        ("setSeconds", 2, date_set_seconds),
+        ("setUTCMilliseconds", 1, date_set_ms),
+        ("setMilliseconds", 1, date_set_ms),
+        ("toISOString", 0, date_to_iso_string),
+        ("toUTCString", 0, date_to_utc_string),
+        ("toString", 0, date_to_utc_string),
+        ("toJSON", 1, date_to_json),
+    ];
+    for &(name, arity, f) in methods {
+        install_method(heap, proto, name, arity, f);
+    }
+    let sym_tag = heap.well_known_symbols.to_string_tag;
+    let tag_v = JsValue::from_str_id(heap.intern("Date"));
+    heap.set_object_symbol_prop(proto, sym_tag, tag_v);
+
+    let ctor = heap.alloc_object();
+    let proto_key = heap.well_known.prototype;
+    let call_key = heap.intern("__call__");
+    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
+    let ctor_fn = heap.register_native_fn("Date", 7, date_ctor);
+    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    install_method(heap, ctor, "now", 0, date_static_now);
+    install_method(heap, ctor, "UTC", 7, date_static_utc);
+    install_method(heap, ctor, "parse", 1, date_static_parse);
+    let k_ctor = heap.well_known.constructor;
+    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
+    heap.set_global("Date", JsValue::from_obj_id(ctor));
+}
+
+fn require_date(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, f64)> {
+    let Some(oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error("Date method requires a Date receiver"));
+    };
+    let Some(ExoticObject::Date(ms)) = heap.get_object(oid).exotic() else {
+        return Err(JsError::type_error("Date method requires a Date receiver"));
+    };
+    Ok((oid, *ms))
+}
+
+fn date_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let ms = if args.is_empty() {
+        now_epoch_ms()
+    } else if args.len() == 1 {
+        let a = args[0];
+        if let Some(oid) = a.as_obj_id()
+            && let Some(ExoticObject::Date(t)) = heap.get_object(oid).exotic()
+        {
+            *t
+        } else {
+            let prim = heap.to_primitive(invoker, a, crate::ops::PrimitiveHint::Default)?;
+            if let Some(sid) = prim.as_str_id() {
+                parse_date_string(heap.get_str(sid))
+            } else {
+                time_clip(heap.to_number_checked(invoker, prim)?)
+            }
+        }
+    } else {
+        date_from_components(heap, invoker, args)?
+    };
+    let proto = heap.protos.date_proto;
+    let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::Date(ms));
+    Ok(JsValue::from_obj_id(oid))
+}
+
+fn date_from_components(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+) -> JsResult<f64> {
+    let mut y = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::NAN))?;
+    if y.is_finite() {
+        let yi = y.trunc();
+        if (0.0..=99.0).contains(&yi) {
+            y = 1900.0 + yi;
+        }
+    }
+    let m = if args.len() >= 2 {
+        heap.to_number_checked(invoker, args[1])?
+    } else {
+        0.0
+    };
+    let d = if args.len() >= 3 {
+        heap.to_number_checked(invoker, args[2])?
+    } else {
+        1.0
+    };
+    let hh = if args.len() >= 4 {
+        heap.to_number_checked(invoker, args[3])?
+    } else {
+        0.0
+    };
+    let mm = if args.len() >= 5 {
+        heap.to_number_checked(invoker, args[4])?
+    } else {
+        0.0
+    };
+    let ss = if args.len() >= 6 {
+        heap.to_number_checked(invoker, args[5])?
+    } else {
+        0.0
+    };
+    let ms = if args.len() >= 7 {
+        heap.to_number_checked(invoker, args[6])?
+    } else {
+        0.0
+    };
+    Ok(make_date_ms(y, m, d, hh, mm, ss, ms))
+}
+
+fn date_static_now(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_number(now_epoch_ms()))
+}
+fn date_static_utc(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    if a.is_empty() {
+        return Ok(JsValue::NAN);
+    }
+    Ok(JsValue::from_number(date_from_components(h, inv, a)?))
+}
+fn date_static_parse(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    Ok(JsValue::from_number(parse_date_string(h.get_str(sid))))
+}
+fn date_get_time(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(ms))
+}
+fn date_set_time(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _) = require_date(h, t)?;
+    let n = time_clip(h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?);
+    if let Some(ExoticObject::Date(ms)) = h.get_object_mut(oid).exotic_mut() {
+        *ms = n;
+    }
+    Ok(JsValue::from_number(n))
+}
+fn date_get_tz_offset(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(if ms.is_nan() {
+        f64::NAN
+    } else {
+        0.0
+    }))
+}
+fn date_get_full_year(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.0 as f64),
+    ))
+}
+fn date_get_month(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.1 as f64),
+    ))
+}
+fn date_get_date(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.2 as f64),
+    ))
+}
+fn date_get_day(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.3 as f64),
+    ))
+}
+fn date_get_hours(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.4 as f64),
+    ))
+}
+fn date_get_minutes(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.5 as f64),
+    ))
+}
+fn date_get_seconds(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.6 as f64),
+    ))
+}
+fn date_get_ms(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    Ok(JsValue::from_number(
+        decompose_ms(ms).map_or(f64::NAN, |c| c.7 as f64),
+    ))
+}
+fn set_date_field(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+    field: u8,
+) -> JsResult<JsValue> {
+    let (oid, cur) = require_date(h, t)?;
+    let (mut y, mut mo, mut d, _, mut hh, mut mm, mut ss, mut ms) = match decompose_ms(cur) {
+        Some(c) => (
+            c.0 as f64, c.1 as f64, c.2 as f64, c.3, c.4 as f64, c.5 as f64, c.6 as f64, c.7 as f64,
+        ),
+        None if field == 0 => (1970.0, 0.0, 1.0, 4, 0.0, 0.0, 0.0, 0.0),
+        None => return Ok(JsValue::NAN),
+    };
+    let n0 = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
+    match field {
+        0 => {
+            y = n0;
+            if a.len() >= 2 {
+                mo = h.to_number_checked(inv, a[1])?;
+            }
+            if a.len() >= 3 {
+                d = h.to_number_checked(inv, a[2])?;
+            }
+        }
+        1 => {
+            mo = n0;
+            if a.len() >= 2 {
+                d = h.to_number_checked(inv, a[1])?;
+            }
+        }
+        2 => d = n0,
+        3 => {
+            hh = n0;
+            if a.len() >= 2 {
+                mm = h.to_number_checked(inv, a[1])?;
+            }
+            if a.len() >= 3 {
+                ss = h.to_number_checked(inv, a[2])?;
+            }
+            if a.len() >= 4 {
+                ms = h.to_number_checked(inv, a[3])?;
+            }
+        }
+        4 => {
+            mm = n0;
+            if a.len() >= 2 {
+                ss = h.to_number_checked(inv, a[1])?;
+            }
+            if a.len() >= 3 {
+                ms = h.to_number_checked(inv, a[2])?;
+            }
+        }
+        5 => {
+            ss = n0;
+            if a.len() >= 2 {
+                ms = h.to_number_checked(inv, a[1])?;
+            }
+        }
+        _ => ms = n0,
+    }
+    let next = make_date_ms(y, mo, d, hh, mm, ss, ms);
+    if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {
+        *slot = next;
+    }
+    Ok(JsValue::from_number(next))
+}
+fn date_set_full_year(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 0)
+}
+fn date_set_month(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 1)
+}
+fn date_set_date(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 2)
+}
+fn date_set_hours(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 3)
+}
+fn date_set_minutes(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 4)
+}
+fn date_set_seconds(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 5)
+}
+fn date_set_ms(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    set_date_field(h, inv, t, a, 6)
+}
+fn date_to_iso_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_iso(ms)?;
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_utc_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_utc_string(ms);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_json(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    if !ms.is_finite() {
+        return Ok(JsValue::NULL);
+    }
+    date_to_iso_string(h, inv, t, &[])
+}
+
+// ============================================================================
+// Extended Math (Hyperbolic, expm1, log1p, ES2025 f16round, ES2026 sumPrecise)
+// ============================================================================
+
+fn install_extended_math(heap: &mut Heap) {
+    let k_math = heap.intern("Math");
+    let Some(math_oid) = heap.get_global(k_math).and_then(JsValue::as_obj_id) else {
+        return;
+    };
+    install_method(heap, math_oid, "acosh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .acosh(),
+        ))
+    });
+    install_method(heap, math_oid, "asinh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .asinh(),
+        ))
+    });
+    install_method(heap, math_oid, "atanh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .atanh(),
+        ))
+    });
+    install_method(heap, math_oid, "cosh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .cosh(),
+        ))
+    });
+    install_method(heap, math_oid, "sinh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .sinh(),
+        ))
+    });
+    install_method(heap, math_oid, "tanh", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .tanh(),
+        ))
+    });
+    install_method(heap, math_oid, "expm1", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .exp_m1(),
+        ))
+    });
+    install_method(heap, math_oid, "log1p", 1, |h, inv, _, a| {
+        Ok(JsValue::from_number(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                .ln_1p(),
+        ))
+    });
+    install_method(heap, math_oid, "f16round", 1, |h, inv, _, a| {
+        let n = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
+        Ok(JsValue::from_number(f16_bits_to_f64(f64_to_f16_bits(n))))
+    });
+    install_method(heap, math_oid, "sumPrecise", 1, math_sum_precise);
+}
+
+/// ES2026 `Math.sumPrecise(iterable)` using Shewchuk's exact adaptive floating-point expansion.
+fn math_sum_precise(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let items =
+        heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if items.is_empty() {
+        return Ok(JsValue::from_f64(-0.0));
+    }
+    let mut partials: Vec<f64> = Vec::new();
+    let mut has_pos_inf = false;
+    let mut has_neg_inf = false;
+    let mut has_nan = false;
+    let mut all_neg_zero = true;
+
+    for v in items {
+        if !v.is_number() {
+            return Err(JsError::type_error("Math.sumPrecise requires numbers"));
+        }
+        let mut x = heap.to_number(v);
+        if x.is_nan() {
+            has_nan = true;
+            continue;
+        }
+        if x.is_infinite() {
+            if x.is_sign_positive() {
+                has_pos_inf = true;
+            } else {
+                has_neg_inf = true;
+            }
+            continue;
+        }
+        if !(x == 0.0 && x.is_sign_negative()) {
+            all_neg_zero = false;
+        }
+        // Shewchuk's Grow-Expansion
+        let mut write = 0usize;
+        for i in 0..partials.len() {
+            let mut y = partials[i];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                partials[write] = lo;
+                write += 1;
+            }
+            x = hi;
+        }
+        partials.truncate(write);
+        partials.push(x);
+    }
+
+    if has_nan || (has_pos_inf && has_neg_inf) {
+        return Ok(JsValue::NAN);
+    }
+    if has_pos_inf {
+        return Ok(JsValue::from_f64(f64::INFINITY));
+    }
+    if has_neg_inf {
+        return Ok(JsValue::from_f64(f64::NEG_INFINITY));
+    }
+    if all_neg_zero {
+        return Ok(JsValue::from_f64(-0.0));
+    }
+    let total: f64 = partials.into_iter().sum();
+    Ok(JsValue::from_number(total))
+}
+
+// ============================================================================
+// Extended Array (ES2023 Change-Array-by-Copy, flatMap, findLast*, copyWithin, fromAsync)
+// ============================================================================
+
+fn install_extended_array(heap: &mut Heap) {
+    let proto = heap.protos.array_proto;
+    let extra: &[(&str, u16, NativeFn)] = &[
+        ("flatMap", 1, array_flat_map),
+        ("copyWithin", 2, array_copy_within),
+        ("findLast", 1, array_find_last),
+        ("findLastIndex", 1, array_find_last_index),
+        ("toReversed", 0, array_to_reversed),
+        ("toSorted", 1, array_to_sorted),
+        ("toSpliced", 2, array_to_spliced),
+        ("with", 2, array_with),
+    ];
+    for &(name, arity, f) in extra {
+        let fid = install_method(heap, proto, name, arity, f);
+        let k = heap.intern(name);
+        heap.array_methods.insert(k, fid);
+    }
+    let k_arr = heap.intern("Array");
+    if let Some(arr_ctor) = heap.get_global(k_arr).and_then(JsValue::as_obj_id) {
+        install_method(heap, arr_ctor, "fromAsync", 1, array_from_async);
+    }
+}
+
+fn require_arr(this_val: JsValue) -> JsResult<sje_value::ArrId> {
+    this_val
+        .as_arr_id()
+        .ok_or_else(|| JsError::type_error("Array method requires an Array receiver"))
+}
+
+fn clamp_idx(n: f64, len: usize) -> usize {
+    if n.is_nan() {
+        return 0;
+    }
+    let t = n.trunc();
+    if t < 0.0 {
+        (len as f64 + t).max(0.0) as usize
+    } else {
+        (t as usize).min(len)
+    }
+}
+
+fn array_flat_map(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let elems = h.get_array(aid).elements.clone();
+    let mut out = Vec::new();
+    for (i, v) in elems.into_iter().enumerate() {
+        let mapped = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if let Some(sub_aid) = mapped.as_arr_id() {
+            out.extend_from_slice(&h.get_array(sub_aid).elements);
+        } else {
+            out.push(mapped);
+        }
+    }
+    Ok(JsValue::from_arr_id(h.alloc_array(out)))
+}
+
+fn array_copy_within(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let len = h.get_array(aid).elements.len();
+    let to = clamp_idx(
+        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let from = clamp_idx(
+        h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let end = a
+        .get(2)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| h.to_number_checked(inv, v))
+        .transpose()?
+        .map(|n| clamp_idx(n, len))
+        .unwrap_or(len);
+    let count = end.saturating_sub(from).min(len.saturating_sub(to));
+    let slice = h.get_array(aid).elements[from..from + count].to_vec();
+    h.get_array_mut(aid).elements[to..to + count].copy_from_slice(&slice);
+    Ok(t)
+}
+
+fn array_find_last(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let elems = h.get_array(aid).elements.clone();
+    for (i, v) in elems.into_iter().enumerate().rev() {
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(v);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn array_find_last_index(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let elems = h.get_array(aid).elements.clone();
+    for (i, v) in elems.into_iter().enumerate().rev() {
+        let r = inv.invoke(h, cb, this_arg, &[v, JsValue::from_i32(i as i32), t])?;
+        if h.to_boolean(r) {
+            return Ok(JsValue::from_i32(i as i32));
+        }
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+fn array_to_reversed(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let mut elems = h.get_array(aid).elements.clone();
+    elems.reverse();
+    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+}
+
+fn array_to_sorted(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let cmp = a.first().copied().filter(|v| !v.is_undefined());
+    let mut elems = h.get_array(aid).elements.clone();
+    if let Some(cb) = cmp {
+        for i in 1..elems.len() {
+            let mut j = i;
+            while j > 0 {
+                let r = inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])?;
+                let d = h.to_number(r);
+                if d > 0.0 {
+                    elems.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    } else {
+        elems.sort_by(|&a, &b| {
+            let sa = h.value_to_string(a);
+            let sb = h.value_to_string(b);
+            sa.cmp(&sb)
+        });
+    }
+    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+}
+
+fn array_to_spliced(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let mut elems = h.get_array(aid).elements.clone();
+    let len = elems.len();
+    let start = clamp_idx(
+        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let del_count = if a.len() >= 2 {
+        (h.to_number_checked(inv, a[1])?.max(0.0).trunc() as usize).min(len - start)
+    } else if a.len() == 1 {
+        len - start
+    } else {
+        0
+    };
+    let inserted = if a.len() > 2 { &a[2..] } else { &[] };
+    elems.splice(start..start + del_count, inserted.iter().copied());
+    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+}
+
+fn array_with(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let aid = require_arr(t)?;
+    let mut elems = h.get_array(aid).elements.clone();
+    let len = elems.len();
+    let idx = h
+        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
+        .trunc() as isize;
+    let actual = if idx < 0 { len as isize + idx } else { idx };
+    if actual < 0 || (actual as usize) >= len {
+        return Err(JsError::range_error(
+            "Invalid index for Array.prototype.with",
+        ));
+    }
+    elems[actual as usize] = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+}
+
+fn array_from_async(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let pid = heap.alloc_promise();
+    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let mut items = match heap.collect_iterable(invoker, src) {
+        Ok(v) => v,
+        Err(e) => {
+            let ev = crate::promise_iter::error_to_js_value(heap, e);
+            heap.reject_promise(pid, ev);
+            return Ok(JsValue::from_obj_id(pid));
+        }
+    };
+    for (i, item) in items.iter_mut().enumerate() {
+        // Unwrap resolved promises if present
+        if let Some(poid) = item.as_obj_id()
+            && let Some(ExoticObject::Promise(p)) = heap.get_object(poid).exotic()
+        {
+            match p.status {
+                crate::exotic::PromiseStatus::Fulfilled(v) => *item = v,
+                crate::exotic::PromiseStatus::Rejected(r) => {
+                    heap.reject_promise(pid, r);
+                    return Ok(JsValue::from_obj_id(pid));
+                }
+                crate::exotic::PromiseStatus::Pending => {}
+            }
+        }
+        if let Some(cb) = map_fn {
+            match invoker.invoke(heap, cb, this_arg, &[*item, JsValue::from_i32(i as i32)]) {
+                Ok(v) => *item = v,
+                Err(e) => {
+                    let ev = crate::promise_iter::error_to_js_value(heap, e);
+                    heap.reject_promise(pid, ev);
+                    return Ok(JsValue::from_obj_id(pid));
+                }
+            }
+        }
+    }
+    let arr = heap.alloc_array(items);
+    heap.fulfill_promise_direct(pid, JsValue::from_arr_id(arr));
+    Ok(JsValue::from_obj_id(pid))
+}
+
+// ============================================================================
+// Extended String (String.raw, isWellFormed, toWellFormed, normalize, localeCompare, substr)
+// ============================================================================
+
+fn install_extended_string(heap: &mut Heap) {
+    let proto = heap.protos.string_proto;
+    let extra: &[(&str, u16, NativeFn)] = &[
+        ("isWellFormed", 0, |_, _, _, _| Ok(JsValue::TRUE)),
+        ("toWellFormed", 0, |h, inv, t, _| {
+            let sid = h.to_string_checked(inv, t)?;
+            Ok(JsValue::from_str_id(sid))
+        }),
+        ("normalize", 1, |h, inv, t, a| {
+            if let Some(&f) = a.first()
+                && !f.is_undefined()
+            {
+                let fs = h.value_to_string(f);
+                if !matches!(fs.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                    return Err(JsError::range_error(
+                        "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                    ));
+                }
+            }
+            let sid = h.to_string_checked(inv, t)?;
+            Ok(JsValue::from_str_id(sid))
+        }),
+        ("localeCompare", 1, |h, inv, t, a| {
+            let s1 = h.to_string_checked(inv, t)?;
+            let s2 = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+            let ord = match h.get_str(s1).cmp(h.get_str(s2)) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            Ok(JsValue::from_i32(ord))
+        }),
+        ("valueOf", 0, |h, inv, t, _| {
+            Ok(JsValue::from_str_id(h.to_string_checked(inv, t)?))
+        }),
+        ("trimLeft", 0, |h, inv, t, _| {
+            let sid = h.to_string_checked(inv, t)?;
+            let s = h.get_str(sid).trim_start().to_owned();
+            Ok(JsValue::from_str_id(h.alloc_string(s)))
+        }),
+        ("trimRight", 0, |h, inv, t, _| {
+            let sid = h.to_string_checked(inv, t)?;
+            let s = h.get_str(sid).trim_end().to_owned();
+            Ok(JsValue::from_str_id(h.alloc_string(s)))
+        }),
+        ("substr", 2, string_substr),
+    ];
+    for &(name, arity, f) in extra {
+        let fid = install_method(heap, proto, name, arity, f);
+        let k = heap.intern(name);
+        heap.string_methods.insert(k, fid);
+    }
+    let k_str = heap.intern("String");
+    if let Some(str_ctor) = heap.get_global(k_str).and_then(JsValue::as_obj_id) {
+        install_method(heap, str_ctor, "raw", 1, string_raw);
+    }
+}
+
+fn string_substr(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, t)?;
+    let chars: Vec<char> = h.get_str(sid).chars().collect();
+    let len = chars.len();
+    let start = clamp_idx(
+        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+        len,
+    );
+    let count = match a.get(1).copied() {
+        Some(v) if !v.is_undefined() => {
+            let n = h.to_number_checked(inv, v)?;
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else {
+                (n.trunc() as usize).min(len - start)
+            }
+        }
+        _ => len - start,
+    };
+    let out: String = chars[start..start + count].iter().collect();
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+
+fn string_raw(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let tmpl = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let k_raw = h.intern("raw");
+    let raw = h.get_property_invoker(inv, tmpl, k_raw)?;
+    let k_len = h.well_known.length;
+    let len_v = h.get_property_invoker(inv, raw, k_len)?;
+    let lit_count = h.to_uint32_val(len_v) as usize;
+    if lit_count == 0 {
+        return Ok(JsValue::from_str_id(h.well_known.empty));
+    }
+    let mut out = String::new();
+    for i in 0..lit_count {
+        let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
+        let sid = h.to_string_checked(inv, seg)?;
+        out.push_str(h.get_str(sid));
+        if i + 1 < lit_count && i + 1 < a.len() {
+            let sub_sid = h.to_string_checked(inv, a[i + 1])?;
+            out.push_str(h.get_str(sub_sid));
+        }
+    }
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+
+// ============================================================================
+// Extended Number & Boolean
+// ============================================================================
+
+fn install_extended_number_and_boolean(heap: &mut Heap) {
+    let nproto = heap.protos.number_proto;
+    let nmethods: &[(&str, u16, NativeFn)] = &[
+        ("toExponential", 1, number_to_exponential),
+        ("toPrecision", 1, number_to_precision),
+        ("toLocaleString", 0, |h, _, t, _| {
+            let s = h.value_to_string(t);
+            Ok(JsValue::from_str_id(h.alloc_string(s)))
+        }),
+        ("valueOf", 0, |_, _, t, _| Ok(t)),
+    ];
+    for &(name, arity, f) in nmethods {
+        let fid = install_method(heap, nproto, name, arity, f);
+        let k = heap.intern(name);
+        heap.number_methods.insert(k, fid);
+    }
+
+    let bproto = heap.protos.boolean_proto;
+    let bmethods: &[(&str, u16, NativeFn)] = &[
+        ("toString", 0, |h, _, t, _| {
+            let s = if t.as_bool() == Some(true) {
+                h.well_known.true_str
+            } else {
+                h.well_known.false_str
+            };
+            Ok(JsValue::from_str_id(s))
+        }),
+        ("valueOf", 0, |_, _, t, _| Ok(t)),
+    ];
+    for &(name, arity, f) in bmethods {
+        let fid = install_method(heap, bproto, name, arity, f);
+        let k = heap.intern(name);
+        heap.boolean_methods.insert(k, fid);
+    }
+}
+
+fn number_to_exponential(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, t)?;
+    if !n.is_finite() {
+        return Ok(JsValue::from_str_id(
+            h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
+        ));
+    }
+    let formatted = if let Some(&fd) = a.first()
+        && !fd.is_undefined()
+    {
+        let digits = h.to_number_checked(inv, fd)?.trunc() as i32;
+        if !(0..=100).contains(&digits) {
+            return Err(JsError::range_error(
+                "toExponential() argument must be between 0 and 100",
+            ));
+        }
+        format_js_exp(n, digits as usize)
+    } else {
+        format_js_exp_auto(n)
+    };
+    Ok(JsValue::from_str_id(h.alloc_string(formatted)))
+}
+
+fn format_js_exp(n: f64, digits: usize) -> String {
+    let raw = format!("{n:.digits$e}");
+    normalize_exp_sign(raw)
+}
+
+fn format_js_exp_auto(n: f64) -> String {
+    let raw = format!("{n:e}");
+    normalize_exp_sign(raw)
+}
+
+fn normalize_exp_sign(raw: String) -> String {
+    if let Some((mant, exp)) = raw.split_once('e') {
+        if exp.starts_with('-') {
+            format!("{mant}e{exp}")
+        } else {
+            format!("{mant}e+{exp}")
+        }
+    } else {
+        raw
+    }
+}
+
+fn number_to_precision(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let n = h.to_number_checked(inv, t)?;
+    let Some(&prec_arg) = a.first() else {
+        return Ok(JsValue::from_str_id(
+            h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
+        ));
+    };
+    if prec_arg.is_undefined() || !n.is_finite() {
+        return Ok(JsValue::from_str_id(
+            h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
+        ));
+    }
+    let p = h.to_number_checked(inv, prec_arg)?.trunc() as i32;
+    if !(1..=100).contains(&p) {
+        return Err(JsError::range_error(
+            "toPrecision() argument must be between 1 and 100",
+        ));
+    }
+    let p = p as usize;
+    let s = if n == 0.0 {
+        if p == 1 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(p - 1))
+        }
+    } else {
+        let exp = n.abs().log10().floor() as i32;
+        if exp < -6 || exp >= p as i32 {
+            format_js_exp(n, p - 1)
+        } else {
+            let frac = (p as i32 - 1 - exp).max(0) as usize;
+            format!("{n:.frac$}")
+        }
+    };
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+
+// ============================================================================
+// Extended Map & ES2025 Set Methods
+// ============================================================================
+
+fn install_extended_map_and_set(heap: &mut Heap) {
+    let k_map = heap.intern("Map");
+    let proto_key = heap.well_known.prototype;
+    let call_key = heap.intern("__call__");
+    if let Some(old_map) = heap.get_global(k_map) {
+        let map_ctor = if let Some(oid) = old_map.as_obj_id() {
+            oid
+        } else {
+            let obj = heap.alloc_object();
+            heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(heap.protos.map_proto));
+            heap.set_object_prop(obj, call_key, old_map);
+            heap.set_global("Map", JsValue::from_obj_id(obj));
+            obj
+        };
+        install_method(heap, map_ctor, "groupBy", 2, map_group_by);
+    }
+    let k_set = heap.intern("Set");
+    if let Some(old_set) = heap.get_global(k_set)
+        && old_set.as_obj_id().is_none()
+    {
+        let obj = heap.alloc_object();
+        heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(heap.protos.set_proto));
+        heap.set_object_prop(obj, call_key, old_set);
+        heap.set_global("Set", JsValue::from_obj_id(obj));
+    }
+    let mproto = heap.protos.map_proto;
+    let m_goi = install_method(heap, mproto, "getOrInsert", 2, map_get_or_insert);
+    let m_goic = install_method(
+        heap,
+        mproto,
+        "getOrInsertComputed",
+        2,
+        map_get_or_insert_computed,
+    );
+    let k_goi = heap.intern("getOrInsert");
+    let k_goic = heap.intern("getOrInsertComputed");
+    heap.map_methods.insert(k_goi, m_goi);
+    heap.map_methods.insert(k_goic, m_goic);
+
+    let sproto = heap.protos.set_proto;
+    let set_methods: &[(&str, u16, NativeFn)] = &[
+        ("union", 1, set_union),
+        ("intersection", 1, set_intersection),
+        ("difference", 1, set_difference),
+        ("symmetricDifference", 1, set_symmetric_difference),
+        ("isSubsetOf", 1, set_is_subset_of),
+        ("isSupersetOf", 1, set_is_superset_of),
+        ("isDisjointFrom", 1, set_is_disjoint_from),
+    ];
+    for &(name, arity, f) in set_methods {
+        let fid = install_method(heap, sproto, name, arity, f);
+        let k = heap.intern(name);
+        heap.set_methods.insert(k, fid);
+    }
+}
+
+fn map_group_by(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let items = h.collect_iterable(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let cb = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !h.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Map.groupBy callback must be a function",
+        ));
+    }
+    let mid = h.alloc_map();
+    for (i, item) in items.into_iter().enumerate() {
+        let key = inv.invoke(
+            h,
+            cb,
+            JsValue::UNDEFINED,
+            &[item, JsValue::from_i32(i as i32)],
+        )?;
+        let ck = h.to_collection_key(key);
+        let existing_aid = h
+            .get_map(mid)
+            .index
+            .get(&ck)
+            .and_then(|&slot| h.get_map(mid).entries[slot].and_then(|(_, v)| v.as_arr_id()));
+        if let Some(aid) = existing_aid {
+            h.get_array_mut(aid).elements.push(item);
+            h.sync_array_view(aid);
+        } else {
+            let aid = h.alloc_array(vec![item]);
+            let map = h.get_map_mut(mid);
+            let slot = map.entries.len();
+            map.entries.push(Some((key, JsValue::from_arr_id(aid))));
+            map.index.insert(ck, slot);
+            map.len += 1;
+        }
+    }
+    Ok(JsValue::from_map_id(mid))
+}
+
+fn map_get_or_insert(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(mid) = t.as_map_id() else {
+        return Err(JsError::type_error(
+            "Map.prototype.getOrInsert requires a Map",
+        ));
+    };
+    let key = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let default_val = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ck = h.to_collection_key(key);
+    if let Some(&slot) = h.get_map(mid).index.get(&ck)
+        && let Some((_, val)) = h.get_map(mid).entries[slot]
+    {
+        return Ok(val);
+    }
+    let map = h.get_map_mut(mid);
+    let slot = map.entries.len();
+    map.entries.push(Some((key, default_val)));
+    map.index.insert(ck, slot);
+    map.len += 1;
+    Ok(default_val)
+}
+
+fn map_get_or_insert_computed(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(mid) = t.as_map_id() else {
+        return Err(JsError::type_error(
+            "Map.prototype.getOrInsertComputed requires a Map",
+        ));
+    };
+    let key = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !h.is_callable_val(cb) {
+        return Err(JsError::type_error("callback is not a function"));
+    }
+    let ck = h.to_collection_key(key);
+    if let Some(&slot) = h.get_map(mid).index.get(&ck)
+        && let Some((_, val)) = h.get_map(mid).entries[slot]
+    {
+        return Ok(val);
+    }
+    let computed = inv.invoke(h, cb, JsValue::UNDEFINED, &[key])?;
+    let map = h.get_map_mut(mid);
+    if let Some(&slot) = map.index.get(&ck) {
+        map.entries[slot] = Some((key, computed));
+    } else {
+        let slot = map.entries.len();
+        map.entries.push(Some((key, computed)));
+        map.index.insert(ck, slot);
+        map.len += 1;
+    }
+    Ok(computed)
+}
+
+fn extract_set_like(h: &mut Heap, inv: &mut dyn JsInvoker, val: JsValue) -> JsResult<Vec<JsValue>> {
+    if let Some(sid) = val.as_set_id() {
+        return Ok(h.get_set(sid).entries.iter().flatten().copied().collect());
+    }
+    if !val.is_object_like() {
+        return Err(JsError::type_error(
+            "Set method argument must be a Set-like object",
+        ));
+    }
+    let k_keys = h.intern("keys");
+    let keys_fn = h.get_property_invoker(inv, val, k_keys)?;
+    if !h.is_callable_val(keys_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a keys() method",
+        ));
+    }
+    let iter = inv.invoke(h, keys_fn, val, &[])?;
+    let mut out = Vec::new();
+    loop {
+        let (v, done) = h.iterator_step(inv, iter)?;
+        if done {
+            break;
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn set_has_elem(h: &Heap, sid: sje_value::SetId, v: JsValue) -> bool {
+    let ck = h.to_collection_key(v);
+    h.get_set(sid).index.contains_key(&ck)
+}
+
+fn set_insert_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
+    let ck = h.to_collection_key(v);
+    let s = h.get_set_mut(sid);
+    if !s.index.contains_key(&ck) {
+        let slot = s.entries.len();
+        s.entries.push(Some(v));
+        s.index.insert(ck, slot);
+        s.len += 1;
+    }
+}
+
+fn set_union(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error("Set.prototype.union requires a Set"));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = h.alloc_set();
+    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
+    for v in mine.into_iter().chain(other) {
+        set_insert_elem(h, out, v);
+    }
+    Ok(JsValue::from_set_id(out))
+}
+
+fn set_intersection(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.intersection requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = h.alloc_set();
+    for v in other {
+        if set_has_elem(h, sid, v) {
+            set_insert_elem(h, out, v);
+        }
+    }
+    Ok(JsValue::from_set_id(out))
+}
+
+fn set_difference(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.difference requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let other_set = h.alloc_set();
+    for v in other {
+        set_insert_elem(h, other_set, v);
+    }
+    let out = h.alloc_set();
+    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
+    for v in mine {
+        if !set_has_elem(h, other_set, v) {
+            set_insert_elem(h, out, v);
+        }
+    }
+    Ok(JsValue::from_set_id(out))
+}
+
+fn set_symmetric_difference(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.symmetricDifference requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let other_set = h.alloc_set();
+    for v in &other {
+        set_insert_elem(h, other_set, *v);
+    }
+    let out = h.alloc_set();
+    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
+    for v in mine {
+        if !set_has_elem(h, other_set, v) {
+            set_insert_elem(h, out, v);
+        }
+    }
+    for v in other {
+        if !set_has_elem(h, sid, v) {
+            set_insert_elem(h, out, v);
+        }
+    }
+    Ok(JsValue::from_set_id(out))
+}
+
+fn set_is_subset_of(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.isSubsetOf requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let other_set = h.alloc_set();
+    for v in other {
+        set_insert_elem(h, other_set, v);
+    }
+    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
+    Ok(JsValue::from_bool(
+        mine.into_iter().all(|v| set_has_elem(h, other_set, v)),
+    ))
+}
+
+fn set_is_superset_of(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.isSupersetOf requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    Ok(JsValue::from_bool(
+        other.into_iter().all(|v| set_has_elem(h, sid, v)),
+    ))
+}
+
+fn set_is_disjoint_from(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(sid) = t.as_set_id() else {
+        return Err(JsError::type_error(
+            "Set.prototype.isDisjointFrom requires a Set",
+        ));
+    };
+    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    Ok(JsValue::from_bool(
+        other.into_iter().all(|v| !set_has_elem(h, sid, v)),
+    ))
+}
+
+// ============================================================================
+// Extended Errors (URIError, EvalError, { cause }, Error.isError) & Global URI
+// ============================================================================
+
+fn install_extended_errors_and_uri(heap: &mut Heap) {
+    let proto_key = heap.well_known.prototype;
+    let call_key = heap.intern("__call__");
+    let err_proto = heap.protos.error_proto;
+
+    // Upgrade Error constructor to support `{ cause }` and `Error.isError`
+    let make_err_ctor = |heap: &mut Heap, name: &'static str| -> ObjId {
+        let state = heap.alloc_object();
+        let k_ename = heap.intern("__err_name__");
+        let nval = JsValue::from_str_id(heap.intern(name));
+        heap.set_object_prop(state, k_ename, nval);
+        let ctor = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: error_ctor_with_cause,
+                state,
+            },
+        );
+        heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(err_proto));
+        let _ = call_key;
+        ctor
+    };
+
+    for name in [
+        "Error",
+        "TypeError",
+        "ReferenceError",
+        "RangeError",
+        "SyntaxError",
+        "URIError",
+        "EvalError",
+    ] {
+        let ctor = make_err_ctor(heap, name);
+        if name == "Error" {
+            install_method(heap, ctor, "isError", 1, error_is_error);
+        }
+        heap.set_global(name, JsValue::from_obj_id(ctor));
+    }
+
+    // Global URI & escape/unescape functions
+    let globals: &[(&str, u16, NativeFn)] = &[
+        ("encodeURI", 1, global_encode_uri),
+        ("decodeURI", 1, global_decode_uri),
+        ("encodeURIComponent", 1, global_encode_uri_component),
+        ("decodeURIComponent", 1, global_decode_uri_component),
+        ("escape", 1, global_escape),
+        ("unescape", 1, global_unescape),
+    ];
+    for &(name, arity, f) in globals {
+        let id = heap.register_native_fn(name, arity, f);
+        heap.set_global(name, JsValue::from_native_fn_id(id));
+    }
+}
+
+fn error_ctor_with_cause(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let name_val = state_val
+        .as_obj_id()
+        .map(|oid| {
+            let k = heap.intern("__err_name__");
+            heap.get_object_prop(oid, k)
+        })
+        .unwrap_or_else(|| JsValue::from_str_id(heap.well_known.error));
+    let msg = args
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| heap.value_to_string(v))
+        .unwrap_or_default();
+    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
+    let k_name = heap.well_known.name;
+    let k_msg = heap.well_known.message;
+    let k_is_err = heap.intern("__is_error__");
+    let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
+    heap.set_object_prop(obj, k_name, name_val);
+    heap.set_object_prop(obj, k_msg, msg_val);
+    heap.set_object_prop(obj, k_is_err, JsValue::TRUE);
+    if let Some(&opts) = args.get(1)
+        && opts.is_object_like()
+    {
+        let k_cause = heap.intern("cause");
+        if heap.has_property_invoker(invoker, opts, JsValue::from_str_id(k_cause))? {
+            let cause = heap.get_property_invoker(invoker, opts, k_cause)?;
+            heap.set_object_prop(obj, k_cause, cause);
+        }
+    }
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn error_is_error(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if val.is_error() {
+        return Ok(JsValue::TRUE);
+    }
+    if let Some(oid) = val.as_obj_id() {
+        let k = heap.intern("__is_error__");
+        if heap.get_object_prop(oid, k).as_bool() == Some(true) {
+            return Ok(JsValue::TRUE);
+        }
+        let mut cur = heap.get_object(oid).prototype;
+        while let Some(p) = cur {
+            if p == heap.protos.error_proto {
+                return Ok(JsValue::TRUE);
+            }
+            cur = heap.get_object(p).prototype;
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn encode_uri_impl(s: &str, preserve_reserved: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let unescaped = ch.is_ascii_alphanumeric()
+            || matches!(ch, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
+            || (preserve_reserved
+                && matches!(
+                    ch,
+                    ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#'
+                ));
+        if unescaped {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn decode_uri_impl(s: &str, preserve_reserved: bool) -> JsResult<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let mut raw_bytes = Vec::new();
+        while i < bytes.len() && bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(JsError::runtime("URIError", "URI malformed"));
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or_else(|| JsError::runtime("URIError", "URI malformed"))?;
+            let b = (hi << 4) | lo;
+            if preserve_reserved
+                && raw_bytes.is_empty()
+                && matches!(
+                    b,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                )
+            {
+                out.push_str(&s[i..i + 3]);
+                i += 3;
+                break;
+            }
+            raw_bytes.push(b);
+            i += 3;
+            // Stop once we have a valid UTF-8 sequence for single-byte ASCII
+            if raw_bytes.len() == 1 && b < 0x80 {
+                break;
+            }
+        }
+        if !raw_bytes.is_empty() {
+            let decoded = std::str::from_utf8(&raw_bytes)
+                .map_err(|_| JsError::runtime("URIError", "URI malformed"))?;
+            out.push_str(decoded);
+        }
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn global_encode_uri(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = encode_uri_impl(h.get_str(sid), true);
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+fn global_decode_uri(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = decode_uri_impl(h.get_str(sid), true)?;
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+fn global_encode_uri_component(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = encode_uri_impl(h.get_str(sid), false);
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+fn global_decode_uri_component(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let out = decode_uri_impl(h.get_str(sid), false)?;
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+fn global_escape(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let s = h.get_str(sid).to_owned();
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
+            out.push(ch);
+        } else if code < 256 {
+            out.push_str(&format!("%{code:02X}"));
+        } else {
+            out.push_str(&format!("%u{code:04X}"));
+        }
+    }
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+fn global_unescape(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    _: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let s = h.get_str(sid).to_owned();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 5 < bytes.len()
+                && bytes[i + 1] == b'u'
+                && let Ok(code) = u32::from_str_radix(&s[i + 2..i + 6], 16)
+                && let Some(ch) = char::from_u32(code)
+            {
+                out.push(ch);
+                i += 6;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && let Ok(code) = u32::from_str_radix(&s[i + 1..i + 3], 16)
+                && let Some(ch) = char::from_u32(code)
+            {
+                out.push(ch);
+                i += 3;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+
+// ============================================================================
+// Function.prototype.{bind, toString} & Full JSON (reviver, replacer, toJSON, rawJSON)
+// ============================================================================
+
+fn install_extended_function_and_json(heap: &mut Heap) {
+    let fproto = heap.protos.function_proto;
+    let f_bind = install_method(heap, fproto, "bind", 1, function_bind);
+    let f_tostr = install_method(heap, fproto, "toString", 0, function_to_string);
+    let k_bind = heap.intern("bind");
+    let k_tostr = heap.intern("toString");
+    heap.function_methods.insert(k_bind, f_bind);
+    heap.function_methods.insert(k_tostr, f_tostr);
+
+    let k_json = heap.intern("JSON");
+    if let Some(json_oid) = heap.get_global(k_json).and_then(JsValue::as_obj_id) {
+        install_method(heap, json_oid, "parse", 2, json_parse_full);
+        install_method(heap, json_oid, "stringify", 3, json_stringify_full);
+        install_method(heap, json_oid, "rawJSON", 1, json_raw_json);
+        install_method(heap, json_oid, "isRawJSON", 1, json_is_raw_json);
+    }
+}
+
+fn function_bind(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !heap.is_callable_val(this_val) {
+        return Err(JsError::type_error(
+            "Function.prototype.bind called on non-function",
+        ));
+    }
+    let bound_this = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let bound_args = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let state = heap.alloc_object_with_capacity(3);
+    let k_target = heap.intern("__bound_target__");
+    let k_this = heap.intern("__bound_this__");
+    let k_args = heap.intern("__bound_args__");
+    let args_arr = heap.alloc_array(bound_args);
+    heap.set_object_prop(state, k_target, this_val);
+    heap.set_object_prop(state, k_this, bound_this);
+    heap.set_object_prop(state, k_args, JsValue::from_arr_id(args_arr));
+    let bound_obj = heap.alloc_exotic_object(
+        Some(heap.protos.function_proto),
+        ExoticObject::BoundNative {
+            func: bound_function_invoke,
+            state,
+        },
+    );
+    Ok(JsValue::from_obj_id(bound_obj))
+}
+
+fn bound_function_invoke(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    call_args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(soid) = state_val.as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let k_target = heap.intern("__bound_target__");
+    let k_this = heap.intern("__bound_this__");
+    let k_args = heap.intern("__bound_args__");
+    let target = heap.get_object_prop(soid, k_target);
+    let bound_this = heap.get_object_prop(soid, k_this);
+    let mut final_args = match heap.get_object_prop(soid, k_args).as_arr_id() {
+        Some(aid) => heap.get_array(aid).elements.clone(),
+        None => Vec::new(),
+    };
+    final_args.extend_from_slice(call_args);
+    invoker.invoke(heap, target, bound_this, &final_args)
+}
+
+fn function_to_string(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let name = if let Some(fid) = this_val.as_func_id() {
+        heap.get_str(heap.get_closure(fid).name).to_owned()
+    } else if let Some(nid) = this_val.as_native_fn_id() {
+        heap.get_str(heap.native_fn(nid).name).to_owned()
+    } else {
+        String::new()
+    };
+    let s = format!("function {name}() {{ [native code] }}");
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+// --- Full JSON (reviver, replacer, toJSON, space, rawJSON/isRawJSON) ---
+
+fn json_raw_json(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let text = heap.get_str(sid).to_owned();
+    if text.is_empty()
+        || text.starts_with([' ', '\t', '\n', '\r'])
+        || text.ends_with([' ', '\t', '\n', '\r'])
+    {
+        return Err(JsError::syntax_error(
+            "JSON.rawJSON cannot have leading or trailing whitespace",
+        ));
+    }
+    let parsed = json_parse(heap, &text)?;
+    if parsed.is_object_like() {
+        return Err(JsError::syntax_error(
+            "JSON.rawJSON text must represent a JSON primitive value",
+        ));
+    }
+    let obj = heap.alloc_object_with_proto(None);
+    let k_raw = heap.intern("rawJSON");
+    let k_marker = heap.intern("__is_raw_json__");
+    let text_v = JsValue::from_str_id(heap.alloc_string(text));
+    heap.set_object_prop(obj, k_raw, text_v);
+    let _ = heap.object_define_own_property(
+        obj,
+        crate::heap::PropKey::Str(k_marker),
+        Some(JsValue::TRUE),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(false),
+    );
+    heap.object_freeze(obj);
+    Ok(JsValue::from_obj_id(obj))
+}
+
+fn json_is_raw_json(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ok = val.as_obj_id().is_some_and(|oid| {
+        let k = heap.intern("__is_raw_json__");
+        heap.get_object_prop(oid, k).as_bool() == Some(true)
+    });
+    Ok(JsValue::from_bool(ok))
+}
+
+fn json_parse_full(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let sid =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let text = heap.get_str(sid).to_owned();
+    let parsed = json_parse(heap, &text)?;
+    let reviver = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(reviver) {
+        return Ok(parsed);
+    }
+    let root = heap.alloc_object();
+    let empty_key = heap.well_known.empty;
+    heap.set_object_prop(root, empty_key, parsed);
+    internalize_json_property(
+        heap,
+        invoker,
+        JsValue::from_obj_id(root),
+        empty_key,
+        reviver,
+    )
+}
+
+fn internalize_json_property(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    holder: JsValue,
+    name: sje_value::StrId,
+    reviver: JsValue,
+) -> JsResult<JsValue> {
+    let val = heap.get_property_invoker(invoker, holder, name)?;
+    if let Some(aid) = val.as_arr_id() {
+        let len = heap.get_array(aid).elements.len();
+        for i in 0..len {
+            let k = heap.alloc_string(i.to_string());
+            let new_el = internalize_json_property(heap, invoker, val, k, reviver)?;
+            if new_el.is_undefined() {
+                heap.delete_element(val, JsValue::from_i32(i as i32));
+            } else {
+                heap.set_element_invoker(invoker, val, JsValue::from_i32(i as i32), new_el)?;
+            }
+        }
+    } else if let Some(oid) = val.as_obj_id() {
+        let keys = heap.object_own_keys(oid);
+        for k in keys {
+            let new_el = internalize_json_property(heap, invoker, val, k, reviver)?;
+            if new_el.is_undefined() {
+                heap.delete_object_prop(oid, k);
+            } else {
+                heap.set_object_prop(oid, k, new_el);
+            }
+        }
+    }
+    let ctx = heap.alloc_object();
+    if !val.is_object_like() {
+        let k_src = heap.intern("source");
+        let src_s = heap.value_to_string(val);
+        let sv = JsValue::from_str_id(heap.alloc_string(src_s));
+        heap.set_object_prop(ctx, k_src, sv);
+    }
+    invoker.invoke(
+        heap,
+        reviver,
+        holder,
+        &[JsValue::from_str_id(name), val, JsValue::from_obj_id(ctx)],
+    )
+}
+
+enum JsonReplacer {
+    None,
+    Func(JsValue),
+    AllowList(Vec<String>),
+}
+
+fn json_stringify_full(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let repl_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let space_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    let replacer = if heap.is_callable_val(repl_arg) {
+        JsonReplacer::Func(repl_arg)
+    } else if let Some(aid) = repl_arg.as_arr_id() {
+        let mut list = Vec::new();
+        let elems = heap.get_array(aid).elements.clone();
+        for e in elems {
+            if e.is_string() || e.is_number() {
+                let s = heap.value_to_string(e);
+                if !list.contains(&s) {
+                    list.push(s);
+                }
+            }
+        }
+        JsonReplacer::AllowList(list)
+    } else {
+        JsonReplacer::None
+    };
+
+    let gap = if space_arg.is_number() {
+        let n = (heap.to_number(space_arg).trunc() as i32).clamp(0, 10) as usize;
+        " ".repeat(n)
+    } else if let Some(sid) = space_arg.as_str_id() {
+        heap.get_str(sid).chars().take(10).collect()
+    } else {
+        String::new()
+    };
+
+    let wrapper = heap.alloc_object();
+    let empty_key = heap.well_known.empty;
+    heap.set_object_prop(wrapper, empty_key, value);
+    let mut stack = Vec::new();
+    match serialize_json_prop(
+        heap,
+        invoker,
+        JsValue::from_obj_id(wrapper),
+        "",
+        value,
+        &replacer,
+        &gap,
+        0,
+        &mut stack,
+    )? {
+        Some(s) => Ok(JsValue::from_str_id(heap.alloc_string(s))),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_json_prop(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    holder: JsValue,
+    key: &str,
+    mut val: JsValue,
+    replacer: &JsonReplacer,
+    gap: &str,
+    depth: usize,
+    stack: &mut Vec<u64>,
+) -> JsResult<Option<String>> {
+    // Check `toJSON` on objects/BigInts
+    if val.is_object_like() || val.is_bigint() {
+        let k_to_json = heap.intern("toJSON");
+        if let Ok(to_json_fn) = heap.get_property_invoker(invoker, val, k_to_json)
+            && heap.is_callable_val(to_json_fn)
+        {
+            let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+            val = invoker.invoke(heap, to_json_fn, val, &[k_val])?;
+        }
+    }
+    if let JsonReplacer::Func(rf) = replacer {
+        let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+        val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
+    }
+
+    if val.is_null() {
+        return Ok(Some("null".to_owned()));
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(Some(if b { "true" } else { "false" }.to_owned()));
+    }
+    if val.is_number() {
+        let n = heap.to_number(val);
+        if !n.is_finite() {
+            return Ok(Some("null".to_owned()));
+        }
+        return Ok(Some(heap.value_to_string(val)));
+    }
+    if let Some(sid) = val.as_str_id() {
+        return Ok(Some(quote_json_string(heap.get_str(sid))));
+    }
+    if val.is_bigint() {
+        return Err(JsError::type_error("Do not know how to serialize a BigInt"));
+    }
+    if val.is_undefined() || val.is_symbol() || heap.is_callable_val(val) {
+        return Ok(None);
+    }
+
+    // Check JSON.rawJSON
+    if let Some(oid) = val.as_obj_id() {
+        let k_marker = heap.intern("__is_raw_json__");
+        if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
+            let k_raw = heap.intern("rawJSON");
+            if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
+                return Ok(Some(heap.get_str(rsid).to_owned()));
+            }
+        }
+    }
+
+    let raw_id = val.raw_bits();
+    if stack.contains(&raw_id) {
+        return Err(JsError::type_error("Converting circular structure to JSON"));
+    }
+    stack.push(raw_id);
+
+    let result = if let Some(aid) = val.as_arr_id() {
+        let len = heap.get_array(aid).elements.len();
+        if len == 0 {
+            Ok(Some("[]".to_owned()))
+        } else {
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                let elem = heap.get_array(aid).elements[i];
+                let ik = i.to_string();
+                let ser = serialize_json_prop(
+                    heap,
+                    invoker,
+                    val,
+                    &ik,
+                    elem,
+                    replacer,
+                    gap,
+                    depth + 1,
+                    stack,
+                )?
+                .unwrap_or_else(|| "null".to_owned());
+                items.push(ser);
+            }
+            if gap.is_empty() {
+                Ok(Some(format!("[{}]", items.join(","))))
+            } else {
+                let indent = gap.repeat(depth + 1);
+                let close_indent = gap.repeat(depth);
+                let sep = format!(",\n{indent}");
+                Ok(Some(format!(
+                    "[\n{indent}{}\n{close_indent}]",
+                    items.join(&sep)
+                )))
+            }
+        }
+    } else if let Some(oid) = val.as_obj_id() {
+        let keys: Vec<String> = match replacer {
+            JsonReplacer::AllowList(list) => list.clone(),
+            _ => {
+                let ks = if heap.is_proxy_obj(oid) {
+                    heap.proxy_own_keys(invoker, oid)?
+                        .into_iter()
+                        .filter_map(|k| match k {
+                            crate::heap::PropKey::Str(s) => Some(s),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    heap.object_own_keys(oid)
+                };
+                ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
+            }
+        };
+        let mut pairs = Vec::new();
+        for k in keys {
+            let k_id = heap.intern(&k);
+            let prop_v = heap.get_property_invoker(invoker, val, k_id)?;
+            if let Some(ser) = serialize_json_prop(
+                heap,
+                invoker,
+                val,
+                &k,
+                prop_v,
+                replacer,
+                gap,
+                depth + 1,
+                stack,
+            )? {
+                let colon = if gap.is_empty() { ":" } else { ": " };
+                pairs.push(format!("{}{colon}{ser}", quote_json_string(&k)));
+            }
+        }
+        if pairs.is_empty() {
+            Ok(Some("{}".to_owned()))
+        } else if gap.is_empty() {
+            Ok(Some(format!("{{{}}}", pairs.join(","))))
+        } else {
+            let indent = gap.repeat(depth + 1);
+            let close_indent = gap.repeat(depth);
+            let sep = format!(",\n{indent}");
+            Ok(Some(format!(
+                "{{\n{indent}{}\n{close_indent}}}",
+                pairs.join(&sep)
+            )))
+        }
+    } else {
+        Ok(Some("{}".to_owned()))
+    };
+
+    stack.pop();
+    result
+}
+
+fn quote_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

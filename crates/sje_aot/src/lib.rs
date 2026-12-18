@@ -218,6 +218,13 @@ mod tests {
         );
         assert_eq!(vm, "25,QUI=");
         assert_eq!(vm, aot);
+
+        // Layer 6 Date, Math.sumPrecise, Set methods, JSON.rawJSON, and Function.bind parity
+        let (vm, aot) = run_both(
+            "const d = new Date('2026-06-15T00:00:00Z'); const s = new Set([1, 2]).union(new Set([2, 3])); [d.getUTCFullYear(), Math.sumPrecise([1e20, 1, -1e20]), [...s].join(','), JSON.stringify({ n: JSON.rawJSON('99') })].join('|');",
+        );
+        assert_eq!(vm, "2026|1|1,2,3|{\"n\":99}");
+        assert_eq!(vm, aot);
     }
 
     #[test]
