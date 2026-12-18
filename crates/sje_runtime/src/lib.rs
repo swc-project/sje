@@ -193,6 +193,7 @@ mod tests {
             name: getter_name,
             arity: 0,
             prototype: None,
+            prototype_writable: true,
             bound_this: None,
             is_arrow: false,
             extra_props: None,

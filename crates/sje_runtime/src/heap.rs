@@ -370,6 +370,7 @@ pub struct JsClosure {
     pub name: StrId,
     pub arity: u16,
     pub prototype: Option<ObjId>,
+    pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
     pub extra_props: Option<ObjId>,

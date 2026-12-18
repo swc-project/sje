@@ -1733,9 +1733,13 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(key) = pkey
                 && key == self.well_known.prototype
-                && let Some(proto_id) = value.as_obj_id()
             {
-                self.get_closure_mut(fid).prototype = Some(proto_id);
+                if !self.get_closure(fid).prototype_writable {
+                    return Ok(());
+                }
+                if let Some(proto_id) = value.as_obj_id() {
+                    self.get_closure_mut(fid).prototype = Some(proto_id);
+                }
                 return Ok(());
             }
             let extra = match self.get_closure(fid).extra_props {

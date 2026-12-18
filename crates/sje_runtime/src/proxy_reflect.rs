@@ -174,10 +174,22 @@ impl Heap {
                 return self.validate_ordinary_get_invariant(extra, key, trap_result);
             }
         }
-        if let Some(fid) = target.as_func_id()
-            && let Some(extra) = self.get_closure(fid).extra_props
-        {
-            return self.validate_ordinary_get_invariant(extra, key, trap_result);
+        if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key
+                && s == self.well_known.prototype
+                && !self.get_closure(fid).prototype_writable
+            {
+                let proto = JsValue::from_obj_id(self.closure_prototype(fid));
+                if !self.same_value(trap_result, proto) {
+                    return Err(JsError::type_error(
+                        "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(extra) = self.get_closure(fid).extra_props {
+                return self.validate_ordinary_get_invariant(extra, key, trap_result);
+            }
         }
         Ok(())
     }
@@ -400,7 +412,9 @@ impl Heap {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.prototype {
                     return Some(PropAttrs {
-                        kind: PropKind::Data { writable: true },
+                        kind: PropKind::Data {
+                            writable: self.get_closure(fid).prototype_writable,
+                        },
                         enumerable: false,
                         configurable: false,
                     });
@@ -567,6 +581,9 @@ impl Heap {
         if let Some(fid) = receiver.as_func_id() {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.prototype {
+                    if !self.get_closure(fid).prototype_writable {
+                        return Ok(false);
+                    }
                     if let Some(pid) = val.as_obj_id() {
                         self.get_closure_mut(fid).prototype = Some(pid);
                     }
@@ -987,9 +1004,10 @@ impl Heap {
             if let PropKey::Str(s) = key {
                 if s == self.well_known.prototype {
                     let proto = self.closure_prototype(fid);
+                    let writable = self.get_closure(fid).prototype_writable;
                     return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
                         JsValue::from_obj_id(proto),
-                        true,
+                        writable,
                         false,
                         false,
                     )));
@@ -1315,10 +1333,25 @@ impl Heap {
                     if is_accessor || enumerable == Some(true) || configurable == Some(true) {
                         return Ok(false);
                     }
+                    if !self.get_closure(fid).prototype_writable {
+                        if writable == Some(true) {
+                            return Ok(false);
+                        }
+                        if let Some(v) = value {
+                            let cur = JsValue::from_obj_id(self.closure_prototype(fid));
+                            if !self.same_value(v, cur) {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
                     if let Some(v) = value
                         && let Some(pid) = v.as_obj_id()
                     {
                         self.get_closure_mut(fid).prototype = Some(pid);
+                    }
+                    if writable == Some(false) {
+                        self.get_closure_mut(fid).prototype_writable = false;
                     }
                     return Ok(true);
                 }

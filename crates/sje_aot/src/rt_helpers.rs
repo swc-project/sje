@@ -746,6 +746,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             name,
             arity,
             prototype: None,
+            prototype_writable: true,
             bound_this,
             is_arrow,
             extra_props: None,

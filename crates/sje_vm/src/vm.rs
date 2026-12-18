@@ -2471,6 +2471,7 @@ impl Vm {
                         name: self.prepared.str_ids[child.name_str as usize],
                         arity: child.arity,
                         prototype: None,
+                        prototype_writable: true,
                         bound_this,
                         is_arrow: child.is_arrow,
                         extra_props: None,

@@ -2216,6 +2216,21 @@ mod tests {
             "const a = [1, 2, 3]; const ok1 = Reflect.defineProperty(a, 'length', { value: '1' }); const len1 = a.length; const ok2 = Reflect.defineProperty(a, 'length', { value: -0 });\n[ok1, len1, ok2, a.length].join(',');",
         );
         assert_eq!(out, "true,1,true,0");
+
+        let out = run_js(
+            "function F() {} const orig = F.prototype; const defOk = Reflect.defineProperty(F, 'prototype', { writable: false }); const d = Reflect.getOwnPropertyDescriptor(F, 'prototype'); F.prototype = {};\n[defOk, d.writable, Reflect.set(F, 'prototype', {}), Reflect.defineProperty(F, 'prototype', { writable: true }), Reflect.defineProperty(F, 'prototype', { value: {} }), Reflect.defineProperty(F, 'prototype', { value: orig }), F.prototype === orig].join(',');",
+        );
+        assert_eq!(out, "true,false,false,false,false,true,true");
+
+        let out = run_js(
+            "function F() {} const custom = { tag: 1 }; const defOk = Reflect.defineProperty(F, 'prototype', { value: custom, writable: false }); const d = Reflect.getOwnPropertyDescriptor(F, 'prototype');\n[defOk, d.value === custom, d.writable, Reflect.set(F, 'prototype', {}), F.prototype === custom].join(',');",
+        );
+        assert_eq!(out, "true,true,false,false,true");
+
+        let out = run_js(
+            "function F() {} Reflect.defineProperty(F, 'prototype', { writable: false }); const p = new Proxy(F, { get() { return {}; } }); let err = ''; try { p.prototype; } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(out, "TypeError");
     }
 
     fn run_js_with_gc(src: &str) -> String {
