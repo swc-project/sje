@@ -496,6 +496,31 @@ mod tests {
         assert_eq!(out, "10,20");
 
         let out = run_js(
+            "Array.fromAsync([1, 2], async x => x * 2).then(a => console.log(typeof a[0] + ':' + a.join(',')));",
+        );
+        assert_eq!(out, "number:2,4");
+
+        let out = run_js(
+            "let resA, resB; const pA = new Promise(r => { resA = r; }); const pB = new Promise(r => { resB = r; }); Array.fromAsync([pA, pB], async (x, i) => x + ':' + i).then(a => console.log(a.join('|'))); resB('second'); resA('first');",
+        );
+        assert_eq!(out, "first:0|second:1");
+
+        let out = run_js(
+            "let rej; const p = new Promise((_, r) => { rej = r; }); Array.fromAsync([p], x => x).catch(e => console.log('in:' + e)); rej('boom');",
+        );
+        assert_eq!(out, "in:boom");
+
+        let out = run_js(
+            "Array.fromAsync([1], async () => { throw 'async-err'; }).catch(e => console.log('map:' + e));",
+        );
+        assert_eq!(out, "map:async-err");
+
+        let out = run_js(
+            "Array.fromAsync([1], () => { throw 'sync-err'; }).catch(e => console.log('sync:' + e));",
+        );
+        assert_eq!(out, "sync:sync-err");
+
+        let out = run_js(
             "const raw = String.raw`a\\nb${42}`; ['hi'.isWellFormed(), 'hi'.toWellFormed(), 'a'.localeCompare('b'), 'abcdef'.substr(2, 3), raw, (123.456).toPrecision(4), (123).toExponential(2), true.toString()].join('|');",
         );
         assert_eq!(out, "true|hi|-1|cde|a\\nb42|123.5|1.23e+2|true");
