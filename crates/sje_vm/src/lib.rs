@@ -2,7 +2,7 @@
 
 mod vm;
 
-pub use vm::{PreparedModule, Vm};
+pub use vm::{PreparedModule, Vm, VmIcExt};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};
@@ -2642,5 +2642,65 @@ mod tests {
             "const wm = new WeakMap(); let wr; (function () { const deadKey = {}; const deadVal = { tag: 'should-collect' }; wm.set(deadKey, deadVal); wr = new WeakRef(deadVal); })(); for (let i = 0; i < 64; i++) { const junk = { tag: 'fill-' + i }; }\nwr.deref() === undefined;",
         );
         assert_eq!(out, "true");
+    }
+
+    #[test]
+    fn vm_proto_transition_and_global_ic_invalidation() {
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",
+        );
+        assert_eq!(out, "15,30,14,28");
+
+        let out = run_js(
+            "function Box(v) { this.v = v; }\nBox.prototype.read = function() { return this.v; };\nfunction callRead(b) { return b.read(); }\nfunction getRead(b) { return b.read; }\nconst b = new Box(3);\nconst r1 = callRead(b) + callRead(b);\nconst alt = { read() { return this.v * 10; } };\nObject.setPrototypeOf(b, alt);\nconst r2 = callRead(b);\nlet gets = 0;\nObject.defineProperty(alt, 'read', { get() { gets++; return function() { return this.v * 100; }; } });\nconst r3 = callRead(b);\nconst fn = getRead(b);\n[r1, r2, r3, gets, typeof fn].join(',');",
+        );
+        assert_eq!(out, "6,30,300,2,function");
+
+        let out = run_js(
+            "function Pair(x, y) { this.x = x; this.y = y; }\nconst a = new Pair(1, 2);\nconst b = new Pair(3, 4);\nlet setterHits = 0;\nObject.defineProperty(Pair.prototype, 'x', { set(v) { setterHits += v; }, get() { return -1; } });\nconst c = new Pair(5, 6);\n[a.x, b.x, c.x, c.y, setterHits, c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,3,-1,6,5,false");
+
+        let out = run_js(
+            "function Item(a, b) { this.a = a; this.b = b; }\nconst x1 = new Item(1, 2);\nconst x2 = new Item(3, 4);\nObject.defineProperty(Item.prototype, 'b', { value: 99, writable: false, configurable: true });\nconst x3 = new Item(5, 6);\n[x1.b, x2.b, x3.a, x3.b, x3.hasOwnProperty('b')].join(',');",
+        );
+        assert_eq!(out, "2,4,5,99,false");
+
+        let out = run_js(
+            "function Node(k) { this.k = k; }\nconst n1 = new Node(1);\nconst n2 = new Node(2);\nlet objSetter = 0;\nObject.defineProperty(Object.prototype, 'k', { set(v) { objSetter += v; }, get() { return 77; }, configurable: true });\nconst n3 = new Node(9);\ndelete Object.prototype.k;\nconst n4 = new Node(10);\n[n1.k, n2.k, typeof n3.k, n4.k, objSetter, n3.hasOwnProperty('k'), n4.hasOwnProperty('k')].join(',');",
+        );
+        assert_eq!(out, "1,2,undefined,10,9,false,true");
+
+        let out = run_js(
+            "function Bag(k) { this.k = k; }\nconst b1 = new Bag(1);\nconst b2 = new Bag(2);\nObject.defineProperty(Object.prototype, 'k', { value: 55, writable: false, configurable: true });\nconst b3 = new Bag(3);\ndelete Object.prototype.k;\n[b1.k, b2.k, b3.hasOwnProperty('k')].join(',');",
+        );
+        assert_eq!(out, "1,2,false");
+
+        let out = run_js(
+            "function Deep(x) { this.x = x; }\nconst d1 = new Deep(1);\nconst d2 = new Deep(2);\nlet deepHits = 0;\nconst mid = {};\nObject.defineProperty(mid, 'x', { set(v) { deepHits += v; } });\nObject.setPrototypeOf(Deep.prototype, mid);\nconst d3 = new Deep(7);\n[d1.x, d2.x, deepHits, d3.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(out, "1,2,7,false");
+
+        let out = run_js(
+            "function ProtoDel() {}\nProtoDel.prototype.m = function() { return 1; };\nfunction callM(o) { return typeof o.m === 'function' ? o.m() : -1; }\nconst p = new ProtoDel();\nconst a = callM(p) + callM(p);\ndelete ProtoDel.prototype.m;\nconst b = callM(p);\n[a, b].join(',');",
+        );
+        assert_eq!(out, "2,-1");
+
+        let out = run_js(
+            "function makeNull(v) { const o = Object.create(null); o.a = v; o.b = v + 1; return o; }\nconst o1 = makeNull(1);\nconst o2 = makeNull(10);\n[o1.a, o1.b, o2.a, o2.b].join(',');",
+        );
+        assert_eq!(out, "1,2,10,11");
+
+        let out = run_js(
+            "var G = 10;\nfunction readG() { return G; }\nconst r1 = readG() + readG();\nG = 25;\nconst r2 = readG() + readG();\nconst t1 = typeof missingGlobalVar;\nlet refErr = 0;\nfunction readMissing() { try { return missingGlobalVar; } catch (e) { refErr++; return -1; } }\nconst m1 = readMissing();\nconst m2 = readMissing();\neval('var missingGlobalVar = 42;');\nconst m3 = readMissing();\nconst t2 = typeof missingGlobalVar;\n[r1, r2, t1, refErr, m1, m2, m3, t2].join(',');",
+        );
+        assert_eq!(out, "20,50,undefined,2,-1,-1,42,number");
+
+        let (out, gcs) = run_js_gc(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction readProp(o) { return o.tag; }\nfunction run(n) { let p = new Point(0, 0); const d = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(d); return p.x + p.y; }\nlet total = run(40);\nfor (let i = 0; i < 20; i++) { let proto = { tag: i }; let inst = Object.create(proto); total += readProp(inst); proto = null; inst = null; }\ntotal;",
+            1,
+        );
+        assert_eq!(out, "310");
+        assert!(gcs > 0);
     }
 }

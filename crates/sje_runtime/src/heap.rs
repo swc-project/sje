@@ -606,6 +606,8 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every mutation to `globals`.
+    pub globals_version: u64,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -850,6 +852,7 @@ impl Heap {
             },
             global_obj,
             globals: FxHashMap::default(),
+            globals_version: 1,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -1369,6 +1372,7 @@ impl Heap {
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
         self.set_object_prop(self.global_obj, key, value);
     }
 
@@ -1376,6 +1380,7 @@ impl Heap {
     #[inline]
     pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
     }
 
     /// Gets a global binding by interned key.
