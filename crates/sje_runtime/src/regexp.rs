@@ -134,6 +134,7 @@ enum Node {
         max: Option<usize>,
         greedy: bool,
         capture_range: (usize, usize),
+        deterministic: bool,
     },
     Backref(usize),
     NamedBackref(String),
@@ -270,7 +271,7 @@ impl CompiledRegExp {
             named_groups: &self.named_groups,
             steps: 0,
         };
-        let end_char = matcher.eval(&self.root, start_char, mods, caps, false)?;
+        let end_char = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)?;
         let start_b = matcher.char_to_byte(start_char);
         let end_b = matcher.char_to_byte(end_char);
         caps[0] = Some((start_b, end_b));
@@ -410,12 +411,14 @@ impl Parser {
         } else {
             true
         };
+        let deterministic = is_deterministic(&atom);
         Ok(Node::Quant {
             body: Box::new(atom),
             min,
             max,
             greedy,
             capture_range,
+            deterministic,
         })
     }
 
@@ -941,6 +944,60 @@ impl<'a> InputChars<'a> {
     }
 }
 
+fn is_deterministic(node: &Node) -> bool {
+    match node {
+        Node::Empty
+        | Node::Literal(_)
+        | Node::Dot
+        | Node::Class { .. }
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBoundary(_)
+        | Node::Backref(_)
+        | Node::NamedBackref(_)
+        // Lookarounds are atomic in ECMA-262 and never backtrack internally.
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. } => true,
+        Node::Seq(items) => items.iter().all(is_deterministic),
+        Node::Group { body, .. } => is_deterministic(body),
+        Node::Alt(_) | Node::Quant { .. } => false,
+    }
+}
+
+/// Stack-allocated continuation chain for backtracking across groups, alternations, and quantifiers.
+#[derive(Clone, Copy)]
+enum Cont<'a, 'b> {
+    Done,
+    Seq {
+        items: &'a [Node],
+        mods: ModFlags,
+        next: &'b Cont<'a, 'b>,
+    },
+    CloseGroup {
+        index: usize,
+        start_pos: usize,
+        next: &'b Cont<'a, 'b>,
+    },
+    QuantStep {
+        body: &'a Node,
+        min: usize,
+        max: usize,
+        greedy: bool,
+        capture_range: (usize, usize),
+        count: usize,
+        prev_pos: usize,
+        mods: ModFlags,
+        next: &'b Cont<'a, 'b>,
+    },
+}
+
+impl Cont<'_, '_> {
+    #[inline(always)]
+    fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+}
+
 struct Matcher<'a> {
     chars: InputChars<'a>,
     byte_len: usize,
@@ -960,24 +1017,101 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn eval(
+    #[inline]
+    fn find_named_capture(
+        &self,
+        name: &str,
+        caps: &[Option<(usize, usize)>],
+    ) -> Option<(usize, usize)> {
+        self.named_groups
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, ids)| ids.iter().find_map(|&id| caps.get(id).copied().flatten()))
+    }
+
+    #[inline]
+    fn run_cont<'ast>(
         &mut self,
-        node: &Node,
+        cont: &Cont<'ast, '_>,
+        pos: usize,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+    ) -> Option<usize> {
+        match cont {
+            Cont::Done => Some(pos),
+            Cont::Seq {
+                items,
+                mods: seq_mods,
+                next,
+            } => self.eval_seq(items, pos, *seq_mods, caps, reverse, next),
+            Cont::CloseGroup {
+                index,
+                start_pos,
+                next,
+            } => {
+                let prev = caps[*index];
+                let (a, b) = if reverse {
+                    (pos, *start_pos)
+                } else {
+                    (*start_pos, pos)
+                };
+                caps[*index] = Some((self.char_to_byte(a), self.char_to_byte(b)));
+                if let Some(end) = self.run_cont(next, pos, caps, reverse) {
+                    return Some(end);
+                }
+                caps[*index] = prev;
+                None
+            }
+            Cont::QuantStep {
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+                count,
+                prev_pos,
+                mods: qmods,
+                next,
+            } => {
+                if *count > *min && pos == *prev_pos {
+                    return None;
+                }
+                self.eval_quant_general(
+                    body,
+                    *min,
+                    *max,
+                    *greedy,
+                    *capture_range,
+                    *count,
+                    pos,
+                    *qmods,
+                    caps,
+                    reverse,
+                    next,
+                )
+            }
+        }
+    }
+
+    fn eval<'ast>(
+        &mut self,
+        node: &'ast Node,
         pos: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
         reverse: bool,
+        cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
         self.steps += 1;
         if self.steps > Self::MAX_STEPS {
             return None;
         }
         match node {
-            Node::Empty => Some(pos),
+            Node::Empty => self.run_cont(cont, pos, caps, reverse),
             Node::Literal(target) => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
                 if chars_equal(ch, *target, mods.ignore_case) {
-                    Some(next_pos)
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
@@ -985,7 +1119,7 @@ impl<'a> Matcher<'a> {
             Node::Dot => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
                 if mods.dot_all || !is_line_terminator(ch) {
-                    Some(next_pos)
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
@@ -997,21 +1131,8 @@ impl<'a> Matcher<'a> {
                 intersect,
             } => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
-                let mut matched = atoms.iter().any(|a| match_atom(a, ch, mods.ignore_case));
-                if !subtract.is_empty()
-                    && subtract.iter().any(|a| match_atom(a, ch, mods.ignore_case))
-                {
-                    matched = false;
-                }
-                if !intersect.is_empty()
-                    && !intersect
-                        .iter()
-                        .any(|a| match_atom(a, ch, mods.ignore_case))
-                {
-                    matched = false;
-                }
-                if matched ^ *negated {
-                    Some(next_pos)
+                if eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                    self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
                 }
@@ -1019,31 +1140,36 @@ impl<'a> Matcher<'a> {
             Node::AnchorStart => {
                 let ok =
                     pos == 0 || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
-                ok.then_some(pos)
-            }
-            Node::AnchorEnd => {
-                let ok = pos == self.chars.len()
-                    || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
-                ok.then_some(pos)
-            }
-            Node::WordBoundary(positive) => {
-                let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
-                let right_word = pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
-                let is_boundary = left_word != right_word;
-                if is_boundary == *positive {
-                    Some(pos)
+                if ok {
+                    self.run_cont(cont, pos, caps, reverse)
                 } else {
                     None
                 }
             }
-            Node::Seq(items) => self.eval_seq(items, 0, pos, mods, caps, reverse),
+            Node::AnchorEnd => {
+                let ok = pos == self.chars.len()
+                    || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
+                if ok {
+                    self.run_cont(cont, pos, caps, reverse)
+                } else {
+                    None
+                }
+            }
+            Node::WordBoundary(positive) => {
+                let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
+                let right_word = pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
+                if (left_word != right_word) == *positive {
+                    self.run_cont(cont, pos, caps, reverse)
+                } else {
+                    None
+                }
+            }
+            Node::Seq(items) => self.eval_seq(items, pos, mods, caps, reverse, cont),
             Node::Alt(branches) => {
-                let saved = caps.clone();
                 for br in branches {
-                    if let Some(end) = self.eval(br, pos, mods, caps, reverse) {
+                    if let Some(end) = self.eval(br, pos, mods, caps, reverse, cont) {
                         return Some(end);
                     }
-                    *caps = saved.clone();
                 }
                 None
             }
@@ -1053,16 +1179,15 @@ impl<'a> Matcher<'a> {
                 mods: gmods,
             } => {
                 let eff_mods = gmods.unwrap_or(mods);
-                let saved = caps.clone();
-                if let Some(end) = self.eval(body, pos, eff_mods, caps, reverse) {
-                    if let Some(idx) = *index {
-                        let (a, b) = if reverse { (end, pos) } else { (pos, end) };
-                        caps[idx] = Some((self.char_to_byte(a), self.char_to_byte(b)));
-                    }
-                    Some(end)
+                if let Some(idx) = *index {
+                    let close_cont = Cont::CloseGroup {
+                        index: idx,
+                        start_pos: pos,
+                        next: cont,
+                    };
+                    self.eval(body, pos, eff_mods, caps, reverse, &close_cont)
                 } else {
-                    *caps = saved;
-                    None
+                    self.eval(body, pos, eff_mods, caps, reverse, cont)
                 }
             }
             Node::Quant {
@@ -1071,199 +1196,303 @@ impl<'a> Matcher<'a> {
                 max,
                 greedy,
                 capture_range,
-            } => {
-                // Standalone quantifier without continuation (end of branch)
-                self.eval_quant_tail(
-                    body,
-                    *min,
-                    *max,
-                    *greedy,
-                    *capture_range,
-                    &[],
-                    pos,
-                    mods,
-                    caps,
-                    reverse,
-                )
-            }
-            Node::Backref(idx) => {
-                let Some(Some((sb, eb))) = caps.get(*idx).copied() else {
-                    // Per ECMA-262, unmatched capturing group backreference matches empty string.
-                    return Some(pos);
-                };
-                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
-            }
-            Node::NamedBackref(name) => {
-                let found =
-                    self.named_groups
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .and_then(|(_, ids)| {
-                            ids.iter().find_map(|&id| caps.get(id).copied().flatten())
-                        });
-                let Some((sb, eb)) = found else {
-                    return Some(pos);
-                };
-                self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)
-            }
-            Node::Lookahead { body, positive } => {
-                let saved = caps.clone();
-                let ok = self.eval(body, pos, mods, caps, false).is_some();
-                if ok == *positive {
-                    if !positive {
-                        *caps = saved;
-                    }
-                    Some(pos)
-                } else {
-                    *caps = saved;
-                    None
-                }
-            }
-            Node::Lookbehind { body, positive } => {
-                let saved = caps.clone();
-                let ok = self.eval(body, pos, mods, caps, true).is_some();
-                if ok == *positive {
-                    if !positive {
-                        *caps = saved;
-                    }
-                    Some(pos)
-                } else {
-                    *caps = saved;
-                    None
-                }
-            }
-        }
-    }
-
-    fn eval_seq(
-        &mut self,
-        items: &[Node],
-        idx: usize,
-        pos: usize,
-        mods: ModFlags,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        reverse: bool,
-    ) -> Option<usize> {
-        if idx >= items.len() {
-            return Some(pos);
-        }
-        let actual_idx = if reverse { items.len() - 1 - idx } else { idx };
-        let rest_slice = if reverse {
-            &items[..actual_idx]
-        } else {
-            &items[actual_idx + 1..]
-        };
-        let node = &items[actual_idx];
-
-        match node {
-            Node::Quant {
-                body,
-                min,
-                max,
-                greedy,
-                capture_range,
-            } => self.eval_quant_tail(
+                deterministic,
+            } => self.eval_quant(
                 body,
                 *min,
                 *max,
                 *greedy,
                 *capture_range,
-                rest_slice,
+                *deterministic,
                 pos,
                 mods,
                 caps,
                 reverse,
+                cont,
             ),
-            Node::Alt(branches) => {
-                let saved = caps.clone();
-                for br in branches {
-                    if let Some(mid) = self.eval(br, pos, mods, caps, reverse)
-                        && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                    {
-                        return Some(end);
-                    }
-                    *caps = saved.clone();
-                }
-                None
+            Node::Backref(idx) => {
+                let next_pos = if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
+                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                } else {
+                    // Per ECMA-262, unmatched capturing group backreference matches empty string.
+                    pos
+                };
+                self.run_cont(cont, next_pos, caps, reverse)
             }
-            Node::Group {
-                index,
-                body,
-                mods: gmods,
-            } => {
-                let eff_mods = gmods.unwrap_or(mods);
-                if let Node::Alt(branches) = body.as_ref() {
-                    let saved = caps.clone();
-                    for br in branches {
-                        if let Some(mid) = self.eval(br, pos, eff_mods, caps, reverse) {
-                            if let Some(gi) = *index {
-                                let (a, b) = if reverse { (mid, pos) } else { (pos, mid) };
-                                caps[gi] = Some((self.char_to_byte(a), self.char_to_byte(b)));
-                            }
-                            if let Some(end) =
-                                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                            {
-                                return Some(end);
-                            }
-                        }
-                        *caps = saved.clone();
-                    }
-                    return None;
-                }
-                let saved = caps.clone();
-                if let Some(mid) = self.eval(node, pos, mods, caps, reverse)
-                    && let Some(end) = self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-                {
-                    return Some(end);
-                }
-                *caps = saved;
-                None
+            Node::NamedBackref(name) => {
+                let next_pos = if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                } else {
+                    pos
+                };
+                self.run_cont(cont, next_pos, caps, reverse)
             }
-            _ => {
-                let mid = self.eval(node, pos, mods, caps, reverse)?;
-                self.eval_seq(items, idx + 1, mid, mods, caps, reverse)
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_quant_tail(
-        &mut self,
-        body: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        capture_range: (usize, usize),
-        rest: &[Node],
-        pos: usize,
-        mods: ModFlags,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        reverse: bool,
-    ) -> Option<usize> {
-        let limit = max.unwrap_or(usize::MAX);
-
-        // Zero-allocation fast path when the quantified body contains no capturing groups.
-        if capture_range.0 > capture_range.1 {
-            if !greedy {
-                let saved_caps = if caps.len() > 1 && !rest.is_empty() {
+            Node::Lookahead { body, positive } => {
+                let saved = if caps.len() > 1 {
                     Some(caps.clone())
                 } else {
                     None
                 };
+                let ok = self
+                    .eval(body, pos, mods, caps, false, &Cont::Done)
+                    .is_some();
+                if ok == *positive {
+                    if !*positive && let Some(ref sc) = saved {
+                        caps.clone_from(sc);
+                    }
+                    if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
+                        return Some(end);
+                    }
+                    if *positive && let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                } else {
+                    if let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                }
+            }
+            Node::Lookbehind { body, positive } => {
+                let saved = if caps.len() > 1 {
+                    Some(caps.clone())
+                } else {
+                    None
+                };
+                let ok = self
+                    .eval(body, pos, mods, caps, true, &Cont::Done)
+                    .is_some();
+                if ok == *positive {
+                    if !*positive && let Some(ref sc) = saved {
+                        caps.clone_from(sc);
+                    }
+                    if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
+                        return Some(end);
+                    }
+                    if *positive && let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                } else {
+                    if let Some(sc) = saved {
+                        *caps = sc;
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    fn eval_seq<'ast>(
+        &mut self,
+        items: &'ast [Node],
+        mut pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+        cont: &Cont<'ast, '_>,
+    ) -> Option<usize> {
+        let len = items.len();
+        for idx in 0..len {
+            let actual_idx = if reverse { len - 1 - idx } else { idx };
+            let rest = if reverse {
+                &items[..actual_idx]
+            } else {
+                &items[actual_idx + 1..]
+            };
+            let node = &items[actual_idx];
+
+            match node {
+                Node::Empty => {}
+                Node::Literal(target) => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !chars_equal(ch, *target, mods.ignore_case) {
+                        return None;
+                    }
+                    pos = next_pos;
+                }
+                Node::Dot => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !mods.dot_all && is_line_terminator(ch) {
+                        return None;
+                    }
+                    pos = next_pos;
+                }
+                Node::Class {
+                    negated,
+                    atoms,
+                    subtract,
+                    intersect,
+                } => {
+                    let (next_pos, ch) = self.step_char(pos, reverse)?;
+                    if !eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                        return None;
+                    }
+                    pos = next_pos;
+                }
+                Node::AnchorStart => {
+                    let ok = pos == 0
+                        || (mods.multiline && is_line_terminator(self.chars.char_at(pos - 1)));
+                    if !ok {
+                        return None;
+                    }
+                }
+                Node::AnchorEnd => {
+                    let ok = pos == self.chars.len()
+                        || (mods.multiline && is_line_terminator(self.chars.char_at(pos)));
+                    if !ok {
+                        return None;
+                    }
+                }
+                Node::WordBoundary(positive) => {
+                    let left_word = pos > 0 && is_word_char(self.chars.char_at(pos - 1));
+                    let right_word =
+                        pos < self.chars.len() && is_word_char(self.chars.char_at(pos));
+                    if (left_word != right_word) != *positive {
+                        return None;
+                    }
+                }
+                Node::Backref(cap_idx) => {
+                    if let Some(Some((sb, eb))) = caps.get(*cap_idx).copied() {
+                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                    }
+                }
+                Node::NamedBackref(name) => {
+                    if let Some((sb, eb)) = self.find_named_capture(name, caps) {
+                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                    }
+                }
+                _ => {
+                    if rest.is_empty() {
+                        return self.eval(node, pos, mods, caps, reverse, cont);
+                    }
+                    let next_cont = Cont::Seq {
+                        items: rest,
+                        mods,
+                        next: cont,
+                    };
+                    return self.eval(node, pos, mods, caps, reverse, &next_cont);
+                }
+            }
+        }
+        self.run_cont(cont, pos, caps, reverse)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quant<'ast>(
+        &mut self,
+        body: &'ast Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        capture_range: (usize, usize),
+        deterministic: bool,
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+        cont: &Cont<'ast, '_>,
+    ) -> Option<usize> {
+        let limit = max.unwrap_or(usize::MAX);
+
+        if deterministic {
+            // Zero-allocation fast path when the quantified body is deterministic and capture-free.
+            if capture_range.0 > capture_range.1 {
+                if !greedy {
+                    let saved_caps = if caps.len() > 1 && !cont.is_done() {
+                        Some(caps.clone())
+                    } else {
+                        None
+                    };
+                    let mut cur_pos = pos;
+                    for count in 0..=limit {
+                        if count >= min {
+                            if let Some(end) = self.run_cont(cont, cur_pos, caps, reverse) {
+                                return Some(end);
+                            }
+                            if let Some(ref sc) = saved_caps {
+                                caps.clone_from(sc);
+                            }
+                        }
+                        if count == limit {
+                            break;
+                        }
+                        let Some(next_pos) =
+                            self.eval(body, cur_pos, mods, caps, reverse, &Cont::Done)
+                        else {
+                            break;
+                        };
+                        if next_pos == cur_pos && count + 1 > min {
+                            break;
+                        }
+                        cur_pos = next_pos;
+                    }
+                    return None;
+                }
+                let mut positions: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+                positions.push(pos);
                 let mut cur_pos = pos;
+                let mut count = 0usize;
+                while count < limit {
+                    let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse, &Cont::Done)
+                    else {
+                        break;
+                    };
+                    count += 1;
+                    if next_pos == cur_pos && count > min {
+                        break;
+                    }
+                    cur_pos = next_pos;
+                    positions.push(cur_pos);
+                }
+                if positions.len() - 1 < min {
+                    return None;
+                }
+                if cont.is_done() {
+                    return Some(*positions.last().unwrap());
+                }
+                let saved_caps = if caps.len() > 1 {
+                    Some(caps.clone())
+                } else {
+                    None
+                };
+                for &st_pos in positions[min..].iter().rev() {
+                    if let Some(end) = self.run_cont(cont, st_pos, caps, reverse) {
+                        return Some(end);
+                    }
+                    if let Some(ref sc) = saved_caps {
+                        caps.clone_from(sc);
+                    }
+                }
+                return None;
+            }
+
+            // Iterative path when the body is deterministic but contains capturing groups.
+            let mut states = vec![(pos, caps.clone())];
+            let mut cur_pos = pos;
+            let mut cur_caps = caps.clone();
+
+            if !greedy {
                 for count in 0..=limit {
                     if count >= min {
-                        if let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, caps, reverse) {
+                        let mut try_caps = cur_caps.clone();
+                        if let Some(end) = self.run_cont(cont, cur_pos, &mut try_caps, reverse) {
+                            *caps = try_caps;
                             return Some(end);
-                        }
-                        if let Some(ref sc) = saved_caps {
-                            caps.clone_from(sc);
                         }
                     }
                     if count == limit {
                         break;
                     }
-                    let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                    for ci in capture_range.0..=capture_range.1 {
+                        if ci < cur_caps.len() {
+                            cur_caps[ci] = None;
+                        }
+                    }
+                    let Some(next_pos) =
+                        self.eval(body, cur_pos, mods, &mut cur_caps, reverse, &Cont::Done)
+                    else {
                         break;
                     };
                     if next_pos == cur_pos && count + 1 > min {
@@ -1273,12 +1502,18 @@ impl<'a> Matcher<'a> {
                 }
                 return None;
             }
-            let mut positions: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
-            positions.push(pos);
-            let mut cur_pos = pos;
+
             let mut count = 0usize;
             while count < limit {
-                let Some(next_pos) = self.eval(body, cur_pos, mods, caps, reverse) else {
+                let mut next_caps = cur_caps.clone();
+                for ci in capture_range.0..=capture_range.1 {
+                    if ci < next_caps.len() {
+                        next_caps[ci] = None;
+                    }
+                }
+                let Some(next_pos) =
+                    self.eval(body, cur_pos, mods, &mut next_caps, reverse, &Cont::Done)
+                else {
                     break;
                 };
                 count += 1;
@@ -1286,97 +1521,156 @@ impl<'a> Matcher<'a> {
                     break;
                 }
                 cur_pos = next_pos;
-                positions.push(cur_pos);
+                cur_caps = next_caps;
+                states.push((cur_pos, cur_caps.clone()));
             }
-            if positions.len() - 1 < min {
+
+            if states.len() - 1 < min {
                 return None;
             }
-            if rest.is_empty() {
-                return Some(*positions.last().unwrap());
-            }
-            let saved_caps = if caps.len() > 1 {
-                Some(caps.clone())
-            } else {
-                None
-            };
-            for &st_pos in positions[min..].iter().rev() {
-                if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, caps, reverse) {
+            for (st_pos, st_caps) in states.into_iter().skip(min).rev() {
+                let mut try_caps = st_caps;
+                if let Some(end) = self.run_cont(cont, st_pos, &mut try_caps, reverse) {
+                    *caps = try_caps;
                     return Some(end);
                 }
-                if let Some(ref sc) = saved_caps {
-                    caps.clone_from(sc);
-                }
             }
             return None;
         }
 
-        let mut states = vec![(pos, caps.clone())];
-        let mut cur_pos = pos;
-        let mut cur_caps = caps.clone();
+        // General CPS backtracking path when `body` contains nested alternations or quantifiers.
+        self.eval_quant_general(
+            body,
+            min,
+            limit,
+            greedy,
+            capture_range,
+            0,
+            pos,
+            mods,
+            caps,
+            reverse,
+            cont,
+        )
+    }
 
-        if !greedy {
-            // Lazy quantifier: try matching `rest` as soon as `count >= min`.
-            for count in 0..=limit {
-                if count >= min {
-                    let mut try_caps = cur_caps.clone();
-                    if let Some(end) = self.eval_seq(rest, 0, cur_pos, mods, &mut try_caps, reverse)
-                    {
-                        *caps = try_caps;
-                        return Some(end);
-                    }
-                }
-                if count == limit {
-                    break;
-                }
-                for ci in capture_range.0..=capture_range.1 {
-                    if ci < cur_caps.len() {
-                        cur_caps[ci] = None;
-                    }
-                }
-                let Some(next_pos) = self.eval(body, cur_pos, mods, &mut cur_caps, reverse) else {
-                    break;
-                };
-                if next_pos == cur_pos && count + 1 > min {
-                    break;
-                }
-                cur_pos = next_pos;
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quant_general<'ast>(
+        &mut self,
+        body: &'ast Node,
+        min: usize,
+        max: usize,
+        greedy: bool,
+        capture_range: (usize, usize),
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+        cont: &Cont<'ast, '_>,
+    ) -> Option<usize> {
+        self.steps += 1;
+        if self.steps > Self::MAX_STEPS {
             return None;
         }
-
-        // Greedy quantifier: expand up to `limit`, then backtrack from longest match.
-        let mut count = 0usize;
-        while count < limit {
-            let mut next_caps = cur_caps.clone();
-            for ci in capture_range.0..=capture_range.1 {
-                if ci < next_caps.len() {
-                    next_caps[ci] = None;
-                }
-            }
-            let Some(next_pos) = self.eval(body, cur_pos, mods, &mut next_caps, reverse) else {
-                break;
-            };
-            count += 1;
-            if next_pos == cur_pos && count > min {
-                // Zero-width repetition past `min`: prevent infinite loop per ECMA-262.
-                break;
-            }
-            cur_pos = next_pos;
-            cur_caps = next_caps;
-            states.push((cur_pos, cur_caps.clone()));
+        if count < min {
+            return self.eval_quant_iter(
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+                count,
+                pos,
+                mods,
+                caps,
+                reverse,
+                cont,
+            );
         }
-
-        if states.len() - 1 < min {
-            return None;
+        if count == max {
+            return self.run_cont(cont, pos, caps, reverse);
         }
-        for (st_pos, st_caps) in states.into_iter().skip(min).rev() {
-            let mut try_caps = st_caps;
-            if let Some(end) = self.eval_seq(rest, 0, st_pos, mods, &mut try_caps, reverse) {
-                *caps = try_caps;
+        if greedy {
+            if let Some(end) = self.eval_quant_iter(
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+                count,
+                pos,
+                mods,
+                caps,
+                reverse,
+                cont,
+            ) {
                 return Some(end);
             }
+            self.run_cont(cont, pos, caps, reverse)
+        } else {
+            if let Some(end) = self.run_cont(cont, pos, caps, reverse) {
+                return Some(end);
+            }
+            self.eval_quant_iter(
+                body,
+                min,
+                max,
+                greedy,
+                capture_range,
+                count,
+                pos,
+                mods,
+                caps,
+                reverse,
+                cont,
+            )
         }
-        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_quant_iter<'ast>(
+        &mut self,
+        body: &'ast Node,
+        min: usize,
+        max: usize,
+        greedy: bool,
+        capture_range: (usize, usize),
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        reverse: bool,
+        cont: &Cont<'ast, '_>,
+    ) -> Option<usize> {
+        let has_caps = capture_range.0 <= capture_range.1 && capture_range.1 < caps.len();
+        let saved = if has_caps {
+            let s = caps[capture_range.0..=capture_range.1].to_vec();
+            for c in &mut caps[capture_range.0..=capture_range.1] {
+                *c = None;
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let step_cont = Cont::QuantStep {
+            body,
+            min,
+            max,
+            greedy,
+            capture_range,
+            count: count + 1,
+            prev_pos: pos,
+            mods,
+            next: cont,
+        };
+        let res = self.eval(body, pos, mods, caps, reverse, &step_cont);
+        if res.is_none()
+            && let Some(s) = saved
+        {
+            caps[capture_range.0..=capture_range.1].copy_from_slice(&s);
+        }
+        res
     }
 
     #[inline(always)]
@@ -1464,6 +1758,25 @@ fn is_line_terminator(c: char) -> bool {
 #[inline]
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+#[inline]
+fn eval_class(
+    ch: char,
+    negated: bool,
+    atoms: &[CharClassAtom],
+    subtract: &[CharClassAtom],
+    intersect: &[CharClassAtom],
+    ignore_case: bool,
+) -> bool {
+    let mut matched = atoms.iter().any(|a| match_atom(a, ch, ignore_case));
+    if !subtract.is_empty() && subtract.iter().any(|a| match_atom(a, ch, ignore_case)) {
+        matched = false;
+    }
+    if !intersect.is_empty() && !intersect.iter().any(|a| match_atom(a, ch, ignore_case)) {
+        matched = false;
+    }
+    matched ^ negated
 }
 
 fn match_atom(atom: &CharClassAtom, ch: char, ignore_case: bool) -> bool {

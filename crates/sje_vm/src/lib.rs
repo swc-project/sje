@@ -449,6 +449,38 @@ mod tests {
             run_js("const m = /\\1*?(?=(a))ab/.exec('aab'); [m[0], m[1], m.index].join(',')"),
             "ab,a,1"
         );
+
+        assert_eq!(
+            run_js("const m = /(a*)a/.exec('a'); [m[0], m[1]].join(',')"),
+            "a,"
+        );
+
+        assert_eq!(
+            run_js("const m = /(a*)a/.exec('aa'); [m[0], m[1]].join(',')"),
+            "aa,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(a+)a/.exec('aa'); [m[0], m[1]].join(',')"),
+            "aa,a"
+        );
+
+        assert_eq!(run_js("/(?:a*|b)a/.exec('aa')[0]"), "aa");
+
+        assert_eq!(
+            run_js("const m = /(a|ab)+c/.exec('abc'); [m[0], m[1]].join(',')"),
+            "abc,ab"
+        );
+
+        assert_eq!(
+            run_js("const m = /((a*)a)b/.exec('aab'); [m[0], m[1], m[2]].join(',')"),
+            "aab,aa,a"
+        );
+
+        assert_eq!(
+            run_js("const m = /(?<=a(a+))c/.exec('aaac'); [m[0], m[1]].join(',')"),
+            "c,aa"
+        );
     }
 
     #[test]
