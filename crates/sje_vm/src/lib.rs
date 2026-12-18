@@ -436,4 +436,65 @@ mod tests {
         );
         assert_eq!(out, "10,15,99,true,not-equal,not-equal");
     }
+
+    #[test]
+    fn complete_es2025_and_es2026_builtins() {
+        let out = run_js(
+            "const d = new Date('2026-12-18T03:04:05.678Z'); [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(), d.toISOString(), Date.UTC(2026, 0, 1)].join('|');",
+        );
+        assert_eq!(
+            out,
+            "2026|11|18|3|4|5|678|2026-12-18T03:04:05.678Z|1767225600000"
+        );
+
+        let out = run_js(
+            "const sp = Math.sumPrecise([1e20, 0.1, -1e20]); [sp, Math.f16round(1.337), Math.cosh(0), Math.sinh(0), Math.expm1(0), Math.log1p(0)].join(',');",
+        );
+        assert_eq!(out, "0.1,1.3369140625,1,0,0,0");
+
+        let out = run_js(
+            "const a = [1, 2, 3, 4]; [a.toReversed().join(','), a.toSpliced(1, 2, 9).join(','), a.with(-1, 99).join(','), a.findLast(x => x < 4), a.findLastIndex(x => x < 4), a.flatMap(x => [x, x * 2]).length, a.join(',')].join('|');",
+        );
+        assert_eq!(out, "4,3,2,1|1,9,4|1,2,3,99|3|2|8|1,2,3,4");
+
+        let out = run_js(
+            "Array.fromAsync([Promise.resolve(1), Promise.resolve(2)], x => x * 10).then(r => console.log(r.join(',')));",
+        );
+        assert_eq!(out, "10,20");
+
+        let out = run_js(
+            "const raw = String.raw`a\\nb${42}`; ['hi'.isWellFormed(), 'hi'.toWellFormed(), 'a'.localeCompare('b'), 'abcdef'.substr(2, 3), raw, (123.456).toPrecision(4), (123).toExponential(2), true.toString()].join('|');",
+        );
+        assert_eq!(out, "true|hi|-1|cde|a\\nb42|123.5|1.23e+2|true");
+
+        let out = run_js(
+            "const m = Map.groupBy([1, 2, 3, 4], x => x % 2); const v1 = m.getOrInsert(9, 'def'); const v2 = m.getOrInsertComputed(10, k => k * 3); [m.get(0).join(','), v1, v2].join('|');",
+        );
+        assert_eq!(out, "2,4|def|30");
+
+        let out = run_js(
+            "const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); [[...a.union(b)].join(','), [...a.intersection(b)].join(','), [...a.difference(b)].join(','), [...a.symmetricDifference(b)].join(','), new Set([1, 2]).isSubsetOf(a), a.isSupersetOf(new Set([2, 3])), a.isDisjointFrom(new Set([5, 6]))].join('|');",
+        );
+        assert_eq!(out, "1,2,3,4|2,3|1|1,4|true|true|true");
+
+        let out = run_js(
+            "const e = new URIError('bad', { cause: 'root' }); [e.name, e.message, e.cause, Error.isError(e), Error.isError({})].join(',');",
+        );
+        assert_eq!(out, "URIError,bad,root,true,false");
+
+        let out = run_js(
+            "const enc = encodeURIComponent('a b&c=한'); const dec = decodeURIComponent(enc); const uri = encodeURI('https://ex.com/a b?x=1'); [enc, dec, decodeURI(uri)].join('|');",
+        );
+        assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");
+
+        let out = run_js(
+            "function add(a, b) { return this.base + a + b; }\nconst bound = add.bind({ base: 100 }, 20); bound(5);",
+        );
+        assert_eq!(out, "125");
+
+        let out = run_js(
+            "const raw = JSON.rawJSON('12345678901234567890'); const s = JSON.stringify({ big: raw, skip: 1, keep: 2 }, ['big', 'keep']); const parsed = JSON.parse('{\"a\":1,\"b\":2}', (k, v) => typeof v === 'number' ? v * 10 : v); [JSON.isRawJSON(raw), s, parsed.a, parsed.b].join('|');",
+        );
+        assert_eq!(out, "true|{\"big\":12345678901234567890,\"keep\":2}|10|20");
+    }
 }

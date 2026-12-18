@@ -52,6 +52,14 @@ impl JsError {
             message: message.into(),
         }
     }
+
+    #[inline]
+    pub fn runtime(kind: &'static str, message: impl Into<String>) -> Self {
+        Self::Runtime {
+            kind,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for JsError {

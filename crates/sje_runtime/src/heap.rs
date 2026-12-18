@@ -466,6 +466,7 @@ pub struct BuiltinPrototypes {
     pub data_view_proto: ObjId,
     pub typed_array_base_proto: ObjId,
     pub typed_array_protos: [ObjId; 12],
+    pub date_proto: ObjId,
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -696,6 +697,7 @@ impl Heap {
             alloc_proto(Some(typed_array_base_proto)),
             alloc_proto(Some(typed_array_base_proto)),
         ];
+        let date_proto = alloc_proto(Some(object_proto));
         let global_obj = alloc_proto(Some(object_proto));
 
         let mut symbols = Vec::with_capacity(32);
@@ -781,6 +783,7 @@ impl Heap {
                 data_view_proto,
                 typed_array_base_proto,
                 typed_array_protos,
+                date_proto,
             },
             global_obj,
             globals: FxHashMap::default(),
@@ -2314,6 +2317,7 @@ impl Heap {
         for p in self.protos.typed_array_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
+        worklist.push(JsValue::from_obj_id(self.protos.date_proto));
 
         let mut live_weak_maps: Vec<ObjId> = Vec::new();
         let mut live_weak_sets: Vec<ObjId> = Vec::new();
@@ -2548,6 +2552,7 @@ impl Heap {
                                 ExoticObject::TypedArray(ta) => {
                                     worklist.push(JsValue::from_obj_id(ta.buffer));
                                 }
+                                ExoticObject::Date(_) => {}
                             }
                         }
                     }

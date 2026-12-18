@@ -2,6 +2,7 @@
 
 pub mod binary;
 pub mod builtins;
+pub mod builtins_ext;
 pub mod error;
 pub mod exotic;
 pub mod heap;
