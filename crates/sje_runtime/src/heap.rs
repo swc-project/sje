@@ -356,7 +356,7 @@ impl JsObject {
     /// Returns `true` if this object may carry an inherited setter, non-writable
     /// data property, or exotic behavior that can intercept a child property set.
     #[inline(always)]
-    pub(crate) fn may_intercept_proto_set(&self) -> bool {
+    pub fn may_intercept_proto_set(&self) -> bool {
         self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0
     }
 
@@ -720,6 +720,10 @@ pub struct Heap {
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
     pub globals_version: u64,
+    /// Monotonic version counter bumped whenever any object gains a prototype-set
+    /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
+    /// GC runs (preventing recycled `ObjId` false hits).
+    pub proto_set_version: u64,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -967,6 +971,7 @@ impl Heap {
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
+            proto_set_version: 1,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -1367,6 +1372,21 @@ impl Heap {
             shape_id,
             flags: 0,
         };
+    }
+
+    /// Bumps [`Heap::proto_set_version`] (skipping `0`) to invalidate cached
+    /// prototype-chain non-interception guards.
+    #[inline]
+    pub fn bump_proto_set_version(&mut self) {
+        let next = self.proto_set_version.wrapping_add(1);
+        self.proto_set_version = if next == 0 { 1 } else { next };
+    }
+
+    /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
+    #[inline]
+    pub fn set_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
+        self.get_object_mut(obj_id).prototype = proto;
+        self.bump_proto_set_version();
     }
 
     #[inline(always)]
@@ -2036,6 +2056,7 @@ impl Heap {
             .attrs_mut()
             .insert(key, new_attrs);
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Updates or transitions a fast-shape object's own data property in place.
@@ -2373,6 +2394,7 @@ impl Heap {
                 .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
+            self.bump_proto_set_version();
             return Ok(());
         }
 
@@ -2407,6 +2429,7 @@ impl Heap {
                 .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
+            self.bump_proto_set_version();
         }
         Ok(())
     }
@@ -2507,18 +2530,21 @@ impl Heap {
     pub fn object_prevent_extensions(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_non_extensible();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Seals `obj_id` (`Object.seal`).
     pub fn object_seal(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_sealed();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Freezes `obj_id` (`Object.freeze`).
     pub fn object_freeze(&mut self, obj_id: ObjId) {
         self.get_object_mut(obj_id).set_frozen();
         self.sync_object_view(obj_id);
+        self.bump_proto_set_version();
     }
 
     /// Freezes `arr_id` (`Object.freeze` on an array or template object).
@@ -3078,6 +3104,7 @@ impl Heap {
         let id = self.alloc_object_with_proto(proto);
         self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
+        self.bump_proto_set_version();
         id
     }
 
@@ -3928,6 +3955,7 @@ impl Heap {
 
         self.alloc_since_gc = 0;
         self.gc_collections += 1;
+        self.bump_proto_set_version();
         freed
     }
 }
