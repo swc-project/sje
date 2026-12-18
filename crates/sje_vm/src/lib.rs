@@ -415,6 +415,12 @@ mod tests {
         assert_eq!(out, "true,false");
     }
 
+    fn run_detached_u8_err(expr: &str) -> String {
+        run_js_err(&format!(
+            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); {expr}"
+        ))
+    }
+
     #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
@@ -447,51 +453,138 @@ mod tests {
         );
         assert_eq!(out, "10,15,99,true,not-equal,not-equal");
 
-        let out = run_js(
-            "let negErr = '', bigErr = ''; try { new ArrayBuffer(-1); } catch (e) { negErr = e.name; } try { new ArrayBuffer(2 ** 53); } catch (e) { bigErr = e.name; } [new ArrayBuffer(-0.5).byteLength, new Uint8Array(-0.9).length, negErr, bigErr].join(',');",
-        );
-        assert_eq!(out, "0,0,RangeError,RangeError");
+        assert_eq!(run_js_err("new ArrayBuffer(-1)"), "RangeError");
+
+        assert_eq!(run_js_err("new ArrayBuffer(2 ** 53)"), "RangeError");
+
+        assert_eq!(run_js("new ArrayBuffer(-0.5).byteLength"), "0");
+
+        assert_eq!(run_js("new Uint8Array(-0.9).length"), "0");
 
         let out = run_js(
-            "const b1 = new ArrayBuffer(4, { maxByteLength: 4 }); new Uint8Array(b1).set([1, 2, 3, 4]); const s1 = b1.slice({ valueOf() { b1.resize(2); return 0; } }); const b2 = new ArrayBuffer(4); let detErr = ''; try { b2.slice({ valueOf() { b2.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [new Uint8Array(s1).join(','), detErr].join('|');",
+            "const b = new ArrayBuffer(4, { maxByteLength: 4 }); new Uint8Array(b).set([1, 2, 3, 4]); new Uint8Array(b.slice({ valueOf() { b.resize(2); return 0; } })).join(',');",
         );
-        assert_eq!(out, "1,2,0,0|TypeError");
+        assert_eq!(out, "1,2,0,0");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4); b.slice({ valueOf() { b.transfer(); return 0; } })",
+        );
+        assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); let err = ''; try { b.transfer(9); } catch (e) { err = e.name; } const attached = !b.detached; const t1 = b.transfer(6); const t1Info = [t1.byteLength, t1.maxByteLength, t1.resizable].join(':'); const t2 = t1.transferToFixedLength(10); [err, attached, b.detached, t1Info, t2.byteLength, t2.maxByteLength, t2.resizable].join(',');",
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); let err = ''; try { b.transfer(9); } catch (e) { err = e.name; } [err, b.detached].join(',');",
         );
-        assert_eq!(out, "RangeError,true,true,6:8:true,10,10,false");
+        assert_eq!(out, "RangeError,false");
 
         let out = run_js(
-            "const dv = new DataView(new ArrayBuffer(2)); dv.setFloat16(0, 1.0004883110523224, true); [new Float16Array([1.0004883110523224])[0], dv.getFloat16(0, true), Math.f16round(1.0004883110523224), Math.f16round(2 ** -25), Math.f16round(2 ** -25 + 2 ** -77), Math.f16round(65519), Math.f16round(65520), Object.is(Math.f16round(-0), -0)].join(',');",
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const t = b.transfer(6); [b.detached, t.byteLength, t.maxByteLength, t.resizable].join(',');",
         );
+        assert_eq!(out, "true,6,8,true");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const t = b.transferToFixedLength(10); [b.detached, t.byteLength, t.maxByteLength, t.resizable].join(',');",
+        );
+        assert_eq!(out, "true,10,10,false");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(2)); dv.setFloat16(0, 1.0004883110523224, true); dv.getFloat16(0, true);",
+        );
+        assert_eq!(out, "1.0009765625");
+
         assert_eq!(
-            out,
-            "1.0009765625,1.0009765625,1.0009765625,0,5.960464477539063e-8,65504,Infinity,true"
+            run_js("new Float16Array([1.0004883110523224])[0]"),
+            "1.0009765625"
         );
 
-        let out = run_js(
-            "let n = 0; const b = new ArrayBuffer(8); const d = new DataView(b); d.setUint8({ valueOf() { n = 9; return 0; } }, { valueOf() { return n; } }); const u8 = d.getUint8(0); let m = 0n; d.setBigInt64({ valueOf() { m = 42n; return 0; } }, { valueOf() { return m; } }, true); const bi = d.getBigInt64(0, true); let detErr = ''; try { d.setUint8(0, { valueOf() { b.transfer(); return 1; } }); } catch (e) { detErr = e.name; } [u8, bi, detErr].join(',');",
-        );
-        assert_eq!(out, "9,42,TypeError");
+        assert_eq!(run_js("Math.f16round(1.0004883110523224)"), "1.0009765625");
 
-        let out = run_js(
-            "const b1 = new ArrayBuffer(4); const a1 = new Uint8Array(b1, 2); b1.transfer(); const errs = []; for (const fn of [() => a1.slice(), () => a1.toHex(), () => a1.toBase64(), () => a1.setFromHex('aa'), () => a1.setFromBase64('AA=='), () => new Uint8Array(a1), () => new Uint8Array(2).set(a1)]) { try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); } } const b2 = new ArrayBuffer(4, { maxByteLength: 4 }); const a2 = new Uint8Array(b2, 2, 2); b2.resize(3); let oobErr = ''; try { a2.slice(); } catch (e) { oobErr = e.name; } [errs.join(':'), oobErr, a1.subarray(0).length, new Uint8Array(0).slice().length, new Uint8Array(0).toHex()].join('|');",
-        );
+        assert_eq!(run_js("Math.f16round(2 ** -25)"), "0");
+
         assert_eq!(
-            out,
-            "TypeError:TypeError:TypeError:TypeError:TypeError:TypeError:TypeError|TypeError|0|0|"
+            run_js("Math.f16round(2 ** -25 + 2 ** -77)"),
+            "5.960464477539063e-8"
+        );
+
+        assert_eq!(run_js("Math.f16round(65519)"), "65504");
+
+        assert_eq!(run_js("Math.f16round(65520)"), "Infinity");
+
+        assert_eq!(run_js("Object.is(Math.f16round(-0), -0)"), "true");
+
+        let out = run_js(
+            "let n = 0; const d = new DataView(new ArrayBuffer(8)); d.setUint8({ valueOf() { n = 9; return 0; } }, { valueOf() { return n; } }); d.getUint8(0);",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "let m = 0n; const d = new DataView(new ArrayBuffer(8)); d.setBigInt64({ valueOf() { m = 42n; return 0; } }, { valueOf() { return m; } }, true); d.getBigInt64(0, true);",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8); new DataView(b).setUint8(0, { valueOf() { b.transfer(); return 1; } })",
+        );
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(run_detached_u8_err("a.slice()"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("a.toHex()"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("a.toBase64()"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("a.setFromHex('aa')"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("a.setFromBase64('AA==')"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("new Uint8Array(a)"), "TypeError");
+
+        assert_eq!(run_detached_u8_err("new Uint8Array(2).set(a)"), "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4, { maxByteLength: 4 }); const a = new Uint8Array(b, 2, 2); b.resize(3); a.slice()",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); a.subarray(0).length;",
+        );
+        assert_eq!(out, "0");
+
+        assert_eq!(run_js("new Uint8Array(0).slice().length"), "0");
+
+        assert_eq!(run_js("new Uint8Array(0).toHex()"), "");
+
+        let out = run_js(
+            "try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]() { throw new Error('stop'); } }); 'ok'; } catch (e) { e.message; }",
+        );
+        assert_eq!(out, "stop");
+
+        let out = run_js(
+            "try { new Uint8Array({ length: 1, 0: 7, get [Symbol.iterator]() { throw new Error('getter'); } }); 'ok'; } catch (e) { e.message; }",
+        );
+        assert_eq!(out, "getter");
+
+        let out = run_js_err("new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]: 42 })");
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_js("new Uint8Array({ length: 2, 0: 7, 1: 9 }).join(',')"),
+            "7,9"
+        );
+
+        assert_eq!(
+            run_js("Uint8Array.from({ length: 1, 0: 7 }).join(',')"),
+            "7"
         );
 
         let out = run_js(
-            "let e1 = '', e2 = '', e3 = ''; try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]() { throw new Error('stop'); } }); } catch (e) { e1 = e.message; } try { new Uint8Array({ length: 1, 0: 7, get [Symbol.iterator]() { throw new Error('getter'); } }); } catch (e) { e2 = e.message; } try { new Uint8Array({ length: 1, 0: 7, [Symbol.iterator]: 42 }); } catch (e) { e3 = e.name; } [e1, e2, e3, new Uint8Array({ length: 2, 0: 7, 1: 9 }).join(',')].join('|');",
+            "Uint8Array.from({ length: 2, 0: 7, 1: 4 }, function(v, i) { return v * this.mul + i; }, { mul: 3 }).join(',');",
         );
-        assert_eq!(out, "stop|getter|TypeError|7,9");
+        assert_eq!(out, "21,13");
 
-        let out = run_js(
-            "const ctx = { mul: 3 }; const a = Uint8Array.from({ length: 2, 0: 7, 1: 4 }, function(v, i) { return v * this.mul + i; }, ctx); let cbErr = '', nullErr = ''; try { Uint8Array.from([], 123); } catch (e) { cbErr = e.name; } try { Uint8Array.from(null); } catch (e) { nullErr = e.name; } [Uint8Array.from({ length: 1, 0: 7 }).join(','), a.join(','), cbErr, nullErr].join('|');",
-        );
-        assert_eq!(out, "7|21,13|TypeError|TypeError");
+        assert_eq!(run_js_err("Uint8Array.from([], 123)"), "TypeError");
+
+        assert_eq!(run_js_err("Uint8Array.from(null)"), "TypeError");
 
         let out = run_js(
             "const src = { length: 2, 0: 1, 1: 2 }; Uint8Array.from(src, (v, i) => { if (i === 0) src[1] = 9; return v; }).join(',');",
@@ -509,14 +602,32 @@ mod tests {
         assert_eq!(out, "5,5,2");
 
         let out = run_js(
-            "let n = 0; const a = new Uint8Array(3).fill({ valueOf() { return ++n; } }); let m = 0; new Uint8Array(0).fill({ valueOf() { return ++m; } }); const b = new ArrayBuffer(4); const u = new Uint8Array(b); let detErr = ''; try { u.fill(1, { valueOf() { b.transfer(); return 0; } }); } catch (e) { detErr = e.name; } [a.join(','), n, m, detErr].join('|');",
+            "let n = 0; const a = new Uint8Array(3).fill({ valueOf() { return ++n; } }); [a.join(','), n].join('|');",
         );
-        assert_eq!(out, "1,1,1|1|1|TypeError");
+        assert_eq!(out, "1,1,1|1");
+
+        let out = run_js("let m = 0; new Uint8Array(0).fill({ valueOf() { return ++m; } }); m;");
+        assert_eq!(out, "1");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4); new Uint8Array(b).fill(1, { valueOf() { b.transfer(); return 0; } })",
+        );
+        assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const a = new Uint8Array(2); a.set({ length: 2, 0: 7, get 1() { return a[0]; } }); let rangeErr = '', read0 = false; try { a.set({ length: 3, get 0() { read0 = true; return 1; } }); } catch (e) { rangeErr = e.name; } const ov = new Uint8Array([1, 2, 3, 4]); ov.set(ov.subarray(0, 3), 1); [a.join(','), rangeErr, read0, ov.join(',')].join('|');",
+            "const a = new Uint8Array(2); a.set({ length: 2, 0: 7, get 1() { return a[0]; } }); a.join(',');",
         );
-        assert_eq!(out, "7,7|RangeError|false|1,1,2,3");
+        assert_eq!(out, "7,7");
+
+        let out = run_js(
+            "let err = '', read0 = false; try { new Uint8Array(2).set({ length: 3, get 0() { read0 = true; return 1; } }); } catch (e) { err = e.name; } [err, read0].join('|');",
+        );
+        assert_eq!(out, "RangeError|false");
+
+        let out = run_js(
+            "const ov = new Uint8Array([1, 2, 3, 4]); ov.set(ov.subarray(0, 3), 1); ov.join(',');",
+        );
+        assert_eq!(out, "1,1,2,3");
 
         assert_eq!(
             run_js_err("Uint8Array.fromBase64('AA==junk')"),
@@ -541,9 +652,14 @@ mod tests {
         assert_eq!(out, "4|3|72,101,108");
 
         let out = run_js(
-            "const a = new Uint8Array([1]); a['01'] = 7; a['+0'] = 8; let side = 0; a['-1'] = { valueOf() { side++; return 9; } }; a['1.5'] = 2; a['-0'] = 3; a['NaN'] = 4; ['0' in a, '01' in a, '+0' in a, '-1' in a, '1.5' in a, '-0' in a, 'NaN' in a, a[0], a['01'], a['+0'], a['-1'], a['1.5'], side].join(',');",
+            "const a = new Uint8Array([1]); a['01'] = 7; a['+0'] = 8; ['0' in a, '01' in a, '+0' in a, a[0], a['01'], a['+0']].join(',');",
         );
-        assert_eq!(out, "true,true,true,false,false,false,false,1,7,8,,,1");
+        assert_eq!(out, "true,true,true,1,7,8");
+
+        let out = run_js(
+            "const a = new Uint8Array([1]); let side = 0; a['-1'] = { valueOf() { side++; return 9; } }; a['1.5'] = 2; a['-0'] = 3; a['NaN'] = 4; ['-1' in a, '1.5' in a, '-0' in a, 'NaN' in a, a['-1'], a['1.5'], side].join(',');",
+        );
+        assert_eq!(out, "false,false,false,false,,,1");
 
         let out = run_js(
             "const a = new Uint8Array([7, 8]); a.x = 9; const assigned = Object.assign({}, a); const spread = { ...a }; const forIn = []; for (const k in a) forIn.push(k); const descs = Object.getOwnPropertyDescriptors(a); [Object.keys(a).join(','), Object.values(a).join(','), Object.entries(a).map(e => e.join(':')).join(','), Reflect.ownKeys(a).join(','), Object.getOwnPropertyNames(a).join(','), assigned[0], assigned[1], assigned.x, spread[0], spread[1], forIn.join(','), descs[0].value, JSON.stringify(a), Object.hasOwn(a, '0')].join('|');",
@@ -559,9 +675,19 @@ mod tests {
         assert_eq!(out, "7|0|0|0");
 
         let out = run_js(
-            "const a = new Uint8Array(1); [Reflect.defineProperty(a, '0', { value: 9 }), a[0], Reflect.defineProperty(a, '0', { configurable: false }), Reflect.defineProperty(a, '1', { value: 1 }), Object.keys(a).join(',')].join('|');",
+            "const a = new Uint8Array(1); [Reflect.defineProperty(a, '0', { value: 9 }), a[0], Object.keys(a).join(',')].join('|');",
         );
-        assert_eq!(out, "true|9|false|false|0");
+        assert_eq!(out, "true|9|0");
+
+        assert_eq!(
+            run_js("Reflect.defineProperty(new Uint8Array(1), '0', { configurable: false })"),
+            "false"
+        );
+
+        assert_eq!(
+            run_js("Reflect.defineProperty(new Uint8Array(1), '1', { value: 1 })"),
+            "false"
+        );
 
         assert_eq!(
             run_js_err("Object.defineProperty(new Uint8Array(1), '0', { writable: false })"),
@@ -586,27 +712,74 @@ mod tests {
         );
 
         let out = run_js(
-            "const a = new Uint8Array([1]); const iv = a.values(); a[0] = 9; const v0 = iv.next().value; const b = new ArrayBuffer(1, { maxByteLength: 4 }); const u = new Uint8Array(b); const ie = u.entries(); const e0 = ie.next().value.join(':'); b.resize(2); u[1] = 7; const e1 = ie.next().value.join(':'); const d1 = ie.next().done; b.resize(3); const d2 = ie.next().done; const b2 = new ArrayBuffer(2); const u2 = new Uint8Array(b2); const ik = u2.keys(); const k0 = ik.next().value; b2.transfer(); let detErr = ''; try { ik.next(); } catch (e) { detErr = e.name; } [v0, e0, e1, d1, d2, k0, detErr].join('|');",
+            "const a = new Uint8Array([1]); const iv = a.values(); a[0] = 9; iv.next().value;",
         );
-        assert_eq!(out, "9|0:0|1:7|true|true|0|TypeError");
+        assert_eq!(out, "9");
 
         let out = run_js(
-            "const a = new Int32Array([1]); const old = Atomics.add(a, 0, { valueOf() { a[0] = 10; return 2; } }); const bi = new BigInt64Array([1n]); const oldBi = Atomics.add(bi, 0, { valueOf() { bi[0] = 10n; return 2n; } }); [old, a[0], oldBi, bi[0]].join(',');",
+            "const b = new ArrayBuffer(1, { maxByteLength: 4 }); const u = new Uint8Array(b); const ie = u.entries(); const e0 = ie.next().value.join(':'); b.resize(2); u[1] = 7; const e1 = ie.next().value.join(':'); const d1 = ie.next().done; b.resize(3); [e0, e1, d1, ie.next().done].join('|');",
         );
-        assert_eq!(out, "10,12,10,12");
+        assert_eq!(out, "0:0|1:7|true|true");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(2); const ik = new Uint8Array(b).keys(); ik.next(); b.transfer(); ik.next()",
+        );
+        assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const u8 = new Uint8Array([1]); const r1 = Atomics.compareExchange(u8, 0, 257, 9); const i16 = new Int16Array([-1]); const r2 = Atomics.compareExchange(i16, 0, 65535, 42); let calls = 0; const r3 = Atomics.compareExchange(u8, 0, 2, { valueOf() { calls++; return 5; } }); [r1, u8[0], r2, i16[0], r3, calls].join(',');",
+            "const a = new Int32Array([1]); const old = Atomics.add(a, 0, { valueOf() { a[0] = 10; return 2; } }); [old, a[0]].join(',');",
         );
-        assert_eq!(out, "1,9,-1,42,9,1");
+        assert_eq!(out, "10,12");
 
         let out = run_js(
-            "const sab = new SharedArrayBuffer(8); const ia = new Int32Array(sab); const r1 = Atomics.waitAsync(ia, 0, 0, 1000); const r2 = Atomics.waitAsync(ia, 0, 0); const rMis = Atomics.waitAsync(ia, 0, 1); const rZero = Atomics.waitAsync(ia, 0, 0, 0); const rNeg = Atomics.waitAsync(ia, 0, 0, -5); let nonSharedErr = ''; try { Atomics.waitAsync(new Int32Array(new ArrayBuffer(4)), 0, 0); } catch (e) { nonSharedErr = e.name; } const n0 = Atomics.notify(new Int32Array(new ArrayBuffer(4)), 0); const n1 = Atomics.notify(ia, 0, 1); const n2 = Atomics.notify(ia, 0); Promise.all([r1.value, r2.value]).then(vals => console.log([r1.async, r2.async, rMis.async, rMis.value, rZero.async, rZero.value, rNeg.async, rNeg.value, nonSharedErr, n0, n1, n2, vals.join(':')].join(',')));",
+            "const bi = new BigInt64Array([1n]); const old = Atomics.add(bi, 0, { valueOf() { bi[0] = 10n; return 2n; } }); [old, bi[0]].join(',');",
         );
+        assert_eq!(out, "10,12");
+
+        let out = run_js(
+            "const u8 = new Uint8Array([1]); [Atomics.compareExchange(u8, 0, 257, 9), u8[0]].join(',');",
+        );
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
+            "const i16 = new Int16Array([-1]); [Atomics.compareExchange(i16, 0, 65535, 42), i16[0]].join(',');",
+        );
+        assert_eq!(out, "-1,42");
+
+        let out = run_js(
+            "const u8 = new Uint8Array([9]); let calls = 0; [Atomics.compareExchange(u8, 0, 2, { valueOf() { calls++; return 5; } }), calls].join(',');",
+        );
+        assert_eq!(out, "9,1");
+
         assert_eq!(
-            out,
-            "true,true,false,not-equal,false,timed-out,false,timed-out,TypeError,0,1,1,ok:ok"
+            run_js_err("Atomics.waitAsync(new Int32Array(new ArrayBuffer(4)), 0, 0)"),
+            "TypeError"
         );
+
+        assert_eq!(
+            run_js("Atomics.notify(new Int32Array(new ArrayBuffer(4)), 0)"),
+            "0"
+        );
+
+        let out = run_js(
+            "const r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 1); [r.async, r.value].join(',');",
+        );
+        assert_eq!(out, "false,not-equal");
+
+        let out = run_js(
+            "const r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0); [r.async, r.value].join(',');",
+        );
+        assert_eq!(out, "false,timed-out");
+
+        let out = run_js(
+            "const r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, -5); [r.async, r.value].join(',');",
+        );
+        assert_eq!(out, "false,timed-out");
+
+        let out = run_js(
+            "const ia = new Int32Array(new SharedArrayBuffer(8)); const r1 = Atomics.waitAsync(ia, 0, 0, 1000); const r2 = Atomics.waitAsync(ia, 0, 0); const n1 = Atomics.notify(ia, 0, 1); const n2 = Atomics.notify(ia, 0); Promise.all([r1.value, r2.value]).then(vals => console.log([r1.async, r2.async, n1, n2, vals.join(':')].join(',')));",
+        );
+        assert_eq!(out, "true,true,1,1,ok:ok");
 
         let out = run_js(
             "const sab = new SharedArrayBuffer(8); const ia = new Int32Array(sab); const ia2 = new Int32Array(sab, 4); const order = []; const w1 = Atomics.waitAsync(ia, 0, 0); const w2 = Atomics.waitAsync(ia, 0, 0); const w3 = Atomics.waitAsync(ia, 1, 0); w1.value.then(v => order.push('1:' + v)); w2.value.then(v => order.push('2:' + v)); w3.value.then(v => order.push('3:' + v)); Atomics.notify(ia, 0, 1); Atomics.notify(ia2, 0, 1); Atomics.notify(ia, 0, 1); Promise.all([w1.value, w2.value, w3.value]).then(() => console.log(order.join(',')));",
