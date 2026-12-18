@@ -501,6 +501,11 @@ mod tests {
             "JSON.stringify([1, 2], function(k, v) { if (k === '0') this.pop(); return v; });",
         );
         assert_eq!(out, "[1,null]");
+
+        let out = run_js(
+            "let caught = null; try { JSON.stringify({ get toJSON() { throw 42; } }, []); } catch (e) { caught = e; } caught;",
+        );
+        assert_eq!(out, "42");
     }
 
     fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {

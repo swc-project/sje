@@ -2357,9 +2357,8 @@ fn serialize_json_prop(
     // Check `toJSON` on objects/BigInts
     if val.is_object_like() || val.is_bigint() {
         let k_to_json = heap.intern("toJSON");
-        if let Ok(to_json_fn) = heap.get_property_invoker(invoker, val, k_to_json)
-            && heap.is_callable_val(to_json_fn)
-        {
+        let to_json_fn = heap.get_property_invoker(invoker, val, k_to_json)?;
+        if heap.is_callable_val(to_json_fn) {
             let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
             val = invoker.invoke(heap, to_json_fn, val, &[k_val])?;
         }
