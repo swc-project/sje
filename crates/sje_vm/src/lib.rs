@@ -266,4 +266,90 @@ mod tests {
         );
         assert_eq!(out, "true,false");
     }
+
+    #[test]
+    fn iterators_and_iterator_helpers() {
+        let out = run_js(
+            "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
+        );
+        assert_eq!(out, "1,2,3|true");
+
+        let out = run_js(
+            "const [a, b, ...rest] = new Set([10, 20, 30, 40]); [a, b, rest.join('-')].join('|');",
+        );
+        assert_eq!(out, "10|20|30-40");
+
+        let out = run_js(
+            "const res = Iterator.from([1, 2, 3, 4, 5, 6]).filter(x => x % 2 === 0).map(x => x * 10).drop(1).take(2).toArray(); res.join(',');",
+        );
+        assert_eq!(out, "40,60");
+
+        let out = run_js(
+            "const fm = Iterator.from([1, 2, 3]).flatMap(x => [x, x * 10]).reduce((a, b) => a + b, 0); const found = Iterator.from([5, 12, 8]).find(x => x > 10); const someOk = Iterator.from([1, 2, 3]).some(x => x === 2); const everyOk = Iterator.from([2, 4, 6]).every(x => x % 2 === 0); [fm, found, someOk, everyOk].join(',');",
+        );
+        assert_eq!(out, "66,12,true,true");
+
+        let out = run_js(
+            "const m = new Map([['a', 1], ['b', 2]]); const pairs = []; for (const [k, v] of m) pairs.push(k + '=' + v); pairs.join(',');",
+        );
+        assert_eq!(out, "a=1,b=2");
+    }
+
+    #[test]
+    fn generators_promises_and_async_await() {
+        let out = run_js(
+            "function* count(n) { for (let i = 1; i <= n; i++) yield i; }\n[...count(4)].join(',');",
+        );
+        assert_eq!(out, "1,2,3,4");
+
+        let out = run_js(
+            "function* echo() { const a = yield 1; const b = yield a + 10; return b * 2; }\nconst g = echo(); [g.next().value, g.next(5).value, g.next(7).value, g.next().done].join(',');",
+        );
+        assert_eq!(out, "1,15,14,true");
+
+        let out = run_js(
+            "function* inner() { yield 'a'; yield 'b'; return 'end'; }\nfunction* outer() { const r = yield* inner(); yield r; }\n[...outer()].join(',');",
+        );
+        assert_eq!(out, "a,b,end");
+
+        let out = run_js(
+            "function* catcher() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nconst g = catcher(); [g.next().value, g.throw('err').value, g.next().done].join(',');",
+        );
+        assert_eq!(out, "1,caught:err,true");
+
+        let out = run_js(
+            "const log = []; Promise.resolve(1).then(x => x + 2).then(x => { log.push(x); }).finally(() => { log.push('fin'); }); log.push('sync'); queueMicrotask(() => log.push('qm'));\nPromise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve()).then(() => console.log(log.join(',')));",
+        );
+        assert_eq!(out, "sync,qm,3,fin");
+
+        let out = run_js(
+            "const { promise, resolve } = Promise.withResolvers(); resolve(42); Promise.all([promise, Promise.try((a, b) => a + b, 3, 4)]).then(v => console.log(v.join(',')));",
+        );
+        assert_eq!(out, "42,7");
+
+        let out = run_js(
+            "Promise.allSettled([Promise.resolve(1), Promise.reject('no')]).then(r => console.log(r.map(x => x.status + ':' + (x.value ?? x.reason)).join(',')));",
+        );
+        assert_eq!(out, "fulfilled:1,rejected:no");
+
+        let out = run_js(
+            "Promise.any([Promise.reject('e1'), Promise.reject('e2')]).catch(e => console.log(e.name + ':' + e.errors.join(',')));",
+        );
+        assert_eq!(out, "AggregateError:e1,e2");
+
+        let out = run_js(
+            "async function compute(x) { const a = await Promise.resolve(x + 1); const b = await Promise.resolve(a * 2); return b; }\ncompute(10).then(v => console.log(v));",
+        );
+        assert_eq!(out, "22");
+
+        let out = run_js(
+            "async function failTest() { try { await Promise.reject('bad'); return 'nope'; } catch (e) { return 'ok:' + e; } }\nfailTest().then(v => console.log(v));",
+        );
+        assert_eq!(out, "ok:bad");
+
+        let out = run_js(
+            "async function* agen() { yield await Promise.resolve(10); yield await Promise.resolve(20); yield await Promise.resolve(30); }\n(async () => { let s = 0; for await (const x of agen()) s += x; console.log(s); })();",
+        );
+        assert_eq!(out, "60");
+    }
 }

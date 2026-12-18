@@ -480,6 +480,28 @@ pub enum Instr {
     Throw {
         val: u16,
     },
+    // Iteration, generators & async/await
+    GetIterator {
+        dst: u16,
+        src: u16,
+        is_async: bool,
+    },
+    IterStep {
+        dst_val: u16,
+        dst_done: u16,
+        iter: u16,
+    },
+    IterClose {
+        iter: u16,
+    },
+    Yield {
+        dst: u16,
+        val: u16,
+    },
+    Await {
+        dst: u16,
+        val: u16,
+    },
     Nop,
 }
 
@@ -494,6 +516,10 @@ pub struct FunctionProto {
     pub has_rest: bool,
     /// Whether this function is an arrow function (lexical `this`).
     pub is_arrow: bool,
+    /// Whether this function is a generator (`function*`).
+    pub is_generator: bool,
+    /// Whether this function is async (`async function` / `async () =>`).
+    pub is_async: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
     /// Total registers in this function's frame.

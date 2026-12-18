@@ -1012,7 +1012,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found = match pkey {
                 PropKey::Str(key) => {
-                    if let Some(dict) = &obj.dict {
+                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
                         dict.get(&key).copied().map(|v| (v, None))
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
@@ -1025,13 +1025,16 @@ impl Heap {
                     }
                 }
                 PropKey::Sym(sym) => obj
-                    .symbol_props
-                    .as_ref()
+                    .rare()
+                    .and_then(|r| r.symbol_props.as_ref())
                     .and_then(|m| m.get(&sym).copied())
                     .map(|v| (v, None)),
             };
             if let Some((val, cache_info)) = found {
-                if let Some(attrs) = obj.attrs.as_ref().and_then(|a| a.get(&pkey).copied())
+                if let Some(attrs) = obj
+                    .rare()
+                    .and_then(|r| r.attrs.as_ref())
+                    .and_then(|a| a.get(&pkey).copied())
                     && let PropKind::Accessor { get, .. } = attrs.kind
                 {
                     if get.is_callable() {
@@ -1049,6 +1052,16 @@ impl Heap {
             is_own = false;
         }
         Ok(JsValue::UNDEFINED)
+    }
+
+    /// Property read with accessor getter support (without inline cache).
+    pub fn get_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+    ) -> JsResult<JsValue> {
+        self.get_prop_key_invoker(invoker, target, PropKey::Str(key))
     }
 
     /// Unified property read for string or symbol keys with accessor getter support.

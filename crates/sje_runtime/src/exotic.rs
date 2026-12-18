@@ -1,0 +1,183 @@
+//! Exotic object payloads (Generators, Promises, Iterators, and future built-ins)
+//! stored inside [`crate::heap::ObjectRareData`] so plain JS objects pay zero overhead.
+
+use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
+use smallvec::SmallVec;
+
+use crate::heap::UpvalueId;
+
+/// Resume mode for `Generator.prototype.{next,return,throw}` and async generators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorResumeKind {
+    Next,
+    Return,
+    Throw,
+}
+
+/// Lifecycle status of a JS generator or async function frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorStatus {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// Suspended VM frame owned by a `Generator`, `AsyncFunction`, or `AsyncGenerator`.
+#[derive(Clone, Debug)]
+pub struct GeneratorState {
+    pub proto_id: u32,
+    pub closure_id: Option<FuncId>,
+    pub this_val: JsValue,
+    pub regs: Vec<JsValue>,
+    pub pc: usize,
+    pub local_cells: SmallVec<[UpvalueId; 4]>,
+    pub arguments_obj: Option<ObjId>,
+    pub status: GeneratorStatus,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub yield_dst: u16,
+    /// When an `async function*` suspends on an internal `await` while servicing
+    /// a `.next()`/`.return()`/`.throw()` call, stores the pending result Promise.
+    pub pending_promise: Option<ObjId>,
+}
+
+/// Lifecycle state of an ECMAScript `Promise`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseStatus {
+    Pending,
+    Fulfilled(JsValue),
+    Rejected(JsValue),
+}
+
+/// A reaction registered via `.then()` or an internal `await` suspension.
+#[derive(Clone, Debug)]
+pub enum PromiseReaction {
+    /// Standard `.then(onFulfilled, onRejected)` chaining into `target_promise`.
+    Then {
+        on_fulfilled: Option<JsValue>,
+        on_rejected: Option<JsValue>,
+        target_promise: ObjId,
+    },
+    /// Internal `await` continuation resuming an `async` function or `async function*`.
+    ResumeAsync { gen_obj: ObjId, promise_id: ObjId },
+}
+
+/// Internal slots of an ECMAScript `Promise` object.
+#[derive(Clone, Debug)]
+pub struct PromiseState {
+    pub status: PromiseStatus,
+    pub reactions: Vec<PromiseReaction>,
+    pub handled: bool,
+}
+
+impl PromiseState {
+    pub fn pending() -> Self {
+        Self {
+            status: PromiseStatus::Pending,
+            reactions: Vec::new(),
+            handled: false,
+        }
+    }
+}
+
+/// Kind of built-in collection iterator (`values`, `keys`, `entries`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterKind {
+    Values,
+    Keys,
+    Entries,
+}
+
+/// State of a lazy ES2025 `Iterator.prototype` helper iterator.
+#[derive(Clone, Debug)]
+pub enum IteratorHelperState {
+    Map {
+        inner: JsValue,
+        callback: JsValue,
+        counter: usize,
+        done: bool,
+    },
+    Filter {
+        inner: JsValue,
+        callback: JsValue,
+        counter: usize,
+        done: bool,
+    },
+    Take {
+        inner: JsValue,
+        remaining: usize,
+        done: bool,
+    },
+    Drop {
+        inner: JsValue,
+        remaining: usize,
+        done: bool,
+    },
+    FlatMap {
+        inner: JsValue,
+        callback: JsValue,
+        counter: usize,
+        current_inner: Option<JsValue>,
+        done: bool,
+    },
+    Wrap {
+        inner: JsValue,
+        done: bool,
+    },
+}
+
+/// Exotic internal slots attached to specialized ECMAScript objects.
+///
+/// Any object carrying `ExoticObject` sets `FastObjectView.flags = 1`, keeping
+/// plain object inline-cache paths completely branch-free.
+#[derive(Clone, Debug)]
+pub enum ExoticObject {
+    Generator(Box<GeneratorState>),
+    Promise(Box<PromiseState>),
+    ArrayIterator {
+        target: JsValue,
+        index: usize,
+        kind: IterKind,
+    },
+    StringIterator {
+        target: StrId,
+        byte_offset: usize,
+    },
+    MapIterator {
+        target: MapId,
+        index: usize,
+        kind: IterKind,
+    },
+    SetIterator {
+        target: SetId,
+        index: usize,
+        kind: IterKind,
+    },
+    IteratorHelper(Box<IteratorHelperState>),
+    /// Bound `resolve` or `reject` closure function created for a `Promise`.
+    PromiseResolver {
+        promise_id: ObjId,
+        is_reject: bool,
+        already_resolved: ObjId,
+    },
+    /// Bound native callback with a state object passed as `this_val` when called.
+    BoundNative {
+        func: crate::heap::NativeFn,
+        state: ObjId,
+    },
+}
+
+/// FIFO microtask job executed during `Heap::drain_microtasks`.
+#[derive(Clone, Debug)]
+pub enum Microtask {
+    PromiseReaction {
+        promise_id: ObjId,
+        reaction: PromiseReaction,
+    },
+    Invoke {
+        callee: JsValue,
+        this_val: JsValue,
+        args: Vec<JsValue>,
+    },
+}

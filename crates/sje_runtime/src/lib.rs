@@ -2,17 +2,23 @@
 
 pub mod builtins;
 pub mod error;
+pub mod exotic;
 pub mod heap;
 pub mod json;
 pub mod ops;
+pub mod promise_iter;
 pub mod shape;
 
 pub use error::{JsError, JsResult};
+pub use exotic::{
+    ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, IterKind,
+    IteratorHelperState, Microtask, PromiseReaction, PromiseState, PromiseStatus,
+};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
     JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry, NoopInvoker,
-    PrivateSlot, PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings,
-    WellKnownSymbols,
+    ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId,
+    WellKnownStrings, WellKnownSymbols,
 };
 pub use ops::PrimitiveHint;
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
