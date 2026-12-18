@@ -1,0 +1,26 @@
+[package]
+description = "Global memory allocator for SJE binaries and benchmarks"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_malloc"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[lib]
+doctest = false
+
+# mimalloc v3 on every target except WebAssembly, where the default allocator
+# of Rust stays.
+#
+# The crate is the official Rust crate of mimalloc. mimalloc v3.7.2 uses
+# pthread keys on macOS instead of fixed TLS slots, avoiding slot collisions.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mimalloc = { workspace = true }
+
+# On Linux (glibc/musl), use the local dynamic TLS model to avoid exhausting
+# static TLS space when linked into shared libraries or plugins.
+[target.'cfg(any(target_env = "musl", all(target_os = "linux", target_env = "gnu")))'.dependencies]
+mimalloc = { workspace = true, features = ["local_dynamic_tls"] }

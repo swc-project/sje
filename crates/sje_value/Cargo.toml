@@ -1,0 +1,13 @@
+[package]
+description = "NaN-boxed JavaScript value representation and SIMD string kernels for SJE"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_value"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+fearless_simd = { workspace = true }

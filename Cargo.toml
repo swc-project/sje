@@ -4,12 +4,20 @@ resolver = "3"
 
 [workspace.package]
 description = "A JavaScript runtime with ahead-of-time compilation, built on SWC Next"
+edition     = "2024"
 homepage    = "https://swc.rs/"
 keywords    = ["JavaScript", "runtime", "aot"]
 license     = "Apache-2.0"
 repository  = "https://github.com/swc-project/sje"
 
 [workspace.dependencies]
+fearless_simd = "1.3.0"
+# The official Rust crate of mimalloc, in `contrib/rust` of the mimalloc
+# repository. It is not on crates.io: the name `mimalloc` there belongs to
+# another crate (purpleprotocol/mimalloc_rust).
+mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2" }
+sje_malloc = { path = "crates/sje_malloc" }
+sje_value  = { path = "crates/sje_value" }
 
 [profile.release]
 codegen-units = 1
@@ -17,3 +25,8 @@ lto           = "fat"
 opt-level     = 3
 panic         = "abort"
 strip         = "symbols"
+
+[profile.profiling]
+debug    = true
+inherits = "release"
+strip    = false
