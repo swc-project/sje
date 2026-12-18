@@ -3226,6 +3226,51 @@ mod tests {
             "const ra = Proxy.revocable(() => {}, {}); const Pa = new Proxy(ra.proxy, { apply() { return 99; }, construct() { return {}; } }); const ro = Proxy.revocable({}, {}); ra.revoke(); ro.revoke(); let err = ''; try { new Pa(); } catch (e) { err = e.name; }\n[typeof ra.proxy, typeof ro.proxy, Pa(), err].join(',');",
         );
         assert_eq!(out, "function,object,99,TypeError");
+
+        let out = run_js(
+            "const a = [1, 2]; const r = a.with({ valueOf() { a.length = 0; return 1; } }, 7);\n[r.length, r[0] === undefined, r[1]].join(',');",
+        );
+        assert_eq!(out, "2,true,7");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.with({ valueOf() { a.push(4); a[0] = 99; return 1; } }, 7);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|99,7,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.with({ valueOf() { Reflect.defineProperty(a, '0', { get() { return 42; }, configurable: true }); return 1; } }, 7);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|42,7,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3, 4]; const r = a.toSpliced({ valueOf() { a.length = 1; return 2; } }, 1, 9);\n[r.length, r[0], r[1] === undefined, r[2], r[3] === undefined].join(',');",
+        );
+        assert_eq!(out, "4,1,true,9,true");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; const r = a.toSpliced({ valueOf() { a.push(4, 5); return 1; } }, 1, 9);\n[r.length, r.join(',')].join('|');",
+        );
+        assert_eq!(out, "3|1,9,3");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; a.copyWithin({ valueOf() { a.length = 0; return 1; } }, 0);\na.length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const a = [1, 2, 3]; a.copyWithin(0, { valueOf() { a.length = 1; return 1; } }, 3);\n[a.length, a[0] === undefined].join(',');",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; const rep = { x: 'kept-with-rep' }; const r = a.with({ valueOf() { Reflect.defineProperty(a, '0', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return { x: 'kept-with-elem' }; }, configurable: true }); return 1; } }, rep);\n[r[0].x, r[1].x].join(',');",
+        );
+        assert_eq!(out, "kept-with-elem,kept-with-rep");
+
+        let out = run_js_with_gc(
+            "const a = [0, 0]; const r = a.toSpliced({ valueOf() { Reflect.defineProperty(a, '0', { get() { return { x: 'kept-spliced-0' }; }, configurable: true }); Reflect.defineProperty(a, '1', { get() { for (let i = 0; i < 64; i++) { const junk = { x: 'overwritten-' + i }; } return 2; }, configurable: true }); return 1; } }, 0, { x: 'kept-spliced-ins' });\n[r[0].x, r[1].x, r[2]].join(',');",
+        );
+        assert_eq!(out, "kept-spliced-0,kept-spliced-ins,2");
     }
 
     fn run_js_with_gc(src: &str) -> String {

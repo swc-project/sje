@@ -1102,42 +1102,70 @@ fn array_copy_within(
 ) -> JsResult<JsValue> {
     let aid = require_arr(t)?;
     let len = h.get_array(aid).elements.len();
-    let to = clamp_idx(
-        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
-        len,
-    );
-    let from = clamp_idx(
-        h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?,
-        len,
-    );
-    let end = a
-        .get(2)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| h.to_number_checked(inv, v))
-        .transpose()?
-        .map(|n| clamp_idx(n, len))
-        .unwrap_or(len);
-    let count = end.saturating_sub(from).min(len.saturating_sub(to));
-    if h.array_is_frozen(aid) {
-        return Err(JsError::type_error("Cannot modify frozen array"));
-    }
-    if h.get_array(aid).extra_props.is_some() {
+    let root_mark = h.push_gc_root(t);
+    let res = (|| -> JsResult<()> {
+        let to = clamp_idx(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+            len,
+        );
+        let from = clamp_idx(
+            h.to_number_checked(inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?,
+            len,
+        );
+        let end = a
+            .get(2)
+            .copied()
+            .filter(|v| !v.is_undefined())
+            .map(|v| h.to_number_checked(inv, v))
+            .transpose()?
+            .map(|n| clamp_idx(n, len))
+            .unwrap_or(len);
+        let count = end.saturating_sub(from).min(len.saturating_sub(to));
+        if h.array_is_frozen(aid) {
+            return Err(JsError::type_error("Cannot modify frozen array"));
+        }
+        let arr = h.get_array(aid);
+        let fast_ok = arr.extra_props.is_none()
+            && from + count <= arr.elements.len()
+            && to + count <= arr.elements.len()
+            && !arr.elements[from..from + count]
+                .iter()
+                .any(|v| v.is_empty());
+        if fast_ok {
+            let slice = arr.elements[from..from + count].to_vec();
+            h.get_array_mut(aid).elements[to..to + count].copy_from_slice(&slice);
+            return Ok(());
+        }
+        let copy_step = |h: &mut Heap,
+                         inv: &mut dyn JsInvoker,
+                         from_idx: usize,
+                         to_idx: usize|
+         -> JsResult<()> {
+            let from_key = JsValue::from_number(from_idx as f64);
+            if h.has_property_invoker(inv, t, from_key)? {
+                let val = h.array_get_index(inv, aid, from_idx)?;
+                let val_mark = h.push_gc_root(val);
+                let set_res = h.array_set_index_strict(inv, aid, to_idx, val);
+                h.truncate_gc_roots(val_mark);
+                set_res?;
+            } else {
+                h.array_delete_index_strict(inv, aid, to_idx)?;
+            }
+            Ok(())
+        };
         if from < to && to < from + count {
             for offset in (0..count).rev() {
-                let val = h.array_get_index(inv, aid, from + offset)?;
-                h.array_set_index_strict(inv, aid, to + offset, val)?;
+                copy_step(h, inv, from + offset, to + offset)?;
             }
         } else {
             for offset in 0..count {
-                let val = h.array_get_index(inv, aid, from + offset)?;
-                h.array_set_index_strict(inv, aid, to + offset, val)?;
+                copy_step(h, inv, from + offset, to + offset)?;
             }
         }
-        return Ok(t);
-    }
-    let slice = h.get_array(aid).elements[from..from + count].to_vec();
-    h.get_array_mut(aid).elements[to..to + count].copy_from_slice(&slice);
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
     Ok(t)
 }
 
@@ -1315,43 +1343,47 @@ fn array_to_spliced(
 ) -> JsResult<JsValue> {
     let aid = require_arr(t)?;
     let len = h.get_array(aid).elements.len();
-    let start = clamp_idx(
-        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
-        len,
-    );
-    let del_count = if a.len() >= 2 {
-        (h.to_number_checked(inv, a[1])?.max(0.0).trunc() as usize).min(len - start)
-    } else if a.len() == 1 {
-        len - start
-    } else {
-        0
-    };
     let inserted = if a.len() > 2 { &a[2..] } else { &[] };
-    let elems = if h.get_array(aid).extra_props.is_some() {
-        let root_len = h.temp_roots.len();
-        let res = (|| {
-            let mut out = Vec::with_capacity(len - del_count + inserted.len());
-            for i in 0..start {
-                let val = h.array_get_index(inv, aid, i)?;
-                h.temp_roots.push(val);
-                out.push(val);
-            }
-            out.extend_from_slice(inserted);
-            for i in (start + del_count)..len {
-                let val = h.array_get_index(inv, aid, i)?;
-                h.temp_roots.push(val);
-                out.push(val);
-            }
-            Ok(out)
-        })();
-        h.temp_roots.truncate(root_len);
-        res?
-    } else {
-        let mut elems = h.get_array(aid).elements.clone();
-        elems.splice(start..start + del_count, inserted.iter().copied());
-        elems
-    };
-    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+    let root_mark = h.push_gc_root(t);
+    h.push_gc_roots(inserted);
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let start = clamp_idx(
+            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
+            len,
+        );
+        let del_count = if a.len() >= 2 {
+            (h.to_number_checked(inv, a[1])?.max(0.0).trunc() as usize).min(len - start)
+        } else if a.len() == 1 {
+            len - start
+        } else {
+            0
+        };
+        let arr = h.get_array(aid);
+        let fast_ok = arr.extra_props.is_none()
+            && arr.elements.len() == len
+            && !arr.elements.iter().any(|v| v.is_empty());
+        if fast_ok {
+            let mut elems = arr.elements.clone();
+            elems.splice(start..start + del_count, inserted.iter().copied());
+            return Ok(elems);
+        }
+        let mut out = Vec::with_capacity(len - del_count + inserted.len());
+        for i in 0..start {
+            let val = h.array_get_index(inv, aid, i)?;
+            h.push_gc_root(val);
+            out.push(val);
+        }
+        out.extend_from_slice(inserted);
+        for i in (start + del_count)..len {
+            let val = h.array_get_index(inv, aid, i)?;
+            h.push_gc_root(val);
+            out.push(val);
+        }
+        Ok(out)
+    })();
+    let out = res.map(|elems| JsValue::from_arr_id(h.alloc_array(elems)));
+    h.truncate_gc_roots(root_mark);
+    out
 }
 
 fn array_with(
@@ -1362,40 +1394,43 @@ fn array_with(
 ) -> JsResult<JsValue> {
     let aid = require_arr(t)?;
     let len = h.get_array(aid).elements.len();
-    let idx = h
-        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
-        .trunc() as isize;
-    let actual = if idx < 0 { len as isize + idx } else { idx };
-    if actual < 0 || (actual as usize) >= len {
-        return Err(JsError::range_error(
-            "Invalid index for Array.prototype.with",
-        ));
-    }
-    let actual = actual as usize;
     let replacement = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let elems = if h.get_array(aid).extra_props.is_some() {
-        let root_len = h.temp_roots.len();
-        let res = (|| {
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                if i == actual {
-                    out.push(replacement);
-                } else {
-                    let val = h.array_get_index(inv, aid, i)?;
-                    h.temp_roots.push(val);
-                    out.push(val);
-                }
+    let root_mark = h.push_gc_root(t);
+    h.push_gc_root(replacement);
+    let res = (|| -> JsResult<Vec<JsValue>> {
+        let n = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?;
+        let idx = if n.is_nan() { 0.0 } else { n.trunc() };
+        let actual_f = if idx < 0.0 { len as f64 + idx } else { idx };
+        if actual_f < 0.0 || actual_f >= len as f64 {
+            return Err(JsError::range_error(
+                "Invalid index for Array.prototype.with",
+            ));
+        }
+        let actual = actual_f as usize;
+        let arr = h.get_array(aid);
+        let fast_ok = arr.extra_props.is_none()
+            && arr.elements.len() == len
+            && !arr.elements.iter().any(|v| v.is_empty());
+        if fast_ok {
+            let mut elems = arr.elements.clone();
+            elems[actual] = replacement;
+            return Ok(elems);
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            if i == actual {
+                out.push(replacement);
+            } else {
+                let val = h.array_get_index(inv, aid, i)?;
+                h.push_gc_root(val);
+                out.push(val);
             }
-            Ok(out)
-        })();
-        h.temp_roots.truncate(root_len);
-        res?
-    } else {
-        let mut elems = h.get_array(aid).elements.clone();
-        elems[actual] = replacement;
-        elems
-    };
-    Ok(JsValue::from_arr_id(h.alloc_array(elems)))
+        }
+        Ok(out)
+    })();
+    let out = res.map(|elems| JsValue::from_arr_id(h.alloc_array(elems)));
+    h.truncate_gc_roots(root_mark);
+    out
 }
 
 fn array_from_async(
