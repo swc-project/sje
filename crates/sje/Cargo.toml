@@ -1,0 +1,10 @@
+[package]
+description.workspace = true
+edition               = "2024"
+homepage.workspace    = true
+keywords.workspace    = true
+license.workspace     = true
+name                  = "sje"
+publish               = false
+repository.workspace  = true
+version               = "0.0.0"
