@@ -1364,6 +1364,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let dst = self.cur_mut().alloc_reg();
                 if let Some(arg) = ret.argument(self.ast) {
                     self.compile_expr_into(arg, dst)?;
+                    if self.cur().is_async && self.cur().is_generator {
+                        self.cur_mut().emit(Instr::Await { dst, val: dst });
+                    }
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 }
@@ -3580,6 +3583,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         cond: done_reg,
                         target: 0,
                     });
+                    if is_async {
+                        self.cur_mut().emit(Instr::Await {
+                            dst: val_reg,
+                            val: val_reg,
+                        });
+                    }
                     self.cur_mut().emit(Instr::Yield {
                         dst: sent_reg,
                         val: val_reg,
@@ -3594,6 +3603,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.compile_expr_into(arg, val_reg)?;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
+                    }
+                    if self.cur().is_async && self.cur().is_generator {
+                        self.cur_mut().emit(Instr::Await {
+                            dst: val_reg,
+                            val: val_reg,
+                        });
                     }
                     self.cur_mut().emit(Instr::Yield { dst, val: val_reg });
                 }

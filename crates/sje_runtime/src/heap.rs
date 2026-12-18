@@ -74,6 +74,19 @@ pub trait JsInvoker {
         ))
     }
 
+    fn finish_async_gen_return(
+        &mut self,
+        _heap: &mut Heap,
+        _gen_obj: ObjId,
+        _promise_id: ObjId,
+        _val: JsValue,
+        _is_rejected: bool,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "async generators require an active VM",
+        ))
+    }
+
     fn construct_value(
         &mut self,
         heap: &mut Heap,
@@ -2423,6 +2436,10 @@ impl Heap {
                         PromiseReaction::ResumeAsync {
                             gen_obj,
                             promise_id: p,
+                        }
+                        | PromiseReaction::AsyncGenReturn {
+                            gen_obj,
+                            promise_id: p,
                         } => {
                             worklist.push(JsValue::from_obj_id(*gen_obj));
                             worklist.push(JsValue::from_obj_id(*p));
@@ -2543,6 +2560,10 @@ impl Heap {
                                                     .push(JsValue::from_obj_id(*target_promise));
                                             }
                                             PromiseReaction::ResumeAsync {
+                                                gen_obj,
+                                                promise_id,
+                                            }
+                                            | PromiseReaction::AsyncGenReturn {
                                                 gen_obj,
                                                 promise_id,
                                             } => {

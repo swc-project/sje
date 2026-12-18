@@ -443,6 +443,41 @@ mod tests {
             "async function* g() { await 0; yield 1; yield 2; }\nconst i = g(); Promise.all([i.next(), i.return(99)]).then(r => console.log(r.map(x => x.value + ':' + x.done).join(',')));",
         );
         assert_eq!(out, "1:false,99:true");
+
+        let out = run_js(
+            "async function* g() { yield Promise.resolve(7); }\ng().next().then(r => console.log(r.value === 7));",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "async function* g() { yield Promise.reject('boom'); }\ng().next().catch(e => console.log('rej:' + e));",
+        );
+        assert_eq!(out, "rej:boom");
+
+        let out = run_js(
+            "async function* g() { try { yield Promise.reject('bad'); } catch (e) { yield 'caught:' + e; } }\ng().next().then(r => console.log(r.value));",
+        );
+        assert_eq!(out, "caught:bad");
+
+        let out = run_js(
+            "async function* g() { return Promise.resolve(42); }\ng().next().then(r => console.log(r.value + ':' + r.done));",
+        );
+        assert_eq!(out, "42:true");
+
+        let out = run_js(
+            "async function* g() { yield* [Promise.resolve(1), Promise.resolve(2)]; }\n(async () => { const a = []; for await (const x of g()) a.push(x); console.log(a.join(',')); })();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.resolve(88)).then(r => console.log(r.value + ':' + r.done));",
+        );
+        assert_eq!(out, "88:true");
+
+        let out = run_js(
+            "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.reject('ret-err')).catch(e => console.log('rej:' + e));",
+        );
+        assert_eq!(out, "rej:ret-err");
     }
 
     #[test]

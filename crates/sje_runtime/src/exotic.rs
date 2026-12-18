@@ -74,6 +74,9 @@ pub enum PromiseReaction {
     },
     /// Internal `await` continuation resuming an `async` function or `async function*`.
     ResumeAsync { gen_obj: ObjId, promise_id: ObjId },
+    /// Awaits the argument of an external `asyncGen.return(val)` call before
+    /// settling the queued request and draining subsequent requests.
+    AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
 }
 
 /// Internal slots of an ECMAScript `Promise` object.

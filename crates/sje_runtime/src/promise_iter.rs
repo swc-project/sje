@@ -510,6 +510,30 @@ impl Heap {
                             }
                             PromiseStatus::Pending => {}
                         },
+                        PromiseReaction::AsyncGenReturn {
+                            gen_obj,
+                            promise_id: target_promise,
+                        } => match status {
+                            PromiseStatus::Fulfilled(val) => {
+                                invoker.finish_async_gen_return(
+                                    self,
+                                    gen_obj,
+                                    target_promise,
+                                    val,
+                                    false,
+                                )?;
+                            }
+                            PromiseStatus::Rejected(reason) => {
+                                invoker.finish_async_gen_return(
+                                    self,
+                                    gen_obj,
+                                    target_promise,
+                                    reason,
+                                    true,
+                                )?;
+                            }
+                            PromiseStatus::Pending => {}
+                        },
                     }
                 }
             }
