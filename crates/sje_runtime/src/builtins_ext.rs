@@ -1491,12 +1491,23 @@ fn number_to_precision(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
         ));
     };
-    if prec_arg.is_undefined() || !n.is_finite() {
+    if prec_arg.is_undefined() {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
         ));
     }
-    let p = h.to_number_checked(inv, prec_arg)?.trunc() as i32;
+    let p_num = h.to_number_checked(inv, prec_arg)?;
+    if !n.is_finite() {
+        return Ok(JsValue::from_str_id(
+            h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
+        ));
+    }
+    if !p_num.is_finite() {
+        return Err(JsError::range_error(
+            "toPrecision() argument must be between 1 and 100",
+        ));
+    }
+    let p = p_num.trunc() as i32;
     if !(1..=100).contains(&p) {
         return Err(JsError::range_error(
             "toPrecision() argument must be between 1 and 100",
@@ -1510,12 +1521,36 @@ fn number_to_precision(
             format!("0.{}", "0".repeat(p - 1))
         }
     } else {
-        let exp = n.abs().log10().floor() as i32;
+        let sign = if n < 0.0 { "-" } else { "" };
+        let sci = format!("{:.*e}", p - 1, n.abs());
+        let (mant, exp_str) = sci.split_once('e').unwrap();
+        let exp: i32 = exp_str.parse().unwrap();
+        let mut digits = String::with_capacity(p);
+        for b in mant.bytes() {
+            if b != b'.' {
+                digits.push(b as char);
+            }
+        }
         if exp < -6 || exp >= p as i32 {
-            format_js_exp(n, p - 1)
+            let exp_sign = if exp >= 0 { "+" } else { "-" };
+            let exp_abs = exp.unsigned_abs();
+            if p == 1 {
+                format!("{sign}{digits}e{exp_sign}{exp_abs}")
+            } else {
+                format!(
+                    "{sign}{}.{}e{exp_sign}{exp_abs}",
+                    &digits[..1],
+                    &digits[1..]
+                )
+            }
+        } else if exp == p as i32 - 1 {
+            format!("{sign}{digits}")
+        } else if exp >= 0 {
+            let split = (exp + 1) as usize;
+            format!("{sign}{}.{}", &digits[..split], &digits[split..])
         } else {
-            let frac = (p as i32 - 1 - exp).max(0) as usize;
-            format!("{n:.frac$}")
+            let zeros = "0".repeat((-exp - 1) as usize);
+            format!("{sign}0.{zeros}{digits}")
         }
     };
     Ok(JsValue::from_str_id(h.alloc_string(s)))

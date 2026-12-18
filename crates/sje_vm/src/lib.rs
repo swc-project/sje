@@ -483,6 +483,11 @@ mod tests {
         assert_eq!(out, "true,true,fi,true");
 
         let out = run_js(
+            "[(9.99).toPrecision(2), (99.9).toPrecision(2), (0.000000999).toPrecision(2), (-9.99).toPrecision(2), (5).toPrecision(1)].join('|');",
+        );
+        assert_eq!(out, "10|1.0e+2|0.0000010|-10|5");
+
+        let out = run_js(
             "const m = Map.groupBy([1, 2, 3, 4], x => x % 2); const v1 = m.getOrInsert(9, 'def'); const v2 = m.getOrInsertComputed(10, k => k * 3); [m.get(0).join(','), v1, v2].join('|');",
         );
         assert_eq!(out, "2,4|def|30");
