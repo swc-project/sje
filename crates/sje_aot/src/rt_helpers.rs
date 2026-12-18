@@ -870,6 +870,17 @@ unsafe fn lookup_native_entry(
     Some(entry)
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn run_gc_safepoint(ctx: *mut AotContext) {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        vm.maybe_gc(heap);
+        (*ctx).refresh_views();
+    }
+}
+
 #[inline]
 unsafe fn invoke_native_entry(
     ctx: *mut AotContext,
@@ -877,6 +888,9 @@ unsafe fn invoke_native_entry(
     this_val: u64,
     args: &[JsValue],
 ) -> u64 {
+    if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
+        unsafe { run_gc_safepoint(ctx) };
+    }
     let depth = unsafe { (*ctx).native_depth };
     unsafe { (*ctx).native_depth = depth + 1 + u32::from(entry.direct_call_depth) };
     let raw = match entry.arity {

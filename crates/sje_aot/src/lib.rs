@@ -428,6 +428,17 @@ mod tests {
         (heap.value_to_string(val), heap)
     }
 
+    fn run_all_native_with_gc_threshold(src: &str, threshold: usize) -> (String, Heap) {
+        let module = compile_source(src, "gc_native.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.gc_threshold = threshold;
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        (heap.value_to_string(val), heap)
+    }
+
     fn native_roots_unlinked(heap: &mut Heap) -> bool {
         unsafe { (*heap.native_roots_head()).is_null() }
     }
@@ -489,6 +500,41 @@ mod tests {
             "function vmThrow() { throw new Error(String(arguments.length)); }\nfunction Bad(v) { this.v = v; vmThrow(); }\nlet r; try { new Bad(7); } catch (e) { r = e.message; }\nr;",
         );
         assert_eq!(out, "0");
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Box(v) { this.v = v; }\nlet last = null; for (let i = 0; i < 2000; i++) { last = new Box(i); }\nlast.v;",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function make(v) { return { v }; }\nconst f = make; let last = null; for (let i = 0; i < 2000; i++) { last = f(i); }\nlast.v;",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "const o = { make(v) { return { v }; } }; let last = null; for (let i = 0; i < 2000; i++) { last = o.make(i); }\nlast.v;",
+            32,
+        );
+        assert_eq!(out, "1999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects.len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Box(x) { this.x = x; }\nconst b = new Box({ n: 42 }); b.x.n;",
+            1,
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
 

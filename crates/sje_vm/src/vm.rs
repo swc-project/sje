@@ -2988,7 +2988,8 @@ impl Vm {
         false
     }
 
-    fn maybe_gc(&self, heap: &mut Heap) {
+    /// Collects unreachable heap objects using all active VM and native roots.
+    pub fn maybe_gc(&self, heap: &mut Heap) {
         let mut roots = Vec::with_capacity(
             self.regs.len()
                 + self.frames.len() * 4
