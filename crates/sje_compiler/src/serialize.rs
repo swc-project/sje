@@ -11,6 +11,16 @@ const MAGIC: &[u8; 4] = b"SJEC";
 const FORMAT_VERSION: u32 = 1;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
+const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
+    MAGIC[0],
+    MAGIC[1],
+    MAGIC[2],
+    MAGIC[3],
+    FORMAT_VERSION.to_le_bytes()[0],
+    FORMAT_VERSION.to_le_bytes()[1],
+    FORMAT_VERSION.to_le_bytes()[2],
+    FORMAT_VERSION.to_le_bytes()[3],
+];
 const BUF_SLACK_BYTES: usize = 8;
 const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
@@ -153,12 +163,12 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
 
 fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let mut cur = Reader { rest: bytes };
-    if cur.read_chunk::<4>()? != MAGIC {
-        return Err(DecodeErr::InvalidMagic);
-    }
-    let version = cur.read_u32()?;
-    if version != FORMAT_VERSION {
-        return Err(DecodeErr::UnsupportedVersion(version));
+    if let Some((hdr, tail)) = cur.rest.split_first_chunk::<HEADER_BYTES>()
+        && *hdr == MAGIC_AND_VERSION
+    {
+        cur.rest = tail;
+    } else {
+        return Err(decode_header_err(&mut cur));
     }
 
     let str_count = cur.read_u32()? as usize;
@@ -169,66 +179,92 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     for _ in 0..str_count {
         let len = cur.read_u32()? as usize;
         let slice = cur.read_bytes(len)?;
-        let s = std::str::from_utf8(slice)
-            .map_err(|_| DecodeErr::InvalidUtf8)?
-            .to_owned();
-        strings.push(s);
+        let s = if slice.is_ascii() {
+            // SAFETY: Every byte in `slice` is `< 0x80`, which is valid UTF-8.
+            unsafe { std::str::from_utf8_unchecked(slice) }
+        } else {
+            validate_non_ascii_utf8(slice)?
+        };
+        strings.push(s.to_owned());
     }
 
     let const_count = cur.read_u32()? as usize;
     if cur.rest.len() < const_count {
         return Err(DecodeErr::Eof);
     }
-    let mut constants = Vec::<ConstValue>::with_capacity(const_count);
-    {
-        let out = &mut constants.spare_capacity_mut()[..const_count];
-        let mut i = 0;
-        while i < out.len() {
-            let Some(buf) = cur.rest.first_chunk::<MAX_CONST_BYTES>() else {
-                break;
-            };
-            let (val, len) = decode_const_from_chunk(buf)?;
-            debug_assert!(len <= MAX_CONST_BYTES);
-            out[i].write(val);
-            // SAFETY: Every arm of `decode_const_from_chunk` returns `len <= MAX_CONST_BYTES`,
-            // and `first_chunk::<MAX_CONST_BYTES>()` proved `cur.rest.len() >= MAX_CONST_BYTES`.
-            cur.rest = unsafe { cur.rest.get_unchecked(len..) };
-            i += 1;
+    let constants = if const_count == 0 {
+        Vec::new()
+    } else {
+        const { assert!(!std::mem::needs_drop::<ConstValue>()) };
+        let mut constants = Vec::<ConstValue>::with_capacity(const_count);
+        let start = cur.rest.as_ptr();
+        let mut p = start;
+        // SAFETY: `cur.rest.len()` bytes starting at `start` are within one allocation.
+        let end = unsafe { start.add(cur.rest.len()) };
+        let mut dst = constants.as_mut_ptr();
+        // SAFETY: `constants` has capacity >= `const_count`.
+        let dst_end = unsafe { dst.add(const_count) };
+
+        if cur.rest.len() >= MAX_CONST_BYTES {
+            // SAFETY: `cur.rest.len() >= MAX_CONST_BYTES`, so `end.sub(MAX_CONST_BYTES) >= start`.
+            let fast_end = unsafe { end.sub(MAX_CONST_BYTES) };
+            while dst < dst_end && p <= fast_end {
+                // SAFETY: `p <= end - MAX_CONST_BYTES` guarantees `MAX_CONST_BYTES` readable bytes,
+                // and `dst < dst_end` points into `constants`'s spare capacity.
+                let buf = unsafe { &*p.cast::<[u8; MAX_CONST_BYTES]>() };
+                let len = unsafe { decode_const_into(buf, dst) };
+                if len == 0 {
+                    return Err(DecodeErr::UnknownConstTag(buf[0]));
+                }
+                debug_assert!(len <= MAX_CONST_BYTES);
+                // SAFETY: `p <= end - MAX_CONST_BYTES` and `len <= MAX_CONST_BYTES`, so `p.add(len) <= end`.
+                p = unsafe { p.add(len) };
+                // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
+                dst = unsafe { dst.add(1) };
+            }
         }
-        while i < out.len() {
-            out[i].write(decode_const_tail(&mut cur)?);
-            i += 1;
+
+        // SAFETY: `p` is within `start..=end`.
+        let consumed = unsafe { p.offset_from(start) as usize };
+        // SAFETY: `consumed <= cur.rest.len()`.
+        cur.rest = unsafe { cur.rest.get_unchecked(consumed..) };
+
+        while dst < dst_end {
+            let val = decode_const_tail(&mut cur)?;
+            // SAFETY: `dst < dst_end` points into `constants`'s spare capacity.
+            unsafe {
+                dst.write(val);
+                dst = dst.add(1);
+            }
         }
-    }
-    // SAFETY: All `const_count` elements were initialized above and `ConstValue: Copy`.
-    unsafe {
-        constants.set_len(const_count);
-    }
+        // SAFETY: All `const_count` elements were initialized above and `ConstValue: Copy`.
+        unsafe {
+            constants.set_len(const_count);
+        }
+        constants
+    };
 
     let fn_count = cur.read_u32()? as usize;
     if cur.rest.len() / FUNC_MIN_BYTES < fn_count {
         return Err(DecodeErr::Eof);
     }
-    let mut functions = Vec::with_capacity(fn_count);
-    for _ in 0..fn_count {
-        functions.push(decode_function(&mut cur)?);
-    }
+    let functions = if fn_count == 0 {
+        Vec::new()
+    } else {
+        let mut functions = Vec::with_capacity(fn_count);
+        for _ in 0..fn_count {
+            functions.push(decode_function(&mut cur)?);
+        }
+        functions
+    };
 
-    let site_count = cur.read_u32()? as usize;
-    if cur.rest.len() / TEMPLATE_SITE_MIN_BYTES < site_count {
-        return Err(DecodeErr::Eof);
-    }
-    let mut template_sites = Vec::with_capacity(site_count);
-    for _ in 0..site_count {
-        let cooked = decode_table::<4, _>(&mut cur, |&b| u32::from_le_bytes(b))?;
-        let raw = decode_table::<4, _>(&mut cur, |&b| u32::from_le_bytes(b))?;
-        template_sites.push((cooked, raw));
-    }
-
-    let module_deps = decode_table::<MODULE_DEP_BYTES, _>(&mut cur, |b| ModuleDep {
-        spec: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        is_json: b[4] != 0,
-    })?;
+    let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
+        && u64::from_ne_bytes(*counts) == 0
+    {
+        (Vec::new(), Vec::new())
+    } else {
+        decode_template_sites_and_deps(&mut cur)?
+    };
 
     Ok(CompiledModule {
         strings,
@@ -237,6 +273,48 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         template_sites,
         module_deps,
     })
+}
+
+#[cold]
+#[inline(never)]
+fn decode_header_err(cur: &mut Reader<'_>) -> DecodeErr {
+    match cur.read_chunk::<4>() {
+        Err(err) => err,
+        Ok(magic) if magic != MAGIC => DecodeErr::InvalidMagic,
+        Ok(_) => match cur.read_u32() {
+            Err(err) => err,
+            Ok(version) => DecodeErr::UnsupportedVersion(version),
+        },
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_non_ascii_utf8(slice: &[u8]) -> Result<&str, DecodeErr> {
+    std::str::from_utf8(slice).map_err(|_| DecodeErr::InvalidUtf8)
+}
+
+type TemplateSitesAndDeps = (Vec<(Vec<u32>, Vec<u32>)>, Vec<ModuleDep>);
+
+#[inline(never)]
+fn decode_template_sites_and_deps(cur: &mut Reader<'_>) -> Result<TemplateSitesAndDeps, DecodeErr> {
+    let site_count = cur.read_u32()? as usize;
+    if cur.rest.len() / TEMPLATE_SITE_MIN_BYTES < site_count {
+        return Err(DecodeErr::Eof);
+    }
+    let mut template_sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        let cooked = decode_table::<4, _>(cur, |&b| u32::from_le_bytes(b))?;
+        let raw = decode_table::<4, _>(cur, |&b| u32::from_le_bytes(b))?;
+        template_sites.push((cooked, raw));
+    }
+
+    let module_deps = decode_table::<MODULE_DEP_BYTES, _>(cur, |b| ModuleDep {
+        spec: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        is_json: b[4] != 0,
+    })?;
+
+    Ok((template_sites, module_deps))
 }
 
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
@@ -298,18 +376,146 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
 }
 
 fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
-    let hdr = cur.read_chunk::<FUNC_HEADER_BYTES>()?;
-    let name_str = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let arity = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let has_rest = hdr[6] != 0;
-    let is_arrow = hdr[7] != 0;
-    let is_generator = hdr[8] != 0;
-    let is_async = hdr[9] != 0;
-    let uses_arguments = hdr[10] != 0;
-    let num_regs = u16::from_le_bytes([hdr[11], hdr[12]]);
-    let num_local_cells = u16::from_le_bytes([hdr[13], hdr[14]]);
-    let ic_count = u32::from_le_bytes([hdr[15], hdr[16], hdr[17], hdr[18]]);
+    let Some((prefix, after_prefix)) = cur.rest.split_first_chunk::<FUNC_MIN_BYTES>() else {
+        return Err(DecodeErr::Eof);
+    };
 
+    // Fast path when all four metadata tables (`captured_params`, `upvalues`, `handlers`,
+    // `return_handlers`) are empty: 16 zero bytes at `prefix[19..35]`, followed by `code_len`
+    // at `prefix[35..39]`.
+    // SAFETY: `prefix` has length `FUNC_MIN_BYTES == 39`, so `19..27` and `27..35` are in bounds.
+    let tables_zero = unsafe {
+        let base = prefix.as_ptr().add(FUNC_HEADER_BYTES);
+        let lo = base.cast::<u64>().read_unaligned();
+        let hi = base.add(8).cast::<u64>().read_unaligned();
+        (lo | hi) == 0
+    };
+    if tables_zero {
+        cur.rest = after_prefix;
+        let code_len =
+            u32::from_le_bytes([prefix[35], prefix[36], prefix[37], prefix[38]]) as usize;
+        let code = decode_code(cur, code_len)?;
+        return Ok(build_function_proto(
+            prefix,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            code,
+        ));
+    }
+
+    // SAFETY: `cur.rest.len() >= FUNC_MIN_BYTES > FUNC_HEADER_BYTES`.
+    cur.rest = unsafe { cur.rest.get_unchecked(FUNC_HEADER_BYTES..) };
+    let (captured_params, upvalues, handlers, return_handlers, code_len) =
+        decode_function_tables_and_code_len(cur)?;
+    let code = decode_code(cur, code_len)?;
+
+    Ok(build_function_proto(
+        prefix,
+        captured_params,
+        upvalues,
+        handlers,
+        return_handlers,
+        code,
+    ))
+}
+
+#[inline(always)]
+fn build_function_proto(
+    prefix: &[u8; FUNC_MIN_BYTES],
+    captured_params: Vec<(u16, u16)>,
+    upvalues: Vec<UpvalueDesc>,
+    handlers: Vec<ExceptionHandler>,
+    return_handlers: Vec<ReturnHandler>,
+    code: Vec<Instr>,
+) -> FunctionProto {
+    FunctionProto {
+        name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
+        arity: u16::from_le_bytes([prefix[4], prefix[5]]),
+        has_rest: prefix[6] != 0,
+        is_arrow: prefix[7] != 0,
+        is_generator: prefix[8] != 0,
+        is_async: prefix[9] != 0,
+        uses_arguments: prefix[10] != 0,
+        num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
+        num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
+        captured_params,
+        upvalues,
+        ic_count: u32::from_le_bytes([prefix[15], prefix[16], prefix[17], prefix[18]]),
+        handlers,
+        return_handlers,
+        code,
+    }
+}
+
+#[inline(never)]
+fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, DecodeErr> {
+    if cur.rest.len() < code_len {
+        return Err(DecodeErr::Eof);
+    }
+    if code_len == 0 {
+        return Ok(Vec::new());
+    }
+    const { assert!(!std::mem::needs_drop::<Instr>()) };
+    let mut code = Vec::<Instr>::with_capacity(code_len);
+    let start = cur.rest.as_ptr();
+    let mut p = start;
+    // SAFETY: `cur.rest.len()` bytes starting at `start` are within one allocation.
+    let end = unsafe { start.add(cur.rest.len()) };
+    let mut dst = code.as_mut_ptr();
+    // SAFETY: `code` has capacity >= `code_len`.
+    let dst_end = unsafe { dst.add(code_len) };
+
+    if cur.rest.len() >= MAX_INSTR_BYTES {
+        // SAFETY: `cur.rest.len() >= MAX_INSTR_BYTES`, so `end.sub(MAX_INSTR_BYTES) >= start`.
+        let fast_end = unsafe { end.sub(MAX_INSTR_BYTES) };
+        while dst < dst_end && p <= fast_end {
+            // SAFETY: `p <= end - MAX_INSTR_BYTES` guarantees `MAX_INSTR_BYTES` readable bytes,
+            // and `dst < dst_end` points into `code`'s spare capacity.
+            let buf = unsafe { &*p.cast::<[u8; MAX_INSTR_BYTES]>() };
+            let len = unsafe { decode_instr_into(buf, dst) };
+            if len == 0 {
+                return Err(DecodeErr::UnknownOpcode(buf[0]));
+            }
+            debug_assert!(len <= MAX_INSTR_BYTES);
+            // SAFETY: `p <= end - MAX_INSTR_BYTES` and `len <= MAX_INSTR_BYTES`, so `p.add(len) <= end`.
+            p = unsafe { p.add(len) };
+            // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
+            dst = unsafe { dst.add(1) };
+        }
+    }
+
+    // SAFETY: `p` is within `start..=end`.
+    let consumed = unsafe { p.offset_from(start) as usize };
+    // SAFETY: `consumed <= cur.rest.len()`.
+    cur.rest = unsafe { cur.rest.get_unchecked(consumed..) };
+
+    if dst < dst_end {
+        // SAFETY: `dst..dst_end` lies within `code`'s allocated spare capacity.
+        unsafe {
+            decode_instr_tail_loop(&mut cur.rest, dst, dst_end)?;
+        }
+    }
+    // SAFETY: All `code_len` elements were initialized above and `Instr: Copy`.
+    unsafe {
+        code.set_len(code_len);
+    }
+    Ok(code)
+}
+
+type FunctionTablesAndCodeLen = (
+    Vec<(u16, u16)>,
+    Vec<UpvalueDesc>,
+    Vec<ExceptionHandler>,
+    Vec<ReturnHandler>,
+    usize,
+);
+
+#[inline(never)]
+fn decode_function_tables_and_code_len(
+    cur: &mut Reader<'_>,
+) -> Result<FunctionTablesAndCodeLen, DecodeErr> {
     let captured_params = decode_table::<CAPTURED_PARAM_BYTES, _>(cur, |b| {
         (
             u16::from_le_bytes([b[0], b[1]]),
@@ -337,52 +543,13 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
     })?;
 
     let code_len = cur.read_u32()? as usize;
-    if cur.rest.len() < code_len {
-        return Err(DecodeErr::Eof);
-    }
-    let mut code = Vec::<Instr>::with_capacity(code_len);
-    {
-        let out = &mut code.spare_capacity_mut()[..code_len];
-        let mut i = 0;
-        while i < out.len() {
-            let Some(buf) = cur.rest.first_chunk::<MAX_INSTR_BYTES>() else {
-                break;
-            };
-            let (instr, len) = decode_instr_from_chunk(buf)?;
-            debug_assert!(len <= MAX_INSTR_BYTES);
-            out[i].write(instr);
-            // SAFETY: Every arm of `decode_instr_from_chunk` returns `len <= MAX_INSTR_BYTES`,
-            // and `first_chunk::<MAX_INSTR_BYTES>()` proved `cur.rest.len() >= MAX_INSTR_BYTES`.
-            cur.rest = unsafe { cur.rest.get_unchecked(len..) };
-            i += 1;
-        }
-        while i < out.len() {
-            out[i].write(decode_instr_tail(cur)?);
-            i += 1;
-        }
-    }
-    // SAFETY: All `code_len` elements were initialized above and `Instr: Copy`.
-    unsafe {
-        code.set_len(code_len);
-    }
-
-    Ok(FunctionProto {
-        name_str,
-        arity,
-        has_rest,
-        is_arrow,
-        is_generator,
-        is_async,
-        uses_arguments,
-        num_regs,
-        num_local_cells,
+    Ok((
         captured_params,
         upvalues,
-        ic_count,
         handlers,
         return_handlers,
-        code,
-    })
+        code_len,
+    ))
 }
 
 #[inline(always)]
@@ -909,32 +1076,47 @@ fn encode_instr(w: &mut BufWriter<'_>, instr: &Instr) {
     }
 }
 
+/// Decodes one constant value from `buf` directly into `dst`, returning the encoded byte length
+/// (`1..=MAX_CONST_BYTES`) or `0` if `buf[0]` is an unknown constant tag.
+///
+/// # Safety
+/// `dst` must be valid for writes.
 #[inline(always)]
-fn decode_const_from_chunk(buf: &[u8; MAX_CONST_BYTES]) -> Result<(ConstValue, usize), DecodeErr> {
-    Ok(match buf[0] {
-        0 => (
+unsafe fn decode_const_into(buf: &[u8; MAX_CONST_BYTES], dst: *mut ConstValue) -> usize {
+    macro_rules! emit {
+        ($val:expr, $len:expr $(,)?) => {{
+            // SAFETY: Caller guarantees `dst` is valid for writes.
+            unsafe {
+                dst.write($val);
+            }
+            $len
+        }};
+    }
+
+    match buf[0] {
+        0 => emit!(
             ConstValue::Int(i32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5,
+            5
         ),
-        1 => (
+        1 => emit!(
             ConstValue::Float(f64::from_le_bytes([
                 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
             ])),
-            9,
+            9
         ),
-        2 => (
+        2 => emit!(
             ConstValue::Str(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5,
+            5
         ),
-        3 => (ConstValue::Bool(buf[1] != 0), 2),
-        4 => (ConstValue::Null, 1),
-        5 => (ConstValue::Undefined, 1),
-        6 => (
+        3 => emit!(ConstValue::Bool(buf[1] != 0), 2),
+        4 => emit!(ConstValue::Null, 1),
+        5 => emit!(ConstValue::Undefined, 1),
+        6 => emit!(
             ConstValue::BigInt(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5,
+            5
         ),
-        tag => return Err(DecodeErr::UnknownConstTag(tag)),
-    })
+        _ => 0,
+    }
 }
 
 #[cold]
@@ -946,12 +1128,18 @@ fn decode_const_tail(cur: &mut Reader<'_>) -> Result<ConstValue, DecodeErr> {
     }
     let mut tmp = [0u8; MAX_CONST_BYTES];
     tmp[..rem].copy_from_slice(cur.rest);
-    let (val, len) = decode_const_from_chunk(&tmp)?;
+    let mut slot = MaybeUninit::<ConstValue>::uninit();
+    // SAFETY: `slot` is valid for writes.
+    let len = unsafe { decode_const_into(&tmp, slot.as_mut_ptr()) };
+    if len == 0 {
+        return Err(DecodeErr::UnknownConstTag(tmp[0]));
+    }
     let Some(tail) = cur.rest.get(len..) else {
         return Err(DecodeErr::Eof);
     };
     cur.rest = tail;
-    Ok(val)
+    // SAFETY: `len != 0` guarantees `decode_const_into` initialized `slot`.
+    Ok(unsafe { slot.assume_init() })
 }
 
 #[inline(always)]
@@ -974,103 +1162,118 @@ fn read_i32_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+/// Decodes one instruction from `buf` directly into `dst`, returning the encoded byte length
+/// (`1..=MAX_INSTR_BYTES`) or `0` if `buf[0]` is an unknown opcode.
+///
+/// # Safety
+/// `dst` must be valid for writes.
 #[inline(always)]
-fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize), DecodeErr> {
-    Ok(match buf[0] {
-        0 => (
+unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
+    macro_rules! emit {
+        ($instr:expr, $len:expr $(,)?) => {{
+            // SAFETY: Caller guarantees `dst` is valid for writes.
+            unsafe {
+                dst.write($instr);
+            }
+            $len
+        }};
+    }
+
+    match buf[0] {
+        0 => emit!(
             Instr::LoadConst {
                 dst: read_u16_at(buf, 1),
                 idx: read_u32_at(buf, 3),
             },
             7,
         ),
-        1 => (
+        1 => emit!(
             Instr::LoadInt {
                 dst: read_u16_at(buf, 1),
                 imm: read_i32_at(buf, 3),
             },
             7,
         ),
-        2 => (
+        2 => emit!(
             Instr::LoadUndef {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        3 => (
+        3 => emit!(
             Instr::LoadNull {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        4 => (
+        4 => emit!(
             Instr::LoadTrue {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        5 => (
+        5 => emit!(
             Instr::LoadFalse {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        6 => (
+        6 => emit!(
             Instr::LoadThis {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        7 => (
+        7 => emit!(
             Instr::Move {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        8 => (
+        8 => emit!(
             Instr::GetGlobal {
                 dst: read_u16_at(buf, 1),
                 name: read_u32_at(buf, 3),
             },
             7,
         ),
-        9 => (
+        9 => emit!(
             Instr::SetGlobal {
                 name: read_u32_at(buf, 1),
                 src: read_u16_at(buf, 5),
             },
             7,
         ),
-        10 => (
+        10 => emit!(
             Instr::GetUpval {
                 dst: read_u16_at(buf, 1),
                 idx: read_u16_at(buf, 3),
             },
             5,
         ),
-        11 => (
+        11 => emit!(
             Instr::SetUpval {
                 idx: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        12 => (
+        12 => emit!(
             Instr::GetLocalCell {
                 dst: read_u16_at(buf, 1),
                 slot: read_u16_at(buf, 3),
             },
             5,
         ),
-        13 => (
+        13 => emit!(
             Instr::SetLocalCell {
                 slot: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        14 => (
+        14 => emit!(
             Instr::Add {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1078,7 +1281,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        15 => (
+        15 => emit!(
             Instr::AddIntImm {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1086,7 +1289,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        16 => (
+        16 => emit!(
             Instr::Sub {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1094,7 +1297,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        17 => (
+        17 => emit!(
             Instr::SubIntImm {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1102,7 +1305,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        18 => (
+        18 => emit!(
             Instr::Mul {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1110,7 +1313,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        19 => (
+        19 => emit!(
             Instr::Div {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1118,7 +1321,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        20 => (
+        20 => emit!(
             Instr::Rem {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1126,7 +1329,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        21 => (
+        21 => emit!(
             Instr::Pow {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1134,21 +1337,21 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        22 => (
+        22 => emit!(
             Instr::Neg {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        23 => (
+        23 => emit!(
             Instr::BitNot {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        24 => (
+        24 => emit!(
             Instr::BitAnd {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1156,7 +1359,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        25 => (
+        25 => emit!(
             Instr::BitOr {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1164,7 +1367,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        26 => (
+        26 => emit!(
             Instr::BitXor {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1172,7 +1375,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        27 => (
+        27 => emit!(
             Instr::Shl {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1180,7 +1383,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        28 => (
+        28 => emit!(
             Instr::Shr {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1188,7 +1391,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        29 => (
+        29 => emit!(
             Instr::Ushr {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1196,40 +1399,40 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        30 => (
+        30 => emit!(
             Instr::Inc {
                 reg: read_u16_at(buf, 1),
             },
             3,
         ),
-        31 => (
+        31 => emit!(
             Instr::Dec {
                 reg: read_u16_at(buf, 1),
             },
             3,
         ),
-        32 => (
+        32 => emit!(
             Instr::ToNumber {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        33 => (
+        33 => emit!(
             Instr::Not {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        34 => (
+        34 => emit!(
             Instr::TypeOf {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        35 => (
+        35 => emit!(
             Instr::StrictEq {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1237,7 +1440,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        36 => (
+        36 => emit!(
             Instr::StrictNe {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1245,7 +1448,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        37 => (
+        37 => emit!(
             Instr::Eq {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1253,7 +1456,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        38 => (
+        38 => emit!(
             Instr::Ne {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1261,7 +1464,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        39 => (
+        39 => emit!(
             Instr::Lt {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1269,7 +1472,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        40 => (
+        40 => emit!(
             Instr::Le {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1277,7 +1480,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        41 => (
+        41 => emit!(
             Instr::Gt {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1285,7 +1488,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        42 => (
+        42 => emit!(
             Instr::Ge {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1293,7 +1496,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        43 => (
+        43 => emit!(
             Instr::In {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1301,7 +1504,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        44 => (
+        44 => emit!(
             Instr::InstanceOf {
                 dst: read_u16_at(buf, 1),
                 lhs: read_u16_at(buf, 3),
@@ -1309,41 +1512,41 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        45 => (
+        45 => emit!(
             Instr::Jump {
                 target: read_u32_at(buf, 1),
             },
             5,
         ),
-        46 => (
+        46 => emit!(
             Instr::JumpIfFalse {
                 cond: read_u16_at(buf, 1),
                 target: read_u32_at(buf, 3),
             },
             7,
         ),
-        47 => (
+        47 => emit!(
             Instr::JumpIfTrue {
                 cond: read_u16_at(buf, 1),
                 target: read_u32_at(buf, 3),
             },
             7,
         ),
-        48 => (
+        48 => emit!(
             Instr::JumpIfNullish {
                 val: read_u16_at(buf, 1),
                 target: read_u32_at(buf, 3),
             },
             7,
         ),
-        49 => (
+        49 => emit!(
             Instr::JumpIfNotNullish {
                 val: read_u16_at(buf, 1),
                 target: read_u32_at(buf, 3),
             },
             7,
         ),
-        50 => (
+        50 => emit!(
             Instr::LtJumpFalse {
                 lhs: read_u16_at(buf, 1),
                 rhs: read_u16_at(buf, 3),
@@ -1351,7 +1554,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        51 => (
+        51 => emit!(
             Instr::LeJumpFalse {
                 lhs: read_u16_at(buf, 1),
                 rhs: read_u16_at(buf, 3),
@@ -1359,7 +1562,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        52 => (
+        52 => emit!(
             Instr::LtIntImmJumpFalse {
                 lhs: read_u16_at(buf, 1),
                 imm: read_i16_at(buf, 3),
@@ -1367,14 +1570,14 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        53 => (
+        53 => emit!(
             Instr::NewObject {
                 dst: read_u16_at(buf, 1),
                 cap: read_u16_at(buf, 3),
             },
             5,
         ),
-        54 => (
+        54 => emit!(
             Instr::NewArray {
                 dst: read_u16_at(buf, 1),
                 start: read_u16_at(buf, 3),
@@ -1382,28 +1585,28 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        55 => (
+        55 => emit!(
             Instr::ArrayPush {
                 arr: read_u16_at(buf, 1),
                 val: read_u16_at(buf, 3),
             },
             5,
         ),
-        56 => (
+        56 => emit!(
             Instr::ArraySpread {
                 arr: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        57 => (
+        57 => emit!(
             Instr::ObjectSpread {
                 obj: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        58 => (
+        58 => emit!(
             Instr::GetProp {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1412,7 +1615,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             13,
         ),
-        59 => (
+        59 => emit!(
             Instr::SetProp {
                 obj: read_u16_at(buf, 1),
                 key: read_u32_at(buf, 3),
@@ -1421,7 +1624,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             13,
         ),
-        60 => (
+        60 => emit!(
             Instr::GetElem {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1429,7 +1632,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        61 => (
+        61 => emit!(
             Instr::SetElem {
                 obj: read_u16_at(buf, 1),
                 key: read_u16_at(buf, 3),
@@ -1437,7 +1640,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        62 => (
+        62 => emit!(
             Instr::DeleteElem {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1445,28 +1648,28 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        63 => (
+        63 => emit!(
             Instr::ObjectKeys {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
             },
             5,
         ),
-        64 => (
+        64 => emit!(
             Instr::SetProto {
                 obj: read_u16_at(buf, 1),
                 proto: read_u16_at(buf, 3),
             },
             5,
         ),
-        65 => (
+        65 => emit!(
             Instr::MakeClosure {
                 dst: read_u16_at(buf, 1),
                 proto_id: read_u32_at(buf, 3),
             },
             7,
         ),
-        66 => (
+        66 => emit!(
             Instr::Call {
                 dst: read_u16_at(buf, 1),
                 callee: read_u16_at(buf, 3),
@@ -1475,7 +1678,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        67 => (
+        67 => emit!(
             Instr::CallMethod {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1486,7 +1689,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             17,
         ),
-        68 => (
+        68 => emit!(
             Instr::CallKnown {
                 dst: read_u16_at(buf, 1),
                 proto_id: read_u32_at(buf, 3),
@@ -1495,7 +1698,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        69 => (
+        69 => emit!(
             Instr::CallSpread {
                 dst: read_u16_at(buf, 1),
                 callee: read_u16_at(buf, 3),
@@ -1504,7 +1707,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        70 => (
+        70 => emit!(
             Instr::Construct {
                 dst: read_u16_at(buf, 1),
                 callee: read_u16_at(buf, 3),
@@ -1513,20 +1716,20 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        71 => (
+        71 => emit!(
             Instr::Return {
                 val: read_u16_at(buf, 1),
             },
             3,
         ),
-        72 => (
+        72 => emit!(
             Instr::Throw {
                 val: read_u16_at(buf, 1),
             },
             3,
         ),
-        73 => (Instr::Nop, 1),
-        74 => (
+        73 => emit!(Instr::Nop, 1),
+        74 => emit!(
             Instr::DefineAccessor {
                 obj: read_u16_at(buf, 1),
                 key: read_u16_at(buf, 3),
@@ -1535,66 +1738,66 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             8,
         ),
-        75 => (
+        75 => emit!(
             Instr::ToString {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        76 => (
+        76 => emit!(
             Instr::GetGlobalOrUndef {
                 dst: read_u16_at(buf, 1),
                 name: read_u32_at(buf, 3),
             },
             7,
         ),
-        77 => (
+        77 => emit!(
             Instr::ReboxLocalCell {
                 slot: read_u16_at(buf, 1),
             },
             3,
         ),
-        78 => (
+        78 => emit!(
             Instr::LoadNewTarget {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        79 => (
+        79 => emit!(
             Instr::LoadArguments {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        80 => (
+        80 => emit!(
             Instr::FreezeObject {
                 obj: read_u16_at(buf, 1),
             },
             3,
         ),
-        81 => (
+        81 => emit!(
             Instr::SetHomeObject {
                 func: read_u16_at(buf, 1),
                 home: read_u16_at(buf, 3),
             },
             5,
         ),
-        82 => (
+        82 => emit!(
             Instr::SetSuperCtor {
                 func: read_u16_at(buf, 1),
                 super_ctor: read_u16_at(buf, 3),
             },
             5,
         ),
-        83 => (
+        83 => emit!(
             Instr::SetFieldInit {
                 func: read_u16_at(buf, 1),
                 init_fn: read_u16_at(buf, 3),
             },
             5,
         ),
-        84 => (
+        84 => emit!(
             Instr::SuperCall {
                 dst: read_u16_at(buf, 1),
                 args_start: read_u16_at(buf, 3),
@@ -1602,21 +1805,21 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        85 => (
+        85 => emit!(
             Instr::GetSuperProp {
                 dst: read_u16_at(buf, 1),
                 key: read_u32_at(buf, 3),
             },
             7,
         ),
-        86 => (
+        86 => emit!(
             Instr::GetSuperElem {
                 dst: read_u16_at(buf, 1),
                 key: read_u16_at(buf, 3),
             },
             5,
         ),
-        87 => (
+        87 => emit!(
             Instr::DefinePrivate {
                 obj: read_u16_at(buf, 1),
                 brand: read_u16_at(buf, 3),
@@ -1626,7 +1829,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             12,
         ),
-        88 => (
+        88 => emit!(
             Instr::GetPrivate {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1635,7 +1838,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        89 => (
+        89 => emit!(
             Instr::SetPrivate {
                 obj: read_u16_at(buf, 1),
                 brand: read_u16_at(buf, 3),
@@ -1644,7 +1847,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        90 => (
+        90 => emit!(
             Instr::HasPrivate {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1653,14 +1856,14 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        91 => (
+        91 => emit!(
             Instr::PushWith {
                 obj: read_u16_at(buf, 1),
             },
             3,
         ),
-        92 => (Instr::PopWith, 1),
-        93 => (
+        92 => emit!(Instr::PopWith, 1),
+        93 => emit!(
             Instr::GetWithVar {
                 dst: read_u16_at(buf, 1),
                 name: read_u32_at(buf, 3),
@@ -1669,7 +1872,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             10,
         ),
-        94 => (
+        94 => emit!(
             Instr::SetWithVar {
                 handled: read_u16_at(buf, 1),
                 name: read_u32_at(buf, 3),
@@ -1678,20 +1881,20 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        95 => (
+        95 => emit!(
             Instr::Dispose {
                 reg: read_u16_at(buf, 1),
                 is_async: buf[3] != 0,
             },
             4,
         ),
-        96 => (
+        96 => emit!(
             Instr::ThrowTypeError {
                 msg: read_u32_at(buf, 1),
             },
             5,
         ),
-        97 => (
+        97 => emit!(
             Instr::CallWithThis {
                 dst: read_u16_at(buf, 1),
                 callee: read_u16_at(buf, 3),
@@ -1701,7 +1904,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        98 => (
+        98 => emit!(
             Instr::GetIterator {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
@@ -1709,7 +1912,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             6,
         ),
-        99 => (
+        99 => emit!(
             Instr::IterStep {
                 dst_val: read_u16_at(buf, 1),
                 dst_done: read_u16_at(buf, 3),
@@ -1717,27 +1920,27 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        100 => (
+        100 => emit!(
             Instr::IterClose {
                 iter: read_u16_at(buf, 1),
             },
             3,
         ),
-        101 => (
+        101 => emit!(
             Instr::Yield {
                 dst: read_u16_at(buf, 1),
                 val: read_u16_at(buf, 3),
             },
             5,
         ),
-        102 => (
+        102 => emit!(
             Instr::Await {
                 dst: read_u16_at(buf, 1),
                 val: read_u16_at(buf, 3),
             },
             5,
         ),
-        103 => (
+        103 => emit!(
             Instr::NewRegExp {
                 dst: read_u16_at(buf, 1),
                 pattern: read_u32_at(buf, 3),
@@ -1745,7 +1948,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        104 => (
+        104 => emit!(
             Instr::ImportModule {
                 dst: read_u16_at(buf, 1),
                 spec: read_u32_at(buf, 3),
@@ -1753,7 +1956,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             8,
         ),
-        105 => (
+        105 => emit!(
             Instr::DynamicImport {
                 dst: read_u16_at(buf, 1),
                 spec: read_u16_at(buf, 3),
@@ -1761,26 +1964,26 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        106 => (
+        106 => emit!(
             Instr::LoadImportMeta {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        107 => (
+        107 => emit!(
             Instr::ExportBinding {
                 name: read_u32_at(buf, 1),
                 val: read_u16_at(buf, 5),
             },
             7,
         ),
-        108 => (
+        108 => emit!(
             Instr::ExportStar {
                 ns: read_u16_at(buf, 1),
             },
             3,
         ),
-        109 => (
+        109 => emit!(
             Instr::ReexportBinding {
                 name: read_u32_at(buf, 1),
                 ns: read_u16_at(buf, 5),
@@ -1788,7 +1991,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             11,
         ),
-        110 => (
+        110 => emit!(
             Instr::DefineOwnProp {
                 obj: read_u16_at(buf, 1),
                 key: read_u32_at(buf, 3),
@@ -1796,7 +1999,7 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             9,
         ),
-        111 => (
+        111 => emit!(
             Instr::DefineDataProp {
                 obj: read_u16_at(buf, 1),
                 key: read_u16_at(buf, 3),
@@ -1804,27 +2007,27 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        112 => (
+        112 => emit!(
             Instr::ToPropKey {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
             },
             5,
         ),
-        113 => (
+        113 => emit!(
             Instr::AllocPrivateBrand {
                 dst: read_u16_at(buf, 1),
             },
             3,
         ),
-        114 => (
+        114 => emit!(
             Instr::GetTemplateObject {
                 dst: read_u16_at(buf, 1),
                 site_id: read_u32_at(buf, 3),
             },
             7,
         ),
-        115 => (
+        115 => emit!(
             Instr::MakeSuppressedError {
                 dst: read_u16_at(buf, 1),
                 error: read_u16_at(buf, 3),
@@ -1832,25 +2035,97 @@ fn decode_instr_from_chunk(buf: &[u8; MAX_INSTR_BYTES]) -> Result<(Instr, usize)
             },
             7,
         ),
-        op => return Err(DecodeErr::UnknownOpcode(op)),
-    })
+        _ => 0,
+    }
 }
 
-#[cold]
+/// Decodes the remaining tail instructions (`rest.len() < MAX_INSTR_BYTES`) into `dst..dst_end`.
+///
+/// # Safety
+/// `dst..dst_end` must be valid for writes and `dst <= dst_end`.
 #[inline(never)]
-fn decode_instr_tail(cur: &mut Reader<'_>) -> Result<Instr, DecodeErr> {
-    let rem = cur.rest.len();
+unsafe fn decode_instr_tail_loop(
+    rest: &mut &[u8],
+    mut dst: *mut Instr,
+    dst_end: *mut Instr,
+) -> Result<(), DecodeErr> {
+    let rem = rest.len();
     if rem == 0 {
         return Err(DecodeErr::Eof);
     }
-    let mut tmp = [0u8; MAX_INSTR_BYTES];
-    tmp[..rem].copy_from_slice(cur.rest);
-    let (instr, len) = decode_instr_from_chunk(&tmp)?;
-    let Some(tail) = cur.rest.get(len..) else {
-        return Err(DecodeErr::Eof);
-    };
-    cur.rest = tail;
-    Ok(instr)
+    debug_assert!(rem < MAX_INSTR_BYTES);
+    // `rem <= MAX_INSTR_BYTES - 1 = 16`, so any `off < rem` satisfies `off <= 15`
+    // and `off + MAX_INSTR_BYTES <= 32 == TAIL_BUF_LEN`.
+    const TAIL_BUF_LEN: usize = MAX_INSTR_BYTES * 2 - 2;
+    let mut tmp = [0u8; TAIL_BUF_LEN];
+    // Copy `1..=16` bytes without calling `memcpy` so this stays a leaf function.
+    // SAFETY: Each branch only accesses `0..rem` in `rest` and `tmp`, with `1 <= rem <= 16`.
+    unsafe {
+        let src = rest.as_ptr();
+        let out = tmp.as_mut_ptr();
+        if rem >= 8 {
+            let lo = src.cast::<u64>().read_unaligned();
+            let hi = src.add(rem - 8).cast::<u64>().read_unaligned();
+            out.cast::<u64>().write_unaligned(lo);
+            out.add(rem - 8).cast::<u64>().write_unaligned(hi);
+        } else if rem >= 4 {
+            let lo = src.cast::<u32>().read_unaligned();
+            let hi = src.add(rem - 4).cast::<u32>().read_unaligned();
+            out.cast::<u32>().write_unaligned(lo);
+            out.add(rem - 4).cast::<u32>().write_unaligned(hi);
+        } else {
+            out.write(src.read());
+            if rem >= 2 {
+                out.add(1).write(src.add(1).read());
+                if rem == 3 {
+                    out.add(2).write(src.add(2).read());
+                }
+            }
+        }
+    }
+
+    let mut off = 0usize;
+    while dst < dst_end {
+        if off >= rem {
+            return Err(DecodeErr::Eof);
+        }
+        // SAFETY: `off < rem <= MAX_INSTR_BYTES - 1`, so `off + MAX_INSTR_BYTES <= TAIL_BUF_LEN`.
+        let buf = unsafe { &*tmp.as_ptr().add(off).cast::<[u8; MAX_INSTR_BYTES]>() };
+        // SAFETY: Caller guarantees `dst..dst_end` is valid for writes.
+        let len = unsafe { decode_instr_into(buf, dst) };
+        if len == 0 {
+            return Err(DecodeErr::UnknownOpcode(buf[0]));
+        }
+        off += len;
+        if off > rem {
+            return Err(DecodeErr::Eof);
+        }
+        // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
+        dst = unsafe { dst.add(1) };
+    }
+    // SAFETY: `off <= rem == rest.len()`.
+    *rest = unsafe { rest.get_unchecked(off..) };
+    Ok(())
+}
+
+#[cfg(test)]
+fn decode_instr_tail(cur: &mut Reader<'_>) -> Result<Instr, DecodeErr> {
+    let mut slot = MaybeUninit::<Instr>::uninit();
+    let dst = slot.as_mut_ptr();
+    // SAFETY: `dst..dst.add(1)` points to `slot`.
+    unsafe {
+        if cur.rest.len() >= MAX_INSTR_BYTES {
+            let buf = &*cur.rest.as_ptr().cast::<[u8; MAX_INSTR_BYTES]>();
+            let len = decode_instr_into(buf, dst);
+            if len == 0 {
+                return Err(DecodeErr::UnknownOpcode(buf[0]));
+            }
+            cur.rest = cur.rest.get_unchecked(len..);
+        } else {
+            decode_instr_tail_loop(&mut cur.rest, dst, dst.add(1))?;
+        }
+        Ok(slot.assume_init())
+    }
 }
 
 #[inline(always)]
@@ -3491,6 +3766,26 @@ mod tests {
         )
     }
 
+    fn empty_tables_function(code: Vec<Instr>) -> FunctionProto {
+        FunctionProto {
+            name_str: 0,
+            arity: 1,
+            has_rest: false,
+            is_arrow: true,
+            is_generator: false,
+            is_async: false,
+            uses_arguments: false,
+            num_regs: 4,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 2,
+            handlers: Vec::new(),
+            return_handlers: Vec::new(),
+            code,
+        }
+    }
+
     fn empty_metadata_function(code: Vec<Instr>) -> FunctionProto {
         FunctionProto {
             name_str: 0x1122_3344,
@@ -3511,6 +3806,34 @@ mod tests {
         }
     }
 
+    fn decode_func_with_trailing(func: &FunctionProto, trailing: &[u8]) -> (FunctionProto, usize) {
+        let mut bytes = encode_single_function(func);
+        bytes.extend_from_slice(trailing);
+        let mut cur = Reader { rest: &bytes };
+        let decoded = decode_function(&mut cur).unwrap();
+        (decoded, cur.rest.len())
+    }
+
+    fn encode_instrs(instrs: &[Instr]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &instr in instrs {
+            bytes.extend_from_slice(&encode_single_instr(instr));
+        }
+        bytes
+    }
+
+    fn assert_truncations_eof(prefix_instrs: &[Instr], target: Instr) {
+        let mut prefix_bytes = encode_instrs(prefix_instrs);
+        let target_bytes = encode_single_instr(target);
+        let code_len = (prefix_instrs.len() + 1) as u32;
+        for cut in 0..target_bytes.len() {
+            prefix_bytes.truncate(encode_instrs(prefix_instrs).len());
+            prefix_bytes.extend_from_slice(&target_bytes[..cut]);
+            let bytes = module_with_single_function_code(code_len, &prefix_bytes);
+            assert_eq!(decode_rejection(&bytes), (Err(DecodeErr::Eof), true));
+        }
+    }
+
     fn module_with_function(func: FunctionProto) -> CompiledModule {
         CompiledModule {
             strings: vec![],
@@ -3519,6 +3842,152 @@ mod tests {
             template_sites: vec![],
             module_deps: vec![],
         }
+    }
+
+    #[test]
+    fn decode_tail_boundaries_and_metadata_tables() {
+        let short_func = empty_tables_function(vec![
+            Instr::Nop,
+            Instr::LoadUndef { dst: 1 },
+            Instr::Return { val: 1 },
+        ]);
+        for trailing_len in 0..=17 {
+            let trailing = vec![0xA5u8; trailing_len];
+            let (dec, rem) = decode_func_with_trailing(&short_func, &trailing);
+            assert_eq!((dec.code, rem), (short_func.code.clone(), trailing_len));
+        }
+
+        let mut long_code = vec![
+            Instr::LoadConst { dst: 0, idx: 1 },
+            Instr::LoadInt { dst: 1, imm: 42 },
+            Instr::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Instr::GetProp {
+                dst: 3,
+                obj: 2,
+                key: 5,
+                ic: 0,
+            },
+            Instr::Call {
+                dst: 4,
+                callee: 3,
+                args_start: 0,
+                argc: 2,
+            },
+        ];
+        long_code.extend_from_slice(&[
+            Instr::Move { dst: 5, src: 4 },
+            Instr::Inc { reg: 5 },
+            Instr::Return { val: 5 },
+        ]);
+        let long_func = empty_tables_function(long_code);
+        for trailing_len in 0..=17 {
+            let trailing = vec![0u8; trailing_len];
+            let (dec, rem) = decode_func_with_trailing(&long_func, &trailing);
+            assert_eq!((dec.code, rem), (long_func.code.clone(), trailing_len));
+        }
+
+        let empty_module = CompiledModule {
+            strings: Vec::new(),
+            constants: Vec::new(),
+            functions: Vec::new(),
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        };
+        assert_module_roundtrip(&empty_module);
+
+        let ascii_and_utf8_module = CompiledModule {
+            strings: vec![
+                String::new(),
+                "a".to_owned(),
+                "seven77".to_owned(),
+                "eight888".to_owned(),
+                "sixteen_bytes_16".to_owned(),
+                "a".repeat(70),
+                "日本語テスト".to_owned(),
+                "prefix-café-🚀".to_owned(),
+            ],
+            constants: vec![ConstValue::Int(7), ConstValue::Str(5)],
+            functions: vec![empty_tables_function(Vec::new()), short_func.clone()],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        };
+        assert_module_roundtrip(&ascii_and_utf8_module);
+
+        let mut only_captured = empty_tables_function(vec![Instr::Return { val: 0 }]);
+        only_captured.captured_params = vec![(0, 1)];
+        assert_module_roundtrip(&CompiledModule {
+            strings: Vec::new(),
+            constants: Vec::new(),
+            functions: vec![only_captured],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        });
+
+        let mut only_upvalues = empty_tables_function(vec![Instr::Return { val: 0 }]);
+        only_upvalues.upvalues = vec![UpvalueDesc {
+            is_local: false,
+            index: 3,
+        }];
+        assert_module_roundtrip(&CompiledModule {
+            strings: Vec::new(),
+            constants: Vec::new(),
+            functions: vec![only_upvalues],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        });
+
+        let mut only_handlers = empty_tables_function(vec![Instr::Return { val: 0 }]);
+        only_handlers.handlers = vec![ExceptionHandler {
+            try_start: 0,
+            try_end: 1,
+            catch_pc: 1,
+            catch_reg: 2,
+        }];
+        assert_module_roundtrip(&CompiledModule {
+            strings: Vec::new(),
+            constants: Vec::new(),
+            functions: vec![only_handlers],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        });
+
+        let mut only_return_handlers = empty_tables_function(vec![Instr::Return { val: 0 }]);
+        only_return_handlers.return_handlers = vec![ReturnHandler {
+            try_start: 0,
+            try_end: 1,
+            handler_pc: 1,
+            ret_reg: 2,
+        }];
+        assert_module_roundtrip(&CompiledModule {
+            strings: Vec::new(),
+            constants: Vec::new(),
+            functions: vec![only_return_handlers],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        });
+
+        assert_module_roundtrip(&CompiledModule {
+            strings: vec!["a".to_owned()],
+            constants: Vec::new(),
+            functions: vec![short_func.clone()],
+            template_sites: vec![(vec![0], vec![0])],
+            module_deps: Vec::new(),
+        });
+
+        assert_module_roundtrip(&CompiledModule {
+            strings: vec!["./dep.js".to_owned()],
+            constants: Vec::new(),
+            functions: vec![short_func],
+            template_sites: Vec::new(),
+            module_deps: vec![ModuleDep {
+                spec: 0,
+                is_json: true,
+            }],
+        });
     }
 
     #[test]
@@ -3908,6 +4377,9 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01\x00\x00\x00");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
+        let res = decode_rejection(b"XXXX\x01");
+        assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
+
         let res = decode_rejection(b"SJEC\x02\x00\x00\x00");
         assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(2)), true));
 
@@ -3917,21 +4389,263 @@ mod tests {
         let res = decode_rejection(b"SJEC\x01\x00");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
-        // Invalid UTF-8 in string pool
+        // Invalid UTF-8 in string pool (short, ASCII-prefixed, truncated, overlong, and >64B)
         let res = decode_rejection(&module_with_string_bytes(&[0xff, 0xfe]));
         assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
 
-        // Unknown constant tag
+        let res = decode_rejection(&module_with_string_bytes(b"hello\x80"));
+        assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
+
+        let res = decode_rejection(&module_with_string_bytes(&[0xe2, 0x82]));
+        assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
+
+        let res = decode_rejection(&module_with_string_bytes(&[0xc0, 0xaf]));
+        assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
+
+        let mut long_bad_utf8 = vec![b'a'; 72];
+        long_bad_utf8.push(0xff);
+        let res = decode_rejection(&module_with_string_bytes(&long_bad_utf8));
+        assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
+
+        // Unknown constant tag (tail path and fast path)
         let res = decode_rejection(&module_with_const_tag(99));
         assert_eq!(res, (Err(DecodeErr::UnknownConstTag(99)), true));
+
+        let mut fast_bad_const = module_with_const_tag(7);
+        fast_bad_const.extend_from_slice(&[0u8; 16]);
+        let res = decode_rejection(&fast_bad_const);
+        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(7)), true));
 
         // Huge corrupt code_len must return EOF without OOMing
         let res = decode_rejection(&module_with_single_function_code(u32::MAX, &[]));
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
-        // Unknown opcode
+        // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
+        let res = decode_rejection(&module_with_single_function_code(1, &[116]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(116)), true));
+
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
+
+        let res = decode_rejection(&module_with_single_function_code(
+            1,
+            &[117, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(117)), true));
+
+        let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));
+
+        let mut mid_bad_op = encode_instrs(&[
+            Instr::LoadConst { dst: 0, idx: 0 },
+            Instr::LoadInt { dst: 1, imm: 1 },
+            Instr::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+        ]);
+        mid_bad_op.push(200);
+        mid_bad_op.extend_from_slice(&[0u8; 8]);
+        let res = decode_rejection(&module_with_single_function_code(4, &mid_bad_op));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(200)), true));
+
+        // Truncated instructions at every distinct encoded length (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17)
+        let prefix = [
+            Instr::LoadConst { dst: 0, idx: 1 },
+            Instr::LoadInt { dst: 1, imm: 2 },
+            Instr::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+        ];
+        assert_truncations_eof(&[], Instr::Nop);
+        assert_truncations_eof(&prefix, Instr::Nop);
+
+        assert_truncations_eof(&[], Instr::Return { val: 1 });
+        assert_truncations_eof(&prefix, Instr::Return { val: 1 });
+
+        assert_truncations_eof(
+            &[],
+            Instr::Dispose {
+                reg: 1,
+                is_async: false,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::Dispose {
+                reg: 1,
+                is_async: false,
+            },
+        );
+
+        assert_truncations_eof(&[], Instr::Move { dst: 1, src: 2 });
+        assert_truncations_eof(&prefix, Instr::Move { dst: 1, src: 2 });
+
+        assert_truncations_eof(
+            &[],
+            Instr::GetIterator {
+                dst: 1,
+                src: 2,
+                is_async: true,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::GetIterator {
+                dst: 1,
+                src: 2,
+                is_async: true,
+            },
+        );
+
+        assert_truncations_eof(&[], Instr::LoadConst { dst: 1, idx: 2 });
+        assert_truncations_eof(&prefix, Instr::LoadConst { dst: 1, idx: 2 });
+
+        assert_truncations_eof(
+            &[],
+            Instr::ImportModule {
+                dst: 1,
+                spec: 2,
+                is_json: true,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::ImportModule {
+                dst: 1,
+                spec: 2,
+                is_json: true,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::Call {
+                dst: 1,
+                callee: 2,
+                args_start: 3,
+                argc: 4,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::Call {
+                dst: 1,
+                callee: 2,
+                args_start: 3,
+                argc: 4,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::GetWithVar {
+                dst: 1,
+                name: 2,
+                limit: 3,
+                has_lexical: true,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::GetWithVar {
+                dst: 1,
+                name: 2,
+                limit: 3,
+                has_lexical: true,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::CallKnown {
+                dst: 1,
+                proto_id: 2,
+                args_start: 3,
+                argc: 4,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::CallKnown {
+                dst: 1,
+                proto_id: 2,
+                args_start: 3,
+                argc: 4,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::DefinePrivate {
+                obj: 1,
+                brand: 2,
+                slot_id: 3,
+                val: 4,
+                kind: 1,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::DefinePrivate {
+                obj: 1,
+                brand: 2,
+                slot_id: 3,
+                val: 4,
+                kind: 1,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::GetProp {
+                dst: 1,
+                obj: 2,
+                key: 3,
+                ic: 4,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::GetProp {
+                dst: 1,
+                obj: 2,
+                key: 3,
+                ic: 4,
+            },
+        );
+
+        assert_truncations_eof(
+            &[],
+            Instr::CallMethod {
+                dst: 1,
+                obj: 2,
+                key: 3,
+                args_start: 4,
+                argc: 5,
+                ic: 6,
+            },
+        );
+        assert_truncations_eof(
+            &prefix,
+            Instr::CallMethod {
+                dst: 1,
+                obj: 2,
+                key: 3,
+                args_start: 4,
+                argc: 5,
+                ic: 6,
+            },
+        );
+
+        // Truncated trailing template_sites + module_deps (4 zero bytes instead of 8)
+        let mut trunc_trailing = module_with_single_function_code(0, &[]);
+        trunc_trailing.extend_from_slice(&0u32.to_le_bytes());
+        let res = decode_rejection(&trunc_trailing);
+        assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Every prefix truncation of a valid module returns Err without panicking
         let valid = encode_module(
