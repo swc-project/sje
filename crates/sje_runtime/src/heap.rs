@@ -172,12 +172,11 @@ pub struct UpvalueCell {
     pub value: JsValue,
 }
 
-/// Heap-allocated JavaScript string with cached ASCII flag and hash.
+/// Heap-allocated JavaScript string with cached ASCII flag.
 #[derive(Clone, Debug)]
 pub struct JsString {
     pub data: String,
     pub is_ascii: bool,
-    pub hash: u64,
     pub interned: bool,
 }
 
@@ -185,11 +184,9 @@ impl JsString {
     #[inline]
     pub fn new(data: String, interned: bool) -> Self {
         let is_ascii = simd_str::is_ascii(data.as_bytes());
-        let hash = hash_bytes(data.as_bytes());
         Self {
             data,
             is_ascii,
-            hash,
             interned,
         }
     }
@@ -268,13 +265,23 @@ pub struct ObjectRareData {
     pub exotic: Option<ExoticObject>,
 }
 
+/// Bit flags packing object integrity and rare-data presence into one byte
+/// so [`JsObject::is_fast_shape`] compiles to a single `flags == 0` check.
+const OBJ_FLAG_NON_EXTENSIBLE: u8 = 1 << 0;
+const OBJ_FLAG_SEALED: u8 = 1 << 1;
+const OBJ_FLAG_FROZEN: u8 = 1 << 2;
+const OBJ_FLAG_HAS_DICT: u8 = 1 << 3;
+const OBJ_FLAG_HAS_ATTRS: u8 = 1 << 4;
+const OBJ_FLAG_HAS_EXOTIC: u8 = 1 << 5;
+const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
+    OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_ATTRS | OBJ_FLAG_HAS_EXOTIC;
+
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 #[derive(Clone, Debug)]
 pub struct JsObject {
     pub shape_id: u32,
-    pub extensible: bool,
-    pub sealed: bool,
-    pub frozen: bool,
+    flags: u8,
+    pub is_error: bool,
     pub prototype: Option<ObjId>,
     pub slots: Vec<JsValue>,
     pub rare: Option<Box<ObjectRareData>>,
@@ -285,9 +292,8 @@ impl JsObject {
     pub fn new(prototype: Option<ObjId>) -> Self {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
-            extensible: true,
-            sealed: false,
-            frozen: false,
+            flags: 0,
+            is_error: false,
             prototype,
             slots: Vec::new(),
             rare: None,
@@ -298,9 +304,8 @@ impl JsObject {
     pub fn with_capacity(prototype: Option<ObjId>, cap: usize) -> Self {
         Self {
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
-            extensible: true,
-            sealed: false,
-            frozen: false,
+            flags: 0,
+            is_error: false,
             prototype,
             slots: Vec::with_capacity(cap),
             rare: None,
@@ -319,25 +324,120 @@ impl JsObject {
     }
 
     #[inline(always)]
+    pub fn is_extensible(&self) -> bool {
+        self.flags & OBJ_FLAG_NON_EXTENSIBLE == 0
+    }
+
+    #[inline(always)]
+    pub fn is_sealed(&self) -> bool {
+        self.flags & OBJ_FLAG_SEALED != 0
+    }
+
+    #[inline(always)]
+    pub fn is_frozen(&self) -> bool {
+        self.flags & OBJ_FLAG_FROZEN != 0
+    }
+
+    #[inline(always)]
+    pub fn has_dict(&self) -> bool {
+        self.flags & OBJ_FLAG_HAS_DICT != 0
+    }
+
+    #[inline(always)]
+    pub fn has_attrs(&self) -> bool {
+        self.flags & OBJ_FLAG_HAS_ATTRS != 0
+    }
+
+    #[inline(always)]
+    pub fn has_exotic(&self) -> bool {
+        self.flags & OBJ_FLAG_HAS_EXOTIC != 0
+    }
+
+    /// Returns `true` if this object may carry an inherited setter, non-writable
+    /// data property, or exotic behavior that can intercept a child property set.
+    #[inline(always)]
+    pub(crate) fn may_intercept_proto_set(&self) -> bool {
+        self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_non_extensible(&mut self) {
+        self.flags |= OBJ_FLAG_NON_EXTENSIBLE;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_sealed(&mut self) {
+        self.flags |= OBJ_FLAG_NON_EXTENSIBLE | OBJ_FLAG_SEALED;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_frozen(&mut self) {
+        self.flags |= OBJ_FLAG_NON_EXTENSIBLE | OBJ_FLAG_SEALED | OBJ_FLAG_FROZEN;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_dict(&mut self, dict: FxHashMap<StrId, JsValue>, order: Vec<StrId>) {
+        self.flags |= OBJ_FLAG_HAS_DICT;
+        let rare = self.rare_mut();
+        rare.dict = Some(dict);
+        rare.dict_order = Some(order);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn dict_mut_or_insert(&mut self) -> &mut FxHashMap<StrId, JsValue> {
+        self.flags |= OBJ_FLAG_HAS_DICT;
+        self.rare_mut().dict.get_or_insert_with(FxHashMap::default)
+    }
+
+    #[inline(always)]
+    pub(crate) fn attrs_mut(&mut self) -> &mut FxHashMap<PropKey, PropAttrs> {
+        self.flags |= OBJ_FLAG_HAS_ATTRS;
+        self.rare_mut().attrs.get_or_insert_with(FxHashMap::default)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_exotic(&mut self, exotic: ExoticObject) {
+        self.flags |= OBJ_FLAG_HAS_EXOTIC;
+        self.rare_mut().exotic = Some(exotic);
+    }
+
+    #[inline(always)]
+    pub fn dict(&self) -> Option<&FxHashMap<StrId, JsValue>> {
+        if !self.has_dict() {
+            return None;
+        }
+        self.rare.as_deref().and_then(|r| r.dict.as_ref())
+    }
+
+    #[inline(always)]
+    pub fn attrs(&self) -> Option<&FxHashMap<PropKey, PropAttrs>> {
+        if !self.has_attrs() {
+            return None;
+        }
+        self.rare.as_deref().and_then(|r| r.attrs.as_ref())
+    }
+
+    #[inline(always)]
     pub fn exotic(&self) -> Option<&ExoticObject> {
+        if !self.has_exotic() {
+            return None;
+        }
         self.rare.as_deref().and_then(|r| r.exotic.as_ref())
     }
 
     #[inline(always)]
     pub fn exotic_mut(&mut self) -> Option<&mut ExoticObject> {
+        if !self.has_exotic() {
+            return None;
+        }
         self.rare.as_deref_mut().and_then(|r| r.exotic.as_mut())
     }
 
     /// Returns `true` when the object qualifies for inline shape-IC fast paths.
     #[inline(always)]
     pub fn is_fast_shape(&self) -> bool {
-        !self.frozen
-            && !self.sealed
-            && self.extensible
-            && self
-                .rare
-                .as_deref()
-                .is_none_or(|r| r.dict.is_none() && r.attrs.is_none() && r.exotic.is_none())
+        self.flags == 0
     }
 }
 
@@ -426,6 +526,7 @@ pub struct JsSymbol {
 pub struct WellKnownStrings {
     pub empty: StrId,
     pub length: StrId,
+    pub push: StrId,
     pub prototype: StrId,
     pub constructor: StrId,
     pub proto_key: StrId,
@@ -617,6 +718,8 @@ pub struct Heap {
     pub object_ctor: Option<ObjId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every mutation to `globals`.
+    pub globals_version: u64,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -653,6 +756,10 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
+    pub(crate) active_array_joins: Vec<ArrId>,
+    /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
+    pub(crate) error_to_string_depth: u32,
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
@@ -690,6 +797,7 @@ impl Heap {
         let well_known = WellKnownStrings {
             empty: intern(""),
             length: intern("length"),
+            push: intern("push"),
             prototype: intern("prototype"),
             constructor: intern("constructor"),
             proto_key: intern("__proto__"),
@@ -858,6 +966,7 @@ impl Heap {
             object_ctor: None,
             global_obj,
             globals: FxHashMap::default(),
+            globals_version: 1,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -879,8 +988,32 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            active_array_joins: Vec::new(),
+            error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
+    }
+
+    /// Pushes a temporary GC root and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_root(&mut self, val: JsValue) -> usize {
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(val);
+        mark
+    }
+
+    /// Pushes multiple temporary GC roots and returns the previous stack length.
+    #[inline]
+    pub fn push_gc_roots(&mut self, vals: &[JsValue]) -> usize {
+        let mark = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(vals);
+        mark
+    }
+
+    /// Restores the temporary GC root stack to `mark`.
+    #[inline]
+    pub fn truncate_gc_roots(&mut self, mark: usize) {
+        self.temp_roots.truncate(mark);
     }
 
     /// Returns the address of the head of the native GC root frame list.
@@ -903,6 +1036,12 @@ impl Heap {
         self.captured_output.as_deref().unwrap_or(&[])
     }
 
+    /// Looks up an already-interned string without allocating.
+    #[inline]
+    pub(crate) fn lookup_intern(&self, s: &str) -> Option<StrId> {
+        self.intern_map.get(s).copied()
+    }
+
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
     #[inline]
     pub fn intern(&mut self, s: &str) -> StrId {
@@ -914,20 +1053,31 @@ impl Heap {
         id
     }
 
-    /// Allocates a runtime string. Short strings (`<= 16` bytes) are interned to
-    /// maximize pointer equality and reduce heap churn.
+    /// Ensures an existing `StrId` is interned, returning the canonical pinned `StrId`.
+    #[inline]
+    pub fn intern_str_id(&mut self, sid: StrId) -> StrId {
+        let s = self.get_string(sid);
+        if s.interned {
+            return sid;
+        }
+        if let Some(&id) = self.intern_map.get(s.data.as_str()) {
+            return id;
+        }
+        let key = s.data.clone();
+        self.strings[sid.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .interned = true;
+        self.intern_map.insert(key, sid);
+        sid
+    }
+
+    /// Allocates a runtime string without interning so dynamic strings stay
+    /// garbage-collectible and avoid `intern_map` probes and clones.
     #[inline]
     pub fn alloc_string(&mut self, s: String) -> StrId {
         if s.is_empty() {
             return self.well_known.empty;
-        }
-        if s.len() <= 16 {
-            if let Some(&id) = self.intern_map.get(s.as_str()) {
-                return id;
-            }
-            let id = self.alloc_string_raw(JsString::new(s.clone(), true));
-            self.intern_map.insert(s, id);
-            return id;
         }
         self.alloc_string_raw(JsString::new(s, false))
     }
@@ -938,27 +1088,182 @@ impl Heap {
         if s.is_empty() {
             return self.well_known.empty;
         }
-        if s.len() <= 16 {
-            if let Some(&id) = self.intern_map.get(s.as_str()) {
-                return id;
-            }
-            let hash = hash_bytes(s.as_bytes());
-            let id = self.alloc_string_raw(JsString {
-                data: s.clone(),
-                is_ascii,
-                hash,
-                interned: true,
-            });
-            self.intern_map.insert(s, id);
-            return id;
-        }
-        let hash = hash_bytes(s.as_bytes());
         self.alloc_string_raw(JsString {
             data: s,
             is_ascii,
-            hash,
             interned: false,
         })
+    }
+
+    /// Allocates a runtime string from a borrowed slice without interning so
+    /// dynamic strings stay garbage-collectible and avoid `intern_map` probes.
+    #[inline]
+    pub fn alloc_str(&mut self, s: &str) -> StrId {
+        if s.is_empty() {
+            return self.well_known.empty;
+        }
+        self.alloc_string_raw(JsString::new(s.to_owned(), false))
+    }
+
+    /// Allocates a runtime string from a borrowed slice when ASCII status is already known.
+    #[inline]
+    pub fn alloc_str_with_ascii(&mut self, s: &str, is_ascii: bool) -> StrId {
+        if s.is_empty() {
+            return self.well_known.empty;
+        }
+        self.alloc_string_raw(JsString {
+            data: s.to_owned(),
+            is_ascii,
+            interned: false,
+        })
+    }
+
+    /// Splits a heap string by a single-byte ASCII delimiter without cloning the haystack.
+    pub fn split_string_by_ascii_byte(
+        &mut self,
+        hay_id: StrId,
+        delim: u8,
+        limit: usize,
+    ) -> Vec<JsValue> {
+        debug_assert!(delim < 0x80);
+        debug_assert!(limit > 0);
+        if limit == 1 {
+            let first = {
+                let hay = self.get_string(hay_id);
+                simd_str::find_byte(hay.data.as_bytes(), delim).map(|pos| (pos, hay.is_ascii))
+            };
+            return match first {
+                None => vec![JsValue::from_str_id(hay_id)],
+                Some((0, _)) => vec![JsValue::from_str_id(self.well_known.empty)],
+                Some((pos, src_is_ascii)) => {
+                    let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+                    let part = &hay_js_str.data[..pos];
+                    let id = if src_is_ascii {
+                        self.alloc_str_with_ascii(part, true)
+                    } else {
+                        self.alloc_str(part)
+                    };
+                    self.strings[hay_id.index()] = Some(hay_js_str);
+                    vec![JsValue::from_str_id(id)]
+                }
+            };
+        }
+
+        let (initial_cap, reserve_strings) = {
+            let hay = self.get_string(hay_id);
+            let bytes = hay.data.as_bytes();
+            if limit > 256 {
+                let delim_count = simd_str::count_byte(bytes, delim);
+                if delim_count == 0 {
+                    return vec![JsValue::from_str_id(hay_id)];
+                }
+                let part_count = delim_count.saturating_add(1).min(limit);
+                let reserve = if bytes.len() > part_count.saturating_mul(16) {
+                    part_count.saturating_sub(self.free_strings.len())
+                } else {
+                    0
+                };
+                (part_count, reserve)
+            } else {
+                (limit.min(bytes.len() + 1), 0)
+            }
+        };
+        if reserve_strings > 0 {
+            self.strings.reserve(reserve_strings);
+        }
+
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let src_is_ascii = hay_js_str.is_ascii;
+        let hay = hay_js_str.data.as_str();
+        let mut parts = Vec::with_capacity(initial_cap);
+        let mut start = 0usize;
+        let mut found_any = false;
+
+        simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+            found_any = true;
+            let part = &hay[start..pos];
+            let id = if src_is_ascii {
+                self.alloc_str_with_ascii(part, true)
+            } else {
+                self.alloc_str(part)
+            };
+            parts.push(JsValue::from_str_id(id));
+            start = pos + 1;
+            parts.len() < limit
+        });
+
+        if !found_any {
+            self.strings[hay_id.index()] = Some(hay_js_str);
+            parts.push(JsValue::from_str_id(hay_id));
+            return parts;
+        }
+
+        if parts.len() < limit {
+            let tail = &hay[start..];
+            let id = if src_is_ascii {
+                self.alloc_str_with_ascii(tail, true)
+            } else {
+                self.alloc_str(tail)
+            };
+            parts.push(JsValue::from_str_id(id));
+        }
+
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
+    }
+
+    /// Splits a heap string into individual character strings without cloning the haystack.
+    pub fn split_string_chars(&mut self, hay_id: StrId, limit: usize) -> Vec<JsValue> {
+        debug_assert!(limit > 0);
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let hay = hay_js_str.data.as_str();
+        if hay.is_empty() {
+            self.strings[hay_id.index()] = Some(hay_js_str);
+            return Vec::new();
+        }
+        let parts = if hay_js_str.is_ascii {
+            let count = hay.len().min(limit);
+            let mut parts = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = self.alloc_str_with_ascii(&hay[i..i + 1], true);
+                parts.push(JsValue::from_str_id(id));
+            }
+            parts
+        } else {
+            let mut parts = Vec::new();
+            let mut buf = [0u8; 4];
+            for ch in hay.chars().take(limit) {
+                let s = ch.encode_utf8(&mut buf);
+                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
+                parts.push(JsValue::from_str_id(id));
+            }
+            parts
+        };
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
+    }
+
+    /// Splits a heap string by a non-empty string separator without cloning the haystack.
+    pub fn split_string_by_str(&mut self, hay_id: StrId, sep: &str, limit: usize) -> Vec<JsValue> {
+        debug_assert!(!sep.is_empty());
+        debug_assert!(limit > 0);
+        let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
+        let src_is_ascii = hay_js_str.is_ascii;
+        let hay = hay_js_str.data.as_str();
+        let parts = hay
+            .split(sep)
+            .take(limit)
+            .map(|part| {
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(part, true)
+                } else {
+                    self.alloc_str(part)
+                };
+                JsValue::from_str_id(id)
+            })
+            .collect();
+        self.strings[hay_id.index()] = Some(hay_js_str);
+        parts
     }
 
     #[inline]
@@ -984,15 +1289,10 @@ impl Heap {
         self.get_string(id).as_str()
     }
 
-    /// Fast string equality checking `StrId` identity, cached hash, length, then bytes.
+    /// Fast string equality checking `StrId` identity before comparing bytes.
     #[inline]
     pub fn strings_eq(&self, a: StrId, b: StrId) -> bool {
-        if a == b {
-            return true;
-        }
-        let sa = self.get_string(a);
-        let sb = self.get_string(b);
-        sa.hash == sb.hash && sa.data.len() == sb.data.len() && sa.data == sb.data
+        a == b || self.get_str(a) == self.get_str(b)
     }
 
     /// Allocates a new plain object inheriting from `Object.prototype`.
@@ -1059,6 +1359,16 @@ impl Heap {
         };
     }
 
+    /// Directly refreshes `fast_objects[id]` for a verified fast-shape object.
+    #[inline(always)]
+    fn sync_fast_object_view(&mut self, id: ObjId, slots: *mut u64, shape_id: u32) {
+        self.fast_objects[id.index()] = FastObjectView {
+            slots,
+            shape_id,
+            flags: 0,
+        };
+    }
+
     #[inline(always)]
     pub fn get_object(&self, id: ObjId) -> &JsObject {
         self.objects[id.index()].as_ref().expect("valid ObjId")
@@ -1102,6 +1412,26 @@ impl Heap {
             },
             _ => FastArrayView::default(),
         };
+    }
+
+    /// Fast path for `Array.prototype.push(val)` on a non-frozen dense array.
+    ///
+    /// Returns the new array length if pushed, or `None` when the array is
+    /// frozen so the caller can fall through to the standard `TypeError` path.
+    #[inline(always)]
+    pub fn array_push_one_fast(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
+        let idx = id.index();
+        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
+        if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {
+            return None;
+        }
+        arr.elements.push(val);
+        let len = arr.elements.len();
+        self.fast_arrays[idx] = FastArrayView {
+            data: arr.elements.as_mut_ptr() as *mut u64,
+            len,
+        };
+        Some(len)
     }
 
     #[inline(always)]
@@ -1276,6 +1606,7 @@ impl Heap {
     ) -> JsValue {
         let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
         let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
+        self.get_object_mut(obj).is_error = true;
         let k_name = self.well_known.name;
         let k_msg = self.well_known.message;
         let k_err = self.intern("error");
@@ -1346,6 +1677,7 @@ impl Heap {
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
         self.set_object_prop(self.global_obj, key, value);
     }
 
@@ -1353,6 +1685,7 @@ impl Heap {
     #[inline]
     pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
         self.globals.insert(key, value);
+        self.globals_version = self.globals_version.wrapping_add(1);
     }
 
     /// Gets a global binding by interned key.
@@ -1425,7 +1758,7 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
-            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            if let Some(dict) = obj.dict() {
                 if let Some(&val) = dict.get(&key) {
                     return val;
                 }
@@ -1489,21 +1822,17 @@ impl Heap {
     pub fn set_object_symbol_prop(&mut self, obj_id: ObjId, sym: SymId, value: JsValue) -> bool {
         let pkey = PropKey::Sym(sym);
         let obj = self.get_object(obj_id);
-        if obj.frozen {
+        if obj.is_frozen() {
             return false;
         }
         let exists = obj
             .rare()
             .and_then(|r| r.symbol_props.as_ref())
             .is_some_and(|m| m.contains_key(&sym));
-        if !exists && (!obj.extensible || obj.sealed) {
+        if !exists && (!obj.is_extensible() || obj.is_sealed()) {
             return false;
         }
-        if let Some(attrs) = obj
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
-            .and_then(|a| a.get(&pkey))
-        {
+        if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey)) {
             match attrs.kind {
                 PropKind::Data { writable: false } => return false,
                 PropKind::Accessor { .. } => return false,
@@ -1529,13 +1858,10 @@ impl Heap {
         if !self.has_own_object_symbol_prop(obj_id, sym) {
             return true;
         }
-        if obj.frozen || obj.sealed {
+        if obj.is_frozen() || obj.is_sealed() {
             return false;
         }
-        if let Some(attrs) = obj
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
-            .and_then(|a| a.get(&pkey))
+        if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey))
             && !attrs.configurable
         {
             return false;
@@ -1574,16 +1900,15 @@ impl Heap {
         }
         let obj = self.get_object(obj_id);
         let mut attrs = obj
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
+            .attrs()
             .and_then(|m| m.get(&key).copied())
             .unwrap_or_default();
-        if obj.frozen {
+        if obj.is_frozen() {
             attrs.configurable = false;
             if let PropKind::Data { ref mut writable } = attrs.kind {
                 *writable = false;
             }
-        } else if obj.sealed {
+        } else if obj.is_sealed() {
             attrs.configurable = false;
         }
         Some(attrs)
@@ -1601,7 +1926,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found_val = match key {
                 PropKey::Str(s) => {
-                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                    if let Some(dict) = obj.dict() {
                         dict.get(&s).copied()
                     } else {
                         self.shapes
@@ -1615,7 +1940,18 @@ impl Heap {
                     .and_then(|m| m.get(&s).copied()),
             };
             if let Some(val) = found_val {
-                let attrs = self.get_own_prop_attrs(oid, key).unwrap_or_default();
+                let mut attrs = obj
+                    .attrs()
+                    .and_then(|m| m.get(&key).copied())
+                    .unwrap_or_default();
+                if obj.is_frozen() {
+                    attrs.configurable = false;
+                    if let PropKind::Data { ref mut writable } = attrs.kind {
+                        *writable = false;
+                    }
+                } else if obj.is_sealed() {
+                    attrs.configurable = false;
+                }
                 return Some((oid, attrs, val));
             }
             cur = obj.prototype;
@@ -1628,11 +1964,9 @@ impl Heap {
     pub fn force_set_own_raw_value(&mut self, obj_id: ObjId, key: PropKey, value: JsValue) {
         match key {
             PropKey::Str(s) => {
-                let shape_id = self.get_object(obj_id).shape_id;
-                let has_dict = self
-                    .get_object(obj_id)
-                    .rare()
-                    .is_some_and(|r| r.dict.is_some());
+                let obj = self.get_object(obj_id);
+                let shape_id = obj.shape_id;
+                let has_dict = obj.has_dict();
                 if has_dict {
                     let rare = self.get_object_mut(obj_id).rare_mut();
                     let inserted = rare.dict.as_mut().unwrap().insert(s, value).is_none();
@@ -1678,8 +2012,7 @@ impl Heap {
     ) {
         let existing = self
             .get_object(obj_id)
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
+            .attrs()
             .and_then(|m| m.get(&key).copied());
         let (mut get, mut set) = match existing {
             Some(PropAttrs {
@@ -1700,11 +2033,36 @@ impl Heap {
             configurable: true,
         };
         self.get_object_mut(obj_id)
-            .rare_mut()
-            .attrs
-            .get_or_insert_with(FxHashMap::default)
+            .attrs_mut()
             .insert(key, new_attrs);
         self.sync_object_view(obj_id);
+    }
+
+    /// Updates or transitions a fast-shape object's own data property in place.
+    ///
+    /// Caller must ensure `self.get_object(oid).is_fast_shape()` is `true`.
+    /// Never allocates a `JsObject`/`JsArray`, never grows slab vectors, and never throws.
+    #[inline]
+    pub fn define_fast_shape_prop(&mut self, oid: ObjId, key: StrId, value: JsValue) {
+        let idx = oid.index();
+        let shape_id = self.objects[idx].as_ref().expect("valid ObjId").shape_id;
+        // Outgoing transitions and existing shape keys are disjoint, so a cached
+        // transition hit skips `lookup_slot` on the hot object-literal / class-field
+        // construction path.
+        if let Some(new_shape) = self.shapes.lookup_transition(shape_id, key) {
+            let obj = self.objects[idx].as_mut().expect("valid ObjId");
+            debug_assert!(obj.is_fast_shape());
+            obj.shape_id = new_shape;
+            obj.slots.push(value);
+            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+            self.sync_fast_object_view(oid, slots_ptr, new_shape);
+            return;
+        }
+        if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+            self.objects[idx].as_mut().expect("valid ObjId").slots[slot as usize] = value;
+        } else {
+            self.set_fast_shape_new_prop(oid, shape_id, key, value, None);
+        }
     }
 
     /// Defines an own writable, enumerable, configurable data property for a
@@ -1721,20 +2079,7 @@ impl Heap {
         if let Some(oid) = target.as_obj_id()
             && self.get_object(oid).is_fast_shape()
         {
-            let shape_id = self.get_object(oid).shape_id;
-            if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                self.get_object_mut(oid).slots[slot as usize] = value;
-            } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
-                let obj = self.get_object_mut(oid);
-                obj.shape_id = new_shape;
-                obj.slots.push(value);
-                self.sync_object_view(oid);
-            } else {
-                self.convert_object_to_dict(oid);
-                let rare = self.get_object_mut(oid).rare_mut();
-                rare.dict.as_mut().unwrap().insert(key, value);
-                rare.dict_order.as_mut().unwrap().push(key);
-            }
+            self.define_fast_shape_prop(oid, key, value);
             return Ok(());
         }
         self.create_data_property(invoker, target, PropKey::Str(key), value)
@@ -2025,9 +2370,7 @@ impl Heap {
                 configurable: configurable.unwrap_or(cur.configurable),
             };
             self.get_object_mut(obj_id)
-                .rare_mut()
-                .attrs
-                .get_or_insert_with(FxHashMap::default)
+                .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
             return Ok(());
@@ -2035,7 +2378,7 @@ impl Heap {
 
         // New property: object must be extensible.
         let obj = self.get_object(obj_id);
-        if !obj.extensible || obj.sealed || obj.frozen {
+        if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Err(crate::error::JsError::type_error(
                 "Cannot define property on non-extensible object",
             ));
@@ -2059,16 +2402,9 @@ impl Heap {
             configurable: configurable.unwrap_or(false),
         };
         let is_default = new_attrs == PropAttrs::default();
-        if !is_default
-            || self
-                .get_object(obj_id)
-                .rare()
-                .is_some_and(|r| r.attrs.is_some())
-        {
+        if !is_default || self.get_object(obj_id).has_attrs() {
             self.get_object_mut(obj_id)
-                .rare_mut()
-                .attrs
-                .get_or_insert_with(FxHashMap::default)
+                .attrs_mut()
                 .insert(key, new_attrs);
             self.sync_object_view(obj_id);
         }
@@ -2148,7 +2484,7 @@ impl Heap {
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         match key {
-            PropKey::Str(s) => if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            PropKey::Str(s) => if let Some(dict) = obj.dict() {
                 dict.get(&s).copied()
             } else {
                 self.shapes
@@ -2169,24 +2505,19 @@ impl Heap {
 
     /// Marks `obj_id` as non-extensible (`Object.preventExtensions`).
     pub fn object_prevent_extensions(&mut self, obj_id: ObjId) {
-        self.get_object_mut(obj_id).extensible = false;
+        self.get_object_mut(obj_id).set_non_extensible();
         self.sync_object_view(obj_id);
     }
 
     /// Seals `obj_id` (`Object.seal`).
     pub fn object_seal(&mut self, obj_id: ObjId) {
-        let obj = self.get_object_mut(obj_id);
-        obj.extensible = false;
-        obj.sealed = true;
+        self.get_object_mut(obj_id).set_sealed();
         self.sync_object_view(obj_id);
     }
 
     /// Freezes `obj_id` (`Object.freeze`).
     pub fn object_freeze(&mut self, obj_id: ObjId) {
-        let obj = self.get_object_mut(obj_id);
-        obj.extensible = false;
-        obj.sealed = true;
-        obj.frozen = true;
+        self.get_object_mut(obj_id).set_frozen();
         self.sync_object_view(obj_id);
     }
 
@@ -2210,10 +2541,10 @@ impl Heap {
     /// Returns `true` if `obj_id` is sealed (`Object.isSealed`).
     pub fn object_is_sealed(&self, obj_id: ObjId) -> bool {
         let obj = self.get_object(obj_id);
-        if obj.sealed || obj.frozen {
+        if obj.is_sealed() || obj.is_frozen() {
             return true;
         }
-        if obj.extensible {
+        if obj.is_extensible() {
             return false;
         }
         for k in self.object_own_all_keys(obj_id) {
@@ -2236,10 +2567,10 @@ impl Heap {
     /// Returns `true` if `obj_id` is frozen (`Object.isFrozen`).
     pub fn object_is_frozen(&self, obj_id: ObjId) -> bool {
         let obj = self.get_object(obj_id);
-        if obj.frozen {
+        if obj.is_frozen() {
             return true;
         }
-        if obj.extensible {
+        if obj.is_extensible() {
             return false;
         }
         for k in self.object_own_all_keys(obj_id) {
@@ -2269,7 +2600,7 @@ impl Heap {
                 .typed_array_len_checked(obj_id)
                 .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
         }
-        let has_local = if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+        let has_local = if let Some(dict) = obj.dict() {
             dict.contains_key(&key)
         } else {
             self.shapes.lookup_slot(obj.shape_id, key).is_some()
@@ -2316,6 +2647,35 @@ impl Heap {
         self.set_object_prop_slow(obj_id, key, value, None);
     }
 
+    /// Appends a new string property to a verified fast-shape object whose `shape_id`
+    /// does not already contain `key`.
+    #[inline]
+    pub(crate) fn set_fast_shape_new_prop(
+        &mut self,
+        obj_id: ObjId,
+        shape_id: u32,
+        key: StrId,
+        value: JsValue,
+        ic: Option<&mut ShapeIc>,
+    ) {
+        if let Some((new_shape, slot)) = self.shapes.transition(shape_id, key) {
+            let obj = self.get_object_mut(obj_id);
+            obj.shape_id = new_shape;
+            obj.slots.push(value);
+            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
+            self.sync_fast_object_view(obj_id, slots_ptr, new_shape);
+            if let Some(cache) = ic {
+                cache.shape_id = new_shape;
+                cache.slot = slot;
+            }
+            return;
+        }
+        self.convert_object_to_dict(obj_id);
+        let rare = self.get_object_mut(obj_id).rare_mut();
+        rare.dict.as_mut().unwrap().insert(key, value);
+        rare.dict_order.as_mut().unwrap().push(key);
+    }
+
     fn set_object_prop_slow(
         &mut self,
         obj_id: ObjId,
@@ -2324,24 +2684,44 @@ impl Heap {
         ic: Option<&mut ShapeIc>,
     ) {
         let obj = self.get_object(obj_id);
-        if obj.frozen {
+        if obj.is_fast_shape() {
+            let shape_id = obj.shape_id;
+            if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                self.get_object_mut(obj_id).slots[slot as usize] = value;
+                if let Some(cache) = ic {
+                    cache.shape_id = shape_id;
+                    cache.slot = slot;
+                }
+                return;
+            }
+            self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
             return;
         }
-        let exists = self.has_own_object_prop(obj_id, key);
-        if !exists && (!obj.extensible || obj.sealed) {
+        if obj.is_frozen() {
+            return;
+        }
+        let shape_id = obj.shape_id;
+        let is_dict = obj.has_dict();
+        let existing_slot = if is_dict {
+            None
+        } else {
+            self.shapes.lookup_slot(shape_id, key)
+        };
+        let exists = if is_dict {
+            obj.dict().is_some_and(|d| d.contains_key(&key))
+                || (obj.has_exotic() && self.has_own_object_prop(obj_id, key))
+        } else {
+            existing_slot.is_some() || (obj.has_exotic() && self.has_own_object_prop(obj_id, key))
+        };
+        if !exists && (!obj.is_extensible() || obj.is_sealed()) {
             return;
         }
         if exists
-            && let Some(attrs) = obj
-                .rare()
-                .and_then(|r| r.attrs.as_ref())
-                .and_then(|a| a.get(&PropKey::Str(key)))
+            && let Some(attrs) = obj.attrs().and_then(|a| a.get(&PropKey::Str(key)))
             && !matches!(attrs.kind, PropKind::Data { writable: true })
         {
             return;
         }
-        let shape_id = obj.shape_id;
-        let is_dict = obj.rare().is_some_and(|r| r.dict.is_some());
 
         if is_dict {
             let rare = self.get_object_mut(obj_id).rare_mut();
@@ -2353,28 +2733,16 @@ impl Heap {
             return;
         }
 
-        if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-            let obj = self.get_object_mut(obj_id);
-            obj.slots[slot as usize] = value;
-            if obj.is_fast_shape()
-                && let Some(cache) = ic
-            {
-                cache.shape_id = shape_id;
-                cache.slot = slot;
-            }
+        if let Some(slot) = existing_slot {
+            self.get_object_mut(obj_id).slots[slot as usize] = value;
             return;
         }
 
-        if let Some((new_shape, slot)) = self.shapes.transition(shape_id, key) {
+        if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
             let obj = self.get_object_mut(obj_id);
             obj.shape_id = new_shape;
             obj.slots.push(value);
-            let is_fast = obj.is_fast_shape();
             self.sync_object_view(obj_id);
-            if is_fast && let Some(cache) = ic {
-                cache.shape_id = new_shape;
-                cache.slot = slot;
-            }
             return;
         }
 
@@ -2390,18 +2758,15 @@ impl Heap {
             return true;
         }
         let obj = self.get_object(obj_id);
-        if obj.frozen || obj.sealed {
+        if obj.is_frozen() || obj.is_sealed() {
             return false;
         }
-        if let Some(attrs) = obj
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
-            .and_then(|a| a.get(&PropKey::Str(key)))
+        if let Some(attrs) = obj.attrs().and_then(|a| a.get(&PropKey::Str(key)))
             && !attrs.configurable
         {
             return false;
         }
-        if obj.rare().is_none_or(|r| r.dict.is_none()) {
+        if !obj.has_dict() {
             self.convert_object_to_dict(obj_id);
         }
         if let Some(rare) = self.get_object_mut(obj_id).rare.as_deref_mut() {
@@ -2427,9 +2792,7 @@ impl Heap {
             dict.insert(k, v);
         }
         obj.slots.clear();
-        let rare = obj.rare_mut();
-        rare.dict = Some(dict);
-        rare.dict_order = Some(keys);
+        obj.set_dict(dict, keys);
         self.sync_object_view(obj_id);
     }
 
@@ -2451,11 +2814,7 @@ impl Heap {
     /// Returns own enumerable string keys of `obj_id` in insertion order.
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
-        let Some(attrs) = self
-            .get_object(obj_id)
-            .rare()
-            .and_then(|r| r.attrs.as_ref())
-        else {
+        let Some(attrs) = self.get_object(obj_id).attrs() else {
             return all;
         };
         all.into_iter()
@@ -2477,7 +2836,13 @@ impl Heap {
         let ordinary = self.object_own_all_keys(obj_id);
         let mut out = Vec::with_capacity(ta_len + ordinary.len());
         for i in 0..ta_len {
-            out.push(self.alloc_string(i.to_string()));
+            let mut buf = [0u8; 12];
+            let key = if let Ok(n) = i32::try_from(i) {
+                self.intern(sje_value::format_i32_buf(n, &mut buf))
+            } else {
+                self.intern(&i.to_string())
+            };
+            out.push(key);
         }
         for k in ordinary {
             if crate::binary::canonical_numeric_index_string(self.get_str(k))
@@ -2504,7 +2869,13 @@ impl Heap {
         let ordinary = self.object_own_keys(obj_id);
         let mut out = Vec::with_capacity(ta_len + ordinary.len());
         for i in 0..ta_len {
-            out.push(self.alloc_string(i.to_string()));
+            let mut buf = [0u8; 12];
+            let key = if let Ok(n) = i32::try_from(i) {
+                self.intern(sje_value::format_i32_buf(n, &mut buf))
+            } else {
+                self.intern(&i.to_string())
+            };
+            out.push(key);
         }
         for k in ordinary {
             if crate::binary::canonical_numeric_index_string(self.get_str(k))
@@ -2705,7 +3076,7 @@ impl Heap {
     /// Allocates a new object carrying an [`ExoticObject`] payload.
     pub fn alloc_exotic_object(&mut self, proto: Option<ObjId>, exotic: ExoticObject) -> ObjId {
         let id = self.alloc_object_with_proto(proto);
-        self.get_object_mut(id).rare_mut().exotic = Some(exotic);
+        self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
         id
     }
@@ -2776,7 +3147,7 @@ impl Heap {
                 continue;
             }
             let obj = self.get_object(cur_oid);
-            if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+            if let Some(dict) = obj.dict() {
                 if let Some(&val) = dict.get(&cur_key) {
                     return Some(val);
                 }
@@ -2993,6 +3364,18 @@ impl Heap {
             }
         }
         worklist.extend(self.globals.values().copied());
+        for sym in &self.symbols {
+            if let Some(desc) = sym.description
+                && self.strings[desc.index()]
+                    .as_ref()
+                    .is_some_and(|s| !s.interned)
+            {
+                marked.strs.insert(desc.0);
+            }
+        }
+        for &aid in &self.active_array_joins {
+            worklist.push(JsValue::from_arr_id(aid));
+        }
         for nf in &self.native_fns {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));
@@ -3274,9 +3657,7 @@ impl Heap {
                                     ExoticObject::BoundFunction(bf) => {
                                         worklist.push(bf.target);
                                         worklist.push(bf.bound_this);
-                                        for &arg in &bf.bound_args {
-                                            worklist.push(arg);
-                                        }
+                                        worklist.extend_from_slice(&bf.bound_args);
                                     }
                                     ExoticObject::RegExp(_) => {}
                                     ExoticObject::Proxy(p) => {
@@ -3603,19 +3984,4 @@ fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     } else {
         None
     }
-}
-
-#[inline]
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut hash: u64 = bytes.len() as u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
-    }
-    for &b in remainder {
-        hash = (hash.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
-    }
-    hash
 }

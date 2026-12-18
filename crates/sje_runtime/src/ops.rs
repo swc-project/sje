@@ -12,6 +12,17 @@ use crate::{
     shape::ShapeIc,
 };
 
+/// Boxes a non-negative length or index without an `f64` round-trip when it
+/// fits in an inline `i32`.
+#[inline(always)]
+pub fn from_usize_len(len: usize) -> JsValue {
+    if len <= i32::MAX as usize {
+        JsValue::from_i32(len as i32)
+    } else {
+        JsValue::from_f64(len as f64)
+    }
+}
+
 /// Hint passed to ECMAScript `ToPrimitive` (`Symbol.toPrimitive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveHint {
@@ -215,8 +226,23 @@ impl Heap {
         to_uint32(self.to_number(val))
     }
 
-    /// Evaluates ECMAScript `ToString` into an owned Rust `String`.
+    /// Formats a `JsValue` into an owned Rust `String` without invoking JS callbacks.
+    ///
+    /// Protects recursive array and object-backed error formatting against cycles and
+    /// excessive nesting depth so diagnostic formatting cannot overflow the host stack.
     pub fn value_to_string(&self, val: JsValue) -> String {
+        let mut visited = smallvec::SmallVec::<[u64; 8]>::new();
+        self.value_to_string_inner(val, &mut visited, 0)
+    }
+
+    fn value_to_string_inner(
+        &self,
+        val: JsValue,
+        visited: &mut smallvec::SmallVec<[u64; 8]>,
+        depth: usize,
+    ) -> String {
+        const MAX_DEPTH: usize = 32;
+
         if let Some(sid) = val.as_str_id() {
             return self.get_str(sid).to_owned();
         }
@@ -236,6 +262,11 @@ impl Heap {
             return if b { "true" } else { "false" }.to_owned();
         }
         if let Some(aid) = val.as_arr_id() {
+            let bits = val.raw_bits();
+            if depth >= MAX_DEPTH || visited.contains(&bits) {
+                return String::new();
+            }
+            visited.push(bits);
             let elems = &self.get_array(aid).elements;
             let mut out = String::new();
             for (idx, &el) in elems.iter().enumerate() {
@@ -243,9 +274,10 @@ impl Heap {
                     out.push(',');
                 }
                 if !el.is_nullish() && !el.is_empty() {
-                    out.push_str(&self.value_to_string(el));
+                    out.push_str(&self.value_to_string_inner(el, visited, depth + 1));
                 }
             }
+            visited.pop();
             return out;
         }
         if let Some(eid) = val.as_err_id() {
@@ -282,7 +314,63 @@ impl Heap {
         if val.is_set() {
             return "[object Set]".to_owned();
         }
+        if let Some(oid) = val.as_obj_id()
+            && self.is_error_object(oid)
+        {
+            let bits = val.raw_bits();
+            if depth >= MAX_DEPTH || visited.contains(&bits) {
+                return "[object Error]".to_owned();
+            }
+            visited.push(bits);
+            let name_val = self.get_object_prop(oid, self.well_known.name);
+            let name = if name_val.is_undefined() {
+                "Error".to_owned()
+            } else {
+                self.value_to_string_inner(name_val, visited, depth + 1)
+            };
+            let msg_val = self.get_object_prop(oid, self.well_known.message);
+            let msg = if msg_val.is_undefined() {
+                String::new()
+            } else {
+                self.value_to_string_inner(msg_val, visited, depth + 1)
+            };
+            visited.pop();
+            if name.is_empty() {
+                return msg;
+            }
+            if msg.is_empty() {
+                return name;
+            }
+            return format!("{name}: {msg}");
+        }
         "[object Object]".to_owned()
+    }
+
+    /// Returns `true` if `oid` carries a genuine internal error brand (`[[ErrorData]]`).
+    #[inline]
+    pub fn is_branded_error(&self, oid: sje_value::ObjId) -> bool {
+        self.get_object(oid).is_error
+    }
+
+    /// Returns `true` if `oid` is an error object (marked with `__is_error__` or
+    /// inheriting from `Error.prototype`).
+    pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {
+        if self.is_branded_error(oid) {
+            return true;
+        }
+        if let Some(k) = self.lookup_intern("__is_error__")
+            && self.get_object_prop(oid, k).as_bool() == Some(true)
+        {
+            return true;
+        }
+        let mut cur = self.get_object(oid).prototype;
+        while let Some(p) = cur {
+            if p == self.protos.error_proto {
+                return true;
+            }
+            cur = self.get_object(p).prototype;
+        }
+        false
     }
 
     /// Formats a value for `console.log` readability.
@@ -345,11 +433,11 @@ impl Heap {
     #[inline]
     pub fn to_property_key(&mut self, val: JsValue) -> StrId {
         if let Some(sid) = val.as_str_id() {
-            if self.get_string(sid).interned {
-                return sid;
-            }
-            let owned = self.get_str(sid).to_owned();
-            return self.intern(&owned);
+            return self.intern_str_id(sid);
+        }
+        if let Some(n) = val.as_i32() {
+            let mut buf = [0u8; 12];
+            return self.intern(sje_value::format_i32_buf(n, &mut buf));
         }
         let s = self.value_to_string(val);
         self.intern(&s)
@@ -462,6 +550,45 @@ impl Heap {
         false
     }
 
+    /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap
+    /// reference in the other operand across each JavaScript invocation.
+    #[inline]
+    fn coerce_primitive_pair(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let a = if a.is_object_like() {
+            if b.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(b);
+                let a_res = self.to_primitive(invoker, a, hint);
+                self.temp_roots.truncate(root_len);
+                a_res?
+            } else {
+                self.to_primitive(invoker, a, hint)?
+            }
+        } else {
+            a
+        };
+        let b = if b.is_object_like() {
+            if a.is_heap_ref() {
+                let root_len = self.temp_roots.len();
+                self.temp_roots.push(a);
+                let b_res = self.to_primitive(invoker, b, hint);
+                self.temp_roots.truncate(root_len);
+                b_res?
+            } else {
+                self.to_primitive(invoker, b, hint)?
+            }
+        } else {
+            b
+        };
+        Ok((a, b))
+    }
+
     /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.
     #[inline]
     pub fn add_checked(
@@ -473,21 +600,51 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.add_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Default)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Default)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Default)?;
         if a.is_string() || b.is_string() {
             if a.is_symbol() || b.is_symbol() {
                 return Err(JsError::type_error(
                     "Cannot convert a Symbol value to a string",
                 ));
+            }
+            if let Some(sa_id) = a.as_str_id() {
+                if let Some(sb_id) = b.as_str_id() {
+                    let sa = self.get_string(sa_id);
+                    let sb = self.get_string(sb_id);
+                    if sa.data.is_empty() {
+                        return Ok(JsValue::from_str_id(sb_id));
+                    }
+                    if sb.data.is_empty() {
+                        return Ok(JsValue::from_str_id(sa_id));
+                    }
+                    let is_ascii = sa.is_ascii && sb.is_ascii;
+                    let mut out = String::with_capacity(sa.data.len() + sb.data.len());
+                    out.push_str(&sa.data);
+                    out.push_str(&sb.data);
+                    let id = self.alloc_string_with_ascii(out, is_ascii);
+                    return Ok(JsValue::from_str_id(id));
+                }
+                if let Some(n) = b.as_i32() {
+                    let mut buf = [0u8; 12];
+                    let num = sje_value::format_i32_buf(n, &mut buf);
+                    let sa = self.get_string(sa_id);
+                    let is_ascii = sa.is_ascii;
+                    let mut out = String::with_capacity(sa.data.len() + num.len());
+                    out.push_str(&sa.data);
+                    out.push_str(num);
+                    let id = self.alloc_string_with_ascii(out, is_ascii);
+                    return Ok(JsValue::from_str_id(id));
+                }
+            } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
+                let mut buf = [0u8; 12];
+                let num = sje_value::format_i32_buf(n, &mut buf);
+                let sb = self.get_string(sb_id);
+                let is_ascii = sb.is_ascii;
+                let mut out = String::with_capacity(num.len() + sb.data.len());
+                out.push_str(num);
+                out.push_str(&sb.data);
+                let id = self.alloc_string_with_ascii(out, is_ascii);
+                return Ok(JsValue::from_str_id(id));
             }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
@@ -522,16 +679,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.sub_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let diff = self.get_bigint(ba) - self.get_bigint(bb);
@@ -557,16 +705,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.mul_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let prod = self.get_bigint(ba) * self.get_bigint(bb);
@@ -592,16 +731,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.div_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -631,16 +761,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.rem_numbers(b));
         }
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -667,16 +788,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let exp = self.get_bigint(bb);
@@ -757,16 +869,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let a = if a.is_object_like() {
-            self.to_primitive(invoker, a, PrimitiveHint::Number)?
-        } else {
-            a
-        };
-        let b = if b.is_object_like() {
-            self.to_primitive(invoker, b, PrimitiveHint::Number)?
-        } else {
-            b
-        };
+        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
         if a.is_bigint() || b.is_bigint() {
             let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
                 return Err(JsError::type_error(
@@ -1024,22 +1127,24 @@ impl Heap {
         pkey: PropKey,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<JsValue> {
-        if self.is_proxy_obj(obj_id) {
-            return self.proxy_get(invoker, obj_id, pkey, receiver);
-        }
-        if let PropKey::Str(key) = pkey
-            && matches!(
-                self.get_object(obj_id).exotic(),
-                Some(
-                    crate::exotic::ExoticObject::ArrayBuffer(_)
-                        | crate::exotic::ExoticObject::DataView(_)
-                        | crate::exotic::ExoticObject::TypedArray(_)
+        if self.get_object(obj_id).has_exotic() {
+            if self.is_proxy_obj(obj_id) {
+                return self.proxy_get(invoker, obj_id, pkey, receiver);
+            }
+            if let PropKey::Str(key) = pkey
+                && matches!(
+                    self.get_object(obj_id).exotic(),
+                    Some(
+                        crate::exotic::ExoticObject::ArrayBuffer(_)
+                            | crate::exotic::ExoticObject::DataView(_)
+                            | crate::exotic::ExoticObject::TypedArray(_)
+                    )
                 )
-            )
-        {
-            let ks = self.get_str(key).to_owned();
-            if let Some(val) = self.binary_get_prop(obj_id, &ks) {
-                return Ok(val);
+            {
+                let ks = self.get_str(key).to_owned();
+                if let Some(val) = self.binary_get_prop(obj_id, &ks) {
+                    return Ok(val);
+                }
             }
         }
         let mut cur = Some(obj_id);
@@ -1048,7 +1153,7 @@ impl Heap {
             let obj = self.get_object(oid);
             let found = match pkey {
                 PropKey::Str(key) => {
-                    if let Some(dict) = obj.rare().and_then(|r| r.dict.as_ref()) {
+                    if let Some(dict) = obj.dict() {
                         dict.get(&key).copied().map(|v| (v, None))
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
@@ -1067,10 +1172,7 @@ impl Heap {
                     .map(|v| (v, None)),
             };
             if let Some((val, cache_info)) = found {
-                if let Some(attrs) = obj
-                    .rare()
-                    .and_then(|r| r.attrs.as_ref())
-                    .and_then(|a| a.get(&pkey).copied())
+                if let Some(attrs) = obj.attrs().and_then(|a| a.get(&pkey).copied())
                     && let PropKind::Accessor { get, .. } = attrs.kind
                 {
                     if self.is_callable_val(get) {
@@ -1085,6 +1187,7 @@ impl Heap {
                 return Ok(val);
             }
             if let PropKey::Str(key) = pkey
+                && obj.has_exotic()
                 && matches!(
                     obj.exotic(),
                     Some(crate::exotic::ExoticObject::ModuleNamespace(_))
@@ -1315,7 +1418,7 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if key == self.well_known.length {
                 let len = self.get_array(aid).elements.len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.array_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1327,7 +1430,11 @@ impl Heap {
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let elems = &self.get_array(aid).elements;
-                return Ok(elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED));
+                if let Some(&v) = elems.get(idx)
+                    && !v.is_empty()
+                {
+                    return Ok(v);
+                }
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1341,7 +1448,7 @@ impl Heap {
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
                 let len = self.get_string(sid).utf16_len();
-                return Ok(JsValue::from_number(len as f64));
+                return Ok(from_usize_len(len));
             }
             if let Some(&method) = self.string_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1476,7 +1583,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_map(mid).len as f64));
+                return Ok(from_usize_len(self.get_map(mid).len));
             }
             if let Some(&method) = self.map_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1497,7 +1604,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if key == self.well_known.size {
-                return Ok(JsValue::from_number(self.get_set(sid).len as f64));
+                return Ok(from_usize_len(self.get_set(sid).len));
             }
             if let Some(&method) = self.set_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1593,6 +1700,50 @@ impl Heap {
         value: JsValue,
         ic: Option<&mut ShapeIc>,
     ) -> JsResult<()> {
+        if let PropKey::Str(key) = pkey {
+            let obj = self.get_object(obj_id);
+            if obj.is_fast_shape() {
+                let shape_id = obj.shape_id;
+                if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    if let Some(cache) = ic {
+                        cache.shape_id = shape_id;
+                        cache.slot = slot;
+                    }
+                    return Ok(());
+                }
+                let first_proto = obj.prototype;
+                let mut cur = first_proto;
+                let mut proto_needs_check = false;
+                while let Some(pid) = cur {
+                    let p = self.get_object(pid);
+                    if p.may_intercept_proto_set() {
+                        proto_needs_check = true;
+                        break;
+                    }
+                    cur = p.prototype;
+                }
+                if proto_needs_check
+                    && let Some(pid) = first_proto
+                    && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
+                {
+                    match attrs.kind {
+                        PropKind::Accessor { set, .. } => {
+                            if self.is_callable_val(set) {
+                                invoker.invoke(self, set, receiver, &[value])?;
+                            }
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: false } => {
+                            return Ok(());
+                        }
+                        PropKind::Data { writable: true } => {}
+                    }
+                }
+                self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
+                return Ok(());
+            }
+        }
         if self.is_proxy_obj(obj_id) {
             self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
             return Ok(());
@@ -1830,10 +1981,25 @@ impl Heap {
             && self.get_array(aid).extra_props.is_none()
         {
             let elems = &self.get_array(aid).elements;
-            return Ok(elems
-                .get(idx as usize)
-                .copied()
-                .unwrap_or(JsValue::UNDEFINED));
+            if let Some(&v) = elems.get(idx as usize)
+                && !v.is_empty()
+            {
+                return Ok(v);
+            }
+            let pkey = self.to_prop_key(key);
+            if let PropKey::Str(k) = pkey
+                && let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, k)
+            {
+                return self.get_object_prop_invoker(invoker, extra, target, pkey, None);
+            }
+            return self.get_object_prop_invoker(
+                invoker,
+                self.protos.array_proto,
+                target,
+                pkey,
+                None,
+            );
         }
         if let Some(sid) = target.as_str_id()
             && let Some(idx) = key.as_i32()
@@ -1990,7 +2156,17 @@ impl Heap {
             && let Some(idx) = key.as_i32()
             && idx >= 0
         {
-            return Ok((idx as usize) < self.get_array(aid).elements.len());
+            let elems = &self.get_array(aid).elements;
+            if (idx as usize) < elems.len() && !elems[idx as usize].is_empty() {
+                return Ok(true);
+            }
+            let key_id = self.to_property_key(key);
+            if let Some(extra) = self.get_array(aid).extra_props
+                && self.has_own_object_prop(extra, key_id)
+            {
+                return Ok(true);
+            }
+            return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
         let key_id = self.to_property_key(key);
         if let Some(oid) = target.as_obj_id() {
@@ -2017,7 +2193,10 @@ impl Heap {
                 return Ok(true);
             }
             if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
-                return Ok(idx < self.get_array(aid).elements.len());
+                let elems = &self.get_array(aid).elements;
+                if idx < elems.len() && !elems[idx].is_empty() {
+                    return Ok(true);
+                }
             }
             return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
@@ -2221,21 +2400,31 @@ impl Heap {
         lhs: JsValue,
         rhs: JsValue,
     ) -> JsResult<bool> {
-        if !rhs.is_callable() && !rhs.is_object() {
-            return Err(JsError::type_error(
-                "Right-hand side of 'instanceof' is not callable",
-            ));
-        }
-        let has_inst_sym = self.well_known_symbols.has_instance;
-        let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
-        if !has_inst.is_nullish() {
-            if !has_inst.is_callable() {
-                return Err(JsError::type_error("@@hasInstance is not a function"));
+        let mut rhs = rhs;
+        loop {
+            if !rhs.is_callable() && !rhs.is_object() {
+                return Err(JsError::type_error(
+                    "Right-hand side of 'instanceof' is not callable",
+                ));
             }
-            let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
-            return Ok(self.to_boolean(res));
+            let has_inst_sym = self.well_known_symbols.has_instance;
+            let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
+            if !has_inst.is_nullish() {
+                if !has_inst.is_callable() {
+                    return Err(JsError::type_error("@@hasInstance is not a function"));
+                }
+                let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
+                return Ok(self.to_boolean(res));
+            }
+            if let Some(oid) = rhs.as_obj_id()
+                && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
+                    self.get_object(oid).exotic()
+            {
+                rhs = bf.target;
+                continue;
+            }
+            return self.instance_of(lhs, rhs);
         }
-        self.instance_of(lhs, rhs)
     }
 
     /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
@@ -2279,6 +2468,13 @@ impl Heap {
         }
         if !lhs.is_object_like() {
             return Ok(false);
+        }
+        let mut rhs = rhs;
+        while let Some(oid) = rhs.as_obj_id()
+            && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
+                self.get_object(oid).exotic()
+        {
+            rhs = bf.target;
         }
         let target_proto = if let Some(fid) = rhs.as_func_id() {
             Some(self.closure_prototype(fid))

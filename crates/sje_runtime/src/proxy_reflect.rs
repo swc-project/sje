@@ -1,7 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
-use sje_value::{ArrId, JsValue, ObjId, format_js_number};
+use sje_value::{ArrId, JsValue, ObjId, StrId, format_js_number};
 
 use crate::{
     error::{JsError, JsResult},
@@ -640,7 +640,7 @@ impl Heap {
                 };
             }
             let obj = self.get_object(recv_oid);
-            if !obj.extensible || obj.sealed || obj.frozen {
+            if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
                 return Ok(false);
             }
             self.force_set_own_raw_value(recv_oid, key, val);
@@ -875,7 +875,7 @@ impl Heap {
                 if let Some(sym) = item.as_sym_id() {
                     out.push(PropKey::Sym(sym));
                 } else if let Some(s) = item.as_str_id() {
-                    out.push(PropKey::Str(s));
+                    out.push(PropKey::Str(self.intern_str_id(s)));
                 } else {
                     return Err(JsError::type_error(
                         "Proxy ownKeys trap must return strings or symbols",
@@ -984,7 +984,7 @@ impl Heap {
             if self.is_proxy_obj(toid) {
                 return self.proxy_is_extensible(invoker, toid);
             }
-            return Ok(self.get_object(toid).extensible);
+            return Ok(self.get_object(toid).is_extensible());
         }
         Ok(true)
     }
@@ -1110,7 +1110,7 @@ impl Heap {
         if obj.prototype == new_proto {
             return Ok(true);
         }
-        if !obj.extensible || obj.sealed || obj.frozen {
+        if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Ok(false);
         }
         // Cycle check
@@ -1359,6 +1359,71 @@ impl Heap {
         desc
     }
 
+    /// Evaluates `HasOwnProperty(target, key)` per ECMA-262 7.3.12, dispatching
+    /// `[[GetOwnProperty]]` through `Proxy` traps when `target` is a `Proxy`.
+    pub fn has_own_property_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: StrId,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id() {
+            if self.is_proxy_obj(oid) {
+                let Some((proxy_target, handler)) = self.proxy_parts(oid)? else {
+                    return Ok(false);
+                };
+                if let Some(trap) =
+                    self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
+                {
+                    let res = invoker.invoke(
+                        self,
+                        trap,
+                        handler,
+                        &[proxy_target, JsValue::from_str_id(key)],
+                    )?;
+                    if res.is_undefined() {
+                        return Ok(false);
+                    }
+                    if !res.is_object_like() {
+                        return Err(JsError::type_error(
+                            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                        ));
+                    }
+                    return Ok(true);
+                }
+                return self.has_own_property_invoker(invoker, proxy_target, key);
+            }
+            return Ok(self.has_own_object_prop(oid, key));
+        }
+        if let Some(fid) = target.as_func_id() {
+            if key == self.well_known.length
+                || key == self.well_known.name
+                || key == self.well_known.prototype
+            {
+                return Ok(true);
+            }
+            return Ok(self
+                .get_closure(fid)
+                .extra_props
+                .is_some_and(|extra| self.has_own_object_prop(extra, key)));
+        }
+        if target.as_native_fn_id().is_some() {
+            return Ok(key == self.well_known.length || key == self.well_known.name);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return Ok(key == self.well_known.length
+                || self
+                    .get_str(key)
+                    .parse::<usize>()
+                    .is_ok_and(|i| i < self.get_array(aid).elements.len())
+                || self
+                    .get_array(aid)
+                    .extra_props
+                    .is_some_and(|extra| self.has_own_object_prop(extra, key)));
+        }
+        Ok(false)
+    }
+
     /// Helper: defines an own property from a JS descriptor object (returning bool success).
     pub fn define_property_from_desc(
         &mut self,
@@ -1380,255 +1445,265 @@ impl Heap {
                 "Property description must be an object",
             ));
         }
-        let read_opt =
-            |heap: &mut Heap, inv: &mut dyn JsInvoker, name: &str| -> JsResult<Option<JsValue>> {
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(desc_val);
+        let res = (|| -> JsResult<bool> {
+            let read_opt = |heap: &mut Heap,
+                            inv: &mut dyn JsInvoker,
+                            name: &str|
+             -> JsResult<Option<JsValue>> {
                 let k = heap.intern(name);
                 if heap.has_property_invoker(inv, desc_val, JsValue::from_str_id(k))? {
-                    Ok(Some(heap.get_property_invoker(inv, desc_val, k)?))
+                    let v = heap.get_property_invoker(inv, desc_val, k)?;
+                    heap.push_temp_root(v);
+                    Ok(Some(v))
                 } else {
                     Ok(None)
                 }
             };
-        let value = read_opt(self, invoker, "value")?;
-        let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
-        let get = read_opt(self, invoker, "get")?;
-        let set = read_opt(self, invoker, "set")?;
-        let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
-        let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-        let is_accessor = get.is_some() || set.is_some();
-        let is_data = value.is_some() || writable.is_some();
-        if is_accessor && is_data {
-            return Err(JsError::type_error(
-                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
-            ));
-        }
-        if let Some(oid) = target.as_obj_id() {
-            return self.object_define_own_property_invoker(
-                invoker,
-                oid,
-                key,
-                value,
-                writable,
-                get,
-                set,
-                enumerable,
-                configurable,
-            );
-        }
-        if let Some(aid) = target.as_arr_id() {
-            if let PropKey::Str(s) = key {
-                if s == self.well_known.length {
-                    let requested_len = match value {
-                        Some(v) => Some(self.validate_array_length(invoker, v)?),
-                        None => None,
-                    };
-                    if is_accessor || enumerable == Some(true) || configurable == Some(true) {
-                        return Ok(false);
-                    }
-                    let old_len = self.get_array(aid).elements.len();
-                    let old_writable = self.get_array(aid).length_writable;
-                    if !old_writable {
-                        if writable == Some(true) {
+            let value = read_opt(self, invoker, "value")?;
+            let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
+            let get = read_opt(self, invoker, "get")?;
+            let set = read_opt(self, invoker, "set")?;
+            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
+            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
+            let is_accessor = get.is_some() || set.is_some();
+            let is_data = value.is_some() || writable.is_some();
+            if is_accessor && is_data {
+                return Err(JsError::type_error(
+                    "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+                ));
+            }
+            if let Some(oid) = target.as_obj_id() {
+                return self.object_define_own_property_invoker(
+                    invoker,
+                    oid,
+                    key,
+                    value,
+                    writable,
+                    get,
+                    set,
+                    enumerable,
+                    configurable,
+                );
+            }
+            if let Some(aid) = target.as_arr_id() {
+                if let PropKey::Str(s) = key {
+                    if s == self.well_known.length {
+                        let requested_len = match value {
+                            Some(v) => Some(self.validate_array_length(invoker, v)?),
+                            None => None,
+                        };
+                        if is_accessor || enumerable == Some(true) || configurable == Some(true) {
                             return Ok(false);
                         }
-                        if let Some(requested_len) = requested_len
-                            && requested_len != old_len
+                        let old_len = self.get_array(aid).elements.len();
+                        let old_writable = self.get_array(aid).length_writable;
+                        if !old_writable {
+                            if writable == Some(true) {
+                                return Ok(false);
+                            }
+                            if let Some(requested_len) = requested_len
+                                && requested_len != old_len
+                            {
+                                return Ok(false);
+                            }
+                            return Ok(true);
+                        }
+                        let new_writable = writable.unwrap_or(true);
+                        let mut ok = true;
+                        if let Some(requested_len) = requested_len {
+                            ok = self.set_array_length(aid, requested_len);
+                        }
+                        if !new_writable {
+                            self.get_array_mut(aid).length_writable = false;
+                        }
+                        return Ok(ok);
+                    }
+                    if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
+                        let arr = self.get_array(aid);
+                        if arr.frozen {
+                            return Ok(false);
+                        }
+                        let exists = idx < arr.elements.len();
+                        if !exists && !arr.length_writable {
+                            return Ok(false);
+                        }
+                        let has_extra_desc = self
+                            .get_array(aid)
+                            .extra_props
+                            .is_some_and(|e| self.has_own_object_prop(e, s));
+                        let keeps_default_attrs = !is_accessor
+                            && if exists {
+                                writable != Some(false)
+                                    && enumerable != Some(false)
+                                    && configurable != Some(false)
+                            } else {
+                                writable == Some(true)
+                                    && enumerable == Some(true)
+                                    && configurable == Some(true)
+                            };
+                        if !has_extra_desc && keeps_default_attrs {
+                            let arr = self.get_array_mut(aid);
+                            let grew = !exists;
+                            if grew {
+                                arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                            }
+                            if let Some(v) = value {
+                                arr.elements[idx] = v;
+                            }
+                            if grew {
+                                self.sync_array_view(aid);
+                            }
+                            return Ok(true);
+                        }
+                        let extra = match self.get_array(aid).extra_props {
+                            Some(id) => id,
+                            None => {
+                                let id = self.alloc_object();
+                                self.get_array_mut(aid).extra_props = Some(id);
+                                self.sync_array_view(aid);
+                                id
+                            }
+                        };
+                        if !has_extra_desc && exists {
+                            let cur_val = self.get_array(aid).elements[idx];
+                            self.force_set_own_raw_value(extra, key, cur_val);
+                        }
+                        if self
+                            .object_define_own_property(
+                                extra,
+                                key,
+                                value,
+                                writable,
+                                get,
+                                set,
+                                enumerable,
+                                configurable,
+                            )
+                            .is_err()
                         {
                             return Ok(false);
                         }
-                        return Ok(true);
-                    }
-                    let new_writable = writable.unwrap_or(true);
-                    let mut ok = true;
-                    if let Some(requested_len) = requested_len {
-                        ok = self.set_array_length(aid, requested_len);
-                    }
-                    if !new_writable {
-                        self.get_array_mut(aid).length_writable = false;
-                    }
-                    return Ok(ok);
-                }
-                if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
-                    let arr = self.get_array(aid);
-                    if arr.frozen {
-                        return Ok(false);
-                    }
-                    let exists = idx < arr.elements.len();
-                    if !exists && !arr.length_writable {
-                        return Ok(false);
-                    }
-                    let has_extra_desc = self
-                        .get_array(aid)
-                        .extra_props
-                        .is_some_and(|e| self.has_own_object_prop(e, s));
-                    let keeps_default_attrs = !is_accessor
-                        && if exists {
-                            writable != Some(false)
-                                && enumerable != Some(false)
-                                && configurable != Some(false)
-                        } else {
-                            writable == Some(true)
-                                && enumerable == Some(true)
-                                && configurable == Some(true)
+                        let elem_val = match self.get_own_prop_attrs(extra, key).map(|a| a.kind) {
+                            Some(PropKind::Data { .. }) => self
+                                .get_own_raw_value(extra, key)
+                                .unwrap_or(JsValue::UNDEFINED),
+                            _ => JsValue::UNDEFINED,
                         };
-                    if !has_extra_desc && keeps_default_attrs {
                         let arr = self.get_array_mut(aid);
-                        let grew = !exists;
-                        if grew {
+                        if idx >= arr.elements.len() {
                             arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                         }
-                        if let Some(v) = value {
-                            arr.elements[idx] = v;
-                        }
-                        if grew {
-                            self.sync_array_view(aid);
-                        }
+                        arr.elements[idx] = elem_val;
+                        self.sync_array_view(aid);
                         return Ok(true);
                     }
-                    let extra = match self.get_array(aid).extra_props {
-                        Some(id) => id,
-                        None => {
-                            let id = self.alloc_object();
-                            self.get_array_mut(aid).extra_props = Some(id);
-                            self.sync_array_view(aid);
-                            id
-                        }
-                    };
-                    if !has_extra_desc && exists {
-                        let cur_val = self.get_array(aid).elements[idx];
-                        self.force_set_own_raw_value(extra, key, cur_val);
-                    }
-                    if self
-                        .object_define_own_property(
-                            extra,
-                            key,
-                            value,
-                            writable,
-                            get,
-                            set,
-                            enumerable,
-                            configurable,
-                        )
-                        .is_err()
-                    {
-                        return Ok(false);
-                    }
-                    let elem_val = match self.get_own_prop_attrs(extra, key).map(|a| a.kind) {
-                        Some(PropKind::Data { .. }) => self
-                            .get_own_raw_value(extra, key)
-                            .unwrap_or(JsValue::UNDEFINED),
-                        _ => JsValue::UNDEFINED,
-                    };
-                    let arr = self.get_array_mut(aid);
-                    if idx >= arr.elements.len() {
-                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
-                    }
-                    arr.elements[idx] = elem_val;
-                    self.sync_array_view(aid);
-                    return Ok(true);
                 }
-            }
-            if self.get_array(aid).frozen {
-                return Ok(false);
-            }
-            let extra = match self.get_array(aid).extra_props {
-                Some(id) => id,
-                None => {
-                    let id = self.alloc_object();
-                    self.get_array_mut(aid).extra_props = Some(id);
-                    id
-                }
-            };
-            return Ok(self
-                .object_define_own_property(
-                    extra,
-                    key,
-                    value,
-                    writable,
-                    get,
-                    set,
-                    enumerable,
-                    configurable,
-                )
-                .is_ok());
-        }
-        if let Some(fid) = target.as_func_id() {
-            if let PropKey::Str(s) = key {
-                if s == self.well_known.prototype {
-                    if is_accessor || enumerable == Some(true) || configurable == Some(true) {
-                        return Ok(false);
-                    }
-                    if !self.get_closure(fid).prototype_writable {
-                        if writable == Some(true) {
-                            return Ok(false);
-                        }
-                        if let Some(v) = value {
-                            let cur = JsValue::from_obj_id(self.closure_prototype(fid));
-                            if !self.same_value(v, cur) {
-                                return Ok(false);
-                            }
-                        }
-                        return Ok(true);
-                    }
-                    if let Some(v) = value
-                        && let Some(pid) = v.as_obj_id()
-                    {
-                        self.get_closure_mut(fid).prototype = Some(pid);
-                    }
-                    if writable == Some(false) {
-                        self.get_closure_mut(fid).prototype_writable = false;
-                    }
-                    return Ok(true);
-                }
-                if s == self.well_known.name || s == self.well_known.length {
+                if self.get_array(aid).frozen {
                     return Ok(false);
                 }
+                let extra = match self.get_array(aid).extra_props {
+                    Some(id) => id,
+                    None => {
+                        let id = self.alloc_object();
+                        self.get_array_mut(aid).extra_props = Some(id);
+                        id
+                    }
+                };
+                return Ok(self
+                    .object_define_own_property(
+                        extra,
+                        key,
+                        value,
+                        writable,
+                        get,
+                        set,
+                        enumerable,
+                        configurable,
+                    )
+                    .is_ok());
             }
-            let extra = match self.get_closure(fid).extra_props {
-                Some(id) => id,
-                None => {
-                    let id = self.alloc_object();
-                    self.get_closure_mut(fid).extra_props = Some(id);
-                    id
+            if let Some(fid) = target.as_func_id() {
+                if let PropKey::Str(s) = key {
+                    if s == self.well_known.prototype {
+                        if is_accessor || enumerable == Some(true) || configurable == Some(true) {
+                            return Ok(false);
+                        }
+                        if !self.get_closure(fid).prototype_writable {
+                            if writable == Some(true) {
+                                return Ok(false);
+                            }
+                            if let Some(v) = value {
+                                let cur = JsValue::from_obj_id(self.closure_prototype(fid));
+                                if !self.same_value(v, cur) {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        if let Some(v) = value
+                            && let Some(pid) = v.as_obj_id()
+                        {
+                            self.get_closure_mut(fid).prototype = Some(pid);
+                        }
+                        if writable == Some(false) {
+                            self.get_closure_mut(fid).prototype_writable = false;
+                        }
+                        return Ok(true);
+                    }
+                    if s == self.well_known.name || s == self.well_known.length {
+                        return Ok(false);
+                    }
                 }
-            };
-            return Ok(self
-                .object_define_own_property(
-                    extra,
-                    key,
-                    value,
-                    writable,
-                    get,
-                    set,
-                    enumerable,
-                    configurable,
-                )
-                .is_ok());
-        }
-        if target.is_native_fn()
-            && let PropKey::Str(s) = key
-            && (s == self.well_known.name || s == self.well_known.length)
-        {
-            return Ok(false);
-        }
-        if let Some(extra) = self.ensure_aux_extra_props(target) {
-            if let Some(eid) = target.as_err_id() {
-                self.seed_error_builtin_prop(eid, extra, key);
+                let extra = match self.get_closure(fid).extra_props {
+                    Some(id) => id,
+                    None => {
+                        let id = self.alloc_object();
+                        self.get_closure_mut(fid).extra_props = Some(id);
+                        id
+                    }
+                };
+                return Ok(self
+                    .object_define_own_property(
+                        extra,
+                        key,
+                        value,
+                        writable,
+                        get,
+                        set,
+                        enumerable,
+                        configurable,
+                    )
+                    .is_ok());
             }
-            return Ok(self
-                .object_define_own_property(
-                    extra,
-                    key,
-                    value,
-                    writable,
-                    get,
-                    set,
-                    enumerable,
-                    configurable,
-                )
-                .is_ok());
-        }
-        Ok(false)
+            if target.is_native_fn()
+                && let PropKey::Str(s) = key
+                && (s == self.well_known.name || s == self.well_known.length)
+            {
+                return Ok(false);
+            }
+            if let Some(extra) = self.ensure_aux_extra_props(target) {
+                if let Some(eid) = target.as_err_id() {
+                    self.seed_error_builtin_prop(eid, extra, key);
+                }
+                return Ok(self
+                    .object_define_own_property(
+                        extra,
+                        key,
+                        value,
+                        writable,
+                        get,
+                        set,
+                        enumerable,
+                        configurable,
+                    )
+                    .is_ok());
+            }
+            Ok(false)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Validates and converts `val` to an array length (`0..=u32::MAX`) per
@@ -2018,18 +2093,19 @@ fn extract_array_like(
     let k_len = heap.well_known.length;
     let len_v = heap.get_property_invoker(invoker, val, k_len)?;
     let len = heap.to_uint32_val(len_v) as usize;
-    let root_len = heap.temp_roots.len();
-    let res = (|| {
-        let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(len);
+    let root_mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<()> {
         for i in 0..len {
             let elem = heap.get_element_invoker(invoker, val, JsValue::from_i32(i as i32))?;
-            heap.temp_roots.push(elem);
+            heap.push_temp_root(elem);
             out.push(elem);
         }
-        Ok(out)
+        Ok(())
     })();
-    heap.temp_roots.truncate(root_len);
-    res
+    heap.truncate_temp_roots(root_mark);
+    res?;
+    Ok(out)
 }
 
 fn reflect_get(
@@ -2148,7 +2224,7 @@ fn reflect_is_extensible(
         if heap.is_proxy_obj(oid) {
             heap.proxy_is_extensible(invoker, oid)?
         } else {
-            heap.get_object(oid).extensible
+            heap.get_object(oid).is_extensible()
         }
     } else {
         true

@@ -1,7 +1,7 @@
 //! Register-based bytecode IR shared by the SJE VM and Cranelift AOT backend.
 
 /// Compile-time constant value stored in a module's constant pool.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ConstValue {
     Int(i32),
     Float(f64),
@@ -618,7 +618,7 @@ pub struct FunctionProto {
 }
 
 /// Static ES module dependency specifier (`import`, `export ... from`, `export * from`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleDep {
     /// Specifier string index into `CompiledModule::strings`.
     pub spec: u32,

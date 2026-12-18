@@ -2,22 +2,70 @@
 
 use crate::ir::{CompiledModule, FunctionProto, Instr};
 
+/// Maximum function bytecode length that uses stack scratch buffers instead of
+/// heap-allocated scratch vectors.
+const STACK_MAX_CODE_LEN: usize = 256;
+const STACK_SCRATCH_LEN: usize = STACK_MAX_CODE_LEN + 1;
+
+struct OptimizerScratch {
+    is_target: Vec<bool>,
+    pc_map: Vec<u32>,
+}
+
 /// Runs all AOT optimization passes over every function in `module`.
 pub fn optimize_module(module: &mut CompiledModule) {
+    let mut scratch = OptimizerScratch {
+        is_target: Vec::new(),
+        pc_map: Vec::new(),
+    };
     for func in &mut module.functions {
-        optimize_function(func);
+        optimize_function(func, &mut scratch);
     }
 }
 
-fn optimize_function(func: &mut FunctionProto) {
+fn optimize_function(func: &mut FunctionProto, scratch: &mut OptimizerScratch) {
+    let len = func.code.len();
+    if len == 0 {
+        return;
+    }
+
+    let needed = len + 1;
+    if needed <= STACK_SCRATCH_LEN {
+        let mut is_target = [false; STACK_SCRATCH_LEN];
+        let is_target = &mut is_target[..needed];
+        let has_jumps = mark_targets(func, is_target);
+        run_peephole_pass(&mut func.code, is_target);
+        if has_jumps || !func.handlers.is_empty() || !func.return_handlers.is_empty() {
+            let mut pc_map = [0u32; STACK_SCRATCH_LEN];
+            compact_and_remap(func, is_target, &mut pc_map[..needed], has_jumps);
+        } else {
+            compact_without_targets(&mut func.code);
+        }
+    } else {
+        scratch.is_target.clear();
+        scratch.is_target.resize(needed, false);
+        let is_target = &mut scratch.is_target[..needed];
+        let has_jumps = mark_targets(func, is_target);
+        run_peephole_pass(&mut func.code, is_target);
+        if has_jumps || !func.handlers.is_empty() || !func.return_handlers.is_empty() {
+            scratch.pc_map.resize(needed, 0);
+            compact_and_remap(func, is_target, &mut scratch.pc_map[..needed], has_jumps);
+        } else {
+            compact_without_targets(&mut func.code);
+        }
+    }
+}
+
+fn mark_targets(func: &FunctionProto, is_target: &mut [bool]) -> bool {
     // Identify all branch and exception-handler target PCs so peephole fusion
     // never merges across a jump target boundary.
-    let mut is_target = vec![false; func.code.len() + 1];
+    let mut has_jumps = false;
     for instr in &func.code {
-        if let Some(t) = jump_target(instr)
-            && (t as usize) < is_target.len()
-        {
-            is_target[t as usize] = true;
+        if let Some(t) = jump_target(instr) {
+            has_jumps = true;
+            if (t as usize) < is_target.len() {
+                is_target[t as usize] = true;
+            }
         }
     }
     for h in &func.handlers {
@@ -42,138 +90,185 @@ fn optimize_function(func: &mut FunctionProto) {
             is_target[rh.handler_pc as usize] = true;
         }
     }
+    has_jumps
+}
 
+fn run_peephole_pass(code: &mut [Instr], is_target: &[bool]) {
     // Pass 1: Peephole instruction fusion (replacing fused instructions with Nop
     // first so all offsets remain valid until compaction).
-    let len = func.code.len();
+    // Dispatch on `code[i]` first so non-matching instructions never touch
+    // `code[i + 1]` or `is_target[i + 1]`.
+    let len = code.len();
     let mut i = 0;
     while i < len {
-        // 3-instruction pattern:
-        //   LoadInt { dst: t, imm }
-        //   Lt { dst: c, lhs, rhs: t }
-        //   JumpIfFalse { cond: c, target }
-        // -> LtIntImmJumpFalse { lhs, imm, target }
-        if i + 2 < len
-            && !is_target[i + 1]
-            && !is_target[i + 2]
-            && let Instr::LoadInt { dst: tmp, imm } = func.code[i]
-            && let Ok(imm16) = i16::try_from(imm)
-            && let Instr::Lt {
-                dst: cond,
-                lhs,
-                rhs,
-            } = func.code[i + 1]
-            && rhs == tmp
-            && lhs != tmp
-            && let Instr::JumpIfFalse {
-                cond: jcond,
-                target,
-            } = func.code[i + 2]
-            && jcond == cond
-        {
-            func.code[i] = Instr::LtIntImmJumpFalse {
-                lhs,
-                imm: imm16,
-                target,
-            };
-            func.code[i + 1] = Instr::Nop;
-            func.code[i + 2] = Instr::Nop;
-            i += 3;
-            continue;
-        }
-
-        // 2-instruction patterns
-        if i + 1 < len && !is_target[i + 1] {
-            match (func.code[i], func.code[i + 1]) {
-                // LoadInt { dst: t, imm } + Add { dst, lhs, rhs: t } -> AddIntImm
-                (Instr::LoadInt { dst: tmp, imm }, Instr::Add { dst, lhs, rhs })
-                    if rhs == tmp && lhs != tmp && i16::try_from(imm).is_ok() =>
+        match code[i] {
+            Instr::LoadInt { dst: tmp, imm } => {
+                if i + 1 < len
+                    && !is_target[i + 1]
+                    && let Ok(imm16) = i16::try_from(imm)
                 {
-                    func.code[i] = Instr::AddIntImm {
-                        dst,
-                        lhs,
-                        imm: imm as i16,
-                    };
-                    func.code[i + 1] = Instr::Nop;
-                    i += 2;
-                    continue;
+                    match code[i + 1] {
+                        // 3-instruction pattern:
+                        //   LoadInt { dst: t, imm }
+                        //   Lt { dst: c, lhs, rhs: t }
+                        //   JumpIfFalse { cond: c, target }
+                        // -> LtIntImmJumpFalse { lhs, imm, target }
+                        Instr::Lt {
+                            dst: cond,
+                            lhs,
+                            rhs,
+                        } if rhs == tmp && lhs != tmp => {
+                            if i + 2 < len
+                                && !is_target[i + 2]
+                                && let Instr::JumpIfFalse {
+                                    cond: jcond,
+                                    target,
+                                } = code[i + 2]
+                                && jcond == cond
+                            {
+                                code[i] = Instr::LtIntImmJumpFalse {
+                                    lhs,
+                                    imm: imm16,
+                                    target,
+                                };
+                                code[i + 1] = Instr::Nop;
+                                code[i + 2] = Instr::Nop;
+                                i += 3;
+                                continue;
+                            }
+                        }
+                        // LoadInt { dst: t, imm } + Add { dst, lhs, rhs: t } -> AddIntImm
+                        Instr::Add { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
+                            code[i] = Instr::AddIntImm {
+                                dst,
+                                lhs,
+                                imm: imm16,
+                            };
+                            code[i + 1] = Instr::Nop;
+                            i += 2;
+                            continue;
+                        }
+                        // LoadInt { dst: t, imm } + Sub { dst, lhs, rhs: t } -> SubIntImm
+                        Instr::Sub { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
+                            code[i] = Instr::SubIntImm {
+                                dst,
+                                lhs,
+                                imm: imm16,
+                            };
+                            code[i + 1] = Instr::Nop;
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                // LoadInt { dst: t, imm } + Sub { dst, lhs, rhs: t } -> SubIntImm
-                (Instr::LoadInt { dst: tmp, imm }, Instr::Sub { dst, lhs, rhs })
-                    if rhs == tmp && lhs != tmp && i16::try_from(imm).is_ok() =>
-                {
-                    func.code[i] = Instr::SubIntImm {
-                        dst,
-                        lhs,
-                        imm: imm as i16,
-                    };
-                    func.code[i + 1] = Instr::Nop;
-                    i += 2;
-                    continue;
-                }
-                // Lt + JumpIfFalse -> LtJumpFalse
-                (Instr::Lt { dst: c, lhs, rhs }, Instr::JumpIfFalse { cond, target })
-                    if c == cond =>
-                {
-                    func.code[i] = Instr::LtJumpFalse { lhs, rhs, target };
-                    func.code[i + 1] = Instr::Nop;
-                    i += 2;
-                    continue;
-                }
-                // Le + JumpIfFalse -> LeJumpFalse
-                (Instr::Le { dst: c, lhs, rhs }, Instr::JumpIfFalse { cond, target })
-                    if c == cond =>
-                {
-                    func.code[i] = Instr::LeJumpFalse { lhs, rhs, target };
-                    func.code[i + 1] = Instr::Nop;
-                    i += 2;
-                    continue;
-                }
-                // Redundant self-move elimination
-                (Instr::Move { dst, src }, _) if dst == src => {
-                    func.code[i] = Instr::Nop;
-                }
-                _ => {}
             }
-        } else if let Instr::Move { dst, src } = func.code[i]
-            && dst == src
-        {
-            func.code[i] = Instr::Nop;
+            // Lt + JumpIfFalse -> LtJumpFalse
+            Instr::Lt { dst: c, lhs, rhs } => {
+                if i + 1 < len
+                    && !is_target[i + 1]
+                    && let Instr::JumpIfFalse { cond, target } = code[i + 1]
+                    && c == cond
+                {
+                    code[i] = Instr::LtJumpFalse { lhs, rhs, target };
+                    code[i + 1] = Instr::Nop;
+                    i += 2;
+                    continue;
+                }
+            }
+            // Le + JumpIfFalse -> LeJumpFalse
+            Instr::Le { dst: c, lhs, rhs } => {
+                if i + 1 < len
+                    && !is_target[i + 1]
+                    && let Instr::JumpIfFalse { cond, target } = code[i + 1]
+                    && c == cond
+                {
+                    code[i] = Instr::LeJumpFalse { lhs, rhs, target };
+                    code[i + 1] = Instr::Nop;
+                    i += 2;
+                    continue;
+                }
+            }
+            // Redundant self-move elimination
+            Instr::Move { dst, src } if dst == src => {
+                code[i] = Instr::Nop;
+            }
+            _ => {}
         }
         i += 1;
     }
+}
 
-    // Pass 1b: Eliminate unreachable dead instructions immediately following an
-    // unconditional terminator (`Return`, `Jump`, `Throw`) until the next jump
-    // or exception-handler target.
+/// Fused dead-code elimination and in-place compaction for functions with no
+/// jump targets or exception/return handlers.
+fn compact_without_targets(code: &mut Vec<Instr>) {
+    let old_len = code.len();
+    let mut write_pc = 0usize;
+    for old_pc in 0..old_len {
+        let instr = code[old_pc];
+        if matches!(instr, Instr::Nop) {
+            continue;
+        }
+        if write_pc != old_pc {
+            code[write_pc] = instr;
+        }
+        write_pc += 1;
+        if matches!(
+            instr,
+            Instr::Return { .. } | Instr::Jump { .. } | Instr::Throw { .. }
+        ) {
+            break;
+        }
+    }
+    code.truncate(write_pc);
+}
+
+/// Fused dead-code elimination, in-place compaction, and target remapping.
+fn compact_and_remap(
+    func: &mut FunctionProto,
+    is_target: &[bool],
+    pc_map: &mut [u32],
+    has_jumps: bool,
+) {
+    let old_len = func.code.len();
+    let mut write_pc = 0usize;
     let mut dead = false;
-    for pc in 0..func.code.len() {
-        if is_target[pc] {
+    for old_pc in 0..old_len {
+        pc_map[old_pc] = write_pc as u32;
+        if is_target[old_pc] {
             dead = false;
         }
         if dead {
-            func.code[pc] = Instr::Nop;
-        } else if matches!(
-            func.code[pc],
+            continue;
+        }
+        let instr = func.code[old_pc];
+        if matches!(instr, Instr::Nop) {
+            continue;
+        }
+        if matches!(
+            instr,
             Instr::Return { .. } | Instr::Jump { .. } | Instr::Throw { .. }
         ) {
             dead = true;
         }
-    }
-
-    // Pass 2: Compact out all Nop instructions and remap branch/handler targets.
-    let mut pc_map = vec![0u32; func.code.len() + 1];
-    let mut compacted = Vec::with_capacity(func.code.len());
-    for (old_pc, &instr) in func.code.iter().enumerate() {
-        pc_map[old_pc] = compacted.len() as u32;
-        if !matches!(instr, Instr::Nop) {
-            compacted.push(instr);
+        if write_pc != old_pc {
+            func.code[write_pc] = instr;
         }
+        write_pc += 1;
     }
-    pc_map[func.code.len()] = compacted.len() as u32;
+    pc_map[old_len] = write_pc as u32;
 
-    for instr in &mut compacted {
-        remap_jump_target(instr, &pc_map);
+    if write_pc == old_len {
+        // No instructions were removed; all PCs are unchanged.
+        return;
+    }
+
+    func.code.truncate(write_pc);
+
+    if has_jumps {
+        for instr in &mut func.code {
+            remap_jump_target(instr, pc_map);
+        }
     }
     for h in &mut func.handlers {
         h.try_start = pc_map[h.try_start as usize];
@@ -185,7 +280,6 @@ fn optimize_function(func: &mut FunctionProto) {
         rh.try_end = pc_map[rh.try_end as usize];
         rh.handler_pc = pc_map[rh.handler_pc as usize];
     }
-    func.code = compacted;
 }
 
 #[inline]
