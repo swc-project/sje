@@ -132,6 +132,7 @@ struct FinallyEntry<B> {
 struct ReturnUnwindEntry {
     ret_reg: u16,
     scope_depth: u32,
+    is_finally: bool,
     exit_jumps: Vec<usize>,
 }
 
@@ -1271,16 +1272,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_enclosing_finallies(&mut self, min_loop_depth: usize) -> Result<(), CompileError> {
-        let mut popped: Vec<FinallyEntry<B>> = Vec::new();
-        while let Some(top) = self.cur().finally_stack.last() {
-            if top.loop_depth >= min_loop_depth {
-                popped.push(self.cur_mut().finally_stack.pop().unwrap());
-            } else {
-                break;
-            }
-        }
+        let mut popped_finallies: Vec<FinallyEntry<B>> = Vec::new();
+        let mut popped_unwinds: Vec<ReturnUnwindEntry> = Vec::new();
         let mut result = Ok(());
-        for entry in &popped {
+        while self
+            .cur()
+            .finally_stack
+            .last()
+            .is_some_and(|top| top.loop_depth >= min_loop_depth)
+        {
+            let entry = self.cur_mut().finally_stack.pop().unwrap();
+            if self.cur().is_generator {
+                while let Some(unwind) = self.cur_mut().return_unwind_stack.pop() {
+                    let is_finally = unwind.is_finally;
+                    popped_unwinds.push(unwind);
+                    if is_finally {
+                        break;
+                    }
+                }
+            }
             self.enter_scope();
             for &s in &entry.stmts {
                 if let Err(e) = self.compile_stmt(s) {
@@ -1289,11 +1299,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.leave_scope();
+            popped_finallies.push(entry);
             if result.is_err() {
                 break;
             }
         }
-        for entry in popped.into_iter().rev() {
+        for unwind in popped_unwinds.into_iter().rev() {
+            self.cur_mut().return_unwind_stack.push(unwind);
+        }
+        for entry in popped_finallies.into_iter().rev() {
             self.cur_mut().finally_stack.push(entry);
         }
         result
@@ -2273,6 +2287,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
                 ret_reg,
                 scope_depth: outer_scope_depth,
+                is_finally: false,
                 exit_jumps: Vec::new(),
             });
         }
@@ -2535,6 +2550,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
                     ret_reg,
                     scope_depth,
+                    is_finally: true,
                     exit_jumps: Vec::new(),
                 });
             }

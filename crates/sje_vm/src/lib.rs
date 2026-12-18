@@ -558,6 +558,31 @@ mod tests {
             "const log = []; async function* g() { try { try { yield 1; } finally { log.push('inner'); } } finally { log.push('outer'); throw 'boom'; } }\n(async () => { const i = g(); await i.next(); let err = ''; try { await i.return(10); } catch (e) { err = e; } console.log(log.join(',') + ':' + err); })();",
         );
         assert_eq!(out, "inner,outer:boom");
+
+        let out = run_js(
+            "let n = 0; function* g() { while (true) { try { break; } finally { n++; return 1; } } }\nconst r = g().next(); [r.value, r.done, n].join(',');",
+        );
+        assert_eq!(out, "1,true,1");
+
+        let out = run_js(
+            "let n = 0; function* g() { for (let i = 0; i < 2; i++) { try { continue; } finally { n++; return 2; } } }\nconst r = g().next(); [r.value, r.done, n].join(',');",
+        );
+        assert_eq!(out, "2,true,1");
+
+        let out = run_js(
+            "const log = []; function* g() { while (true) { try { try { break; } finally { log.push('inner'); return 3; } } finally { log.push('outer'); } } }\nconst r = g().next(); [r.value, r.done, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "3:true:inner,outer");
+
+        let out = run_js(
+            "const log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('close'); } }\nfunction* g() { outer: while (true) { try { for (const x of inner()) { break outer; } } finally { log.push('fin'); return 4; } } }\nconst r = g().next(); [r.value, r.done, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "4:true:close,fin");
+
+        let out = run_js(
+            "const log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('close'); } }\nfunction* g() { for (const x of inner()) { try { continue; } finally { log.push('fin'); return 5; } } }\nconst r = g().next(); [r.value, r.done, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "5:true:fin,close");
     }
 
     #[test]
