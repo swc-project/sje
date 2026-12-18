@@ -9,7 +9,9 @@ use crate::ir::{
 
 const MAGIC: &[u8; 4] = b"SJEC";
 const FORMAT_VERSION: u32 = 1;
+const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
+const BUF_SLACK_BYTES: usize = 8;
 const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
@@ -24,11 +26,13 @@ const MODULE_DEP_BYTES: usize = 5;
 /// Serializes a compiled module into the `.sjec` binary format.
 pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
     let max_len = max_encoded_len(module);
-    let mut out = Vec::<u8>::with_capacity(max_len);
+    let cap = max_len
+        .checked_add(BUF_SLACK_BYTES)
+        .expect("encoded .sjec module size overflow");
+    let mut out = Vec::<u8>::with_capacity(cap);
     let written = {
         let mut w = BufWriter::new(out.spare_capacity_mut());
-        w.write_bytes(MAGIC);
-        w.write_u32(FORMAT_VERSION);
+        w.write_packed_u64(FILE_HEADER, HEADER_BYTES);
 
         // String pool
         w.write_u32(module.strings.len() as u32);
@@ -50,8 +54,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                 }
                 ConstValue::Str(idx) => w.write_op_u32(2, idx),
                 ConstValue::Bool(b) => {
-                    w.write_u8_at(0, 3);
-                    w.write_u8_at(1, u8::from(b));
+                    w.write_u16_at(0, 3u16 | (u16::from(b) << 8));
                     w.advance(2);
                 }
                 ConstValue::Null => w.write_u8(4),
@@ -66,25 +69,29 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
             encode_function(&mut w, func);
         }
 
-        // Tagged template sites
-        w.write_u32(module.template_sites.len() as u32);
-        for (cooked, raw) in &module.template_sites {
-            w.write_u32(cooked.len() as u32);
-            for &idx in cooked {
-                w.write_u32(idx);
+        // Tagged template sites & static ES module dependencies
+        if (module.template_sites.len() | module.module_deps.len()) == 0 {
+            w.write_packed_u64(0, 8);
+        } else {
+            w.write_u32(module.template_sites.len() as u32);
+            for (cooked, raw) in &module.template_sites {
+                w.write_u32(cooked.len() as u32);
+                for &idx in cooked {
+                    w.write_u32(idx);
+                }
+                w.write_u32(raw.len() as u32);
+                for &idx in raw {
+                    w.write_u32(idx);
+                }
             }
-            w.write_u32(raw.len() as u32);
-            for &idx in raw {
-                w.write_u32(idx);
-            }
-        }
 
-        // Static ES module dependencies
-        w.write_u32(module.module_deps.len() as u32);
-        for &dep in &module.module_deps {
-            w.write_u32_at(0, dep.spec);
-            w.write_u8_at(4, u8::from(dep.is_json));
-            w.advance(MODULE_DEP_BYTES);
+            w.write_u32(module.module_deps.len() as u32);
+            for &dep in &module.module_deps {
+                w.write_packed_u64(
+                    (dep.spec as u64) | (u64::from(dep.is_json) << 32),
+                    MODULE_DEP_BYTES,
+                );
+            }
         }
 
         w.written()
@@ -92,7 +99,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
 
     debug_assert!(written <= max_len);
     // SAFETY: `BufWriter` initialized `written` contiguous bytes starting at `out.as_mut_ptr()`,
-    // and `written <= max_len <= out.capacity()`.
+    // and `written <= max_len < cap <= out.capacity()`.
     unsafe {
         out.set_len(written);
     }
@@ -233,52 +240,59 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
 }
 
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
-    w.write_u32_at(0, f.name_str);
-    w.write_u16_at(4, f.arity);
-    w.write_u8_at(6, u8::from(f.has_rest));
-    w.write_u8_at(7, u8::from(f.is_arrow));
-    w.write_u8_at(8, u8::from(f.is_generator));
-    w.write_u8_at(9, u8::from(f.is_async));
-    w.write_u8_at(10, u8::from(f.uses_arguments));
-    w.write_u16_at(11, f.num_regs);
-    w.write_u16_at(13, f.num_local_cells);
-    w.write_u32_at(15, f.ic_count);
-    w.advance(FUNC_HEADER_BYTES);
+    let hdr0 = (f.name_str as u64)
+        | ((f.arity as u64) << 32)
+        | (u64::from(f.has_rest) << 48)
+        | (u64::from(f.is_arrow) << 56);
+    let hdr1 = u64::from(f.is_generator)
+        | (u64::from(f.is_async) << 8)
+        | (u64::from(f.uses_arguments) << 16)
+        | ((f.num_regs as u64) << 24)
+        | ((f.num_local_cells as u64) << 40);
+    w.write_u64_at(0, hdr0);
+    w.write_u64_at(8, hdr1);
 
-    w.write_u32(f.captured_params.len() as u32);
-    for &(param, cell) in &f.captured_params {
-        w.write_u16_at(0, param);
-        w.write_u16_at(2, cell);
-        w.advance(CAPTURED_PARAM_BYTES);
+    if (f.captured_params.len() | f.upvalues.len() | f.handlers.len() | f.return_handlers.len())
+        == 0
+    {
+        w.write_u64_at(15, f.ic_count as u64);
+        w.write_u64_at(23, 0);
+        w.write_u64_at(31, (f.code.len() as u32 as u64) << 32);
+        w.advance(FUNC_MIN_BYTES);
+    } else {
+        w.write_u32_at(15, f.ic_count);
+        w.advance(FUNC_HEADER_BYTES);
+
+        w.write_u32(f.captured_params.len() as u32);
+        for &(param, cell) in &f.captured_params {
+            w.write_u32_at(0, (param as u32) | ((cell as u32) << 16));
+            w.advance(CAPTURED_PARAM_BYTES);
+        }
+
+        w.write_u32(f.upvalues.len() as u32);
+        for &uv in &f.upvalues {
+            w.write_u32_at(0, u32::from(uv.is_local) | ((uv.index as u32) << 8));
+            w.advance(UPVALUE_BYTES);
+        }
+
+        w.write_u32(f.handlers.len() as u32);
+        for &h in &f.handlers {
+            w.write_u64_at(0, (h.try_start as u64) | ((h.try_end as u64) << 32));
+            w.write_u64_at(8, (h.catch_pc as u64) | ((h.catch_reg as u64) << 32));
+            w.advance(HANDLER_BYTES);
+        }
+
+        w.write_u32(f.return_handlers.len() as u32);
+        for &rh in &f.return_handlers {
+            w.write_u64_at(0, (rh.try_start as u64) | ((rh.try_end as u64) << 32));
+            w.write_u64_at(8, (rh.handler_pc as u64) | ((rh.ret_reg as u64) << 32));
+            w.advance(HANDLER_BYTES);
+        }
+
+        w.write_u32(f.code.len() as u32);
     }
 
-    w.write_u32(f.upvalues.len() as u32);
-    for &uv in &f.upvalues {
-        w.write_u8_at(0, u8::from(uv.is_local));
-        w.write_u16_at(1, uv.index);
-        w.advance(UPVALUE_BYTES);
-    }
-
-    w.write_u32(f.handlers.len() as u32);
-    for &h in &f.handlers {
-        w.write_u32_at(0, h.try_start);
-        w.write_u32_at(4, h.try_end);
-        w.write_u32_at(8, h.catch_pc);
-        w.write_u16_at(12, h.catch_reg);
-        w.advance(HANDLER_BYTES);
-    }
-
-    w.write_u32(f.return_handlers.len() as u32);
-    for &rh in &f.return_handlers {
-        w.write_u32_at(0, rh.try_start);
-        w.write_u32_at(4, rh.try_end);
-        w.write_u32_at(8, rh.handler_pc);
-        w.write_u16_at(12, rh.ret_reg);
-        w.advance(HANDLER_BYTES);
-    }
-
-    w.write_u32(f.code.len() as u32);
-    for &instr in &f.code {
+    for instr in &f.code {
         encode_instr(w, instr);
     }
 }
@@ -372,119 +386,367 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
 }
 
 #[inline(always)]
-fn encode_instr(w: &mut BufWriter<'_>, instr: Instr) {
-    match instr {
-        Instr::LoadConst { dst, idx } => w.write_op_u16_u32(0, dst, idx),
-        Instr::LoadInt { dst, imm } => w.write_op_u16_u32(1, dst, imm as u32),
-        Instr::LoadUndef { dst } => w.write_op_u16(2, dst),
-        Instr::LoadNull { dst } => w.write_op_u16(3, dst),
-        Instr::LoadTrue { dst } => w.write_op_u16(4, dst),
-        Instr::LoadFalse { dst } => w.write_op_u16(5, dst),
-        Instr::LoadThis { dst } => w.write_op_u16(6, dst),
-        Instr::Move { dst, src } => w.write_op_u16x2(7, dst, src),
-        Instr::GetGlobal { dst, name } => w.write_op_u16_u32(8, dst, name),
-        Instr::SetGlobal { name, src } => w.write_op_u32_u16(9, name, src),
-        Instr::GetUpval { dst, idx } => w.write_op_u16x2(10, dst, idx),
-        Instr::SetUpval { idx, src } => w.write_op_u16x2(11, idx, src),
-        Instr::GetLocalCell { dst, slot } => w.write_op_u16x2(12, dst, slot),
-        Instr::SetLocalCell { slot, src } => w.write_op_u16x2(13, slot, src),
-        Instr::Add { dst, lhs, rhs } => w.write_op_u16x3(14, dst, lhs, rhs),
-        Instr::AddIntImm { dst, lhs, imm } => w.write_op_u16x3(15, dst, lhs, imm as u16),
-        Instr::Sub { dst, lhs, rhs } => w.write_op_u16x3(16, dst, lhs, rhs),
-        Instr::SubIntImm { dst, lhs, imm } => w.write_op_u16x3(17, dst, lhs, imm as u16),
-        Instr::Mul { dst, lhs, rhs } => w.write_op_u16x3(18, dst, lhs, rhs),
-        Instr::Div { dst, lhs, rhs } => w.write_op_u16x3(19, dst, lhs, rhs),
-        Instr::Rem { dst, lhs, rhs } => w.write_op_u16x3(20, dst, lhs, rhs),
-        Instr::Pow { dst, lhs, rhs } => w.write_op_u16x3(21, dst, lhs, rhs),
-        Instr::Neg { dst, src } => w.write_op_u16x2(22, dst, src),
-        Instr::BitNot { dst, src } => w.write_op_u16x2(23, dst, src),
-        Instr::BitAnd { dst, lhs, rhs } => w.write_op_u16x3(24, dst, lhs, rhs),
-        Instr::BitOr { dst, lhs, rhs } => w.write_op_u16x3(25, dst, lhs, rhs),
-        Instr::BitXor { dst, lhs, rhs } => w.write_op_u16x3(26, dst, lhs, rhs),
-        Instr::Shl { dst, lhs, rhs } => w.write_op_u16x3(27, dst, lhs, rhs),
-        Instr::Shr { dst, lhs, rhs } => w.write_op_u16x3(28, dst, lhs, rhs),
-        Instr::Ushr { dst, lhs, rhs } => w.write_op_u16x3(29, dst, lhs, rhs),
-        Instr::Inc { reg } => w.write_op_u16(30, reg),
-        Instr::Dec { reg } => w.write_op_u16(31, reg),
-        Instr::ToNumber { dst, src } => w.write_op_u16x2(32, dst, src),
-        Instr::Not { dst, src } => w.write_op_u16x2(33, dst, src),
-        Instr::TypeOf { dst, src } => w.write_op_u16x2(34, dst, src),
-        Instr::StrictEq { dst, lhs, rhs } => w.write_op_u16x3(35, dst, lhs, rhs),
-        Instr::StrictNe { dst, lhs, rhs } => w.write_op_u16x3(36, dst, lhs, rhs),
-        Instr::Eq { dst, lhs, rhs } => w.write_op_u16x3(37, dst, lhs, rhs),
-        Instr::Ne { dst, lhs, rhs } => w.write_op_u16x3(38, dst, lhs, rhs),
-        Instr::Lt { dst, lhs, rhs } => w.write_op_u16x3(39, dst, lhs, rhs),
-        Instr::Le { dst, lhs, rhs } => w.write_op_u16x3(40, dst, lhs, rhs),
-        Instr::Gt { dst, lhs, rhs } => w.write_op_u16x3(41, dst, lhs, rhs),
-        Instr::Ge { dst, lhs, rhs } => w.write_op_u16x3(42, dst, lhs, rhs),
-        Instr::In { dst, lhs, rhs } => w.write_op_u16x3(43, dst, lhs, rhs),
-        Instr::InstanceOf { dst, lhs, rhs } => w.write_op_u16x3(44, dst, lhs, rhs),
+fn instr_opcode(instr: &Instr) -> u8 {
+    match *instr {
+        Instr::LoadConst { .. } => 0,
+        Instr::LoadInt { .. } => 1,
+        Instr::LoadUndef { .. } => 2,
+        Instr::LoadNull { .. } => 3,
+        Instr::LoadTrue { .. } => 4,
+        Instr::LoadFalse { .. } => 5,
+        Instr::LoadThis { .. } => 6,
+        Instr::Move { .. } => 7,
+        Instr::GetGlobal { .. } => 8,
+        Instr::SetGlobal { .. } => 9,
+        Instr::GetUpval { .. } => 10,
+        Instr::SetUpval { .. } => 11,
+        Instr::GetLocalCell { .. } => 12,
+        Instr::SetLocalCell { .. } => 13,
+        Instr::Add { .. } => 14,
+        Instr::AddIntImm { .. } => 15,
+        Instr::Sub { .. } => 16,
+        Instr::SubIntImm { .. } => 17,
+        Instr::Mul { .. } => 18,
+        Instr::Div { .. } => 19,
+        Instr::Rem { .. } => 20,
+        Instr::Pow { .. } => 21,
+        Instr::Neg { .. } => 22,
+        Instr::BitNot { .. } => 23,
+        Instr::BitAnd { .. } => 24,
+        Instr::BitOr { .. } => 25,
+        Instr::BitXor { .. } => 26,
+        Instr::Shl { .. } => 27,
+        Instr::Shr { .. } => 28,
+        Instr::Ushr { .. } => 29,
+        Instr::Inc { .. } => 30,
+        Instr::Dec { .. } => 31,
+        Instr::ToNumber { .. } => 32,
+        Instr::Not { .. } => 33,
+        Instr::TypeOf { .. } => 34,
+        Instr::StrictEq { .. } => 35,
+        Instr::StrictNe { .. } => 36,
+        Instr::Eq { .. } => 37,
+        Instr::Ne { .. } => 38,
+        Instr::Lt { .. } => 39,
+        Instr::Le { .. } => 40,
+        Instr::Gt { .. } => 41,
+        Instr::Ge { .. } => 42,
+        Instr::In { .. } => 43,
+        Instr::InstanceOf { .. } => 44,
+        Instr::Jump { .. } => 45,
+        Instr::JumpIfFalse { .. } => 46,
+        Instr::JumpIfTrue { .. } => 47,
+        Instr::JumpIfNullish { .. } => 48,
+        Instr::JumpIfNotNullish { .. } => 49,
+        Instr::LtJumpFalse { .. } => 50,
+        Instr::LeJumpFalse { .. } => 51,
+        Instr::LtIntImmJumpFalse { .. } => 52,
+        Instr::NewObject { .. } => 53,
+        Instr::NewArray { .. } => 54,
+        Instr::ArrayPush { .. } => 55,
+        Instr::ArraySpread { .. } => 56,
+        Instr::ObjectSpread { .. } => 57,
+        Instr::GetProp { .. } => 58,
+        Instr::SetProp { .. } => 59,
+        Instr::GetElem { .. } => 60,
+        Instr::SetElem { .. } => 61,
+        Instr::DeleteElem { .. } => 62,
+        Instr::ObjectKeys { .. } => 63,
+        Instr::SetProto { .. } => 64,
+        Instr::MakeClosure { .. } => 65,
+        Instr::Call { .. } => 66,
+        Instr::CallMethod { .. } => 67,
+        Instr::CallKnown { .. } => 68,
+        Instr::CallSpread { .. } => 69,
+        Instr::Construct { .. } => 70,
+        Instr::Return { .. } => 71,
+        Instr::Throw { .. } => 72,
+        Instr::Nop => 73,
+        Instr::DefineAccessor { .. } => 74,
+        Instr::ToString { .. } => 75,
+        Instr::GetGlobalOrUndef { .. } => 76,
+        Instr::ReboxLocalCell { .. } => 77,
+        Instr::LoadNewTarget { .. } => 78,
+        Instr::LoadArguments { .. } => 79,
+        Instr::FreezeObject { .. } => 80,
+        Instr::SetHomeObject { .. } => 81,
+        Instr::SetSuperCtor { .. } => 82,
+        Instr::SetFieldInit { .. } => 83,
+        Instr::SuperCall { .. } => 84,
+        Instr::GetSuperProp { .. } => 85,
+        Instr::GetSuperElem { .. } => 86,
+        Instr::DefinePrivate { .. } => 87,
+        Instr::GetPrivate { .. } => 88,
+        Instr::SetPrivate { .. } => 89,
+        Instr::HasPrivate { .. } => 90,
+        Instr::PushWith { .. } => 91,
+        Instr::PopWith => 92,
+        Instr::GetWithVar { .. } => 93,
+        Instr::SetWithVar { .. } => 94,
+        Instr::Dispose { .. } => 95,
+        Instr::ThrowTypeError { .. } => 96,
+        Instr::CallWithThis { .. } => 97,
+        Instr::GetIterator { .. } => 98,
+        Instr::IterStep { .. } => 99,
+        Instr::IterClose { .. } => 100,
+        Instr::Yield { .. } => 101,
+        Instr::Await { .. } => 102,
+        Instr::NewRegExp { .. } => 103,
+        Instr::ImportModule { .. } => 104,
+        Instr::DynamicImport { .. } => 105,
+        Instr::LoadImportMeta { .. } => 106,
+        Instr::ExportBinding { .. } => 107,
+        Instr::ExportStar { .. } => 108,
+        Instr::ReexportBinding { .. } => 109,
+        Instr::DefineOwnProp { .. } => 110,
+        Instr::DefineDataProp { .. } => 111,
+        Instr::ToPropKey { .. } => 112,
+        Instr::AllocPrivateBrand { .. } => 113,
+        Instr::GetTemplateObject { .. } => 114,
+        Instr::MakeSuppressedError { .. } => 115,
+    }
+}
+
+#[inline(always)]
+fn encode_instr(w: &mut BufWriter<'_>, instr: &Instr) {
+    let op = instr_opcode(instr);
+    match *instr {
+        Instr::Nop => w.write_packed_u64(73, 1),
+        Instr::PopWith => w.write_packed_u64(92, 1),
+        Instr::LoadUndef { dst: a }
+        | Instr::LoadNull { dst: a }
+        | Instr::LoadTrue { dst: a }
+        | Instr::LoadFalse { dst: a }
+        | Instr::LoadThis { dst: a }
+        | Instr::Inc { reg: a }
+        | Instr::Dec { reg: a }
+        | Instr::Return { val: a }
+        | Instr::Throw { val: a }
+        | Instr::ReboxLocalCell { slot: a }
+        | Instr::LoadNewTarget { dst: a }
+        | Instr::LoadArguments { dst: a }
+        | Instr::FreezeObject { obj: a }
+        | Instr::PushWith { obj: a }
+        | Instr::IterClose { iter: a }
+        | Instr::LoadImportMeta { dst: a }
+        | Instr::ExportStar { ns: a }
+        | Instr::AllocPrivateBrand { dst: a } => w.write_op_u16(op, a),
         Instr::Jump { target } => w.write_op_u32(45, target),
-        Instr::JumpIfFalse { cond, target } => w.write_op_u16_u32(46, cond, target),
-        Instr::JumpIfTrue { cond, target } => w.write_op_u16_u32(47, cond, target),
-        Instr::JumpIfNullish { val, target } => w.write_op_u16_u32(48, val, target),
-        Instr::JumpIfNotNullish { val, target } => w.write_op_u16_u32(49, val, target),
+        Instr::ThrowTypeError { msg } => w.write_op_u32(96, msg),
+        Instr::Move { dst: a, src: b }
+        | Instr::GetUpval { dst: a, idx: b }
+        | Instr::SetUpval { idx: a, src: b }
+        | Instr::GetLocalCell { dst: a, slot: b }
+        | Instr::SetLocalCell { slot: a, src: b }
+        | Instr::Neg { dst: a, src: b }
+        | Instr::BitNot { dst: a, src: b }
+        | Instr::ToNumber { dst: a, src: b }
+        | Instr::Not { dst: a, src: b }
+        | Instr::TypeOf { dst: a, src: b }
+        | Instr::NewObject { dst: a, cap: b }
+        | Instr::ArrayPush { arr: a, val: b }
+        | Instr::ArraySpread { arr: a, src: b }
+        | Instr::ObjectSpread { obj: a, src: b }
+        | Instr::ObjectKeys { dst: a, obj: b }
+        | Instr::SetProto { obj: a, proto: b }
+        | Instr::ToString { dst: a, src: b }
+        | Instr::SetHomeObject { func: a, home: b }
+        | Instr::SetSuperCtor {
+            func: a,
+            super_ctor: b,
+        }
+        | Instr::SetFieldInit {
+            func: a,
+            init_fn: b,
+        }
+        | Instr::GetSuperElem { dst: a, key: b }
+        | Instr::Yield { dst: a, val: b }
+        | Instr::Await { dst: a, val: b }
+        | Instr::ToPropKey { dst: a, src: b } => w.write_op_u16x2(op, a, b),
+        Instr::Add {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Sub {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Mul {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Div {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Rem {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Pow {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::BitAnd {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::BitOr {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::BitXor {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Shl {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Shr {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Ushr {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::StrictEq {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::StrictNe {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Eq {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Ne {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Lt {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Le {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Gt {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::Ge {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::In {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::InstanceOf {
+            dst: a,
+            lhs: b,
+            rhs: c,
+        }
+        | Instr::NewArray {
+            dst: a,
+            start: b,
+            count: c,
+        }
+        | Instr::GetElem {
+            dst: a,
+            obj: b,
+            key: c,
+        }
+        | Instr::SetElem {
+            obj: a,
+            key: b,
+            val: c,
+        }
+        | Instr::DeleteElem {
+            dst: a,
+            obj: b,
+            key: c,
+        }
+        | Instr::SuperCall {
+            dst: a,
+            args_start: b,
+            argc: c,
+        }
+        | Instr::IterStep {
+            dst_val: a,
+            dst_done: b,
+            iter: c,
+        }
+        | Instr::DynamicImport {
+            dst: a,
+            spec: b,
+            opts: c,
+        }
+        | Instr::DefineDataProp {
+            obj: a,
+            key: b,
+            val: c,
+        }
+        | Instr::MakeSuppressedError {
+            dst: a,
+            error: b,
+            suppressed: c,
+        } => w.write_op_u16x3(op, a, b, c),
+        Instr::AddIntImm { dst, lhs, imm } => w.write_op_u16x3(15, dst, lhs, imm as u16),
+        Instr::SubIntImm { dst, lhs, imm } => w.write_op_u16x3(17, dst, lhs, imm as u16),
+        Instr::LoadConst { dst: a, idx: b }
+        | Instr::GetGlobal { dst: a, name: b }
+        | Instr::JumpIfFalse { cond: a, target: b }
+        | Instr::JumpIfTrue { cond: a, target: b }
+        | Instr::JumpIfNullish { val: a, target: b }
+        | Instr::JumpIfNotNullish { val: a, target: b }
+        | Instr::MakeClosure {
+            dst: a,
+            proto_id: b,
+        }
+        | Instr::GetGlobalOrUndef { dst: a, name: b }
+        | Instr::GetSuperProp { dst: a, key: b }
+        | Instr::GetTemplateObject { dst: a, site_id: b } => w.write_op_u16_u32(op, a, b),
+        Instr::LoadInt { dst, imm } => w.write_op_u16_u32(1, dst, imm as u32),
+        Instr::SetGlobal { name, src } => w.write_op_u32_u16(9, name, src),
+        Instr::ExportBinding { name, val } => w.write_op_u32_u16(107, name, val),
         Instr::LtJumpFalse { lhs, rhs, target } => w.write_op_u16x2_u32(50, lhs, rhs, target),
         Instr::LeJumpFalse { lhs, rhs, target } => w.write_op_u16x2_u32(51, lhs, rhs, target),
         Instr::LtIntImmJumpFalse { lhs, imm, target } => {
             w.write_op_u16x2_u32(52, lhs, imm as u16, target);
         }
-        Instr::NewObject { dst, cap } => w.write_op_u16x2(53, dst, cap),
-        Instr::NewArray { dst, start, count } => w.write_op_u16x3(54, dst, start, count),
-        Instr::ArrayPush { arr, val } => w.write_op_u16x2(55, arr, val),
-        Instr::ArraySpread { arr, src } => w.write_op_u16x2(56, arr, src),
-        Instr::ObjectSpread { obj, src } => w.write_op_u16x2(57, obj, src),
-        Instr::GetProp { dst, obj, key, ic } => {
-            w.write_u8_at(0, 58);
-            w.write_u16_at(1, dst);
-            w.write_u16_at(3, obj);
-            w.write_u32_at(5, key);
-            w.write_u32_at(9, ic);
-            w.advance(13);
-        }
-        Instr::SetProp { obj, key, val, ic } => {
-            w.write_u8_at(0, 59);
-            w.write_u16_at(1, obj);
-            w.write_u32_at(3, key);
-            w.write_u16_at(7, val);
-            w.write_u32_at(9, ic);
-            w.advance(13);
-        }
-        Instr::GetElem { dst, obj, key } => w.write_op_u16x3(60, dst, obj, key),
-        Instr::SetElem { obj, key, val } => w.write_op_u16x3(61, obj, key, val),
-        Instr::DeleteElem { dst, obj, key } => w.write_op_u16x3(62, dst, obj, key),
-        Instr::ObjectKeys { dst, obj } => w.write_op_u16x2(63, dst, obj),
-        Instr::SetProto { obj, proto } => w.write_op_u16x2(64, obj, proto),
-        Instr::MakeClosure { dst, proto_id } => w.write_op_u16_u32(65, dst, proto_id),
         Instr::Call {
             dst,
             callee,
             args_start,
             argc,
         } => w.write_op_u16x4(66, dst, callee, args_start, argc),
-        Instr::CallMethod {
-            dst,
-            obj,
-            key,
-            args_start,
-            argc,
-            ic,
-        } => {
-            w.write_u8_at(0, 67);
-            w.write_u16_at(1, dst);
-            w.write_u16_at(3, obj);
-            w.write_u32_at(5, key);
-            w.write_u16_at(9, args_start);
-            w.write_u16_at(11, argc);
-            w.write_u32_at(13, ic);
-            w.advance(17);
-        }
-        Instr::CallKnown {
-            dst,
-            proto_id,
-            args_start,
-            argc,
-        } => w.write_op_u16_u32_u16x2(68, dst, proto_id, args_start, argc),
         Instr::CallSpread {
             dst,
             callee,
@@ -497,38 +759,71 @@ fn encode_instr(w: &mut BufWriter<'_>, instr: Instr) {
             args_start,
             argc,
         } => w.write_op_u16x4(70, dst, callee, args_start, argc),
-        Instr::Return { val } => w.write_op_u16(71, val),
-        Instr::Throw { val } => w.write_op_u16(72, val),
-        Instr::Nop => w.write_u8(73),
+        Instr::CallKnown {
+            dst,
+            proto_id,
+            args_start,
+            argc,
+        } => w.write_op_u16_u32_u16x2(68, dst, proto_id, args_start, argc),
+        Instr::SetWithVar {
+            handled,
+            name,
+            src,
+            limit,
+        } => w.write_op_u16_u32_u16x2(94, handled, name, src, limit),
+        Instr::GetPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => w.write_op_u16x3_u32(88, dst, obj, brand, slot_id),
+        Instr::HasPrivate {
+            dst,
+            obj,
+            brand,
+            slot_id,
+        } => w.write_op_u16x3_u32(90, dst, obj, brand, slot_id),
+        Instr::GetProp { dst, obj, key, ic } => {
+            w.write_u64_at(0, 58u64 | ((dst as u64) << 8) | ((obj as u64) << 24));
+            w.write_u64_at(5, (key as u64) | ((ic as u64) << 32));
+            w.advance(13);
+        }
+        Instr::SetProp { obj, key, val, ic } => {
+            w.write_u64_at(0, 59u64 | ((obj as u64) << 8) | ((key as u64) << 24));
+            w.write_u64_at(7, (val as u64) | ((ic as u64) << 16));
+            w.advance(13);
+        }
+        Instr::CallMethod {
+            dst,
+            obj,
+            key,
+            args_start,
+            argc,
+            ic,
+        } => {
+            w.write_u64_at(0, 67u64 | ((dst as u64) << 8) | ((obj as u64) << 24));
+            w.write_u64_at(
+                5,
+                (key as u64) | ((args_start as u64) << 32) | ((argc as u64) << 48),
+            );
+            w.write_u32_at(13, ic);
+            w.advance(17);
+        }
         Instr::DefineAccessor {
             obj,
             key,
             func,
             is_setter,
         } => {
-            w.write_u8_at(0, 74);
-            w.write_u16_at(1, obj);
-            w.write_u16_at(3, key);
-            w.write_u16_at(5, func);
-            w.write_u8_at(7, u8::from(is_setter));
-            w.advance(8);
+            w.write_packed_u64(
+                74u64
+                    | ((obj as u64) << 8)
+                    | ((key as u64) << 24)
+                    | ((func as u64) << 40)
+                    | (u64::from(is_setter) << 56),
+                8,
+            );
         }
-        Instr::ToString { dst, src } => w.write_op_u16x2(75, dst, src),
-        Instr::GetGlobalOrUndef { dst, name } => w.write_op_u16_u32(76, dst, name),
-        Instr::ReboxLocalCell { slot } => w.write_op_u16(77, slot),
-        Instr::LoadNewTarget { dst } => w.write_op_u16(78, dst),
-        Instr::LoadArguments { dst } => w.write_op_u16(79, dst),
-        Instr::FreezeObject { obj } => w.write_op_u16(80, obj),
-        Instr::SetHomeObject { func, home } => w.write_op_u16x2(81, func, home),
-        Instr::SetSuperCtor { func, super_ctor } => w.write_op_u16x2(82, func, super_ctor),
-        Instr::SetFieldInit { func, init_fn } => w.write_op_u16x2(83, func, init_fn),
-        Instr::SuperCall {
-            dst,
-            args_start,
-            argc,
-        } => w.write_op_u16x3(84, dst, args_start, argc),
-        Instr::GetSuperProp { dst, key } => w.write_op_u16_u32(85, dst, key),
-        Instr::GetSuperElem { dst, key } => w.write_op_u16x2(86, dst, key),
         Instr::DefinePrivate {
             obj,
             brand,
@@ -536,67 +831,36 @@ fn encode_instr(w: &mut BufWriter<'_>, instr: Instr) {
             val,
             kind,
         } => {
-            w.write_u8_at(0, 87);
-            w.write_u16_at(1, obj);
-            w.write_u16_at(3, brand);
-            w.write_u32_at(5, slot_id);
-            w.write_u16_at(9, val);
-            w.write_u8_at(11, kind);
+            w.write_u64_at(0, 87u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
+            w.write_u64_at(
+                5,
+                (slot_id as u64) | ((val as u64) << 32) | ((kind as u64) << 48),
+            );
             w.advance(12);
         }
-        Instr::GetPrivate {
-            dst,
-            obj,
-            brand,
-            slot_id,
-        } => w.write_op_u16x3_u32(88, dst, obj, brand, slot_id),
         Instr::SetPrivate {
             obj,
             brand,
             slot_id,
             val,
         } => {
-            w.write_u8_at(0, 89);
-            w.write_u16_at(1, obj);
-            w.write_u16_at(3, brand);
-            w.write_u32_at(5, slot_id);
-            w.write_u16_at(9, val);
+            w.write_u64_at(0, 89u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
+            w.write_u64_at(5, (slot_id as u64) | ((val as u64) << 32));
             w.advance(11);
         }
-        Instr::HasPrivate {
-            dst,
-            obj,
-            brand,
-            slot_id,
-        } => w.write_op_u16x3_u32(90, dst, obj, brand, slot_id),
-        Instr::PushWith { obj } => w.write_op_u16(91, obj),
-        Instr::PopWith => w.write_u8(92),
         Instr::GetWithVar {
             dst,
             name,
             limit,
             has_lexical,
         } => {
-            w.write_u8_at(0, 93);
-            w.write_u16_at(1, dst);
-            w.write_u32_at(3, name);
-            w.write_u16_at(7, limit);
-            w.write_u8_at(9, u8::from(has_lexical));
+            w.write_u64_at(0, 93u64 | ((dst as u64) << 8) | ((name as u64) << 24));
+            w.write_u32_at(7, (limit as u32) | (u32::from(has_lexical) << 16));
             w.advance(10);
         }
-        Instr::SetWithVar {
-            handled,
-            name,
-            src,
-            limit,
-        } => w.write_op_u16_u32_u16x2(94, handled, name, src, limit),
         Instr::Dispose { reg, is_async } => {
-            w.write_u8_at(0, 95);
-            w.write_u16_at(1, reg);
-            w.write_u8_at(3, u8::from(is_async));
-            w.advance(4);
+            w.write_packed_u64(95u64 | ((reg as u64) << 8) | (u64::from(is_async) << 24), 4);
         }
-        Instr::ThrowTypeError { msg } => w.write_op_u32(96, msg),
         Instr::CallWithThis {
             dst,
             callee,
@@ -604,74 +868,44 @@ fn encode_instr(w: &mut BufWriter<'_>, instr: Instr) {
             args_start,
             argc,
         } => {
-            w.write_u8_at(0, 97);
-            w.write_u16_at(1, dst);
-            w.write_u16_at(3, callee);
-            w.write_u16_at(5, this_reg);
-            w.write_u16_at(7, args_start);
-            w.write_u16_at(9, argc);
+            w.write_u64_at(
+                0,
+                97u64 | ((dst as u64) << 8) | ((callee as u64) << 24) | ((this_reg as u64) << 40),
+            );
+            w.write_u32_at(7, (args_start as u32) | ((argc as u32) << 16));
             w.advance(11);
         }
         Instr::GetIterator { dst, src, is_async } => {
-            w.write_u8_at(0, 98);
-            w.write_u16_at(1, dst);
-            w.write_u16_at(3, src);
-            w.write_u8_at(5, u8::from(is_async));
-            w.advance(6);
+            w.write_packed_u64(
+                98u64 | ((dst as u64) << 8) | ((src as u64) << 24) | (u64::from(is_async) << 40),
+                6,
+            );
         }
-        Instr::IterStep {
-            dst_val,
-            dst_done,
-            iter,
-        } => w.write_op_u16x3(99, dst_val, dst_done, iter),
-        Instr::IterClose { iter } => w.write_op_u16(100, iter),
-        Instr::Yield { dst, val } => w.write_op_u16x2(101, dst, val),
-        Instr::Await { dst, val } => w.write_op_u16x2(102, dst, val),
         Instr::NewRegExp {
             dst,
             pattern,
             flags,
         } => {
-            w.write_u8_at(0, 103);
-            w.write_u16_at(1, dst);
-            w.write_u32_at(3, pattern);
+            w.write_u64_at(0, 103u64 | ((dst as u64) << 8) | ((pattern as u64) << 24));
             w.write_u32_at(7, flags);
             w.advance(11);
         }
         Instr::ImportModule { dst, spec, is_json } => {
-            w.write_u8_at(0, 104);
-            w.write_u16_at(1, dst);
-            w.write_u32_at(3, spec);
-            w.write_u8_at(7, u8::from(is_json));
-            w.advance(8);
+            w.write_packed_u64(
+                104u64 | ((dst as u64) << 8) | ((spec as u64) << 24) | (u64::from(is_json) << 56),
+                8,
+            );
         }
-        Instr::DynamicImport { dst, spec, opts } => w.write_op_u16x3(105, dst, spec, opts),
-        Instr::LoadImportMeta { dst } => w.write_op_u16(106, dst),
-        Instr::ExportBinding { name, val } => w.write_op_u32_u16(107, name, val),
-        Instr::ExportStar { ns } => w.write_op_u16(108, ns),
         Instr::ReexportBinding { name, ns, src_name } => {
-            w.write_u8_at(0, 109);
-            w.write_u32_at(1, name);
-            w.write_u16_at(5, ns);
+            w.write_u64_at(0, 109u64 | ((name as u64) << 8) | ((ns as u64) << 40));
             w.write_u32_at(7, src_name);
             w.advance(11);
         }
         Instr::DefineOwnProp { obj, key, val } => {
-            w.write_u8_at(0, 110);
-            w.write_u16_at(1, obj);
-            w.write_u32_at(3, key);
+            w.write_u64_at(0, 110u64 | ((obj as u64) << 8) | ((key as u64) << 24));
             w.write_u16_at(7, val);
             w.advance(9);
         }
-        Instr::DefineDataProp { obj, key, val } => w.write_op_u16x3(111, obj, key, val),
-        Instr::ToPropKey { dst, src } => w.write_op_u16x2(112, dst, src),
-        Instr::AllocPrivateBrand { dst } => w.write_op_u16(113, dst),
-        Instr::GetTemplateObject { dst, site_id } => w.write_op_u16_u32(114, dst, site_id),
-        Instr::MakeSuppressedError {
-            dst,
-            error,
-            suppressed,
-        } => w.write_op_u16x3(115, dst, error, suppressed),
     }
 }
 
@@ -1666,7 +1900,7 @@ impl<'a> BufWriter<'a> {
     fn write_u8_at(&mut self, off: usize, v: u8) {
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } > off as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
         unsafe {
             self.ptr.add(off).write(v);
         }
@@ -1676,7 +1910,7 @@ impl<'a> BufWriter<'a> {
     fn write_u16_at(&mut self, off: usize, v: u16) {
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= (off + 2) as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
         unsafe {
             self.ptr.add(off).cast::<u16>().write_unaligned(v.to_le());
         }
@@ -1686,7 +1920,7 @@ impl<'a> BufWriter<'a> {
     fn write_u32_at(&mut self, off: usize, v: u32) {
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= (off + 4) as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
         unsafe {
             self.ptr.add(off).cast::<u32>().write_unaligned(v.to_le());
         }
@@ -1696,7 +1930,8 @@ impl<'a> BufWriter<'a> {
     fn write_u64_at(&mut self, off: usize, v: u64) {
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= (off + 8) as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes, so
+        // packed writes that overshoot `advance(len)` by at most `BUF_SLACK_BYTES` stay in bounds.
         unsafe {
             self.ptr.add(off).cast::<u64>().write_unaligned(v.to_le());
         }
@@ -1706,10 +1941,16 @@ impl<'a> BufWriter<'a> {
     fn advance(&mut self, n: usize) {
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= n as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
         unsafe {
             self.ptr = self.ptr.add(n);
         }
+    }
+
+    #[inline(always)]
+    fn write_packed_u64(&mut self, word: u64, len: usize) {
+        self.write_u64_at(0, word);
+        self.advance(len);
     }
 
     #[inline(always)]
@@ -1723,7 +1964,7 @@ impl<'a> BufWriter<'a> {
         let n = bytes.len();
         #[cfg(debug_assertions)]
         debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= n as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module)` bytes which upper-bounds all writes.
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, n);
             self.ptr = self.ptr.add(n);
@@ -1738,86 +1979,63 @@ impl<'a> BufWriter<'a> {
 
     #[inline(always)]
     fn write_op_u16(&mut self, op: u8, a: u16) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.advance(3);
+        self.write_packed_u64((op as u64) | ((a as u64) << 8), 3);
     }
 
     #[inline(always)]
     fn write_op_u32(&mut self, op: u8, a: u32) {
-        self.write_u8_at(0, op);
-        self.write_u32_at(1, a);
-        self.advance(5);
+        self.write_packed_u64((op as u64) | ((a as u64) << 8), 5);
     }
 
     #[inline(always)]
     fn write_op_u16x2(&mut self, op: u8, a: u16, b: u16) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u16_at(3, b);
-        self.advance(5);
+        let ab = (a as u32) | ((b as u32) << 16);
+        self.write_packed_u64((op as u64) | ((ab as u64) << 8), 5);
     }
 
     #[inline(always)]
     fn write_op_u16x3(&mut self, op: u8, a: u16, b: u16, c: u16) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u16_at(3, b);
-        self.write_u16_at(5, c);
-        self.advance(7);
+        let bc = (b as u32) | ((c as u32) << 16);
+        self.write_op_u16_u32(op, a, bc);
     }
 
     #[inline(always)]
     fn write_op_u16_u32(&mut self, op: u8, a: u16, b: u32) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u32_at(3, b);
-        self.advance(7);
+        self.write_packed_u64((op as u64) | ((a as u64) << 8) | ((b as u64) << 24), 7);
     }
 
     #[inline(always)]
     fn write_op_u32_u16(&mut self, op: u8, a: u32, b: u16) {
-        self.write_u8_at(0, op);
-        self.write_u32_at(1, a);
-        self.write_u16_at(5, b);
-        self.advance(7);
+        self.write_packed_u64((op as u64) | ((a as u64) << 8) | ((b as u64) << 40), 7);
     }
 
     #[inline(always)]
     fn write_op_u16x2_u32(&mut self, op: u8, a: u16, b: u16, c: u32) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u16_at(3, b);
+        let ab = (a as u32) | ((b as u32) << 16);
+        self.write_u64_at(0, (op as u64) | ((ab as u64) << 8));
         self.write_u32_at(5, c);
         self.advance(9);
     }
 
     #[inline(always)]
     fn write_op_u16x4(&mut self, op: u8, a: u16, b: u16, c: u16, d: u16) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u16_at(3, b);
-        self.write_u16_at(5, c);
+        let bc = (b as u32) | ((c as u32) << 16);
+        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((bc as u64) << 24));
         self.write_u16_at(7, d);
         self.advance(9);
     }
 
     #[inline(always)]
     fn write_op_u16_u32_u16x2(&mut self, op: u8, a: u16, b: u32, c: u16, d: u16) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u32_at(3, b);
-        self.write_u16_at(7, c);
-        self.write_u16_at(9, d);
+        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((b as u64) << 24));
+        self.write_u32_at(7, (c as u32) | ((d as u32) << 16));
         self.advance(11);
     }
 
     #[inline(always)]
     fn write_op_u16x3_u32(&mut self, op: u8, a: u16, b: u16, c: u16, d: u32) {
-        self.write_u8_at(0, op);
-        self.write_u16_at(1, a);
-        self.write_u16_at(3, b);
-        self.write_u16_at(5, c);
+        let bc = (b as u32) | ((c as u32) << 16);
+        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((bc as u64) << 24));
         self.write_u32_at(7, d);
         self.advance(11);
     }
@@ -2352,10 +2570,10 @@ mod tests {
     }
 
     fn encode_single_instr(instr: Instr) -> Vec<u8> {
-        let mut raw = [MaybeUninit::<u8>::uninit(); MAX_INSTR_BYTES];
+        let mut raw = [MaybeUninit::<u8>::uninit(); MAX_INSTR_BYTES + BUF_SLACK_BYTES];
         let len = {
             let mut w = BufWriter::new(&mut raw);
-            encode_instr(&mut w, instr);
+            encode_instr(&mut w, &instr);
             w.written()
         };
         raw[..len]
@@ -3271,6 +3489,418 @@ mod tests {
             decode_module_inner(bytes).map(|_| ()),
             decode_module(bytes).is_err(),
         )
+    }
+
+    fn empty_metadata_function(code: Vec<Instr>) -> FunctionProto {
+        FunctionProto {
+            name_str: 0x1122_3344,
+            arity: 0x5566,
+            has_rest: true,
+            is_arrow: true,
+            is_generator: false,
+            is_async: true,
+            uses_arguments: true,
+            num_regs: 0x7788,
+            num_local_cells: 0x99aa,
+            captured_params: vec![],
+            upvalues: vec![],
+            ic_count: 0xbbcc_ddee,
+            handlers: vec![],
+            return_handlers: vec![],
+            code,
+        }
+    }
+
+    fn module_with_function(func: FunctionProto) -> CompiledModule {
+        CompiledModule {
+            strings: vec![],
+            constants: vec![],
+            functions: vec![func],
+            template_sites: vec![],
+            module_deps: vec![],
+        }
+    }
+
+    #[test]
+    fn packed_encoding_payload_sizes_and_metadata() {
+        // Verify exact little-endian wire bytes and round-trip across all instruction payload sizes.
+        let b1 = encode_single_instr(Instr::Nop);
+        assert_eq!(b1, vec![73]);
+
+        let b3 = encode_single_instr(Instr::LoadUndef { dst: 0x1234 });
+        assert_eq!(b3, vec![2, 0x34, 0x12]);
+
+        let b4 = encode_single_instr(Instr::Dispose {
+            reg: 0x1234,
+            is_async: true,
+        });
+        assert_eq!(b4, vec![95, 0x34, 0x12, 1]);
+
+        let b5_u32 = encode_single_instr(Instr::Jump {
+            target: 0x1234_5678,
+        });
+        assert_eq!(b5_u32, vec![45, 0x78, 0x56, 0x34, 0x12]);
+
+        let b5_u16x2 = encode_single_instr(Instr::Move {
+            dst: 0x1234,
+            src: 0x5678,
+        });
+        assert_eq!(b5_u16x2, vec![7, 0x34, 0x12, 0x78, 0x56]);
+
+        let b6 = encode_single_instr(Instr::GetIterator {
+            dst: 0x1234,
+            src: 0x5678,
+            is_async: true,
+        });
+        assert_eq!(b6, vec![98, 0x34, 0x12, 0x78, 0x56, 1]);
+
+        let b7_u16x3 = encode_single_instr(Instr::Add {
+            dst: 0x1234,
+            lhs: 0x5678,
+            rhs: 0x9abc,
+        });
+        assert_eq!(b7_u16x3, vec![14, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]);
+
+        let b7_u16_u32 = encode_single_instr(Instr::LoadConst {
+            dst: 0x1234,
+            idx: 0x5678_9abc,
+        });
+        assert_eq!(b7_u16_u32, vec![0, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56]);
+
+        let b7_u32_u16 = encode_single_instr(Instr::SetGlobal {
+            name: 0x1234_5678,
+            src: 0x9abc,
+        });
+        assert_eq!(b7_u32_u16, vec![9, 0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a]);
+
+        let b8_acc = encode_single_instr(Instr::DefineAccessor {
+            obj: 0x1234,
+            key: 0x5678,
+            func: 0x9abc,
+            is_setter: true,
+        });
+        assert_eq!(b8_acc, vec![74, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 1]);
+
+        let b8_imp = encode_single_instr(Instr::ImportModule {
+            dst: 0x1234,
+            spec: 0x5678_9abc,
+            is_json: true,
+        });
+        assert_eq!(b8_imp, vec![104, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 1]);
+
+        let b9_cmp = encode_single_instr(Instr::LtJumpFalse {
+            lhs: 0x1234,
+            rhs: 0x5678,
+            target: 0x9abc_def0,
+        });
+        assert_eq!(
+            b9_cmp,
+            vec![50, 0x34, 0x12, 0x78, 0x56, 0xf0, 0xde, 0xbc, 0x9a]
+        );
+
+        let b9_call = encode_single_instr(Instr::Call {
+            dst: 0x1234,
+            callee: 0x5678,
+            args_start: 0x9abc,
+            argc: 0xdef0,
+        });
+        assert_eq!(
+            b9_call,
+            vec![66, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde]
+        );
+
+        let b9_prop = encode_single_instr(Instr::DefineOwnProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+        });
+        assert_eq!(
+            b9_prop,
+            vec![110, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde]
+        );
+
+        let b10 = encode_single_instr(Instr::GetWithVar {
+            dst: 0x1234,
+            name: 0x5678_9abc,
+            limit: 0xdef0,
+            has_lexical: true,
+        });
+        assert_eq!(
+            b10,
+            vec![93, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde, 1]
+        );
+
+        let b11_known = encode_single_instr(Instr::CallKnown {
+            dst: 0x1234,
+            proto_id: 0x5678_9abc,
+            args_start: 0xdef0,
+            argc: 0x1357,
+        });
+        assert_eq!(
+            b11_known,
+            vec![
+                68, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde, 0x57, 0x13
+            ]
+        );
+
+        let b11_getp = encode_single_instr(Instr::GetPrivate {
+            dst: 0x1234,
+            obj: 0x5678,
+            brand: 0x9abc,
+            slot_id: 0xdef0_1357,
+        });
+        assert_eq!(
+            b11_getp,
+            vec![
+                88, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0x57, 0x13, 0xf0, 0xde
+            ]
+        );
+
+        let b11_setp = encode_single_instr(Instr::SetPrivate {
+            obj: 0x1234,
+            brand: 0x5678,
+            slot_id: 0x9abc_def0,
+            val: 0x1357,
+        });
+        assert_eq!(
+            b11_setp,
+            vec![
+                89, 0x34, 0x12, 0x78, 0x56, 0xf0, 0xde, 0xbc, 0x9a, 0x57, 0x13
+            ]
+        );
+
+        let b11_cwt = encode_single_instr(Instr::CallWithThis {
+            dst: 0x1234,
+            callee: 0x5678,
+            this_reg: 0x9abc,
+            args_start: 0xdef0,
+            argc: 0x1357,
+        });
+        assert_eq!(
+            b11_cwt,
+            vec![
+                97, 0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde, 0x57, 0x13
+            ]
+        );
+
+        let b11_re = encode_single_instr(Instr::NewRegExp {
+            dst: 0x1234,
+            pattern: 0x5678_9abc,
+            flags: 0xdef0_1357,
+        });
+        assert_eq!(
+            b11_re,
+            vec![
+                103, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0x57, 0x13, 0xf0, 0xde
+            ]
+        );
+
+        let b11_reexp = encode_single_instr(Instr::ReexportBinding {
+            name: 0x1234_5678,
+            ns: 0x9abc,
+            src_name: 0xdef0_1357,
+        });
+        assert_eq!(
+            b11_reexp,
+            vec![
+                109, 0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0x57, 0x13, 0xf0, 0xde
+            ]
+        );
+
+        let b12 = encode_single_instr(Instr::DefinePrivate {
+            obj: 0x1234,
+            brand: 0x5678,
+            slot_id: 0x9abc_def0,
+            val: 0x1357,
+            kind: 0x02,
+        });
+        assert_eq!(
+            b12,
+            vec![
+                87, 0x34, 0x12, 0x78, 0x56, 0xf0, 0xde, 0xbc, 0x9a, 0x57, 0x13, 2
+            ]
+        );
+
+        let b13_get = encode_single_instr(Instr::GetProp {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            ic: 0x1357_9bdf,
+        });
+        assert_eq!(
+            b13_get,
+            vec![
+                58, 0x34, 0x12, 0x78, 0x56, 0xf0, 0xde, 0xbc, 0x9a, 0xdf, 0x9b, 0x57, 0x13
+            ]
+        );
+
+        let b13_set = encode_single_instr(Instr::SetProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+            ic: 0x1357_9bdf,
+        });
+        assert_eq!(
+            b13_set,
+            vec![
+                59, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde, 0xdf, 0x9b, 0x57, 0x13
+            ]
+        );
+
+        let b17 = encode_single_instr(Instr::CallMethod {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            args_start: 0x1357,
+            argc: 0x9bdf,
+            ic: 0x2468_ace0,
+        });
+        assert_eq!(
+            b17,
+            vec![
+                67, 0x34, 0x12, 0x78, 0x56, 0xf0, 0xde, 0xbc, 0x9a, 0x57, 0x13, 0xdf, 0x9b, 0xe0,
+                0xac, 0x68, 0x24
+            ]
+        );
+
+        // Round-trip module with all-empty metadata fast paths and every payload size.
+        let payload_code = vec![
+            Instr::Nop,
+            Instr::LoadUndef { dst: 0x1234 },
+            Instr::Dispose {
+                reg: 0x1234,
+                is_async: true,
+            },
+            Instr::Move {
+                dst: 0x1234,
+                src: 0x5678,
+            },
+            Instr::GetIterator {
+                dst: 0x1234,
+                src: 0x5678,
+                is_async: true,
+            },
+            Instr::Add {
+                dst: 0x1234,
+                lhs: 0x5678,
+                rhs: 0x9abc,
+            },
+            Instr::DefineAccessor {
+                obj: 0x1234,
+                key: 0x5678,
+                func: 0x9abc,
+                is_setter: true,
+            },
+            Instr::Call {
+                dst: 0x1234,
+                callee: 0x5678,
+                args_start: 0x9abc,
+                argc: 0xdef0,
+            },
+            Instr::GetWithVar {
+                dst: 0x1234,
+                name: 0x5678_9abc,
+                limit: 0xdef0,
+                has_lexical: true,
+            },
+            Instr::CallKnown {
+                dst: 0x1234,
+                proto_id: 0x5678_9abc,
+                args_start: 0xdef0,
+                argc: 0x1357,
+            },
+            Instr::DefinePrivate {
+                obj: 0x1234,
+                brand: 0x5678,
+                slot_id: 0x9abc_def0,
+                val: 0x1357,
+                kind: 2,
+            },
+            Instr::GetProp {
+                dst: 0x1234,
+                obj: 0x5678,
+                key: 0x9abc_def0,
+                ic: 0x1357_9bdf,
+            },
+            Instr::SetProp {
+                obj: 0x1234,
+                key: 0x5678_9abc,
+                val: 0xdef0,
+                ic: 0x1357_9bdf,
+            },
+            Instr::CallMethod {
+                dst: 0x1234,
+                obj: 0x5678,
+                key: 0x9abc_def0,
+                args_start: 0x1357,
+                argc: 0x9bdf,
+                ic: 0x2468_ace0,
+            },
+        ];
+        assert_module_roundtrip(&module_with_function(empty_metadata_function(
+            payload_code.clone(),
+        )));
+
+        // Verify exact 19B header + 16B zero metadata tables + 4B code_len for an empty function.
+        let empty_fn_bytes = encode_single_function(&empty_metadata_function(vec![]));
+        assert_eq!(
+            empty_fn_bytes,
+            vec![
+                0x44, 0x33, 0x22, 0x11, // name_str
+                0x66, 0x55, // arity
+                1, 1, 0, 1, 1, // flags
+                0x88, 0x77, // num_regs
+                0xaa, 0x99, // num_local_cells
+                0xee, 0xdd, 0xcc, 0xbb, // ic_count
+                0, 0, 0, 0, // captured_params
+                0, 0, 0, 0, // upvalues
+                0, 0, 0, 0, // handlers
+                0, 0, 0, 0, // return_handlers
+                0, 0, 0, 0, // code
+            ]
+        );
+
+        // Verify each individual metadata table disables the empty fast path.
+        let mut with_captured = empty_metadata_function(vec![Instr::Nop]);
+        with_captured.captured_params = vec![(0x1122, 0x3344)];
+        assert_module_roundtrip(&module_with_function(with_captured));
+
+        let mut with_upvalues = empty_metadata_function(vec![Instr::Nop]);
+        with_upvalues.upvalues = vec![UpvalueDesc {
+            is_local: true,
+            index: 0x5566,
+        }];
+        assert_module_roundtrip(&module_with_function(with_upvalues));
+
+        let mut with_handlers = empty_metadata_function(vec![Instr::Nop]);
+        with_handlers.handlers = vec![ExceptionHandler {
+            try_start: 1,
+            try_end: 2,
+            catch_pc: 3,
+            catch_reg: 0x7788,
+        }];
+        assert_module_roundtrip(&module_with_function(with_handlers));
+
+        let mut with_ret_handlers = empty_metadata_function(vec![Instr::Nop]);
+        with_ret_handlers.return_handlers = vec![ReturnHandler {
+            try_start: 4,
+            try_end: 5,
+            handler_pc: 6,
+            ret_reg: 0x99aa,
+        }];
+        assert_module_roundtrip(&module_with_function(with_ret_handlers));
+
+        // Verify module-level template_sites / module_deps combinations and non-empty metadata.
+        let mut with_templates_only = module_with_function(minimal_function(payload_code.clone()));
+        with_templates_only.template_sites = vec![(vec![1, 2], vec![3, 4])];
+        assert_module_roundtrip(&with_templates_only);
+
+        let mut with_deps_only = module_with_function(minimal_function(payload_code));
+        with_deps_only.module_deps = vec![ModuleDep {
+            spec: 0x1234_5678,
+            is_json: true,
+        }];
+        assert_module_roundtrip(&with_deps_only);
     }
 
     #[test]
