@@ -415,4 +415,71 @@ mod tests {
             }
         ));
     }
+
+    fn run_both_native(src: &str) -> (String, String) {
+        let m = compile_source(src, "parity.js").unwrap();
+        let engine = AotEngine::compile(&m).unwrap();
+        assert!(engine.entry_ptr.is_some());
+        run_both(src)
+    }
+
+    #[test]
+    fn runtime_fast_paths_array_push_length_and_define_own_prop() {
+        let (vm, aot) = run_both_native(
+            "const a = []; let r = 0; for (let i = 0; i < 32; i++) r = a.push(i * 3); [r, a.length, a[0], a[31]].join(',');",
+        );
+        assert_eq!(vm, "32,32,0,93");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot("const a = Object.freeze([1, 2]); a.push(3);").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let (vm, aot) = run_both_native(
+            "const o = { vals: [], push(x) { this.vals.push(x + 1); return 99; } }; [o.push(4), o.vals[0]].join(',');",
+        );
+        assert_eq!(vm, "99,5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "const a = Object.freeze([10, 20, 30]); [a.length, ''.length, 'hello'.length, 'a😀b'.length].join(',');",
+        );
+        assert_eq!(vm, "3,0,5,4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "let sum = 0; for (let i = 0; i < 8; i++) { const o = { a: i, b: i * 2, a: i + 10 }; sum += o.a + o.b; } sum;",
+        );
+        assert_eq!(vm, "164");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native("const o = { get x() { return 1; }, x: 2 }; o.x;");
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const seen = [];\nclass Base { constructor(t) { return new Proxy(t, { defineProperty(target, k, d) { seen.push(k + ':' + d.value); return Reflect.defineProperty(target, k, d); } }); } }\nclass Sub extends Base { x = 7; }\nconst s = new Sub({}); [s.x, seen.join('|')].join(',');",
+        );
+        assert_eq!(vm, "7,x:7");
+        assert_eq!(vm, aot);
+
+        let err = eval_aot_source(
+            "class Base { constructor() { return new Proxy({}, { defineProperty() { return false; } }); } }\nclass Sub extends Base { x = 1; }\nnew Sub();",
+            "proxy_field.js",
+        )
+        .map(|(v, _)| v)
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+    }
 }

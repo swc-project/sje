@@ -413,6 +413,7 @@ pub struct JsSymbol {
 pub struct WellKnownStrings {
     pub empty: StrId,
     pub length: StrId,
+    pub push: StrId,
     pub prototype: StrId,
     pub constructor: StrId,
     pub proto_key: StrId,
@@ -676,6 +677,7 @@ impl Heap {
         let well_known = WellKnownStrings {
             empty: intern(""),
             length: intern("length"),
+            push: intern("push"),
             prototype: intern("prototype"),
             constructor: intern("constructor"),
             proto_key: intern("__proto__"),
@@ -1692,6 +1694,48 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
+    /// Updates or transitions a fast-shape object's own data property in place.
+    ///
+    /// Caller must ensure `self.get_object(oid).is_fast_shape()` is `true`.
+    /// Never allocates a `JsObject`/`JsArray`, never grows slab vectors, and never throws.
+    #[inline]
+    pub fn define_fast_shape_prop(&mut self, oid: ObjId, key: StrId, value: JsValue) {
+        let idx = oid.index();
+        let shape_id = self.objects[idx].as_ref().expect("valid ObjId").shape_id;
+        // `transitions` and `key_to_slot` are disjoint, so a cached transition hit
+        // skips `lookup_slot` on the hot object-literal / class-field construction path.
+        if let Some(&new_shape) = self.shapes.get(shape_id).transitions.get(&key) {
+            let obj = self.objects[idx].as_mut().expect("valid ObjId");
+            debug_assert!(obj.is_fast_shape());
+            obj.shape_id = new_shape;
+            obj.slots.push(value);
+            self.fast_objects[idx] = FastObjectView {
+                slots: obj.slots.as_mut_ptr() as *mut u64,
+                shape_id: new_shape,
+                flags: 0,
+            };
+            return;
+        }
+        if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
+            self.objects[idx].as_mut().expect("valid ObjId").slots[slot as usize] = value;
+        } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
+            let obj = self.objects[idx].as_mut().expect("valid ObjId");
+            debug_assert!(obj.is_fast_shape());
+            obj.shape_id = new_shape;
+            obj.slots.push(value);
+            self.fast_objects[idx] = FastObjectView {
+                slots: obj.slots.as_mut_ptr() as *mut u64,
+                shape_id: new_shape,
+                flags: 0,
+            };
+        } else {
+            self.convert_object_to_dict(oid);
+            let rare = self.get_object_mut(oid).rare_mut();
+            rare.dict.as_mut().unwrap().insert(key, value);
+            rare.dict_order.as_mut().unwrap().push(key);
+        }
+    }
+
     /// Defines an own writable, enumerable, configurable data property for a
     /// string key (`CreateDataPropertyOrThrow`), bypassing inherited setters
     /// and replacing any existing configurable own accessor.
@@ -1706,20 +1750,7 @@ impl Heap {
         if let Some(oid) = target.as_obj_id()
             && self.get_object(oid).is_fast_shape()
         {
-            let shape_id = self.get_object(oid).shape_id;
-            if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                self.get_object_mut(oid).slots[slot as usize] = value;
-            } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
-                let obj = self.get_object_mut(oid);
-                obj.shape_id = new_shape;
-                obj.slots.push(value);
-                self.sync_object_view(oid);
-            } else {
-                self.convert_object_to_dict(oid);
-                let rare = self.get_object_mut(oid).rare_mut();
-                rare.dict.as_mut().unwrap().insert(key, value);
-                rare.dict_order.as_mut().unwrap().push(key);
-            }
+            self.define_fast_shape_prop(oid, key, value);
             return Ok(());
         }
         self.create_data_property(invoker, target, PropKey::Str(key), value)
