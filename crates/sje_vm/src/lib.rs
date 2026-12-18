@@ -473,6 +473,19 @@ mod tests {
         assert_eq!(out, "9|0|1,8|1");
 
         let out = run_js(
+            "[{toString(){return 'b'}},{toString(){return 'a'}}].toSorted().map(x => x.toString()).join(',');",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = run_js("[undefined, 'b', 'a'].toSorted().map(x => String(x)).join(',');");
+        assert_eq!(out, "a,b,undefined");
+
+        let out = run_js(
+            "let err = ''; try { [Symbol('x'), 'a'].toSorted(); } catch (e) { err = e.name; } err;",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
             "Array.fromAsync([Promise.resolve(1), Promise.resolve(2)], x => x * 10).then(r => console.log(r.join(',')));",
         );
         assert_eq!(out, "10,20");

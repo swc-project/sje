@@ -1173,11 +1173,21 @@ fn array_to_sorted(
             }
         }
     } else {
-        elems.sort_by(|&a, &b| {
-            let sa = h.value_to_string(a);
-            let sb = h.value_to_string(b);
-            sa.cmp(&sb)
-        });
+        let mut defined: Vec<(JsValue, String)> = Vec::with_capacity(elems.len());
+        let mut undef_count = 0usize;
+        for v in elems {
+            if v.is_undefined() || v.is_empty() {
+                undef_count += 1;
+            } else {
+                let sid = h.to_string_checked(inv, v)?;
+                defined.push((v, h.get_str(sid).to_owned()));
+            }
+        }
+        defined.sort_by(|(_, a), (_, b)| a.encode_utf16().cmp(b.encode_utf16()));
+        let mut sorted: Vec<JsValue> = Vec::with_capacity(defined.len() + undef_count);
+        sorted.extend(defined.into_iter().map(|(v, _)| v));
+        sorted.resize(sorted.len() + undef_count, JsValue::UNDEFINED);
+        elems = sorted;
     }
     Ok(JsValue::from_arr_id(h.alloc_array(elems)))
 }
