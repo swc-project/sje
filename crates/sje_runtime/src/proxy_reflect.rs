@@ -1238,14 +1238,11 @@ impl Heap {
                         _ => JsValue::UNDEFINED,
                     };
                     let arr = self.get_array_mut(aid);
-                    let grew = idx >= arr.elements.len();
-                    if grew {
+                    if idx >= arr.elements.len() {
                         arr.elements.resize(idx + 1, JsValue::UNDEFINED);
                     }
                     arr.elements[idx] = elem_val;
-                    if grew {
-                        self.sync_array_view(aid);
-                    }
+                    self.sync_array_view(aid);
                     return Ok(true);
                 }
             }
