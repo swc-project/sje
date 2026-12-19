@@ -6074,4 +6074,56 @@ mod tests {
         };
         assert_eq!(external_gc_out, "422,422");
     }
+
+    #[test]
+    fn temporal_instant_and_now() {
+        let out = run_js("Temporal.Instant.from('2020-01-01T00:00:00.5+01:00').toString()");
+        assert_eq!(out, "2019-12-31T23:00:00.5Z");
+
+        let out = run_js("new Temporal.Instant(-1n).epochMilliseconds");
+        assert_eq!(out, "-1");
+
+        let out =
+            run_js("Temporal.Instant.fromEpochMilliseconds(1e12).epochNanoseconds === 10n ** 18n");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "Temporal.Instant.from('1970-01-01T00:00Z').add({ hours: 25 }).toString({ timeZone: '-02:30' })",
+        );
+        assert_eq!(out, "1970-01-01T22:30:00-02:30");
+
+        let out = run_js(
+            "Temporal.Instant.from('2020-01-01T00:00Z').until('2020-01-02T01:30:00.000000001Z', { largestUnit: 'hour', smallestUnit: 'minute', roundingMode: 'ceil' }).toString()",
+        );
+        assert_eq!(out, "PT25H31M");
+
+        let out = run_js(
+            "Temporal.Instant.from('2020-01-01T00:00:29.5Z').round({ smallestUnit: 'minute', roundingIncrement: 30 }).toString()",
+        );
+        assert_eq!(out, "2020-01-01T00:00:00Z");
+
+        let out = run_js("Temporal.Instant.compare('2020-01-01T00:00Z', '2020-01-01T01:00+01:00')");
+        assert_eq!(out, "0");
+
+        let out =
+            run_js("Temporal.Now.timeZoneId() + typeof Temporal.Now.instant().epochNanoseconds");
+        assert_eq!(out, "UTCbigint");
+
+        let out = run_js("Object.prototype.toString.call(Temporal.Now)");
+        assert_eq!(out, "[object Temporal.Now]");
+
+        let out = run_js_err_name("new Temporal.Instant(8640000000000000000001n)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Temporal.Instant.from('2020-01-01T00:00')");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Temporal.Instant.from('1970-01-01T00:00Z').add({ days: 1 })");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name(
+            "Temporal.Instant.prototype.toString.call(Temporal.Duration.from('PT1S'))",
+        );
+        assert_eq!(out, "TypeError");
+    }
 }
