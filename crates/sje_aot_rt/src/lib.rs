@@ -389,6 +389,7 @@ define_runtime_symbols!(
     sje_rt_throw,
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
+    sje_rt_coerce_this,
 );
 
 #[inline(always)]
@@ -843,6 +844,13 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
         }
         sje_rt_get_global_slow(ctx, idx, ver)
     }
+}
+
+/// Returns the `this` value that a non-strict function binds for the call `this` value
+/// `this_val` (ECMA-262 OrdinaryCallBindThis).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> u64 {
+    unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
 }
 
 #[unsafe(no_mangle)]
@@ -1310,8 +1318,13 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
-        if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
-            (*ctx).heap().set_object_prototype(oid, Some(pid));
+        let proto = v(proto);
+        if let Some(oid) = v(obj).as_obj_id() {
+            if let Some(pid) = proto.as_obj_id() {
+                (*ctx).heap().set_object_prototype(oid, Some(pid));
+            } else if proto.is_null() {
+                (*ctx).heap().set_object_prototype(oid, None);
+            }
         }
     }
 }
@@ -1376,7 +1389,7 @@ unsafe extern "C" fn sje_rt_make_closure(
         let vm = (*ctx).vm();
         let child = &vm.prepared().module().functions[proto_id as usize];
         let name = vm.prepared().str_ids()[child.name_str as usize];
-        let arity = child.arity;
+        let arity = child.length;
         let is_arrow = child.is_arrow;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
@@ -2009,7 +2022,7 @@ unsafe extern "C" fn sje_rt_call(
 }
 
 /// Calls `callee` from a possible direct eval call site whose static context is the module
-/// string `eval_ctx`.
+/// string `eval_ctx` and whose `this` value is `this_val`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_direct_eval(
     ctx: *mut AotContext,
@@ -2017,6 +2030,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
     args_ptr: *const u64,
     argc: u32,
     eval_ctx: u32,
+    this_val: u64,
 ) -> u64 {
     unsafe {
         let callee_val = v(callee);
@@ -2026,7 +2040,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx);
+        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx, v(this_val));
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

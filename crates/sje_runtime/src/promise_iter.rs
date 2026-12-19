@@ -1,6 +1,7 @@
 //! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
 //! Promises, AggregateError, and FIFO microtask queue.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
@@ -21,6 +22,7 @@ pub type AddEntry<'a> =
 
 pub use crate::exotic::IteratorRecord;
 
+mod chunking;
 mod concat;
 mod includes;
 mod zip;
@@ -1587,6 +1589,13 @@ impl Heap {
                 }
                 self.iterator_record_step(invoker, inner)
             }
+            IteratorHelperState::Chunks {
+                inner,
+                size,
+                exhausted,
+                ..
+            } => self.run_chunks(invoker, oid, inner, size, exhausted),
+            IteratorHelperState::Windows { .. } => self.run_windows(invoker, oid),
             IteratorHelperState::FlatMap {
                 inner,
                 callback,
@@ -1678,6 +1687,8 @@ impl IteratorHelperState {
             | Self::Filter { status, .. }
             | Self::Take { status, .. }
             | Self::Drop { status, .. }
+            | Self::Chunks { status, .. }
+            | Self::Windows { status, .. }
             | Self::FlatMap { status, .. }
             | Self::Concat { status, .. } => status,
             Self::Wrap { .. } => unreachable!(),
@@ -1689,6 +1700,7 @@ impl IteratorHelperState {
         // Keep the inner iterator rooted until all close callbacks have returned.
         match self {
             Self::FlatMap { current_inner, .. } => *current_inner = None,
+            Self::Windows { buffer, .. } => *buffer = VecDeque::new(),
             Self::Concat {
                 iterables, current, ..
             } => {
@@ -1968,6 +1980,8 @@ fn install_iterator_builtins(heap: &mut Heap) {
         ("includes", 1, includes::iter_helper_includes),
         ("every", 1, iter_helper_every),
         ("find", 1, iter_helper_find),
+        ("chunks", 1, chunking::iter_helper_chunks),
+        ("windows", 1, chunking::iter_helper_windows),
     ];
     for &(name, arity, func) in methods {
         define_builtin_method(heap, iter_proto, name, arity, func);
@@ -2311,6 +2325,13 @@ fn iterator_helper_return(
             | IteratorHelperState::Filter { inner, .. }
             | IteratorHelperState::Take { inner, .. }
             | IteratorHelperState::Drop { inner, .. } => (Some(inner), None),
+            // An exhausted helper has no underlying iterator left to close.
+            IteratorHelperState::Chunks {
+                inner, exhausted, ..
+            }
+            | IteratorHelperState::Windows {
+                inner, exhausted, ..
+            } => ((!exhausted).then_some(inner), None),
             IteratorHelperState::FlatMap {
                 inner,
                 current_inner,
