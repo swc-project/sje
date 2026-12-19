@@ -2939,28 +2939,6 @@ fn i32_decimal_len(n: i32) -> usize {
     neg + digits
 }
 
-#[inline]
-fn fmt_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {
-    let neg = n < 0;
-    let mut v = n.unsigned_abs();
-    let mut idx = buf.len();
-    if v == 0 {
-        idx -= 1;
-        buf[idx] = b'0';
-    } else {
-        while v != 0 {
-            idx -= 1;
-            buf[idx] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        if neg {
-            idx -= 1;
-            buf[idx] = b'-';
-        }
-    }
-    core::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits")
-}
-
 fn array_join(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3014,7 +2992,7 @@ fn array_join(
         }
         if let Some(i) = el.as_i32() {
             let mut buf = [0u8; 12];
-            let s = fmt_i32_buf(i, &mut buf);
+            let s = sje_value::format_i32_buf(i, &mut buf);
             return Ok(JsValue::from_str_id(heap.alloc_str_with_ascii(s, true)));
         }
         if el.as_f64_only().is_some() || el.is_bigint() {
@@ -3034,32 +3012,112 @@ fn array_join(
         let elems = &heap.get_array(aid).elements;
         if elems.len() >= len {
             let slice = &elems[..len];
-            let mut total_len = sep_str.len().saturating_mul(len - 1);
+            let (mut total_len, mut len_overflow) = sep_str.len().overflowing_mul(len - 1);
             let mut all_ascii = sep_is_ascii;
+            let mut all_strings = true;
             let mut has_other = false;
             let mut fast_ok = true;
             for &el in slice {
                 if let Some(sid) = el.as_str_id() {
                     let js_str = heap.get_string(sid);
-                    total_len = total_len.saturating_add(js_str.data.len());
+                    let (next, ovf) = total_len.overflowing_add(js_str.data.len());
+                    total_len = next;
+                    len_overflow |= ovf;
                     all_ascii &= js_str.is_ascii;
-                } else if let Some(i) = el.as_i32() {
-                    total_len = total_len.saturating_add(i32_decimal_len(i));
-                } else if el.is_nullish() {
-                    // Nullish elements contribute an empty string.
-                } else if let Some(b) = el.as_bool() {
-                    total_len = total_len.saturating_add(if b { 4 } else { 5 });
-                } else if el.as_f64_only().is_some() || el.is_bigint() {
-                    has_other = true;
-                    total_len = total_len.saturating_add(16);
                 } else {
-                    fast_ok = false;
-                    break;
+                    all_strings = false;
+                    if let Some(i) = el.as_i32() {
+                        let (next, ovf) = total_len.overflowing_add(i32_decimal_len(i));
+                        total_len = next;
+                        len_overflow |= ovf;
+                    } else if el.is_nullish() {
+                        // Nullish elements contribute an empty string.
+                    } else if let Some(b) = el.as_bool() {
+                        let (next, ovf) = total_len.overflowing_add(if b { 4 } else { 5 });
+                        total_len = next;
+                        len_overflow |= ovf;
+                    } else if el.as_f64_only().is_some() || el.is_bigint() {
+                        has_other = true;
+                        let (next, ovf) = total_len.overflowing_add(16);
+                        total_len = next;
+                        len_overflow |= ovf;
+                    } else {
+                        fast_ok = false;
+                        break;
+                    }
                 }
             }
-            if fast_ok {
+            if fast_ok && !len_overflow {
                 if !has_other && total_len == 0 {
                     return Ok(JsValue::from_str_id(heap.well_known.empty));
+                }
+
+                if all_strings {
+                    let sep_bytes = sep_str.as_bytes();
+                    let mut buf = Vec::<u8>::with_capacity(total_len);
+                    // SAFETY:
+                    // - Pass 1 verified every element in `slice` is a string handle and summed
+                    //   `sep_bytes.len() * (slice.len() - 1) + sum(elem.len()) == total_len`
+                    //   without overflow, and `heap` has not been mutated since Pass 1.
+                    // - `buf` has capacity at least `total_len`, so writing `total_len` bytes
+                    //   stays in bounds and never overlaps the borrowed heap strings or separator.
+                    // - Every copied slice comes from a valid UTF-8 `&str`, so the resulting
+                    //   `total_len` bytes are valid UTF-8.
+                    let out = unsafe {
+                        let mut dst = buf.as_mut_ptr();
+                        let first = heap
+                            .get_string(slice[0].as_str_id().unwrap_unchecked())
+                            .data
+                            .as_bytes();
+                        std::ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
+                        dst = dst.add(first.len());
+
+                        if sep_bytes.is_empty() {
+                            for &el in &slice[1..] {
+                                let s = heap
+                                    .get_string(el.as_str_id().unwrap_unchecked())
+                                    .data
+                                    .as_bytes();
+                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                dst = dst.add(s.len());
+                            }
+                        } else if sep_bytes.len() == 1 {
+                            let sep_byte = sep_bytes[0];
+                            for &el in &slice[1..] {
+                                *dst = sep_byte;
+                                dst = dst.add(1);
+                                let s = heap
+                                    .get_string(el.as_str_id().unwrap_unchecked())
+                                    .data
+                                    .as_bytes();
+                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                dst = dst.add(s.len());
+                            }
+                        } else {
+                            for &el in &slice[1..] {
+                                std::ptr::copy_nonoverlapping(
+                                    sep_bytes.as_ptr(),
+                                    dst,
+                                    sep_bytes.len(),
+                                );
+                                dst = dst.add(sep_bytes.len());
+                                let s = heap
+                                    .get_string(el.as_str_id().unwrap_unchecked())
+                                    .data
+                                    .as_bytes();
+                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                dst = dst.add(s.len());
+                            }
+                        }
+
+                        debug_assert_eq!(dst.offset_from(buf.as_ptr()) as usize, total_len);
+                        buf.set_len(total_len);
+                        String::from_utf8_unchecked(buf)
+                    };
+
+                    return Ok(JsValue::from_str_id(
+                        heap.alloc_string_with_ascii(out, all_ascii),
+                    ));
                 }
 
                 let mut out = String::with_capacity(total_len);
@@ -3068,7 +3126,7 @@ fn array_join(
                     if let Some(sid) = el.as_str_id() {
                         out.push_str(&heap.get_string(sid).data);
                     } else if let Some(i) = el.as_i32() {
-                        out.push_str(fmt_i32_buf(i, i32_buf));
+                        out.push_str(sje_value::format_i32_buf(i, i32_buf));
                     } else if el.is_nullish() {
                         // Nullish elements contribute an empty string.
                     } else if let Some(b) = el.as_bool() {

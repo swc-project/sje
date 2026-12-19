@@ -11,8 +11,8 @@ use std::{
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Block, FuncRef, Function, InstBuilder, MachMemFlags, Signature, StackSlot,
-        StackSlotData, StackSlotKind, Value,
+        AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, Signature,
+        StackSlot, StackSlotData, StackSlotKind, Value,
         condcodes::{FloatCC, IntCC},
         types,
     },
@@ -1250,6 +1250,17 @@ pub fn compile_to_cranelift<M: Module>(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
+            } else if let Some((cl_ffid, _)) = f64_twins[proto_id] {
+                lower_pure_f64_wrapper(
+                    proto_id as u32,
+                    proto,
+                    cl_ffid,
+                    &mut helpers,
+                    cl_module,
+                    &mut scratch.ctx,
+                    &mut scratch.fb_ctx,
+                    ptr_ty,
+                )?;
             } else {
                 lower_function(
                     compiled,
@@ -1257,7 +1268,6 @@ pub fn compile_to_cranelift<M: Module>(
                     proto,
                     &fn_ids,
                     i32_fn_ids[proto_id],
-                    f64_twins[proto_id].as_ref().map(|&(fid, _)| fid),
                     &mut helpers,
                     cl_module,
                     scratch,
@@ -1652,6 +1662,96 @@ fn lower_pure_i32_wrapper<M: Module>(
     b.ins().return_(&[boxed]);
 
     // Cold VM fallback: pure-i32 functions never read `this` and callers
+    // already root arguments, so no RootFrame is needed here.
+    b.switch_to_block(fallback_blk);
+    let args_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        u32::from(proto.arity) * 8,
+        3,
+    ));
+    for i in 0..proto.arity as usize {
+        b.ins()
+            .stack_store(ptr_ty, entry_params[2 + i], args_slot, (i as i32) * 8);
+    }
+    let args_ptr = b.ins().stack_addr(ptr_ty, args_slot, 0);
+    let pid = b.ins().iconst(types::I32, proto_id as i64);
+    let cnt = b.ins().iconst(types::I32, proto.arity as i64);
+    let call = b.ins().call(call_known, &[ctx_val, pid, args_ptr, cnt]);
+    let res = b.inst_results(call)[0];
+    b.ins().return_(&[res]);
+
+    b.seal_all_blocks();
+    b.finalize(cl_module.target_config());
+    Ok(())
+}
+
+/// Lowers a lean NaN-boxed wrapper for a pure-`f64` looping function:
+/// dispatches directly to its unboxed `f64` twin when all arguments are
+/// numeric (or unconditionally when `arity == 0`), and falls back to the VM
+/// interpreter via `sje_rt_call_known` on non-numeric arguments.
+#[allow(clippy::too_many_arguments)]
+fn lower_pure_f64_wrapper<M: Module>(
+    proto_id: u32,
+    proto: &FunctionProto,
+    f64_twin: ClFuncId,
+    helpers: &mut HelperTable,
+    cl_module: &mut M,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    ptr_ty: types::Type,
+) -> Result<(), String> {
+    let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let twin_ref = cl_module.declare_func_in_func(f64_twin, b.func);
+
+    // A 0-arity `f64` twin never deopts and needs no argument type guard, so
+    // no VM fallback is needed.
+    if proto.arity == 0 {
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+        b.switch_to_block(entry_block);
+        let call = b.ins().call(twin_ref, &[]);
+        let res_f64 = b.inst_results(call)[0];
+        let boxed = emit_box_number(&mut b, res_f64);
+        b.ins().return_(&[boxed]);
+        b.seal_all_blocks();
+        b.finalize(cl_module.target_config());
+        return Ok(());
+    }
+
+    let call_known_id = helpers.get_or_declare(cl_module, Helper::CallKnown)?;
+    let call_known = cl_module.declare_func_in_func(call_known_id, b.func);
+
+    let entry_block = b.create_block();
+    let fast_call_blk = b.create_block();
+    let fallback_blk = b.create_block();
+    b.set_cold_block(fallback_blk);
+
+    b.append_block_params_for_function_params(entry_block);
+    b.switch_to_block(entry_block);
+
+    let params_slice = b.block_params(entry_block);
+    let mut entry_params = [params_slice[0]; 2 + MAX_DIRECT_ARITY as usize];
+    entry_params[..params_slice.len()].copy_from_slice(params_slice);
+    let ctx_val = entry_params[0];
+
+    let mut all_num = emit_is_number(&mut b, entry_params[2]);
+    for i in 1..proto.arity as usize {
+        let ok = emit_is_number(&mut b, entry_params[2 + i]);
+        all_num = b.ins().band(all_num, ok);
+    }
+    b.ins().brif(all_num, fast_call_blk, &[], fallback_blk, &[]);
+
+    b.switch_to_block(fast_call_blk);
+    let mut f64_args = [ctx_val; MAX_DIRECT_ARITY as usize];
+    for i in 0..proto.arity as usize {
+        f64_args[i] = emit_number_to_f64(&mut b, entry_params[2 + i]);
+    }
+    let call = b.ins().call(twin_ref, &f64_args[..proto.arity as usize]);
+    let res_f64 = b.inst_results(call)[0];
+    let boxed = emit_box_number(&mut b, res_f64);
+    b.ins().return_(&[boxed]);
+
+    // Cold VM fallback: pure-f64 functions never read `this` and callers
     // already root arguments, so no RootFrame is needed here.
     b.switch_to_block(fallback_blk);
     let args_slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -2117,7 +2217,6 @@ fn lower_function<M: Module>(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
-    f64_twin: Option<ClFuncId>,
     helpers: &mut HelperTable,
     cl_module: &mut M,
     scratch: &mut CompilerScratch,
@@ -2125,24 +2224,6 @@ fn lower_function<M: Module>(
 ) -> Result<(), String> {
     let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
     let i32_twin_ref = i32_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
-    let f64_twin_ref = f64_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
-
-    // A 0-arity `f64` twin never deopts and needs no argument type guard, so
-    // the fallback NaN-boxed body is unreachable.
-    if let Some(twin_ref) = f64_twin_ref
-        && proto.arity == 0
-    {
-        let entry_block = b.create_block();
-        b.append_block_params_for_function_params(entry_block);
-        b.switch_to_block(entry_block);
-        let call = b.ins().call(twin_ref, &[]);
-        let res_f64 = b.inst_results(call)[0];
-        let boxed = emit_box_number(&mut b, res_f64);
-        b.ins().return_(&[boxed]);
-        b.seal_all_blocks();
-        b.finalize(cl_module.target_config());
-        return Ok(());
-    }
 
     let mut refs = FuncRefs::new(helpers, fn_ids, cl_module, &mut scratch.direct_refs);
     let pc_blocks = &mut scratch.pc_blocks;
@@ -2161,11 +2242,6 @@ fn lower_function<M: Module>(
     pc_blocks.clear();
     pc_blocks.resize(proto.code.len() + 1, None);
     let entry_block = b.create_block();
-    // `init_block` defines the registers and links the root frame once per call.
-    // `body_block` holds the first instruction, which a loop can jump back to.
-    let init_block = b.create_block();
-    let body_block = b.create_block();
-    pc_blocks[0] = Some(body_block);
     for &instr in &proto.code {
         if let Some(t) = instr_jump_target(instr) {
             let t = t as usize;
@@ -2178,9 +2254,6 @@ fn lower_function<M: Module>(
     let exc_block = b.create_block();
     b.set_cold_block(exc_block);
     let uses_floats = proto_uses_floats(compiled, proto);
-    // When an `f64` twin is present, the NaN-boxed body only runs for non-number
-    // arguments; emit direct helper calls to keep codegen and object size lean.
-    let cold_fallback = f64_twin_ref.is_some();
 
     b.append_block_params_for_function_params(entry_block);
     b.switch_to_block(entry_block);
@@ -2193,7 +2266,9 @@ fn lower_function<M: Module>(
 
     // Fast prologue: if this function has an unboxed twin and all arguments
     // match its numeric domain, execute the unboxed native twin immediately.
+    // Only split an `init_block` when a twin prologue branches to it.
     if let Some(twin_ref) = i32_twin_ref {
+        let init_block = b.create_block();
         let mut all_int = emit_is_i32(&mut b, entry_params[2]);
         for i in 1..proto.arity as usize {
             let ok = emit_is_i32(&mut b, entry_params[2 + i]);
@@ -2217,30 +2292,9 @@ fn lower_function<M: Module>(
         let res_i32 = b.ins().ireduce(types::I32, raw);
         let boxed = emit_box_i32(&mut b, res_i32);
         b.ins().return_(&[boxed]);
-    } else if let Some(twin_ref) = f64_twin_ref {
-        let mut all_num = emit_is_number(&mut b, entry_params[2]);
-        for i in 1..proto.arity as usize {
-            let ok = emit_is_number(&mut b, entry_params[2 + i]);
-            all_num = b.ins().band(all_num, ok);
-        }
-        let fast_call_blk = b.create_block();
-        b.set_cold_block(init_block);
-        b.ins().brif(all_num, fast_call_blk, &[], init_block, &[]);
 
-        b.switch_to_block(fast_call_blk);
-        let mut f64_args = [ctx_val; MAX_DIRECT_ARITY as usize];
-        for i in 0..proto.arity as usize {
-            f64_args[i] = emit_number_to_f64(&mut b, entry_params[2 + i]);
-        }
-        let call = b.ins().call(twin_ref, &f64_args[..proto.arity as usize]);
-        let res_f64 = b.inst_results(call)[0];
-        let boxed = emit_box_number(&mut b, res_f64);
-        b.ins().return_(&[boxed]);
-    } else {
-        b.ins().jump(init_block, &[]);
+        b.switch_to_block(init_block);
     }
-
-    b.switch_to_block(init_block);
 
     let undef_val = b
         .ins()
@@ -2297,8 +2351,12 @@ fn lower_function<M: Module>(
         None
     };
 
-    b.ins().jump(body_block, &[]);
-    b.switch_to_block(body_block);
+    // Only split a dedicated `body_block` when PC 0 is a jump target so loops
+    // jumping back to PC 0 do not re-run register init or root-frame linking.
+    if let Some(body_block) = pc_blocks[0] {
+        b.ins().jump(body_block, &[]);
+        b.switch_to_block(body_block);
+    }
 
     let mut terminated = false;
     let code_len = proto.code.len();
@@ -2576,9 +2634,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -2606,12 +2662,7 @@ fn lower_function<M: Module>(
             Instr::AddIntImm { dst, lhs, imm } => {
                 let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
-                let res = if cold_fallback {
-                    let boxed_imm = b
-                        .ins()
-                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_arith_imm(&mut b, &roots, ctx_val, a, imm as i32, true, h, exc_block)
                 } else {
                     emit_int_arith_imm(&mut b, &roots, ctx_val, a, imm as i32, true, h, exc_block)
@@ -2622,9 +2673,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Sub)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -2652,12 +2701,7 @@ fn lower_function<M: Module>(
             Instr::SubIntImm { dst, lhs, imm } => {
                 let h = refs.helper(b.func, Helper::Sub)?;
                 let a = b.use_var(vars[lhs as usize]);
-                let res = if cold_fallback {
-                    let boxed_imm = b
-                        .ins()
-                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_arith_imm(
                         &mut b, &roots, ctx_val, a, imm as i32, false, h, exc_block,
                     )
@@ -2670,9 +2714,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Mul)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -2701,20 +2743,16 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Div)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
-                } else {
-                    emit_float_arith_binop(
-                        &mut b,
-                        &roots,
-                        ctx_val,
-                        a,
-                        c,
-                        FloatArithOp::Div,
-                        h,
-                        exc_block,
-                    )
-                };
+                let res = emit_float_arith_binop(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    a,
+                    c,
+                    FloatArithOp::Div,
+                    h,
+                    exc_block,
+                );
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Rem { dst, lhs, rhs } => {
@@ -2737,9 +2775,7 @@ fn lower_function<M: Module>(
             Instr::Neg { dst, src } => {
                 let h = refs.helper(b.func, Helper::Neg)?;
                 let a = b.use_var(vars[src as usize]);
-                let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
-                } else if uses_floats {
+                let res = if uses_floats {
                     emit_float_neg(&mut b, &roots, ctx_val, a, h, exc_block)
                 } else {
                     roots.spill_if_object(&mut b, &[a]);
@@ -2854,21 +2890,13 @@ fn lower_function<M: Module>(
             Instr::Inc { reg } => {
                 let h = refs.helper(b.func, Helper::Inc)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
-                } else {
-                    emit_int_inc_dec(&mut b, &roots, ctx_val, a, true, h, exc_block)
-                };
+                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, true, h, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::Dec { reg } => {
                 let h = refs.helper(b.func, Helper::Dec)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
-                } else {
-                    emit_int_inc_dec(&mut b, &roots, ctx_val, a, false, h, exc_block)
-                };
+                let res = emit_int_inc_dec(&mut b, &roots, ctx_val, a, false, h, exc_block);
                 b.def_var(vars[reg as usize], res);
             }
             Instr::ToNumber { dst, src } => {
@@ -2892,11 +2920,7 @@ fn lower_function<M: Module>(
             Instr::Not { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let a = b.use_var(vars[src as usize]);
-                let truthy = if cold_fallback {
-                    emit_cold_to_bool(&mut b, ctx_val, a, h)
-                } else {
-                    emit_to_bool(&mut b, ctx_val, a, h)
-                };
+                let truthy = emit_to_bool(&mut b, ctx_val, a, h);
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(truthy, f_val, t_val);
@@ -2912,11 +2936,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
-                } else {
-                    emit_strict_eq(&mut b, ctx_val, a, c, h)
-                };
+                let cond = emit_strict_eq(&mut b, ctx_val, a, c, h);
                 let res = bool_to_jsval(&mut b, cond);
                 b.def_var(vars[dst as usize], res);
             }
@@ -2924,11 +2944,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
-                } else {
-                    emit_strict_eq(&mut b, ctx_val, a, c, h)
-                };
+                let cond = emit_strict_eq(&mut b, ctx_val, a, c, h);
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(cond, f_val, t_val);
@@ -2958,9 +2974,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
-                } else if uses_floats {
+                let cond = if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThan, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThan, h)
@@ -2972,9 +2986,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, a, c, h)
-                } else if uses_floats {
+                let cond = if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, a, c, FloatCC::LessThanOrEqual, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, a, c, IntCC::SignedLessThanOrEqual, h)
@@ -2986,9 +2998,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, c, a, h)
-                } else if uses_floats {
+                let cond = if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, c, a, FloatCC::LessThan, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, c, a, IntCC::SignedLessThan, h)
@@ -3000,9 +3010,7 @@ fn lower_function<M: Module>(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
-                    emit_cold_cmp(&mut b, ctx_val, c, a, h)
-                } else if uses_floats {
+                let cond = if uses_floats {
                     emit_float_cmp(&mut b, ctx_val, c, a, FloatCC::LessThanOrEqual, h)
                 } else {
                     emit_int_cmp(&mut b, ctx_val, c, a, IntCC::SignedLessThanOrEqual, h)
@@ -3040,12 +3048,7 @@ fn lower_function<M: Module>(
                 let v = b.use_var(vars[cond as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
-                    let truthy = emit_cold_to_bool(&mut b, ctx_val, v, h);
-                    b.ins().brif(truthy, fall, &[], tgt, &[]);
-                } else {
-                    emit_to_bool_br(&mut b, ctx_val, v, h, fall, tgt);
-                }
+                emit_to_bool_br(&mut b, ctx_val, v, h, fall, tgt);
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -3057,12 +3060,7 @@ fn lower_function<M: Module>(
                 let v = b.use_var(vars[cond as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
-                    let truthy = emit_cold_to_bool(&mut b, ctx_val, v, h);
-                    b.ins().brif(truthy, tgt, &[], fall, &[]);
-                } else {
-                    emit_to_bool_br(&mut b, ctx_val, v, h, tgt, fall);
-                }
+                emit_to_bool_br(&mut b, ctx_val, v, h, tgt, fall);
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -3105,10 +3103,7 @@ fn lower_function<M: Module>(
                 let c = b.use_var(vars[rhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
-                    let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
-                    b.ins().brif(cond, fall, &[], tgt, &[]);
-                } else if uses_floats {
+                if uses_floats {
                     emit_float_cmp_br(&mut b, ctx_val, a, c, FloatCC::LessThan, h, fall, tgt);
                 } else {
                     emit_int_cmp_br(&mut b, ctx_val, a, c, IntCC::SignedLessThan, h, fall, tgt);
@@ -3125,10 +3120,7 @@ fn lower_function<M: Module>(
                 let c = b.use_var(vars[rhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
-                    let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
-                    b.ins().brif(cond, fall, &[], tgt, &[]);
-                } else if uses_floats {
+                if uses_floats {
                     emit_float_cmp_br(
                         &mut b,
                         ctx_val,
@@ -3162,13 +3154,7 @@ fn lower_function<M: Module>(
                 let a = b.use_var(vars[lhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
-                    let boxed_imm = b
-                        .ins()
-                        .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    let cond = emit_cold_cmp(&mut b, ctx_val, a, boxed_imm, h);
-                    b.ins().brif(cond, fall, &[], tgt, &[]);
-                } else if uses_floats {
+                if uses_floats {
                     emit_float_lt_imm_br(&mut b, ctx_val, a, imm as i32, h, fall, tgt);
                 } else {
                     emit_int_lt_imm_br(&mut b, ctx_val, a, imm as i32, h, fall, tgt);
@@ -3632,8 +3618,7 @@ fn emit_get_prop_ic_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, p, ic_v]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[res.into()]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -3723,8 +3708,7 @@ fn emit_set_prop_ic_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, val, p, ic_v]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
 }
@@ -3790,8 +3774,7 @@ fn emit_get_elem_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[res.into()]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -3854,8 +3837,7 @@ fn emit_set_elem_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key, val]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
 }
@@ -4011,61 +3993,17 @@ fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: Block) {
 }
 
 #[inline]
-fn emit_cold_binop(
+fn emit_exc_check_or_jump(
     b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
-    ctx: Value,
-    a: Value,
-    c: Value,
-    slow_fn: FuncRef,
-    exc_block: Block,
-) -> Value {
-    roots.spill(b);
-    let call = b.ins().call(slow_fn, &[ctx, a, c]);
-    let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    res
-}
-
-#[inline]
-fn emit_cold_unop(
-    b: &mut FunctionBuilder<'_>,
-    roots: &RootFrame,
-    ctx: Value,
-    a: Value,
-    slow_fn: FuncRef,
-    exc_block: Block,
-) -> Value {
-    roots.spill(b);
-    let call = b.ins().call(slow_fn, &[ctx, a]);
-    let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    res
-}
-
-#[inline]
-fn emit_cold_cmp(
-    b: &mut FunctionBuilder<'_>,
-    ctx: Value,
-    a: Value,
-    c: Value,
-    slow_fn: FuncRef,
-) -> Value {
-    let call = b.ins().call(slow_fn, &[ctx, a, c]);
-    let rv = b.inst_results(call)[0];
-    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
-}
-
-#[inline]
-fn emit_cold_to_bool(
-    b: &mut FunctionBuilder<'_>,
-    ctx: Value,
     val: Value,
-    slow_fn: FuncRef,
-) -> Value {
-    let call = b.ins().call(slow_fn, &[ctx, val]);
-    let rv = b.inst_results(call)[0];
-    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
+    exc_block: Block,
+    next_block: Block,
+    next_args: &[BlockArg],
+) {
+    let is_exc = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, val, EXCEPTION_SENTINEL as i64);
+    b.ins().brif(is_exc, exc_block, &[], next_block, next_args);
 }
 
 #[derive(Clone, Copy)]
@@ -4123,8 +4061,7 @@ fn emit_float_arith_binop(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4172,8 +4109,7 @@ fn emit_float_arith_imm(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4206,8 +4142,7 @@ fn emit_float_neg(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4259,8 +4194,7 @@ fn emit_int_rem(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4303,25 +4237,11 @@ fn emit_int_arith_binop(
         }
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow (or `-0.0` in Mul) without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, ci);
-    let rf = match op {
-        IntArithOp::Add => b.ins().fadd(af, cf),
-        IntArithOp::Sub => b.ins().fsub(af, cf),
-        IntArithOp::Mul => b.ins().fmul(af, cf),
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     if matches!(op, IntArithOp::Add) {
@@ -4331,8 +4251,7 @@ fn emit_int_arith_binop(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4367,25 +4286,11 @@ fn emit_int_arith_imm(
         b.ins().ssub_overflow(ai, imm_v)
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, imm_v);
-    let rf = if is_add {
-        b.ins().fadd(af, cf)
-    } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     let boxed_imm = b
@@ -4398,8 +4303,7 @@ fn emit_int_arith_imm(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4432,32 +4336,17 @@ fn emit_int_inc_dec(
         b.ins().ssub_overflow(ai, one)
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
 
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, one);
-    let rf = if is_inc {
-        b.ins().fadd(af, cf)
-    } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
-
     b.switch_to_block(slow_blk);
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4565,8 +4454,7 @@ fn emit_bit_binop(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4599,8 +4487,7 @@ fn emit_bitnot_fast(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]

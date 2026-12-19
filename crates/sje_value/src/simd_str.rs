@@ -2,6 +2,8 @@
 
 #![deny(unsafe_code)]
 
+use std::mem::MaybeUninit;
+
 use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
 #[inline]
@@ -337,18 +339,45 @@ fn for_each_byte_simd<S: Simd>(
     }
 }
 
+/// Writes a SIMD byte vector into uninitialized output memory at `dst`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `S::u8s::LEN` bytes.
+#[inline(always)]
+#[allow(unsafe_code)]
+unsafe fn write_vec_uninit<S: Simd>(v: S::u8s, dst: *mut MaybeUninit<u8>) {
+    type Lanes<S> = <<S as Simd>::u8s as SimdBase<S>>::Array;
+    const {
+        assert!(size_of::<Lanes<S>>() == S::u8s::LEN);
+    }
+    // SAFETY: Caller guarantees `dst` is valid for writes of `S::u8s::LEN` bytes,
+    // which equals `size_of::<Lanes<S>>()`. `write_unaligned` does not require
+    // alignment or initialized destination memory.
+    unsafe {
+        dst.cast::<Lanes<S>>().write_unaligned(v.to_array());
+    }
+}
+
 /// Converts ASCII uppercase bytes (`A..=Z`) to lowercase in bulk.
 pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
     if input.len() < 16 {
         return input.iter().map(u8::to_ascii_lowercase).collect();
     }
-    let mut out = vec![0u8; input.len()];
-    dispatch!(level(), simd => to_ascii_lowercase_simd(simd, input, &mut out));
+    let mut out = Vec::with_capacity(input.len());
+    let spare = &mut out.spare_capacity_mut()[..input.len()];
+    dispatch!(level(), simd => to_ascii_lowercase_simd(simd, input, spare));
+    // SAFETY: `to_ascii_lowercase_simd` writes every byte of `spare`, which has
+    // exact length `input.len()` within `out`'s allocated capacity.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(input.len());
+    }
     out
 }
 
 #[inline(always)]
-fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
+fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
     let lanes = S::u8s::LEN;
     let quad = lanes * 4;
     let bias = S::u8s::splat(simd, 128u8.wrapping_sub(b'A'));
@@ -356,8 +385,8 @@ fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
     let delta = S::u8s::splat(simd, 0x20);
 
     let mut in_quads = input.chunks_exact(quad);
-    let mut out_quads = out.chunks_exact_mut(quad);
-    for (src, dst) in (&mut in_quads).zip(&mut out_quads) {
+    let mut dst_ptr = out.as_mut_ptr();
+    for src in &mut in_quads {
         let v0 = S::u8s::from_slice(simd, &src[..lanes]);
         let v1 = S::u8s::from_slice(simd, &src[lanes..lanes * 2]);
         let v2 = S::u8s::from_slice(simd, &src[lanes * 2..lanes * 3]);
@@ -384,29 +413,42 @@ fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
             .to_vector()
             .cast_unsigned();
 
-        (v0 | (m0 & delta)).store_slice(&mut dst[..lanes]);
-        (v1 | (m1 & delta)).store_slice(&mut dst[lanes..lanes * 2]);
-        (v2 | (m2 & delta)).store_slice(&mut dst[lanes * 2..lanes * 3]);
-        (v3 | (m3 & delta)).store_slice(&mut dst[lanes * 3..]);
+        // SAFETY: `input.len() == out.len()`, and each `src` chunk covers `quad = lanes * 4`
+        // bytes, so `dst_ptr..dst_ptr.add(quad)` stays within `out`.
+        #[allow(unsafe_code)]
+        unsafe {
+            write_vec_uninit::<S>(v0 | (m0 & delta), dst_ptr);
+            write_vec_uninit::<S>(v1 | (m1 & delta), dst_ptr.add(lanes));
+            write_vec_uninit::<S>(v2 | (m2 & delta), dst_ptr.add(lanes * 2));
+            write_vec_uninit::<S>(v3 | (m3 & delta), dst_ptr.add(lanes * 3));
+            dst_ptr = dst_ptr.add(quad);
+        }
     }
 
     let mut in_chunks = in_quads.remainder().chunks_exact(lanes);
-    let mut out_chunks = out_quads.into_remainder().chunks_exact_mut(lanes);
-    for (src, dst) in (&mut in_chunks).zip(&mut out_chunks) {
+    for src in &mut in_chunks {
         let v = S::u8s::from_slice(simd, src);
         let m = (v + bias)
             .cast_signed()
             .simd_lt(limit)
             .to_vector()
             .cast_unsigned();
-        (v | (m & delta)).store_slice(dst);
+        // SAFETY: `input.len() == out.len()`, and each `src` chunk covers `lanes` bytes
+        // of the remainder, so `dst_ptr..dst_ptr.add(lanes)` stays within `out`.
+        #[allow(unsafe_code)]
+        unsafe {
+            write_vec_uninit::<S>(v | (m & delta), dst_ptr);
+            dst_ptr = dst_ptr.add(lanes);
+        }
     }
-    for (dst, &b) in out_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(in_chunks.remainder())
-    {
-        *dst = b.to_ascii_lowercase();
+    for &b in in_chunks.remainder() {
+        // SAFETY: `input.len() == out.len()`, so one byte remains in `out` for each
+        // byte in `in_chunks.remainder()`.
+        #[allow(unsafe_code)]
+        unsafe {
+            dst_ptr.write(MaybeUninit::new(b.to_ascii_lowercase()));
+            dst_ptr = dst_ptr.add(1);
+        }
     }
 }
 
@@ -415,13 +457,21 @@ pub fn to_ascii_uppercase(input: &[u8]) -> Vec<u8> {
     if input.len() < 16 {
         return input.iter().map(u8::to_ascii_uppercase).collect();
     }
-    let mut out = vec![0u8; input.len()];
-    dispatch!(level(), simd => to_ascii_uppercase_simd(simd, input, &mut out));
+    let mut out = Vec::with_capacity(input.len());
+    let spare = &mut out.spare_capacity_mut()[..input.len()];
+    dispatch!(level(), simd => to_ascii_uppercase_simd(simd, input, spare));
+    // SAFETY: `to_ascii_uppercase_simd` writes every byte of `spare`, which has
+    // exact length `input.len()` within `out`'s allocated capacity.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(input.len());
+    }
     out
 }
 
 #[inline(always)]
-fn to_ascii_uppercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
+fn to_ascii_uppercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
     let lanes = S::u8s::LEN;
     let quad = lanes * 4;
     let bias = S::u8s::splat(simd, 128u8.wrapping_sub(b'a'));
@@ -429,8 +479,8 @@ fn to_ascii_uppercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
     let delta = S::u8s::splat(simd, 0x20);
 
     let mut in_quads = input.chunks_exact(quad);
-    let mut out_quads = out.chunks_exact_mut(quad);
-    for (src, dst) in (&mut in_quads).zip(&mut out_quads) {
+    let mut dst_ptr = out.as_mut_ptr();
+    for src in &mut in_quads {
         let v0 = S::u8s::from_slice(simd, &src[..lanes]);
         let v1 = S::u8s::from_slice(simd, &src[lanes..lanes * 2]);
         let v2 = S::u8s::from_slice(simd, &src[lanes * 2..lanes * 3]);
@@ -457,29 +507,42 @@ fn to_ascii_uppercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [u8]) {
             .to_vector()
             .cast_unsigned();
 
-        (v0 ^ (m0 & delta)).store_slice(&mut dst[..lanes]);
-        (v1 ^ (m1 & delta)).store_slice(&mut dst[lanes..lanes * 2]);
-        (v2 ^ (m2 & delta)).store_slice(&mut dst[lanes * 2..lanes * 3]);
-        (v3 ^ (m3 & delta)).store_slice(&mut dst[lanes * 3..]);
+        // SAFETY: `input.len() == out.len()`, and each `src` chunk covers `quad = lanes * 4`
+        // bytes, so `dst_ptr..dst_ptr.add(quad)` stays within `out`.
+        #[allow(unsafe_code)]
+        unsafe {
+            write_vec_uninit::<S>(v0 ^ (m0 & delta), dst_ptr);
+            write_vec_uninit::<S>(v1 ^ (m1 & delta), dst_ptr.add(lanes));
+            write_vec_uninit::<S>(v2 ^ (m2 & delta), dst_ptr.add(lanes * 2));
+            write_vec_uninit::<S>(v3 ^ (m3 & delta), dst_ptr.add(lanes * 3));
+            dst_ptr = dst_ptr.add(quad);
+        }
     }
 
     let mut in_chunks = in_quads.remainder().chunks_exact(lanes);
-    let mut out_chunks = out_quads.into_remainder().chunks_exact_mut(lanes);
-    for (src, dst) in (&mut in_chunks).zip(&mut out_chunks) {
+    for src in &mut in_chunks {
         let v = S::u8s::from_slice(simd, src);
         let m = (v + bias)
             .cast_signed()
             .simd_lt(limit)
             .to_vector()
             .cast_unsigned();
-        (v ^ (m & delta)).store_slice(dst);
+        // SAFETY: `input.len() == out.len()`, and each `src` chunk covers `lanes` bytes
+        // of the remainder, so `dst_ptr..dst_ptr.add(lanes)` stays within `out`.
+        #[allow(unsafe_code)]
+        unsafe {
+            write_vec_uninit::<S>(v ^ (m & delta), dst_ptr);
+            dst_ptr = dst_ptr.add(lanes);
+        }
     }
-    for (dst, &b) in out_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(in_chunks.remainder())
-    {
-        *dst = b.to_ascii_uppercase();
+    for &b in in_chunks.remainder() {
+        // SAFETY: `input.len() == out.len()`, so one byte remains in `out` for each
+        // byte in `in_chunks.remainder()`.
+        #[allow(unsafe_code)]
+        unsafe {
+            dst_ptr.write(MaybeUninit::new(b.to_ascii_uppercase()));
+            dst_ptr = dst_ptr.add(1);
+        }
     }
 }
 

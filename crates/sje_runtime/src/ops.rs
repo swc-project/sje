@@ -1158,7 +1158,7 @@ impl Heap {
                     } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
                         let can_cache = is_own && obj.is_fast_shape();
                         Some((
-                            obj.slots[slot as usize],
+                            obj.get_slot(slot as usize),
                             can_cache.then_some((obj.shape_id, slot)),
                         ))
                     } else {
@@ -1705,7 +1705,7 @@ impl Heap {
             if obj.is_fast_shape() {
                 let shape_id = obj.shape_id;
                 if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    self.get_object_mut(obj_id).set_slot(slot as usize, value);
                     if let Some(cache) = ic {
                         cache.shape_id = shape_id;
                         cache.slot = slot;

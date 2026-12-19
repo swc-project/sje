@@ -826,7 +826,7 @@ impl Heap {
             };
             v
         } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key) {
-            obj.slots[slot as usize]
+            obj.get_slot(slot as usize)
         } else {
             return false;
         };

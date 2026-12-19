@@ -248,11 +248,123 @@ pub enum PrivateSlot {
     Accessor { get: JsValue, set: JsValue },
 }
 
-/// Lazily allocated side-table for rarely-used object state (dictionary properties,
-/// symbol properties, non-default descriptors, private fields, and exotic payloads).
+/// Number of property slots per fixed-address pool block.
+const INLINE_SLOT_CAP: usize = 4;
+/// `log2` of the number of 4-slot blocks per 32 KiB pool chunk (`1024`).
+const SLOT_CHUNK_BLOCKS_SHIFT: u32 = 10;
+/// Number of 4-slot blocks per chunk (`1024`).
+const SLOT_CHUNK_BLOCKS: usize = 1 << SLOT_CHUNK_BLOCKS_SHIFT;
+const SLOT_CHUNK_BLOCKS_MASK: usize = SLOT_CHUNK_BLOCKS - 1;
+/// Number of `JsValue` elements per chunk (`4096 * 8 = 32 KiB`).
+const SLOT_CHUNK_SLOTS: usize = SLOT_CHUNK_BLOCKS * INLINE_SLOT_CAP;
+/// Sentinel block ID for objects whose slots are spilled to `rare.overflow_slots`
+/// or cleared in dictionary mode.
+const NO_INLINE_BLOCK: u32 = u32::MAX;
+
+/// Fixed-address chunked slab pool of 4-`JsValue` property slot blocks.
 ///
-/// Packing these behind one `Option<Box<ObjectRareData>>` shrinks [`JsObject`] to 48 bytes
-/// (fitting inside one 64-byte cache line) so plain object allocations and IC lookups stay fast.
+/// Each 32 KiB chunk is allocated on the heap and stored as a raw `*mut JsValue`
+/// so growing `chunks` never moves or retags existing allocations. A block's
+/// pointer therefore stays permanently valid for [`FastObjectView::slots`]
+/// across `Heap::objects` reallocations and pool growth.
+struct ObjectSlotPool {
+    chunks: Vec<*mut JsValue>,
+    next_block: u32,
+    chunk_end_block: u32,
+    current_chunk: *mut JsValue,
+    free_blocks: Vec<u32>,
+}
+
+impl ObjectSlotPool {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            next_block: 0,
+            chunk_end_block: 0,
+            current_chunk: core::ptr::null_mut(),
+            free_blocks: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn block_ptr(&self, block_id: u32) -> *mut JsValue {
+        let chunk_idx = (block_id >> SLOT_CHUNK_BLOCKS_SHIFT) as usize;
+        let offset = ((block_id as usize) & SLOT_CHUNK_BLOCKS_MASK) * INLINE_SLOT_CAP;
+        // SAFETY: `block_id` was allocated by this pool, so `chunk_idx < self.chunks.len()`
+        // and `offset + INLINE_SLOT_CAP <= SLOT_CHUNK_SLOTS`.
+        unsafe { self.chunks[chunk_idx].add(offset) }
+    }
+
+    #[inline(always)]
+    fn alloc_block(&mut self) -> (u32, *mut JsValue) {
+        if let Some(block_id) = self.free_blocks.pop() {
+            return (block_id, self.block_ptr(block_id));
+        }
+        let block_id = self.next_block;
+        if block_id < self.chunk_end_block {
+            self.next_block = block_id + 1;
+            let offset = ((block_id as usize) & SLOT_CHUNK_BLOCKS_MASK) * INLINE_SLOT_CAP;
+            // SAFETY: `block_id < chunk_end_block` guarantees `current_chunk` is valid
+            // and `offset + INLINE_SLOT_CAP <= SLOT_CHUNK_SLOTS`.
+            let ptr = unsafe { self.current_chunk.add(offset) };
+            return (block_id, ptr);
+        }
+        self.alloc_block_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_block_slow(&mut self) -> (u32, *mut JsValue) {
+        assert!(
+            self.chunks.len() < (NO_INLINE_BLOCK as usize / SLOT_CHUNK_BLOCKS),
+            "object slot pool exhausted"
+        );
+        let chunk = vec![JsValue::UNDEFINED; SLOT_CHUNK_SLOTS].into_boxed_slice();
+        debug_assert_eq!(chunk.len(), SLOT_CHUNK_SLOTS);
+        let raw = Box::into_raw(chunk) as *mut JsValue;
+        self.chunks.push(raw);
+        self.current_chunk = raw;
+        let block_id = self.next_block;
+        self.next_block = block_id + 1;
+        self.chunk_end_block = (self.chunks.len() * SLOT_CHUNK_BLOCKS) as u32;
+        (block_id, raw)
+    }
+
+    #[inline]
+    fn free_block(&mut self, block_id: u32) {
+        debug_assert_ne!(block_id, NO_INLINE_BLOCK);
+        let ptr = self.block_ptr(block_id);
+        // SAFETY: `block_id` owns a 4-slot block in `self.chunks`; clear stale values
+        // before returning the block to `free_blocks`.
+        unsafe {
+            ptr.write(JsValue::UNDEFINED);
+            ptr.add(1).write(JsValue::UNDEFINED);
+            ptr.add(2).write(JsValue::UNDEFINED);
+            ptr.add(3).write(JsValue::UNDEFINED);
+        }
+        self.free_blocks.push(block_id);
+    }
+}
+
+impl Drop for ObjectSlotPool {
+    fn drop(&mut self) {
+        for &raw in &self.chunks {
+            // SAFETY: Every pointer in `self.chunks` was produced by
+            // `Box::into_raw(vec![...; SLOT_CHUNK_SLOTS].into_boxed_slice())`.
+            unsafe {
+                let slice = core::ptr::slice_from_raw_parts_mut(raw, SLOT_CHUNK_SLOTS);
+                drop(Box::from_raw(slice));
+            }
+        }
+    }
+}
+
+/// Lazily allocated side-table for rarely-used object state (dictionary properties,
+/// symbol properties, non-default descriptors, private fields, exotic payloads,
+/// and spilled property slots beyond the 4-slot inline pool block).
+///
+/// Packing these behind one `Option<Box<ObjectRareData>>` shrinks [`JsObject`] to 40 bytes
+/// so plain object allocations and IC lookups stay compact and cache-friendly.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRareData {
     pub dict: Option<FxHashMap<StrId, JsValue>>,
@@ -263,6 +375,9 @@ pub struct ObjectRareData {
     pub private_fields: Option<FxHashMap<u64, PrivateSlot>>,
     pub constructor_tag: Option<JsValue>,
     pub exotic: Option<ExoticObject>,
+    /// Spilled shape-mode property slots once an object exceeds 4 properties
+    /// or is pre-sized above 4 properties.
+    pub overflow_slots: Option<Vec<JsValue>>,
 }
 
 /// Bit flags packing object integrity and rare-data presence into one byte
@@ -277,39 +392,136 @@ const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
     OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_ATTRS | OBJ_FLAG_HAS_EXOTIC;
 
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
-#[derive(Clone, Debug)]
+///
+/// Up to 4 shape-mode property slots live in a fixed-address block owned by
+/// `Heap::slot_pool`; objects with 5+ shape properties spill into
+/// `rare.overflow_slots`. `slots_ptr` always points to the active backing
+/// buffer (or `NonNull::dangling()` when empty/dictionary-mode) and stays
+/// synchronized with [`FastObjectView::slots`].
+#[derive(Debug)]
 pub struct JsObject {
+    slots_ptr: *mut JsValue,
+    pub rare: Option<Box<ObjectRareData>>,
+    pub prototype: Option<ObjId>,
     pub shape_id: u32,
+    inline_block: u32,
+    slot_len: u8,
+    inline_cap: u8,
     flags: u8,
     pub is_error: bool,
-    pub prototype: Option<ObjId>,
-    pub slots: Vec<JsValue>,
-    pub rare: Option<Box<ObjectRareData>>,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<JsObject>() <= 40);
+    assert!(core::mem::size_of::<Option<JsObject>>() <= 40);
+};
+
 impl JsObject {
-    #[inline]
-    pub fn new(prototype: Option<ObjId>) -> Self {
+    #[inline(always)]
+    fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
         Self {
+            slots_ptr,
+            rare: None,
+            prototype,
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            inline_block,
+            slot_len: 0,
+            inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
-            prototype,
-            slots: Vec::new(),
-            rare: None,
         }
     }
 
     #[inline]
-    pub fn with_capacity(prototype: Option<ObjId>, cap: usize) -> Self {
+    fn new_overflow(prototype: Option<ObjId>, cap: usize) -> Self {
+        let mut rare = Box::new(ObjectRareData {
+            overflow_slots: Some(Vec::with_capacity(cap)),
+            ..Default::default()
+        });
+        let slots_ptr = rare
+            .overflow_slots
+            .as_mut()
+            .expect("initialized overflow_slots")
+            .as_mut_ptr();
         Self {
+            slots_ptr,
+            rare: Some(rare),
+            prototype,
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            inline_block: NO_INLINE_BLOCK,
+            slot_len: 0,
+            inline_cap: 0,
             flags: 0,
             is_error: false,
-            prototype,
-            slots: Vec::with_capacity(cap),
-            rare: None,
         }
+    }
+
+    /// Returns the slice of initialized shape-mode property slots.
+    #[inline(always)]
+    pub fn slots(&self) -> &[JsValue] {
+        // SAFETY: `slots_ptr` is always aligned and non-null, and its first
+        // `slot_len` elements are initialized `JsValue`s.
+        unsafe { core::slice::from_raw_parts(self.slots_ptr, self.slot_len as usize) }
+    }
+
+    /// Reads shape-mode property slot `idx`.
+    #[inline(always)]
+    pub fn get_slot(&self, idx: usize) -> JsValue {
+        self.slots()[idx]
+    }
+
+    /// Writes shape-mode property slot `idx`.
+    #[inline(always)]
+    pub fn set_slot(&mut self, idx: usize, value: JsValue) {
+        // SAFETY: `slots_ptr` is always aligned and non-null, and its first
+        // `slot_len` elements are initialized `JsValue`s owned by this object.
+        let slots =
+            unsafe { core::slice::from_raw_parts_mut(self.slots_ptr, self.slot_len as usize) };
+        slots[idx] = value;
+    }
+
+    /// Appends `value` directly into this object's inline 4-slot block if space remains.
+    ///
+    /// Returns `false` when the object must spill to (or append to) `rare.overflow_slots`.
+    #[inline(always)]
+    pub fn try_push_inline_slot(&mut self, value: JsValue) -> bool {
+        let len = self.slot_len;
+        if len < self.inline_cap {
+            // SAFETY: `len < inline_cap` implies this object owns a 4-slot block at
+            // `slots_ptr` and `len < INLINE_SLOT_CAP`.
+            unsafe { self.slots_ptr.add(len as usize).write(value) };
+            self.slot_len = len + 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the raw `*mut u64` slot pointer for [`FastObjectView`].
+    #[inline(always)]
+    pub fn slots_ptr_u64(&self) -> *mut u64 {
+        self.slots_ptr.cast::<u64>()
+    }
+
+    /// Returns `true` when this object currently stores slots in the inline 4-slot pool.
+    #[inline(always)]
+    pub fn is_inline_slots(&self) -> bool {
+        self.inline_block != NO_INLINE_BLOCK
+    }
+
+    /// Clears shape-mode slot storage prior to dictionary conversion, returning
+    /// any owned inline block ID to be freed into `Heap::slot_pool`.
+    #[inline]
+    fn clear_slots_for_dict(&mut self) -> u32 {
+        let block = self.inline_block;
+        self.inline_block = NO_INLINE_BLOCK;
+        self.inline_cap = 0;
+        self.slot_len = 0;
+        self.slots_ptr = core::ptr::NonNull::<JsValue>::dangling().as_ptr();
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.overflow_slots = None;
+        }
+        block
     }
 
     #[inline(always)]
@@ -680,9 +892,10 @@ pub struct Heap {
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
 
-    pub objects: Vec<Option<JsObject>>,
+    objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
     free_objects: Vec<u32>,
+    slot_pool: ObjectSlotPool,
 
     pub arrays: Vec<Option<JsArray>>,
     pub fast_arrays: Vec<FastArrayView>,
@@ -826,13 +1039,15 @@ impl Heap {
             syntax_error: intern("SyntaxError"),
         };
 
+        let mut slot_pool = ObjectSlotPool::new();
         let mut objects = Vec::with_capacity(256);
         let mut fast_objects = Vec::with_capacity(256);
         let mut alloc_proto = |proto: Option<ObjId>| -> ObjId {
             let id = ObjId(objects.len() as u32);
-            let obj = JsObject::new(proto);
+            let (block_id, slots_ptr) = slot_pool.alloc_block();
+            let obj = JsObject::new_inline(proto, block_id, slots_ptr);
             fast_objects.push(FastObjectView {
-                slots: core::ptr::null_mut(),
+                slots: slots_ptr.cast::<u64>(),
                 shape_id: obj.shape_id,
                 flags: 0,
             });
@@ -917,6 +1132,7 @@ impl Heap {
             objects,
             fast_objects,
             free_objects: Vec::new(),
+            slot_pool,
             arrays: Vec::with_capacity(128),
             fast_arrays: Vec::with_capacity(128),
             free_arrays: Vec::new(),
@@ -1163,11 +1379,8 @@ impl Heap {
                     return vec![JsValue::from_str_id(hay_id)];
                 }
                 let part_count = delim_count.saturating_add(1).min(limit);
-                let reserve = if bytes.len() > part_count.saturating_mul(16) {
-                    part_count.saturating_sub(self.free_strings.len())
-                } else {
-                    0
-                };
+                let max_non_empty = bytes.len().saturating_sub(delim_count).min(part_count);
+                let reserve = max_non_empty.saturating_sub(self.free_strings.len());
                 (part_count, reserve)
             } else {
                 (limit.min(bytes.len() + 1), 0)
@@ -1184,33 +1397,82 @@ impl Heap {
         let mut start = 0usize;
         let mut found_any = false;
 
-        simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
-            found_any = true;
-            let part = &hay[start..pos];
-            let id = if src_is_ascii {
-                self.alloc_str_with_ascii(part, true)
-            } else {
-                self.alloc_str(part)
-            };
-            parts.push(JsValue::from_str_id(id));
-            start = pos + 1;
-            parts.len() < limit
-        });
+        if src_is_ascii && self.free_strings.is_empty() {
+            let empty_val = JsValue::from_str_id(self.well_known.empty);
+            let strings = &mut self.strings;
+            let start_len = strings.len();
 
-        if !found_any {
-            self.strings[hay_id.index()] = Some(hay_js_str);
-            parts.push(JsValue::from_str_id(hay_id));
-            return parts;
-        }
+            simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+                found_any = true;
+                let part = &hay[start..pos];
+                let val = if part.is_empty() {
+                    empty_val
+                } else {
+                    let id = StrId(strings.len() as u32);
+                    strings.push(Some(JsString {
+                        data: part.to_owned(),
+                        is_ascii: true,
+                        interned: false,
+                    }));
+                    JsValue::from_str_id(id)
+                };
+                parts.push(val);
+                start = pos + 1;
+                parts.len() < limit
+            });
 
-        if parts.len() < limit {
-            let tail = &hay[start..];
-            let id = if src_is_ascii {
-                self.alloc_str_with_ascii(tail, true)
-            } else {
-                self.alloc_str(tail)
-            };
-            parts.push(JsValue::from_str_id(id));
+            if !found_any {
+                strings[hay_id.index()] = Some(hay_js_str);
+                parts.push(JsValue::from_str_id(hay_id));
+                return parts;
+            }
+
+            if parts.len() < limit {
+                let tail = &hay[start..];
+                let val = if tail.is_empty() {
+                    empty_val
+                } else {
+                    let id = StrId(strings.len() as u32);
+                    strings.push(Some(JsString {
+                        data: tail.to_owned(),
+                        is_ascii: true,
+                        interned: false,
+                    }));
+                    JsValue::from_str_id(id)
+                };
+                parts.push(val);
+            }
+
+            self.alloc_since_gc += strings.len() - start_len;
+        } else {
+            simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+                found_any = true;
+                let part = &hay[start..pos];
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(part, true)
+                } else {
+                    self.alloc_str(part)
+                };
+                parts.push(JsValue::from_str_id(id));
+                start = pos + 1;
+                parts.len() < limit
+            });
+
+            if !found_any {
+                self.strings[hay_id.index()] = Some(hay_js_str);
+                parts.push(JsValue::from_str_id(hay_id));
+                return parts;
+            }
+
+            if parts.len() < limit {
+                let tail = &hay[start..];
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(tail, true)
+                } else {
+                    self.alloc_str(tail)
+                };
+                parts.push(JsValue::from_str_id(id));
+            }
         }
 
         self.strings[hay_id.index()] = Some(hay_js_str);
@@ -1310,9 +1572,10 @@ impl Heap {
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
         self.alloc_since_gc += 1;
-        let obj = JsObject::new(prototype);
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
         let view = FastObjectView {
-            slots: obj.slots.as_ptr() as *mut u64,
+            slots: slots_ptr.cast::<u64>(),
             shape_id: obj.shape_id,
             flags: 0,
         };
@@ -1332,9 +1595,14 @@ impl Heap {
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
         self.alloc_since_gc += 1;
-        let obj = JsObject::with_capacity(Some(self.protos.object_proto), cap);
+        let obj = if cap <= INLINE_SLOT_CAP {
+            let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+            JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
+        } else {
+            JsObject::new_overflow(Some(self.protos.object_proto), cap)
+        };
         let view = FastObjectView {
-            slots: obj.slots.as_ptr() as *mut u64,
+            slots: obj.slots_ptr_u64(),
             shape_id: obj.shape_id,
             flags: 0,
         };
@@ -1350,13 +1618,61 @@ impl Heap {
         }
     }
 
+    /// Appends a property slot to `obj_id`, spilling from the 4-slot inline pool
+    /// into `rare.overflow_slots` when needed.
+    #[inline(always)]
+    fn push_object_slot(&mut self, obj_id: ObjId, value: JsValue) {
+        if !self.get_object_mut(obj_id).try_push_inline_slot(value) {
+            self.push_object_slot_slow(obj_id, value);
+        }
+    }
+
+    /// Spills an object from its 4-slot inline pool block into `rare.overflow_slots`
+    /// (or appends to an already-spilled overflow `Vec`) and returns the updated
+    /// `*mut u64` slot buffer pointer.
+    #[cold]
+    #[inline(never)]
+    pub fn push_object_slot_slow(&mut self, obj_id: ObjId, value: JsValue) -> *mut u64 {
+        let idx = obj_id.index();
+        let obj = self.objects[idx].as_mut().expect("valid ObjId");
+        let block_id = obj.inline_block;
+        if block_id != NO_INLINE_BLOCK {
+            let len = obj.slot_len as usize;
+            let mut vec = Vec::with_capacity((len + 1).max(INLINE_SLOT_CAP * 2));
+            // SAFETY: `block_id != NO_INLINE_BLOCK` guarantees `slots_ptr` points to
+            // `len <= INLINE_SLOT_CAP` initialized `JsValue` elements in `self.slot_pool`.
+            let existing = unsafe { core::slice::from_raw_parts(obj.slots_ptr, len) };
+            vec.extend_from_slice(existing);
+            vec.push(value);
+            obj.inline_block = NO_INLINE_BLOCK;
+            obj.inline_cap = 0;
+            let slot_vec = obj.rare_mut().overflow_slots.insert(vec);
+            let ptr = slot_vec.as_mut_ptr();
+            let new_len = slot_vec.len();
+            assert!(new_len <= u8::MAX as usize, "object shape slot overflow");
+            obj.slots_ptr = ptr;
+            obj.slot_len = new_len as u8;
+            self.slot_pool.free_block(block_id);
+            ptr.cast::<u64>()
+        } else {
+            let slot_vec = obj.rare_mut().overflow_slots.get_or_insert_with(Vec::new);
+            slot_vec.push(value);
+            let ptr = slot_vec.as_mut_ptr();
+            let new_len = slot_vec.len();
+            assert!(new_len <= u8::MAX as usize, "object shape slot overflow");
+            obj.slots_ptr = ptr;
+            obj.slot_len = new_len as u8;
+            ptr.cast::<u64>()
+        }
+    }
+
     /// Refreshes `fast_objects[id]` after any layout, shape, or descriptor change.
     #[inline(always)]
     pub fn sync_object_view(&mut self, id: ObjId) {
         let idx = id.index();
-        self.fast_objects[idx] = match &mut self.objects[idx] {
+        self.fast_objects[idx] = match &self.objects[idx] {
             Some(obj) => FastObjectView {
-                slots: obj.slots.as_mut_ptr() as *mut u64,
+                slots: obj.slots_ptr_u64(),
                 shape_id: obj.shape_id,
                 flags: u32::from(!obj.is_fast_shape()),
             },
@@ -1374,6 +1690,15 @@ impl Heap {
         };
     }
 
+    #[cfg(test)]
+    pub(crate) fn slot_pool_stats(&self) -> (usize, u32, usize) {
+        (
+            self.slot_pool.chunks.len(),
+            self.slot_pool.next_block,
+            self.slot_pool.free_blocks.len(),
+        )
+    }
+
     /// Bumps [`Heap::proto_set_version`] (skipping `0`) to invalidate cached
     /// prototype-chain non-interception guards.
     #[inline]
@@ -1389,14 +1714,86 @@ impl Heap {
         self.bump_proto_set_version();
     }
 
+    /// Returns the number of allocated object slab entries (including freed slots).
+    #[inline]
+    pub fn objects_len(&self) -> usize {
+        self.objects.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn objects_capacity(&self) -> usize {
+        self.objects.capacity()
+    }
+
     #[inline(always)]
     pub fn get_object(&self, id: ObjId) -> &JsObject {
         self.objects[id.index()].as_ref().expect("valid ObjId")
     }
 
     #[inline(always)]
-    pub fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
+    pub(crate) fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
         self.objects[id.index()].as_mut().expect("valid ObjId")
+    }
+
+    /// Returns a mutable reference to an object's exotic payload without
+    /// exposing `&mut JsObject` outside `sje_runtime`.
+    #[inline(always)]
+    pub fn get_object_exotic_mut(&mut self, id: ObjId) -> Option<&mut ExoticObject> {
+        self.get_object_mut(id).exotic_mut()
+    }
+
+    /// Writes `value` to an existing shape-mode property slot when the object
+    /// still has `expected_shape` and fast-shape storage.
+    #[inline(always)]
+    pub fn set_fast_shape_slot(
+        &mut self,
+        id: ObjId,
+        expected_shape: u32,
+        slot: usize,
+        value: JsValue,
+    ) -> bool {
+        let obj = self.get_object_mut(id);
+        if obj.shape_id == expected_shape && obj.is_fast_shape() {
+            obj.set_slot(slot, value);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a cached fast-shape property-addition transition in place,
+    /// updating both the object and `fast_objects[id]`.
+    #[inline(always)]
+    pub fn apply_fast_shape_transition(
+        &mut self,
+        id: ObjId,
+        expected_proto: Option<ObjId>,
+        from_shape: u32,
+        to_shape: u32,
+        value: JsValue,
+    ) -> bool {
+        let idx = id.index();
+        let obj = self.get_object_mut(id);
+        if obj.shape_id == from_shape && obj.prototype == expected_proto && obj.is_fast_shape() {
+            obj.shape_id = to_shape;
+            if obj.try_push_inline_slot(value) {
+                let expected_slots = obj.slots_ptr_u64();
+                debug_assert_eq!(self.fast_objects[idx].slots, expected_slots);
+                debug_assert_eq!(self.fast_objects[idx].flags, 0);
+                self.fast_objects[idx].shape_id = to_shape;
+            } else {
+                let slots_ptr = self.push_object_slot_slow(id, value);
+                self.fast_objects[idx] = FastObjectView {
+                    slots: slots_ptr,
+                    shape_id: to_shape,
+                    flags: 0,
+                };
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Allocates a dense array from a `Vec<JsValue>`.
@@ -1739,7 +2136,7 @@ impl Heap {
     pub fn get_object_prop_ic_fast(&self, obj_id: ObjId, ic: &ShapeIc) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            Some(obj.slots[ic.slot as usize])
+            Some(obj.get_slot(ic.slot as usize))
         } else {
             None
         }
@@ -1750,7 +2147,7 @@ impl Heap {
     pub fn set_object_prop_ic_fast(&mut self, obj_id: ObjId, value: JsValue, ic: &ShapeIc) -> bool {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            obj.slots[ic.slot as usize] = value;
+            obj.set_slot(ic.slot as usize, value);
             true
         } else {
             false
@@ -1762,7 +2159,7 @@ impl Heap {
     pub fn get_object_prop_ic(&self, obj_id: ObjId, key: StrId, ic: &mut ShapeIc) -> JsValue {
         let obj = self.get_object(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            return obj.slots[ic.slot as usize];
+            return obj.get_slot(ic.slot as usize);
         }
         self.get_object_prop_slow(obj_id, key, Some(ic))
     }
@@ -1790,7 +2187,7 @@ impl Heap {
                     cache.shape_id = obj.shape_id;
                     cache.slot = slot;
                 }
-                return obj.slots[slot as usize];
+                return obj.get_slot(slot as usize);
             }
             if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
                 && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
@@ -1951,7 +2348,7 @@ impl Heap {
                     } else {
                         self.shapes
                             .lookup_slot(obj.shape_id, s)
-                            .map(|slot| obj.slots[slot as usize])
+                            .map(|slot| obj.get_slot(slot as usize))
                     }
                 }
                 PropKey::Sym(s) => obj
@@ -1994,11 +2391,10 @@ impl Heap {
                         order.push(s);
                     }
                 } else if let Some(slot) = self.shapes.lookup_slot(shape_id, s) {
-                    self.get_object_mut(obj_id).slots[slot as usize] = value;
+                    self.get_object_mut(obj_id).set_slot(slot as usize, value);
                 } else if let Some((new_shape, _)) = self.shapes.transition(shape_id, s) {
-                    let obj = self.get_object_mut(obj_id);
-                    obj.shape_id = new_shape;
-                    obj.slots.push(value);
+                    self.get_object_mut(obj_id).shape_id = new_shape;
+                    self.push_object_slot(obj_id, value);
                     self.sync_object_view(obj_id);
                 } else {
                     self.convert_object_to_dict(obj_id);
@@ -2074,13 +2470,21 @@ impl Heap {
             let obj = self.objects[idx].as_mut().expect("valid ObjId");
             debug_assert!(obj.is_fast_shape());
             obj.shape_id = new_shape;
-            obj.slots.push(value);
-            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
-            self.sync_fast_object_view(oid, slots_ptr, new_shape);
+            if obj.try_push_inline_slot(value) {
+                debug_assert_eq!(self.fast_objects[idx].slots, obj.slots_ptr_u64());
+                debug_assert_eq!(self.fast_objects[idx].flags, 0);
+                self.fast_objects[idx].shape_id = new_shape;
+            } else {
+                let slots_ptr = self.push_object_slot_slow(oid, value);
+                self.sync_fast_object_view(oid, slots_ptr, new_shape);
+            }
             return;
         }
         if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-            self.objects[idx].as_mut().expect("valid ObjId").slots[slot as usize] = value;
+            self.objects[idx]
+                .as_mut()
+                .expect("valid ObjId")
+                .set_slot(slot as usize, value);
         } else {
             self.set_fast_shape_new_prop(oid, shape_id, key, value, None);
         }
@@ -2512,7 +2916,7 @@ impl Heap {
             } else {
                 self.shapes
                     .lookup_slot(obj.shape_id, s)
-                    .map(|slot| obj.slots[slot as usize])
+                    .map(|slot| obj.get_slot(slot as usize))
             }
             .or_else(|| {
                 matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
@@ -2661,7 +3065,7 @@ impl Heap {
     ) {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
-            obj.slots[ic.slot as usize] = value;
+            obj.set_slot(ic.slot as usize, value);
             return;
         }
         self.set_object_prop_slow(obj_id, key, value, Some(ic));
@@ -2685,11 +3089,18 @@ impl Heap {
         ic: Option<&mut ShapeIc>,
     ) {
         if let Some((new_shape, slot)) = self.shapes.transition(shape_id, key) {
-            let obj = self.get_object_mut(obj_id);
+            let idx = obj_id.index();
+            let obj = self.objects[idx].as_mut().expect("valid ObjId");
+            debug_assert!(obj.is_fast_shape());
             obj.shape_id = new_shape;
-            obj.slots.push(value);
-            let slots_ptr = obj.slots.as_mut_ptr() as *mut u64;
-            self.sync_fast_object_view(obj_id, slots_ptr, new_shape);
+            if obj.try_push_inline_slot(value) {
+                debug_assert_eq!(self.fast_objects[idx].slots, obj.slots_ptr_u64());
+                debug_assert_eq!(self.fast_objects[idx].flags, 0);
+                self.fast_objects[idx].shape_id = new_shape;
+            } else {
+                let slots_ptr = self.push_object_slot_slow(obj_id, value);
+                self.sync_fast_object_view(obj_id, slots_ptr, new_shape);
+            }
             if let Some(cache) = ic {
                 cache.shape_id = new_shape;
                 cache.slot = slot;
@@ -2713,7 +3124,7 @@ impl Heap {
         if obj.is_fast_shape() {
             let shape_id = obj.shape_id;
             if let Some(slot) = self.shapes.lookup_slot(shape_id, key) {
-                self.get_object_mut(obj_id).slots[slot as usize] = value;
+                self.get_object_mut(obj_id).set_slot(slot as usize, value);
                 if let Some(cache) = ic {
                     cache.shape_id = shape_id;
                     cache.slot = slot;
@@ -2760,14 +3171,13 @@ impl Heap {
         }
 
         if let Some(slot) = existing_slot {
-            self.get_object_mut(obj_id).slots[slot as usize] = value;
+            self.get_object_mut(obj_id).set_slot(slot as usize, value);
             return;
         }
 
         if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
-            let obj = self.get_object_mut(obj_id);
-            obj.shape_id = new_shape;
-            obj.slots.push(value);
+            self.get_object_mut(obj_id).shape_id = new_shape;
+            self.push_object_slot(obj_id, value);
             self.sync_object_view(obj_id);
             return;
         }
@@ -2814,11 +3224,14 @@ impl Heap {
         let keys = self.shapes.get(shape_id).keys.clone();
         let obj = self.get_object_mut(obj_id);
         let mut dict = FxHashMap::with_capacity_and_hasher(keys.len() + 4, Default::default());
-        for (&k, &v) in keys.iter().zip(obj.slots.iter()) {
+        for (&k, &v) in keys.iter().zip(obj.slots().iter()) {
             dict.insert(k, v);
         }
-        obj.slots.clear();
+        let freed_block = obj.clear_slots_for_dict();
         obj.set_dict(dict, keys);
+        if freed_block != NO_INLINE_BLOCK {
+            self.slot_pool.free_block(freed_block);
+        }
         self.sync_object_view(obj_id);
     }
 
@@ -3179,7 +3592,7 @@ impl Heap {
                     return Some(val);
                 }
             } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
-                return Some(obj.slots[slot as usize]);
+                return Some(obj.get_slot(slot as usize));
             }
             self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
         }
@@ -3529,7 +3942,7 @@ impl Heap {
                         if let Some(proto) = obj.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
                         }
-                        worklist.extend(obj.slots.iter().copied());
+                        worklist.extend(obj.slots().iter().copied());
                         if let Some(rare) = obj.rare() {
                             if let Some(ctor) = rare.constructor_tag {
                                 worklist.push(ctor);
@@ -3886,7 +4299,11 @@ impl Heap {
 
         for (i, slot) in self.objects.iter_mut().enumerate() {
             if slot.is_some() && !marked.objs.contains(&(i as u32)) {
-                *slot = None;
+                if let Some(obj) = slot.take()
+                    && obj.inline_block != NO_INLINE_BLOCK
+                {
+                    self.slot_pool.free_block(obj.inline_block);
+                }
                 self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
                 freed += 1;

@@ -489,8 +489,12 @@ fn transfer_non_exotic(instr: Instr, def: InstrDef, known: &mut [u64]) {
 /// Solves a forward "known on every path" analysis in place into `state_in`:
 /// `entry` holds before the first instruction, and `transfer` applies the
 /// effect of one instruction.
+///
+/// When `has_backward_jump` is `false`, all CFG edges go strictly forward, so a
+/// single forward pass reaches the exact fixed point.
 fn forward_must_into<F>(
     code: &[Instr],
+    has_backward_jump: bool,
     state_in: &mut RegSetTable,
     entry: &[u64],
     scratch: &mut [u64],
@@ -515,6 +519,9 @@ fn forward_must_into<F>(
                     changed = true;
                 }
             }
+        }
+        if !has_backward_jump {
+            break;
         }
     }
 }
@@ -556,8 +563,13 @@ impl LivenessScratch {
         self.uses.reset_zeroed(code.len(), stride);
         self.defs.clear();
         self.defs.reserve(code.len());
+        let mut has_backward_jump = false;
         for (pc, &instr) in code.iter().enumerate() {
             self.defs.push(uses_and_def(instr, self.uses.row_mut(pc)));
+            if crate::codegen::instr_jump_target(instr).is_some_and(|target| target as usize <= pc)
+            {
+                has_backward_jump = true;
+            }
         }
 
         self.live_in.reset_zeroed(code.len(), stride);
@@ -586,6 +598,9 @@ impl LivenessScratch {
                     changed = true;
                 }
             }
+            if !has_backward_jump {
+                break;
+            }
         }
 
         if !need_call_roots {
@@ -608,6 +623,7 @@ impl LivenessScratch {
         }
         forward_must_into(
             code,
+            has_backward_jump,
             &mut self.live_in,
             entry,
             scratch,
@@ -620,21 +636,24 @@ impl LivenessScratch {
         }
 
         // Exclude registers known to still hold an unchanged argument or `this`.
-        entry.fill(0);
-        for r in 0..proto.arity.min(proto.num_regs) {
-            slice_insert(entry, r);
-        }
-        forward_must_into(
-            code,
-            &mut self.live_in,
-            entry,
-            scratch,
-            |pc, instr, caller_rooted| {
-                transfer_caller_rooted(instr, self.defs[pc], caller_rooted);
-            },
-        );
-        for (out_w, &arg_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
-            *out_w &= !arg_w;
+        if proto.arity > 0 || code.iter().any(|i| matches!(i, Instr::LoadThis { .. })) {
+            entry.fill(0);
+            for r in 0..proto.arity.min(proto.num_regs) {
+                slice_insert(entry, r);
+            }
+            forward_must_into(
+                code,
+                has_backward_jump,
+                &mut self.live_in,
+                entry,
+                scratch,
+                |pc, instr, caller_rooted| {
+                    transfer_caller_rooted(instr, self.defs[pc], caller_rooted);
+                },
+            );
+            for (out_w, &arg_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
+                *out_w &= !arg_w;
+            }
         }
 
         // `DefineOwnProp` on a known non-exotic target (`NewObject`, `NewArray`,
@@ -646,6 +665,7 @@ impl LivenessScratch {
             entry.fill(0);
             forward_must_into(
                 code,
+                has_backward_jump,
                 &mut self.live_in,
                 entry,
                 scratch,
@@ -667,5 +687,221 @@ impl LivenessScratch {
         }
 
         (Some(&self.call_roots), &self.live_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sje_compiler::compile_source;
+
+    use super::*;
+
+    fn row_regs(table: &RegSetTable, pc: usize, num_regs: usize) -> Vec<usize> {
+        table.iter_row(pc, num_regs).collect()
+    }
+
+    fn reachable_pcs(code: &[Instr]) -> Vec<bool> {
+        let mut seen = vec![false; code.len()];
+        if code.is_empty() {
+            return seen;
+        }
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(pc) = stack.pop() {
+            for succ in successors(code, pc).into_iter().flatten() {
+                if succ < code.len() && !seen[succ] {
+                    seen[succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+        seen
+    }
+
+    fn reference_analyze(
+        proto: &FunctionProto,
+        constants: &[ConstValue],
+    ) -> (RegSetTable, RegSetTable) {
+        let code = &proto.code;
+        let num_regs = proto.num_regs as usize;
+        let stride = num_regs.div_ceil(64);
+        let mut uses = RegSetTable::default();
+        uses.reset_zeroed(code.len(), stride);
+        let defs: Vec<InstrDef> = code
+            .iter()
+            .enumerate()
+            .map(|(pc, &instr)| uses_and_def(instr, uses.row_mut(pc)))
+            .collect();
+
+        let mut live_in = RegSetTable::default();
+        let mut live_out = RegSetTable::default();
+        live_in.reset_zeroed(code.len(), stride);
+        live_out.reset_zeroed(code.len(), stride);
+        let mut scratch = vec![0u64; stride];
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pc in (0..code.len()).rev() {
+                let out = live_out.row_mut(pc);
+                out.fill(0);
+                for succ in successors(code, pc).into_iter().flatten() {
+                    if succ < code.len() {
+                        slice_union_with(out, live_in.row(succ));
+                    }
+                }
+                scratch.copy_from_slice(out);
+                if let InstrDef::Reg(r) = defs[pc] {
+                    slice_set(&mut scratch, r, false);
+                }
+                slice_union_with(&mut scratch, uses.row(pc));
+                if slice_copy_from(live_in.row_mut(pc), &scratch) {
+                    changed = true;
+                }
+            }
+        }
+
+        let mut call_roots = RegSetTable {
+            words: live_out.words.clone(),
+            stride,
+        };
+        slice_union_with(&mut call_roots.words, &uses.words);
+
+        let mut entry = vec![0u64; stride];
+        for r in proto.arity..proto.num_regs {
+            slice_insert(&mut entry, r);
+        }
+        forward_must_into(
+            code,
+            true,
+            &mut live_in,
+            &entry,
+            &mut scratch,
+            |pc, instr, known| transfer_non_heap(instr, defs[pc], constants, known),
+        );
+        for (out_w, &nh_w) in call_roots.words.iter_mut().zip(&live_in.words) {
+            *out_w &= !nh_w;
+        }
+
+        entry.fill(0);
+        for r in 0..proto.arity.min(proto.num_regs) {
+            slice_insert(&mut entry, r);
+        }
+        forward_must_into(
+            code,
+            true,
+            &mut live_in,
+            &entry,
+            &mut scratch,
+            |pc, instr, args| transfer_caller_rooted(instr, defs[pc], args),
+        );
+        for (out_w, &arg_w) in call_roots.words.iter_mut().zip(&live_in.words) {
+            *out_w &= !arg_w;
+        }
+
+        entry.fill(0);
+        forward_must_into(
+            code,
+            true,
+            &mut live_in,
+            &entry,
+            &mut scratch,
+            |pc, instr, known| transfer_non_exotic(instr, defs[pc], known),
+        );
+        for (pc, &instr) in code.iter().enumerate() {
+            if let Instr::DefineOwnProp { obj, .. } = instr
+                && slice_contains(live_in.row(pc), obj)
+            {
+                call_roots.row_mut(pc).fill(0);
+            }
+        }
+
+        (call_roots, live_out)
+    }
+
+    fn assert_proto_parity(proto: &FunctionProto, constants: &[ConstValue]) {
+        let (ref_roots, ref_live_out) = reference_analyze(proto, constants);
+        let reachable = reachable_pcs(&proto.code);
+        let num_regs = proto.num_regs as usize;
+        let mut scratch = LivenessScratch::default();
+
+        let (got_roots, got_live_out) = scratch.analyze(proto, constants, true, true);
+        let got_roots = got_roots.unwrap();
+        for (pc, &is_reach) in reachable.iter().enumerate() {
+            if is_reach {
+                assert_eq!(
+                    row_regs(got_live_out, pc, num_regs),
+                    row_regs(&ref_live_out, pc, num_regs)
+                );
+                assert_eq!(
+                    row_regs(got_roots, pc, num_regs),
+                    row_regs(&ref_roots, pc, num_regs)
+                );
+            }
+        }
+    }
+
+    fn assert_source_liveness_parity(src: &str) {
+        let module = compile_source(src, "liveness.js").unwrap();
+        for proto in &module.functions {
+            assert_proto_parity(proto, &module.constants);
+        }
+    }
+
+    fn pc0_loop_proto() -> FunctionProto {
+        FunctionProto {
+            name_str: 0,
+            arity: 1,
+            has_rest: false,
+            is_arrow: false,
+            is_generator: false,
+            is_async: false,
+            uses_arguments: false,
+            num_regs: 2,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 0,
+            handlers: Vec::new(),
+            return_handlers: Vec::new(),
+            code: vec![
+                Instr::AddIntImm {
+                    dst: 0,
+                    lhs: 0,
+                    imm: 1,
+                },
+                Instr::LtIntImmJumpFalse {
+                    lhs: 0,
+                    imm: 5,
+                    target: 3,
+                },
+                Instr::Jump { target: 0 },
+                Instr::Return { val: 0 },
+            ],
+        }
+    }
+
+    #[test]
+    fn liveness_loop_free_and_looping_parity() {
+        assert_source_liveness_parity("const a = { x: 1 }; const b = [a.x + 2]; b[0];");
+
+        assert_source_liveness_parity(
+            "function pick(a, b, c) { let r = a; if (c) { r = { v: b }; } else { r = b; } return r; }\npick(1, 2, true);",
+        );
+
+        assert_source_liveness_parity(
+            "function sum(n) { let acc = 0; const box = { v: 1 }; for (let i = 0; i < n; i++) { acc = acc + box.v; } return acc; }\nsum(4);",
+        );
+
+        assert_source_liveness_parity(
+            "function doLoop(a) { let x = a; do { x = x + 1; } while (x < 5); return x; }\ndoLoop(1);",
+        );
+
+        assert_source_liveness_parity(
+            "function zeroArityLoop() { let x = { v: 0 }; for (let i = 0; i < 3; i++) { x = { v: x.v + 1 }; } return x.v; }\nzeroArityLoop();",
+        );
+
+        let proto = pc0_loop_proto();
+        assert_proto_parity(&proto, &[]);
     }
 }
