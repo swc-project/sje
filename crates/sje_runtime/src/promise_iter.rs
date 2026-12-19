@@ -1040,7 +1040,11 @@ impl Heap {
         if let JsError::Thrown(val) = *err {
             self.push_temp_root(val);
         }
+        // A return getter or callback can clear the trace or throw its own
+        // error. The original abrupt completion takes precedence over both.
+        let stack = std::mem::take(&mut self.exception_stack);
         let _ = self.iterator_close(invoker, iter);
+        self.exception_stack = stack;
         self.truncate_temp_roots(root_mark);
     }
 
@@ -1937,7 +1941,7 @@ fn iter_helper_for_each(
             JsValue::UNDEFINED,
             &[v, JsValue::from_number(idx as f64)],
         ) {
-            let _ = heap.iterator_close(invoker, this_val);
+            heap.iterator_close_on_error(invoker, this_val, &e);
             return Err(e);
         }
         idx += 1;
@@ -1986,7 +1990,7 @@ fn iter_helper_reduce(
                     heap.temp_roots[acc_slot] = acc;
                 }
                 Err(e) => {
-                    let _ = heap.iterator_close(invoker, this_val);
+                    heap.iterator_close_on_error(invoker, this_val, &e);
                     return Err(e);
                 }
             }
@@ -2026,7 +2030,7 @@ fn iter_helper_some(
             }
             Ok(_) => {}
             Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
+                heap.iterator_close_on_error(invoker, this_val, &e);
                 return Err(e);
             }
         }
@@ -2062,7 +2066,7 @@ fn iter_helper_every(
             }
             Ok(_) => {}
             Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
+                heap.iterator_close_on_error(invoker, this_val, &e);
                 return Err(e);
             }
         }
@@ -2101,7 +2105,7 @@ fn iter_helper_find(
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let _ = heap.iterator_close(invoker, this_val);
+                    heap.iterator_close_on_error(invoker, this_val, &e);
                     return Err(e);
                 }
             }

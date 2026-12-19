@@ -2382,6 +2382,23 @@ mod tests {
     }
 
     #[test]
+    fn iterator_error_stacks() {
+        fn stack(cleanup: &str) -> String {
+            let src = format!(
+                "const xs = {{ [Symbol.iterator]() {{ return this; }}, next() {{ return {{ value: 1, done: false }}; }}, return() {{ {cleanup} }} }};\nObject.groupBy(xs, function key() {{ missing; }});"
+            );
+            eval_source(&src, "iter.js").err().unwrap().to_string()
+        }
+
+        let out = stack("return {};");
+        assert!(out.contains("at key (iter.js:2:"));
+
+        let out = stack("throw 42;");
+        assert!(out.contains("at key (iter.js:2:"));
+        assert!(!out.contains("at return ("));
+    }
+
+    #[test]
     fn module_diagnostics() {
         fn failure(dependency: &str) -> String {
             let entry = "import { fail } from './dep.mjs';\nfail();";
