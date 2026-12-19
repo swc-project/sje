@@ -1622,6 +1622,39 @@ mod tests {
             func(heap, &mut invoker, this_val, args)
         }
 
+        fn call_str_method_id(
+            heap: &mut Heap,
+            method: &str,
+            this_id: StrId,
+            args: &[JsValue],
+        ) -> StrId {
+            call_str_method(heap, method, JsValue::from_str_id(this_id), args)
+                .unwrap()
+                .as_str_id()
+                .unwrap()
+        }
+
+        fn add_str_id(heap: &mut Heap, lhs: JsValue, rhs: JsValue) -> StrId {
+            let mut invoker = NoopInvoker;
+            heap.add_checked(&mut invoker, lhs, rhs)
+                .unwrap()
+                .as_str_id()
+                .unwrap()
+        }
+
+        fn call_index_of(heap: &mut Heap, hay: JsValue, args: &[JsValue]) -> JsValue {
+            call_str_method(heap, "indexOf", hay, args).unwrap()
+        }
+
+        fn call_join_ids(heap: &mut Heap, parts: &[StrId], sep: JsValue) -> StrId {
+            let vals = parts.iter().map(|&id| JsValue::from_str_id(id)).collect();
+            call_array_join(heap, vals, &[sep])
+        }
+
+        fn call_split_id(heap: &mut Heap, src: StrId, sep: JsValue) -> Vec<StrId> {
+            call_string_split(heap, JsValue::from_str_id(src), &[sep]).unwrap()
+        }
+
         // Verify `copy_short_nonoverlapping` across every length from 0 to 64.
         let src: Vec<u8> = (0u8..64).map(|i| b'a' + (i % 26)).collect();
         for len in 0..=64 {
@@ -1636,18 +1669,15 @@ mod tests {
         // Multi-chunk arena allocation, full reclamation, and sparse compaction.
         let mut heap = Heap::new();
         let prefix = heap.intern("token-");
-        let mut invoker = NoopInvoker;
         let mut survivors = Vec::new();
         for i in 0..20_000i32 {
-            let v = heap
-                .add_checked(
-                    &mut invoker,
-                    JsValue::from_str_id(prefix),
-                    JsValue::from_i32(i),
-                )
-                .unwrap();
+            let sid = add_str_id(
+                &mut heap,
+                JsValue::from_str_id(prefix),
+                JsValue::from_i32(i),
+            );
             if i == 0 || i == 7_000 || i == 14_000 || i == 19_999 {
-                survivors.push((i, v));
+                survivors.push((i, JsValue::from_str_id(sid)));
             }
         }
         assert!(heap.string_arena_active_chunks() >= 3);
@@ -1684,124 +1714,69 @@ mod tests {
         assert!(heap.string_arena_active_chunks() <= 1);
 
         // Long (> 256 byte) concat, case conversion, split (mixed arena + owned), and join.
-        let long_prefix = heap.alloc_string("a".repeat(300));
-        let long_concat = heap
-            .add_checked(
-                &mut invoker,
-                JsValue::from_str_id(long_prefix),
-                JsValue::from_i32(-42),
-            )
-            .unwrap()
-            .as_str_id()
-            .unwrap();
-        assert_eq!(heap.get_str(long_concat), format!("{}-42", "a".repeat(300)));
+        let long_a = "a".repeat(300);
+        let long_prefix = heap.alloc_string(long_a.clone());
+        let long_val = JsValue::from_str_id(long_prefix);
+
+        let long_concat = add_str_id(&mut heap, long_val, JsValue::from_i32(-42));
+        assert_eq!(heap.get_str(long_concat), format!("{long_a}-42"));
         assert!(heap.get_string(long_concat).is_ascii());
 
-        let long_i32_concat = heap
-            .add_checked(
-                &mut invoker,
-                JsValue::from_i32(i32::MIN),
-                JsValue::from_str_id(long_prefix),
-            )
-            .unwrap()
-            .as_str_id()
-            .unwrap();
+        let long_i32_concat = add_str_id(&mut heap, JsValue::from_i32(i32::MIN), long_val);
         assert_eq!(
             heap.get_str(long_i32_concat),
-            format!("-2147483648{}", "a".repeat(300))
+            format!("-2147483648{long_a}")
         );
 
-        let short_mixed = JsValue::from_str_id(heap.alloc_str("HeLLo-123"));
-        let short_up = call_str_method(&mut heap, "toUpperCase", short_mixed, &[])
-            .unwrap()
-            .as_str_id()
-            .unwrap();
+        let short_mixed = heap.alloc_str("HeLLo-123");
+        let short_up = call_str_method_id(&mut heap, "toUpperCase", short_mixed, &[]);
         assert_eq!(heap.get_str(short_up), "HELLO-123");
-        let short_lo = call_str_method(
-            &mut heap,
-            "toLowerCase",
-            JsValue::from_str_id(short_up),
-            &[],
-        )
-        .unwrap()
-        .as_str_id()
-        .unwrap();
+
+        let short_lo = call_str_method_id(&mut heap, "toLowerCase", short_up, &[]);
         assert_eq!(heap.get_str(short_lo), "hello-123");
 
-        let long_up = call_str_method(
-            &mut heap,
-            "toUpperCase",
-            JsValue::from_str_id(long_prefix),
-            &[],
-        )
-        .unwrap()
-        .as_str_id()
-        .unwrap();
+        let long_up = call_str_method_id(&mut heap, "toUpperCase", long_prefix, &[]);
         assert_eq!(heap.get_str(long_up), "A".repeat(300));
-        let long_lo = call_str_method(&mut heap, "toLowerCase", JsValue::from_str_id(long_up), &[])
-            .unwrap()
-            .as_str_id()
-            .unwrap();
-        assert_eq!(heap.get_str(long_lo), "a".repeat(300));
 
-        let mixed_split_src = heap.alloc_string(format!("short,{},tail", "x".repeat(300)));
+        let long_lo = call_str_method_id(&mut heap, "toLowerCase", long_up, &[]);
+        assert_eq!(heap.get_str(long_lo), long_a);
+
+        let long_x = "x".repeat(300);
+        let mixed_src = heap.alloc_string(format!("short,{long_x},tail"));
         let comma = JsValue::from_str_id(heap.intern(","));
-        let mixed_parts =
-            call_string_split(&mut heap, JsValue::from_str_id(mixed_split_src), &[comma]).unwrap();
+        let mixed_parts = call_split_id(&mut heap, mixed_src, comma);
         assert_eq!(mixed_parts.len(), 3);
         assert_eq!(heap.get_str(mixed_parts[0]), "short");
-        assert_eq!(heap.get_str(mixed_parts[1]), "x".repeat(300));
+        assert_eq!(heap.get_str(mixed_parts[1]), long_x);
         assert_eq!(heap.get_str(mixed_parts[2]), "tail");
 
-        let joined_long = call_array_join(
-            &mut heap,
-            mixed_parts
-                .iter()
-                .map(|&id| JsValue::from_str_id(id))
-                .collect(),
-            &[comma],
-        );
-        assert_eq!(
-            heap.get_str(joined_long),
-            format!("short,{},tail", "x".repeat(300))
-        );
+        let joined_long = call_join_ids(&mut heap, &mixed_parts, comma);
+        assert_eq!(heap.get_str(joined_long), format!("short,{long_x},tail"));
 
         // `indexOf` fast path (`argc == 1`) and `fromIndex` / non-ASCII edge cases.
         let hay = JsValue::from_str_id(heap.alloc_str("token-0,token-1,token-2"));
         let needle_hit = JsValue::from_str_id(heap.alloc_str("token-2"));
         let needle_miss = JsValue::from_str_id(heap.alloc_str("token-9"));
         let empty = JsValue::from_str_id(heap.well_known.empty);
-        assert_eq!(
-            call_str_method(&mut heap, "indexOf", hay, &[needle_hit]).unwrap(),
-            JsValue::from_i32(16)
-        );
-        assert_eq!(
-            call_str_method(&mut heap, "indexOf", hay, &[needle_miss]).unwrap(),
-            JsValue::from_i32(-1)
-        );
-        assert_eq!(
-            call_str_method(&mut heap, "indexOf", hay, &[empty]).unwrap(),
-            JsValue::from_i32(0)
-        );
-        assert_eq!(
-            call_str_method(&mut heap, "indexOf", hay, &[empty, JsValue::from_i32(999)]).unwrap(),
-            JsValue::from_i32(23)
-        );
-        assert_eq!(
-            call_str_method(
-                &mut heap,
-                "indexOf",
-                hay,
-                &[needle_hit, JsValue::from_i32(-10)]
-            )
-            .unwrap(),
-            JsValue::from_i32(16)
-        );
+
+        let res = call_index_of(&mut heap, hay, &[needle_hit]);
+        assert_eq!(res, JsValue::from_i32(16));
+
+        let res = call_index_of(&mut heap, hay, &[needle_miss]);
+        assert_eq!(res, JsValue::from_i32(-1));
+
+        let res = call_index_of(&mut heap, hay, &[empty]);
+        assert_eq!(res, JsValue::from_i32(0));
+
+        let res = call_index_of(&mut heap, hay, &[empty, JsValue::from_i32(999)]);
+        assert_eq!(res, JsValue::from_i32(23));
+
+        let res = call_index_of(&mut heap, hay, &[needle_hit, JsValue::from_i32(-10)]);
+        assert_eq!(res, JsValue::from_i32(16));
+
         let utf8_hay = JsValue::from_str_id(heap.alloc_str("café-token"));
         let utf8_needle = JsValue::from_str_id(heap.alloc_str("token"));
-        assert_eq!(
-            call_str_method(&mut heap, "indexOf", utf8_hay, &[utf8_needle]).unwrap(),
-            JsValue::from_i32(5)
-        );
+        let res = call_index_of(&mut heap, utf8_hay, &[utf8_needle]);
+        assert_eq!(res, JsValue::from_i32(5));
     }
 }
