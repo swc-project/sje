@@ -4770,4 +4770,77 @@ mod tests {
         assert_eq!(out, "item-0|0-tail,item-63|63-tail;64");
         assert!(gcs > 0);
     }
+
+    #[test]
+    fn inline_call_method_and_construct_fast_paths() {
+        use crate::packed::{OP_CALL_METHOD, OP_CONSTRUCT};
+
+        let run_with_ops = |src: &str| -> (String, Vec<u8>) {
+            let module = compile_source(src, "inline_call_construct.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let ops = vm
+                .prepared
+                .packed_code
+                .iter()
+                .flat_map(|c| c.iter().map(|i| i.op()))
+                .collect();
+            let val = vm.run(&mut heap).unwrap();
+            (heap.value_to_string(val), ops)
+        };
+
+        let (out, ops) = run_with_ops(
+            "function Acc(v) { this.v = v; }\nAcc.prototype.get = function() { return this.v; };\nAcc.prototype.add = function(a, b) { this.v += a + b; return this.v; };\nconst x = new Acc(10);\nlet s = 0;\nfor (let i = 0; i < 5; i++) s += x.get() + x.add(1, 2);\ns;",
+        );
+        assert!(ops.contains(&OP_CALL_METHOD));
+        assert!(ops.contains(&OP_CONSTRUCT));
+        assert_eq!(out, "175");
+
+        let (out, ops) = run_with_ops(
+            "const self = { tag: 'lex' };\nfunction make() { return { own: () => this.tag }; }\nconst o = make.call(self);\n[o.own(), o.own()].join(',');",
+        );
+        assert!(ops.contains(&OP_CALL_METHOD));
+        assert_eq!(out, "lex,lex");
+
+        let (out, ops) = run_with_ops(
+            "function Box(n) { this.n = n; }\nBox.prototype.calc = function(k) { return this.n + k; };\nconst b = new Box(10);\nconst log = [];\nfor (let i = 0; i < 6; i++) {\n  if (i === 2) Box.prototype.calc = function(k) { return this.n * k; };\n  if (i === 4) b.calc = function(k) { return this.n - k; };\n  log.push(b.calc(3));\n}\nlog.join(',');",
+        );
+        assert!(ops.contains(&OP_CALL_METHOD));
+        assert_eq!(out, "13,13,30,30,7,7");
+
+        let out = run_js(
+            "const p1 = { f() { return 1; } };\nconst p2 = { f() { return 2; } };\nconst o = Object.create(p1);\nconst a = o.f();\nconst b = o.f();\nObject.setPrototypeOf(o, p2);\n[a, b, o.f(), o.f()].join(',');",
+        );
+        assert_eq!(out, "1,1,2,2");
+
+        let (out, ops) = run_with_ops(
+            "function PrimCtor(x) { this.x = x; if (x === 1) return 42; if (x === 2) return 's'; if (x === 3) return null; }\nconst a = new PrimCtor(0);\nconst b = new PrimCtor(1);\nconst c = new PrimCtor(2);\nconst d = new PrimCtor(3);\n[a.x, b.x, c.x, d.x, d instanceof PrimCtor].join(',');",
+        );
+        assert!(ops.contains(&OP_CONSTRUCT));
+        assert_eq!(out, "0,1,2,3,true");
+
+        let (out, ops) = run_with_ops(
+            "function ObjCtor(x) { this.x = x; return { custom: x * 10 }; }\nconst a = new ObjCtor(2);\nconst b = new ObjCtor(5);\n[a.custom, b.custom, b instanceof ObjCtor].join(',');",
+        );
+        assert!(ops.contains(&OP_CONSTRUCT));
+        assert_eq!(out, "20,50,false");
+
+        let (out, ops) = run_with_ops(
+            "function Nt(v) { this.v = v; this.ok = new.target === Nt; }\nconst a = new Nt(1);\nconst b = new Nt(2);\n[a.v, a.ok, b.v, b.ok].join(',');",
+        );
+        assert!(ops.contains(&OP_CONSTRUCT));
+        assert_eq!(out, "1,true,2,true");
+
+        let out = run_js(
+            "function Pair(a, b) { this.a = a; this.b = b; }\nconst sentinel = { a: 99, b: 99 };\nconst Bound = Pair.bind(sentinel, 7);\nconst p1 = new Bound(8);\nconst p2 = new Bound(9);\n[p1.a, p1.b, p2.a, p2.b, p1 instanceof Pair, sentinel.a].join(',');",
+        );
+        assert_eq!(out, "7,8,7,9,true,99");
+
+        let (out, gcs) = run_js_gc(
+            "function Node(v, next) { this.v = v; this.next = next; }\nNode.prototype.sum = function() { let s = 0; let cur = this; while (cur) { s += cur.v; cur = cur.next; } return s; };\nlet head = null;\nfor (let i = 1; i <= 40; i++) head = new Node(i, head);\n[head.sum(), head instanceof Node].join(',');",
+            1,
+        );
+        assert_eq!(out, "820,true");
+        assert!(gcs > 0);
+    }
 }

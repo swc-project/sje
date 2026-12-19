@@ -2853,9 +2853,113 @@ impl Vm {
                             }
                         }
                         OP_CALL_METHOD => {
-                            break InnerExit::CallMethod(instr.d());
+                            let recv = regs[instr.b() as usize];
+                            if let Some(oid) = recv.as_obj_id() {
+                                let d = instr.d();
+                                let ic_idx = (d & 0x00ff_ffff) as usize;
+                                if let Some(method_val) = vm_ics[ic_idx].get_prop_fast(heap, oid)
+                                    && let Some(fid) = method_val.as_func_id()
+                                {
+                                    let cl = heap.get_closure(fid);
+                                    let target_proto = cl.proto_id;
+                                    let meta = prepared.func_meta[target_proto as usize];
+                                    if meta.is_simple
+                                        && cl.module_exports.is_none()
+                                        && frames.len() < 10_000
+                                    {
+                                        let effective_this = cl.bound_this.unwrap_or(recv);
+                                        let caller_args_start = base + instr.c() as usize;
+                                        let ret_dst = (base + instr.a() as usize) as u32;
+                                        let copy_n = ((d >> 24) as usize).min(meta.arity as usize);
+                                        let (new_base, new_regs) = push_simple_regs(
+                                            regs_vec,
+                                            regs_top,
+                                            caller_args_start,
+                                            copy_n,
+                                            meta.num_regs as usize,
+                                        );
+                                        frames[frame_idx].pc = pc as u32;
+                                        frames.push(CallFrame {
+                                            proto_id: target_proto,
+                                            closure_id: fid.0,
+                                            base: new_base as u32,
+                                            pc: 0,
+                                            ret_dst,
+                                            construct_obj: NONE_U32,
+                                            rare_idx: NONE_U32,
+                                            this_val: effective_this,
+                                        });
+                                        let target_idx = target_proto as usize;
+                                        if target_idx != proto_id {
+                                            proto_id = target_idx;
+                                            code = prepared.packed_code[proto_id].as_slice();
+                                            vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                        }
+                                        frame_idx = frames.len() - 1;
+                                        base = new_base;
+                                        pc = 0;
+                                        regs = new_regs;
+                                        continue;
+                                    }
+                                }
+                            }
+                            break InnerExit::CallMethod((pc - 1) as u32);
                         }
                         OP_CONSTRUCT => {
+                            let callee_val = regs[instr.b() as usize];
+                            if let Some(fid) = callee_val.as_func_id() {
+                                let cl = heap.get_closure(fid);
+                                if let Some(proto_obj) = cl.prototype
+                                    && cl.super_ctor.is_none()
+                                    && cl.field_init.is_none()
+                                    && cl.module_exports.is_none()
+                                    && !cl.is_arrow
+                                    && cl.bound_this.is_none()
+                                {
+                                    let target_proto = cl.proto_id;
+                                    let meta = prepared.func_meta[target_proto as usize];
+                                    if meta.is_simple && frames.len() < 10_000 {
+                                        let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                                        let inst_val = JsValue::from_obj_id(inst);
+                                        let caller_args_start = base + instr.c() as usize;
+                                        let ret_dst = (base + instr.a() as usize) as u32;
+                                        let copy_n = (instr.d() as usize).min(meta.arity as usize);
+                                        let (new_base, new_regs) = push_simple_regs(
+                                            regs_vec,
+                                            regs_top,
+                                            caller_args_start,
+                                            copy_n,
+                                            meta.num_regs as usize,
+                                        );
+                                        frames[frame_idx].pc = pc as u32;
+                                        frames.push(CallFrame {
+                                            proto_id: target_proto,
+                                            closure_id: fid.0,
+                                            base: new_base as u32,
+                                            pc: 0,
+                                            ret_dst,
+                                            construct_obj: inst.0,
+                                            rare_idx: NONE_U32,
+                                            this_val: inst_val,
+                                        });
+                                        frame_idx = frames.len() - 1;
+                                        pc = 0;
+                                        if heap.alloc_since_gc >= heap.gc_threshold {
+                                            cold_path();
+                                            break InnerExit::GcSafepoint;
+                                        }
+                                        let target_idx = target_proto as usize;
+                                        if target_idx != proto_id {
+                                            proto_id = target_idx;
+                                            code = prepared.packed_code[proto_id].as_slice();
+                                            vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                        }
+                                        base = new_base;
+                                        regs = new_regs;
+                                        continue;
+                                    }
+                                }
+                            }
                             break InnerExit::Construct {
                                 dst: instr.a(),
                                 callee: instr.b(),
@@ -2867,41 +2971,37 @@ impl Vm {
                             let mut ret_val = regs[instr.a() as usize];
                             let finished = frames.pop().unwrap();
                             *regs_top = finished.base as usize;
-                            if (finished.rare_idx & finished.construct_obj) != NONE_U32 {
+                            if finished.rare_idx != NONE_U32 {
                                 cold_path();
-                                if finished.rare_idx != NONE_U32 {
-                                    debug_assert_eq!(
-                                        finished.rare_idx as usize,
-                                        rare_frames.len() - 1
-                                    );
-                                    let rare = rare_frames.pop().unwrap();
-                                    if !rare.new_target.is_undefined()
-                                        && finished.closure_id().is_some_and(|cid| {
-                                            heap.get_closure(cid).super_ctor.is_some()
-                                        })
-                                    {
-                                        if !ret_val.is_object_like() {
-                                            if !ret_val.is_undefined() {
-                                                break InnerExit::DerivedReturnTypeError;
-                                            }
-                                            if rare.construct_val.is_undefined() {
-                                                break InnerExit::DerivedReturnRefError;
-                                            }
-                                            ret_val = rare.construct_val;
+                                debug_assert_eq!(finished.rare_idx as usize, rare_frames.len() - 1);
+                                let rare = rare_frames.pop().unwrap();
+                                if !rare.new_target.is_undefined()
+                                    && finished.closure_id().is_some_and(|cid| {
+                                        heap.get_closure(cid).super_ctor.is_some()
+                                    })
+                                {
+                                    if !ret_val.is_object_like() {
+                                        if !ret_val.is_undefined() {
+                                            break InnerExit::DerivedReturnTypeError;
                                         }
-                                    } else if !rare.construct_val.is_undefined()
-                                        && !ret_val.is_object_like()
-                                    {
+                                        if rare.construct_val.is_undefined() {
+                                            break InnerExit::DerivedReturnRefError;
+                                        }
                                         ret_val = rare.construct_val;
-                                    } else if finished.construct_obj != NONE_U32
-                                        && !ret_val.is_object_like()
-                                    {
-                                        ret_val =
-                                            JsValue::from_obj_id(ObjId(finished.construct_obj));
                                     }
-                                } else if !ret_val.is_object_like() {
+                                } else if !rare.construct_val.is_undefined()
+                                    && !ret_val.is_object_like()
+                                {
+                                    ret_val = rare.construct_val;
+                                } else if finished.construct_obj != NONE_U32
+                                    && !ret_val.is_object_like()
+                                {
                                     ret_val = JsValue::from_obj_id(ObjId(finished.construct_obj));
                                 }
+                            } else if finished.construct_obj != NONE_U32
+                                && !ret_val.is_object_like()
+                            {
+                                ret_val = JsValue::from_obj_id(ObjId(finished.construct_obj));
                             }
                             if frames.len() <= min_depth {
                                 return Ok(FrameOutcome::Returned(ret_val));

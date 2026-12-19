@@ -1052,7 +1052,7 @@ fn lower_single(
             key,
             args_start,
             argc,
-            ic: _,
+            ic,
         } => {
             if argc == 1
                 && str_ids.get(key as usize) == Some(&push_key)
@@ -1063,8 +1063,22 @@ fn lower_single(
                 )
             {
                 PackedInstr::new(OP_CALL_PUSH_1, a, b, c, 0)
+            } else if (ic as usize) < ic_count && ic < (1 << 24) {
+                match (fit_reg(dst, num_regs), fit_reg(obj, num_regs)) {
+                    (Some(a), Some(b)) if argc == 0 => {
+                        PackedInstr::new(OP_CALL_METHOD, a, b, 0, ic)
+                    }
+                    (Some(a), Some(b))
+                        if let Ok(argc_u8) = u8::try_from(argc)
+                            && let Some(c) = fit_reg(args_start, num_regs)
+                            && (args_start as usize) + (argc as usize) <= num_regs =>
+                    {
+                        PackedInstr::new(OP_CALL_METHOD, a, b, c, ((argc_u8 as u32) << 24) | ic)
+                    }
+                    _ => orig(),
+                }
             } else {
-                PackedInstr::new(OP_CALL_METHOD, 0, 0, 0, pc as u32)
+                orig()
             }
         }
         Instr::Construct {
