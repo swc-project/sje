@@ -43,16 +43,28 @@ const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
 
-/// Compiled native entry point, declared fixed parameter count, and conservative
-/// maximum native stack bytes required by the function and any direct native
-/// `CallKnown` chain reachable from it.
+/// Compiled native entry point, declared fixed parameter count, upvalue flag,
+/// and conservative maximum native stack bytes required by the function and any
+/// direct native `CallKnown` chain reachable from it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFnEntry {
     pub ptr: *const u8,
     pub arity: u16,
+    /// Non-zero when the compiled function captures upvalues and takes a
+    /// trailing `*const u32` pointer to the closure's upvalue ID table.
+    pub has_upvalues: u8,
     pub stack_bytes: u32,
 }
+
+const _: () = {
+    let ptr = core::mem::size_of::<usize>();
+    assert!(core::mem::size_of::<NativeFnEntry>() == ptr + 8);
+    assert!(core::mem::offset_of!(NativeFnEntry, ptr) == 0);
+    assert!(core::mem::offset_of!(NativeFnEntry, arity) == ptr);
+    assert!(core::mem::offset_of!(NativeFnEntry, has_upvalues) == ptr + 2);
+    assert!(core::mem::offset_of!(NativeFnEntry, stack_bytes) == ptr + 4);
+};
 
 #[repr(C)]
 struct SingleNativeRoot {
@@ -60,9 +72,18 @@ struct SingleNativeRoot {
     value: u64,
 }
 
+#[repr(C)]
+struct PairNativeRoot {
+    header: NativeRootFrame,
+    values: [u64; 2],
+}
+
 const _: () = {
     assert!(
         core::mem::offset_of!(SingleNativeRoot, value) == core::mem::size_of::<NativeRootFrame>()
+    );
+    assert!(
+        core::mem::offset_of!(PairNativeRoot, values) == core::mem::size_of::<NativeRootFrame>()
     );
 };
 
@@ -113,8 +134,8 @@ const _: () = {
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
 /// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, `ics_ptrs`,
-/// `native_roots_head`, `alloc_since_gc_ptr`, and `gc_threshold_ptr` directly
-/// at constant byte offsets from `ctx`.
+/// `native_roots_head`, `alloc_since_gc_ptr`, `gc_threshold_ptr`, and
+/// `upvalues_ptr` directly at constant byte offsets from `ctx`.
 #[repr(C)]
 pub struct AotContext {
     /// Offset 0 * ptr_bytes
@@ -137,6 +158,8 @@ pub struct AotContext {
     pub alloc_since_gc_ptr: *const usize,
     /// Offset 9 * ptr_bytes: pointer to `Heap::gc_threshold`.
     pub gc_threshold_ptr: *const usize,
+    /// Offset 10 * ptr_bytes: base pointer to `Heap::upvalues` (`UpvalueCell` = `u64`).
+    pub upvalues_ptr: *mut u64,
     pub last_error: Option<JsError>,
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
@@ -155,16 +178,17 @@ impl AotContext {
     }
 
     /// Synchronizes cached slab and prepared-module base pointers after any
-    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`, or
-    /// `Vm::prepared` (for example via `eval` or `Function`).
+    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`,
+    /// `Heap::upvalues`, or `Vm::prepared` (for example via `eval` or `Function`).
     #[inline(always)]
     pub(crate) unsafe fn refresh_views(&mut self) {
-        let heap = unsafe { &*self.heap };
+        let heap = unsafe { &mut *self.heap };
         let vm = unsafe { &*self.vm };
         self.consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
         self.str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
+        self.upvalues_ptr = heap.upvalues.as_mut_ptr() as *mut u64;
     }
 
     #[inline(always)]
@@ -289,12 +313,25 @@ unsafe fn args_slice<'a>(args_ptr: *const u64, argc: u32) -> &'a [JsValue] {
 #[inline(never)]
 unsafe fn sje_rt_add_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64 {
     unsafe {
-        let heap = (*ctx).heap();
-        let vm = (*ctx).vm();
-        let res = heap.add_checked(vm, va, vb);
-        if va.is_object_like() || vb.is_object_like() {
+        let res = if va.is_object_like() || vb.is_object_like() {
+            let head = (*ctx).native_roots_head;
+            let prev = *head;
+            let root = PairNativeRoot {
+                header: NativeRootFrame { prev, len: 2 },
+                values: [va.raw_bits(), vb.raw_bits()],
+            };
+            *head = (&raw const root).cast::<NativeRootFrame>();
+            let _guard = NativeRootGuard { head, prev };
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
+            let res = heap.add_checked(vm, va, vb);
             (*ctx).refresh_views();
-        }
+            res
+        } else {
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
+            heap.add_checked(vm, va, vb)
+        };
         (*ctx).finish(res)
     }
 }
@@ -1221,7 +1258,7 @@ unsafe fn lookup_native_entry_from_closure(
     ctx: *mut AotContext,
     cl: &JsClosure,
 ) -> Option<NativeFnEntry> {
-    if cl.bound_this.is_some() || cl.module_exports.is_some() || !cl.upvalues.is_empty() {
+    if cl.bound_this.is_some() || cl.module_exports.is_some() {
         return None;
     }
     let idx = cl.proto_id as usize;
@@ -1230,6 +1267,9 @@ unsafe fn lookup_native_entry_from_closure(
     }
     let entry = unsafe { *(*ctx).native_fns_ptr.add(idx) };
     if entry.ptr.is_null() {
+        return None;
+    }
+    if (entry.has_upvalues != 0) != !cl.upvalues.is_empty() {
         return None;
     }
     debug_assert!(entry.arity <= MAX_DIRECT_ARITY);
@@ -1278,10 +1318,14 @@ unsafe extern "C" fn sje_rt_gc_safepoint(ctx: *mut AotContext) {
 
 /// Dispatches a verified stack- and allocation-bounded native entry point after
 /// polling the GC threshold on entry.
+///
+/// The caller must guarantee that `callee_fid` is GC-rooted for the duration of
+/// the call whenever `entry.has_upvalues != 0`.
 #[inline]
 unsafe fn invoke_native_entry(
     ctx: *mut AotContext,
     entry: NativeFnEntry,
+    callee_fid: FuncId,
     this_val: u64,
     args_ptr: *const u64,
     argc: u32,
@@ -1292,87 +1336,174 @@ unsafe fn invoke_native_entry(
     let stack_bytes = unsafe { (*ctx).native_stack_bytes };
     unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
     let undef = JsValue::UNDEFINED.raw_bits();
-    let raw = match entry.arity {
-        0 => {
-            let f: extern "C" fn(*mut AotContext, u64) -> u64 =
-                unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val)
-        }
-        1 => {
-            let a0 = if argc >= 1 {
-                unsafe { *args_ptr }
-            } else {
-                undef
-            };
-            let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0)
-        }
-        2 => {
-            let (a0, a1) = if argc >= 2 {
-                unsafe { (*args_ptr, *args_ptr.add(1)) }
-            } else if argc == 1 {
-                (unsafe { *args_ptr }, undef)
-            } else {
-                (undef, undef)
-            };
-            let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1)
-        }
-        3 => {
-            let (a0, a1, a2) = if argc >= 3 {
-                unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
-            } else {
+    let raw = if entry.has_upvalues == 0 {
+        match entry.arity {
+            0 => {
+                let f: extern "C" fn(*mut AotContext, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val)
+            }
+            1 => {
                 let a0 = if argc >= 1 {
                     unsafe { *args_ptr }
                 } else {
                     undef
                 };
-                let a1 = if argc >= 2 {
-                    unsafe { *args_ptr.add(1) }
+                let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0)
+            }
+            2 => {
+                let (a0, a1) = if argc >= 2 {
+                    unsafe { (*args_ptr, *args_ptr.add(1)) }
+                } else if argc == 1 {
+                    (unsafe { *args_ptr }, undef)
                 } else {
-                    undef
+                    (undef, undef)
                 };
-                (a0, a1, undef)
-            };
-            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1, a2)
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1)
+            }
+            3 => {
+                let (a0, a1, a2) = if argc >= 3 {
+                    unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2)
+            }
+            4 => {
+                let (a0, a1, a2, a3) = if argc >= 4 {
+                    unsafe {
+                        (
+                            *args_ptr,
+                            *args_ptr.add(1),
+                            *args_ptr.add(2),
+                            *args_ptr.add(3),
+                        )
+                    }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    let a2 = if argc >= 3 {
+                        unsafe { *args_ptr.add(2) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, a2, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, a3)
+            }
+            _ => unreachable!("validated by lookup_native_entry"),
         }
-        4 => {
-            let (a0, a1, a2, a3) = if argc >= 4 {
-                unsafe {
-                    (
-                        *args_ptr,
-                        *args_ptr.add(1),
-                        *args_ptr.add(2),
-                        *args_ptr.add(3),
-                    )
-                }
-            } else {
+    } else {
+        let upvals_ptr =
+            unsafe { (*(*ctx).heap).get_closure(callee_fid).upvalues.as_ptr() as *const u32 };
+        match entry.arity {
+            0 => {
+                let f: extern "C" fn(*mut AotContext, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, upvals_ptr)
+            }
+            1 => {
                 let a0 = if argc >= 1 {
                     unsafe { *args_ptr }
                 } else {
                     undef
                 };
-                let a1 = if argc >= 2 {
-                    unsafe { *args_ptr.add(1) }
+                let f: extern "C" fn(*mut AotContext, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, upvals_ptr)
+            }
+            2 => {
+                let (a0, a1) = if argc >= 2 {
+                    unsafe { (*args_ptr, *args_ptr.add(1)) }
+                } else if argc == 1 {
+                    (unsafe { *args_ptr }, undef)
                 } else {
-                    undef
+                    (undef, undef)
                 };
-                let a2 = if argc >= 3 {
-                    unsafe { *args_ptr.add(2) }
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, upvals_ptr)
+            }
+            3 => {
+                let (a0, a1, a2) = if argc >= 3 {
+                    unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
                 } else {
-                    undef
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, undef)
                 };
-                (a0, a1, a2, undef)
-            };
-            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1, a2, a3)
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, upvals_ptr)
+            }
+            4 => {
+                let (a0, a1, a2, a3) = if argc >= 4 {
+                    unsafe {
+                        (
+                            *args_ptr,
+                            *args_ptr.add(1),
+                            *args_ptr.add(2),
+                            *args_ptr.add(3),
+                        )
+                    }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    let a2 = if argc >= 3 {
+                        unsafe { *args_ptr.add(2) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, a2, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, a3, upvals_ptr)
+            }
+            _ => unreachable!("validated by lookup_native_entry"),
         }
-        _ => unreachable!("validated by lookup_native_entry"),
     };
     unsafe { (*ctx).native_stack_bytes = stack_bytes };
     raw
@@ -1430,6 +1561,7 @@ unsafe extern "C" fn sje_rt_call(
                 return invoke_native_entry(
                     ctx,
                     entry,
+                    fid,
                     JsValue::UNDEFINED.raw_bits(),
                     args_ptr,
                     argc,
@@ -1458,7 +1590,12 @@ unsafe fn sje_rt_call_method_dispatch(
             && let Some(entry) = lookup_native_entry(ctx, fid)
         {
             (*ctx).refresh_views();
-            return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
+            if entry.has_upvalues != 0 {
+                return with_native_root(ctx, method, || {
+                    invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc)
+                });
+            }
+            return invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc);
         }
         let args = args_slice(args_ptr, argc);
         let recv = v(obj);
@@ -1545,7 +1682,12 @@ unsafe extern "C" fn sje_rt_call_method(
                 if let Some(fid) = method.as_func_id()
                     && let Some(entry) = lookup_native_entry(ctx, fid)
                 {
-                    return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
+                    if entry.has_upvalues != 0 {
+                        return with_native_root(ctx, method, || {
+                            invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc)
+                        });
+                    }
+                    return invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc);
                 }
                 return sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, false);
             }
@@ -1642,7 +1784,7 @@ unsafe extern "C" fn sje_rt_construct(
             };
             let inst_val = JsValue::from_obj_id(inst);
             let raw = with_native_root(ctx, inst_val, || {
-                invoke_native_entry(ctx, entry, inst_val.raw_bits(), args_ptr, argc)
+                invoke_native_entry(ctx, entry, fid, inst_val.raw_bits(), args_ptr, argc)
             });
             if raw == EXCEPTION_SENTINEL {
                 return EXCEPTION_SENTINEL;
