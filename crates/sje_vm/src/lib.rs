@@ -5721,6 +5721,41 @@ mod tests {
     }
 
     #[test]
+    fn array_holes() {
+        let out = run_js("const a = [0, , 2];\n[a.length, 1 in a, a.hasOwnProperty(1)].join(',');");
+        assert_eq!(out, "3,false,false");
+
+        let out = run_js("const a = [0, ...[1], , 3];\n[a.length, 2 in a, a[3]].join(',');");
+        assert_eq!(out, "4,false,3");
+
+        let out = run_js("const a = [0];\na.length = 3;\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out = run_js("const a = [];\na[2] = 'x';\n[0 in a, 2 in a].join(',');");
+        assert_eq!(out, "false,true");
+
+        let out = run_js("const a = [1, 2, 3];\ndelete a[1];\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out =
+            run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
+        assert_eq!(out, "0,2");
+
+        let out = run_js("const [x = 23] = [,];\nx;");
+        assert_eq!(out, "23");
+
+        let out = run_js(
+            "function f(a) { return a === undefined; }\n[f(...[,]), Reflect.apply(f, null, [,])].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "Array.prototype[0] = 'p';\nconst r = [[, 1].shift(), [, 1].indexOf('p'), [...[, 1]][0]].join(',');\ndelete Array.prototype[0];\nr;",
+        );
+        assert_eq!(out, "p,0,p");
+    }
+
+    #[test]
     fn array_prototype_generic_receivers() {
         let out = run_js("Array.prototype.join.call({ length: 2, 0: 'a', 1: 'b' });");
         assert_eq!(out, "a,b");

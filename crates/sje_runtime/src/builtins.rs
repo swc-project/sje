@@ -2712,7 +2712,14 @@ fn array_pop(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val).filter(|&aid| {
+        !heap
+            .get_array(aid)
+            .elements
+            .last()
+            .is_some_and(|v| v.is_empty())
+    }) else {
+        // A trailing hole reads through the prototype chain.
         return array_proto::pop(heap, invoker, this_val, args);
     };
     let popped = heap
@@ -2730,7 +2737,14 @@ fn array_shift(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val).filter(|&aid| {
+        !heap
+            .get_array(aid)
+            .elements
+            .first()
+            .is_some_and(|v| v.is_empty())
+    }) else {
+        // A leading hole reads through the prototype chain.
         return array_proto::shift(heap, invoker, this_val, args);
     };
     let elems = &mut heap.get_array_mut(aid).elements;

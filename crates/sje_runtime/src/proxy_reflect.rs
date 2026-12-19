@@ -448,7 +448,8 @@ impl Heap {
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let mutable = !arr.frozen;
-                    return (idx < arr.elements.len()).then_some(PropAttrs {
+                    let present = arr.elements.get(idx).is_some_and(|v| !v.is_empty());
+                    return present.then_some(PropAttrs {
                         kind: PropKind::Data { writable: mutable },
                         enumerable: true,
                         configurable: mutable,
@@ -1578,7 +1579,7 @@ impl Heap {
                     let arr = self.get_array(aid);
                     let elem = arr.elements.get(idx).copied();
                     let mutable = !arr.frozen;
-                    return Ok(match elem {
+                    return Ok(match elem.filter(|v| !v.is_empty()) {
                         Some(val) => JsValue::from_obj_id(
                             self.alloc_data_descriptor_obj(val, mutable, true, mutable),
                         ),
@@ -2268,15 +2269,13 @@ impl Heap {
         aid: ArrId,
         idx: usize,
     ) -> JsResult<JsValue> {
-        if self.get_array(aid).extra_props.is_some() {
+        let arr = self.get_array(aid);
+        let elem = arr.elements.get(idx).copied();
+        // A hole reads through the prototype chain.
+        if arr.extra_props.is_some() || elem.is_some_and(JsValue::is_empty) {
             return self.array_get_index(invoker, aid, idx);
         }
-        Ok(self
-            .get_array(aid)
-            .elements
-            .get(idx)
-            .copied()
-            .unwrap_or(JsValue::UNDEFINED))
+        Ok(elem.unwrap_or(JsValue::UNDEFINED))
     }
 
     /// Reads elements `start..end` of array `aid`, honoring indexed accessors
@@ -2286,15 +2285,19 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         aid: ArrId,
         start: usize,
-        end: usize,
+        mut end: usize,
     ) -> JsResult<Vec<JsValue>> {
         if self.get_array(aid).extra_props.is_none() {
             let elems = &self.get_array(aid).elements;
-            let clamped_end = end.min(elems.len());
-            if start >= clamped_end {
+            end = end.min(elems.len());
+            if start >= end {
                 return Ok(Vec::new());
             }
-            return Ok(elems[start..clamped_end].to_vec());
+            let elems = &elems[start..end];
+            // A hole reads through the prototype chain below.
+            if !elems.iter().any(|v| v.is_empty()) {
+                return Ok(elems.to_vec());
+            }
         }
         let root_len = self.temp_roots.len();
         let res = (|| {
@@ -2308,6 +2311,29 @@ impl Heap {
         })();
         self.temp_roots.truncate(root_len);
         res
+    }
+
+    /// Returns the enumerable own index keys of array `aid` in ascending order, as
+    /// strings. Holes and non-enumerable index properties are skipped.
+    pub fn array_enumerable_index_keys(&mut self, aid: ArrId) -> Vec<JsValue> {
+        let len = self.get_array(aid).elements.len();
+        let has_extra = self.get_array(aid).extra_props.is_some();
+        let target = JsValue::from_arr_id(aid);
+        let mut keys = Vec::with_capacity(len);
+        for i in 0..len {
+            if has_extra {
+                let key = self.intern(&i.to_string());
+                if self
+                    .get_own_prop_attrs_val(target, PropKey::Str(key))
+                    .is_some_and(|a| a.enumerable)
+                {
+                    keys.push(JsValue::from_str_id(key));
+                }
+            } else if !self.get_array(aid).elements[i].is_empty() {
+                keys.push(JsValue::from_str_id(self.alloc_string(i.to_string())));
+            }
+        }
+        keys
     }
 
     /// Reads all elements `0..len` of array `aid`, honoring indexed accessors

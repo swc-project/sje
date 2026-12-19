@@ -2527,7 +2527,7 @@ impl Heap {
             }
             let arr = self.get_array_mut(aid);
             if (idx as usize) < arr.elements.len() {
-                arr.elements[idx as usize] = JsValue::UNDEFINED;
+                arr.elements[idx as usize] = JsValue::EMPTY;
             }
             return true;
         }
@@ -2547,7 +2547,7 @@ impl Heap {
             {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
-                    arr.elements[idx] = JsValue::UNDEFINED;
+                    arr.elements[idx] = JsValue::EMPTY;
                 }
             }
             return true;
