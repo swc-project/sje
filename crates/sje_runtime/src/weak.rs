@@ -8,7 +8,7 @@ use sje_value::{JsValue, ObjId};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, NativeCallSlots},
 };
 
 /// Internal storage of a `WeakMap` keyed by raw NaN-boxed `JsValue` bits.
@@ -61,8 +61,6 @@ impl Heap {
 /// Installs `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
 #[cold]
 pub fn install_weak_builtins(heap: &mut Heap) {
-    let proto_key = heap.well_known.prototype;
-    let call_key = heap.intern("__call__");
     let sym_tag = heap.well_known_symbols.to_string_tag;
 
     // --- WeakMap ---
@@ -79,9 +77,8 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     let wm_tag = JsValue::from_str_id(heap.intern("WeakMap"));
     heap.set_object_symbol_prop(wm_proto, sym_tag, wm_tag);
     let wm_ctor = heap.alloc_object();
-    heap.set_object_prop(wm_ctor, proto_key, JsValue::from_obj_id(wm_proto));
     let wm_fn = heap.register_native_fn("WeakMap", 0, weak_map_ctor);
-    heap.set_object_prop(wm_ctor, call_key, JsValue::from_native_fn_id(wm_fn));
+    heap.init_builtin_function(wm_ctor, NativeCallSlots::constructor(wm_fn), Some(wm_proto));
     heap.set_global("WeakMap", JsValue::from_obj_id(wm_ctor));
 
     // --- WeakSet ---
@@ -97,9 +94,8 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     let ws_tag = JsValue::from_str_id(heap.intern("WeakSet"));
     heap.set_object_symbol_prop(ws_proto, sym_tag, ws_tag);
     let ws_ctor = heap.alloc_object();
-    heap.set_object_prop(ws_ctor, proto_key, JsValue::from_obj_id(ws_proto));
     let ws_fn = heap.register_native_fn("WeakSet", 0, weak_set_ctor);
-    heap.set_object_prop(ws_ctor, call_key, JsValue::from_native_fn_id(ws_fn));
+    heap.init_builtin_function(ws_ctor, NativeCallSlots::constructor(ws_fn), Some(ws_proto));
     heap.set_global("WeakSet", JsValue::from_obj_id(ws_ctor));
 
     // --- WeakRef ---
@@ -108,9 +104,8 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     let wr_tag = JsValue::from_str_id(heap.intern("WeakRef"));
     heap.set_object_symbol_prop(wr_proto, sym_tag, wr_tag);
     let wr_ctor = heap.alloc_object();
-    heap.set_object_prop(wr_ctor, proto_key, JsValue::from_obj_id(wr_proto));
     let wr_fn = heap.register_native_fn("WeakRef", 1, weak_ref_ctor);
-    heap.set_object_prop(wr_ctor, call_key, JsValue::from_native_fn_id(wr_fn));
+    heap.init_builtin_function(wr_ctor, NativeCallSlots::constructor(wr_fn), Some(wr_proto));
     heap.set_global("WeakRef", JsValue::from_obj_id(wr_ctor));
 
     // --- FinalizationRegistry ---
@@ -120,9 +115,8 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     let fr_tag = JsValue::from_str_id(heap.intern("FinalizationRegistry"));
     heap.set_object_symbol_prop(fr_proto, sym_tag, fr_tag);
     let fr_ctor = heap.alloc_object();
-    heap.set_object_prop(fr_ctor, proto_key, JsValue::from_obj_id(fr_proto));
     let fr_fn = heap.register_native_fn("FinalizationRegistry", 1, fin_reg_ctor);
-    heap.set_object_prop(fr_ctor, call_key, JsValue::from_native_fn_id(fr_fn));
+    heap.init_builtin_function(fr_ctor, NativeCallSlots::constructor(fr_fn), Some(fr_proto));
     heap.set_global("FinalizationRegistry", JsValue::from_obj_id(fr_ctor));
 }
 
