@@ -3668,6 +3668,78 @@ mod tests {
     }
 
     #[test]
+    fn array_prototype_generic_receivers() {
+        let out = run_js("Array.prototype.join.call({ length: 2, 0: 'a', 1: 'b' });");
+        assert_eq!(out, "a,b");
+
+        let out = run_js("Array.prototype.map.call('ab', (c) => c + c).join('|');");
+        assert_eq!(out, "aa|bb");
+
+        let out = run_js(
+            "const o = { length: 2, 0: 'x' }; const n = Array.prototype.push.call(o, 'y'); `${n}:${o.length}:${o[2]}`;",
+        );
+        assert_eq!(out, "3:3:y");
+
+        let out = run_js(
+            "const o = { length: 3, 0: 3, 1: 1, 2: 2 }; Array.prototype.sort.call(o); `${o[0]}${o[1]}${o[2]}`;",
+        );
+        assert_eq!(out, "123");
+
+        let out = run_js(
+            "const o = { length: 3, 0: 'a', 2: 'c' }; Array.prototype.reverse.call(o); `${o[0]}:${1 in o}:${o[2]}`;",
+        );
+        assert_eq!(out, "c:false:a");
+
+        let out = run_js("Array.prototype.slice.call(new Proxy([1, 2, 3], {}), 1).join();");
+        assert_eq!(out, "2,3");
+
+        let out = run_js(
+            "const s = { length: 1, 0: 'x', [Symbol.isConcatSpreadable]: true }; [1].concat(s, [2], 3).join();",
+        );
+        assert_eq!(out, "1,x,2,3");
+
+        let out = run_js("[...Array.prototype.values.call({ length: 2, 0: 'p', 1: 'q' })].join();");
+        assert_eq!(out, "p,q");
+
+        let out = run_js_err_name("Array.prototype.forEach.call({ length: 1 }, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Array.prototype.push.call({ length: 2 ** 53 - 1 }, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Array.prototype.join.call(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_with_temp_root_gc(
+            "const o = { length: 2, get 0() { for (let j = 0; j < 64; j++) String(j); return 'x'.repeat(2); }, 1: 'y' }; Array.prototype.map.call(o, (v) => v + '!').join();",
+        );
+        assert_eq!(out, "xx!,y!");
+    }
+
+    #[test]
+    fn array_prototype_species_sort_and_to_string() {
+        let out = run_js("[].constructor === Array && Array[Symbol.species] === Array;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const a = [1, 2]; a.constructor = { [Symbol.species]: function (n) { this.n = n; } }; a.map((x) => x).n;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js("[3, undefined, 10, 1].sort().join();");
+        assert_eq!(out, "1,10,3,");
+
+        let out = run_js("const a = [1, 2]; `${a.splice().length}:${a.length}`;");
+        assert_eq!(out, "0:2");
+
+        let out = run_js("Array.prototype.toString.call({ join: () => 'J' });");
+        assert_eq!(out, "J");
+
+        let out = run_js("const a = [1]; a.join = null; a.toString();");
+        assert_eq!(out, "[object Array]");
+    }
+
+    #[test]
     fn vm_proto_transition_and_global_ic_invalidation() {
         let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",

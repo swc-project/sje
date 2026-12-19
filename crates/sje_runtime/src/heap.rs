@@ -944,6 +944,10 @@ pub struct Heap {
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
     pub object_ctor: Option<ObjId>,
+    /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
+    pub array_ctor: Option<ObjId>,
+    /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
+    pub array_species_getter: Option<NativeFnId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
@@ -1200,6 +1204,8 @@ impl Heap {
                 date_proto,
             },
             object_ctor: None,
+            array_ctor: None,
+            array_species_getter: None,
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
@@ -4035,6 +4041,9 @@ impl Heap {
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
         if let Some(oid) = self.object_ctor {
+            worklist.push(JsValue::from_obj_id(oid));
+        }
+        if let Some(oid) = self.array_ctor {
             worklist.push(JsValue::from_obj_id(oid));
         }
         let mut frame = self.native_roots;

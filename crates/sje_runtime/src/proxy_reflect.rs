@@ -1937,48 +1937,6 @@ impl Heap {
         let len = self.get_array(aid).elements.len();
         self.array_read_range(invoker, aid, 0, len)
     }
-
-    pub(crate) fn array_set_index_strict(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        aid: ArrId,
-        idx: usize,
-        val: JsValue,
-    ) -> JsResult<()> {
-        let key = self.intern(&idx.to_string());
-        let arr_val = JsValue::from_arr_id(aid);
-        if !self.ordinary_set(invoker, arr_val, PropKey::Str(key), val, arr_val)? {
-            return Err(JsError::type_error(format!(
-                "Cannot assign to read only property '{idx}' of array"
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn array_delete_index_strict(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        aid: ArrId,
-        idx: usize,
-    ) -> JsResult<()> {
-        let key = self.intern(&idx.to_string());
-        let arr_val = JsValue::from_arr_id(aid);
-        if !self.delete_element_invoker(invoker, arr_val, JsValue::from_str_id(key))? {
-            return Err(JsError::type_error(format!(
-                "Cannot delete property '{idx}' of array"
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn array_set_length_strict(&mut self, aid: ArrId, new_len: usize) -> JsResult<()> {
-        if !self.set_array_length(aid, new_len) {
-            return Err(JsError::type_error(
-                "Cannot assign to read only property 'length' of array",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Installs global `Proxy` (with `Proxy.revocable`) and `Reflect` (all 13 methods).

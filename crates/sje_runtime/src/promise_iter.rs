@@ -1136,7 +1136,7 @@ impl Heap {
         }
         let len: u64 = if let Some(aid) = target.as_arr_id() {
             self.get_array(aid).elements.len() as u64
-        } else if target.as_obj_id().is_some() {
+        } else {
             let k_len = self.well_known.length;
             let root_mark = self.push_gc_root(target);
             let len_res = (|| -> JsResult<u64> {
@@ -1147,8 +1147,6 @@ impl Heap {
             })();
             self.truncate_gc_roots(root_mark);
             len_res?
-        } else {
-            0
         };
         if (idx as u64) >= len {
             if let Some(ExoticObject::ArrayIterator { target, .. }) =
@@ -1168,11 +1166,8 @@ impl Heap {
             IterKind::Values | IterKind::Entries => {
                 let elem = if let Some(aid) = target.as_arr_id() {
                     self.array_read_index(invoker, aid, idx)?
-                } else if target.as_obj_id().is_some() {
-                    let k = self.intern(&idx.to_string());
-                    self.get_property_invoker(invoker, target, k)?
                 } else {
-                    JsValue::UNDEFINED
+                    self.get_element_invoker(invoker, target, JsValue::from_number(idx as f64))?
                 };
                 if matches!(kind, IterKind::Entries) {
                     let pair = self.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
@@ -1545,6 +1540,11 @@ fn array_values(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Array.prototype.values called on null or undefined",
+        ));
+    }
     let it = heap.alloc_array_iterator(this_val, IterKind::Values);
     Ok(JsValue::from_obj_id(it))
 }
@@ -1555,6 +1555,11 @@ fn array_keys(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Array.prototype.keys called on null or undefined",
+        ));
+    }
     let it = heap.alloc_array_iterator(this_val, IterKind::Keys);
     Ok(JsValue::from_obj_id(it))
 }
@@ -1565,6 +1570,11 @@ fn array_entries(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Array.prototype.entries called on null or undefined",
+        ));
+    }
     let it = heap.alloc_array_iterator(this_val, IterKind::Entries);
     Ok(JsValue::from_obj_id(it))
 }

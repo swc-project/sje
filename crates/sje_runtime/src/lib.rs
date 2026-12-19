@@ -1,5 +1,6 @@
 //! Heap, hidden-class shapes, garbage collector, and ECMAScript built-ins for SJE.
 
+mod array_proto;
 pub mod binary;
 pub mod builtins;
 pub mod builtins_ext;
