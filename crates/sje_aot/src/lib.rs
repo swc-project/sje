@@ -2078,4 +2078,86 @@ mod tests {
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), native_roots_unlinked(&mut heap))
     }
+
+    fn run_both_pure_f64(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(codegen::is_pure_f64_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
+    #[test]
+    fn pure_f64_wrapper_fallback_parity() {
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(5, 2.5);",
+        );
+        assert_eq!(vm, "6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(6.5, 2);",
+        );
+        assert_eq!(vm, "9.75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf('6', 2);",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(6, '2');",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / 2; return s; }\nf(true);",
+        );
+        assert_eq!(vm, "1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 2; i++) s = s + x / y; return s; }\nf(6);",
+        );
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = 0; for (let i = 0; i < x; i++) s = s + 0.5; return s; }\nf();",
+        );
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let zero_src = "function f() { let s = 0; for (let x = 0.5; x < 4; x = x + 1) s = s + x; return s; }\nf();";
+        let (vm, aot) = run_both_pure_f64(zero_src);
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+        let zero_obj = emit_object_bytes(&compile_source(zero_src, "z.js").unwrap(), "z").unwrap();
+        assert!(!zero_obj.is_empty());
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f() { let s = 0; for (let x = 0.5; x < 4; x = x + 1) s = s + x; return s; }\nf(1, 2);",
+        );
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function f(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x / 2; return s; }\nf({ valueOf() { throw new Error('boom'); } }, 2); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function f(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x / 2; return s; }\nfunction run() { const keep = { tag: 7 }; const v = f({ valueOf() { const tmp = { a: 1 }; return 4; } }, 3); return v + keep.tag; }\nrun();",
+        );
+        assert_eq!(out, "13");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
 }
