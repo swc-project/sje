@@ -594,6 +594,32 @@ mod tests {
     }
 
     #[test]
+    fn function_length_property() {
+        let out = run_js(
+            "function f(a, b) {}\n[delete f.length, f.hasOwnProperty('length'), f.length, Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, "true,false,0,name|prototype");
+
+        let out = run_js(
+            "const m = Math.max;\n[delete m.length, m.hasOwnProperty('length'), m.length].join(',');",
+        );
+        assert_eq!(out, "true,false,0");
+
+        let out = run_js(
+            "function f(a) {}\nObject.defineProperty(f, 'length', { value: 5 }); const d = Object.getOwnPropertyDescriptor(f, 'length'); [f.length, d.writable, d.enumerable, d.configurable, Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, "5,false,false,true,length|name|prototype");
+
+        let out = run_js(
+            "class C { static length = 7; }\n[C.length, Reflect.ownKeys(C).join('|')].join(',');",
+        );
+        assert_eq!(out, "7,length|name|prototype");
+
+        let out = run_js("function f(a, b) {}\nf.length = 9; f.length;");
+        assert_eq!(out, "2");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let out = run_js(
             "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'prototype'); [f.hasOwnProperty('prototype'), d.value === f.prototype, d.writable, d.enumerable, d.configurable].join(',');",
@@ -5701,6 +5727,7 @@ mod tests {
                 upvalues: smallvec::smallvec![uid],
                 name,
                 name_slot: FnNameSlot::Builtin,
+                length_slot: FnNameSlot::Builtin,
                 arity: 0,
                 prototype: None,
                 prototype_writable: true,
