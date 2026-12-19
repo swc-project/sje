@@ -39,7 +39,9 @@ pub use sje_aot_rt::MAX_DIRECT_ARITY;
 
 /// Sentinel returned by unboxed `i32` specialized twins to trigger fallback
 /// into the general NaN-boxed function body on integer overflow or `-0.0`.
-const I32_DEOPT_SENTINEL: i64 = i64::MIN;
+/// Normal `i32` results are zero-extended (`uextend`), so bit 63 is 0 (`>= 0`)
+/// and any negative `i64` signals deoptimization.
+const I32_DEOPT_SENTINEL: i64 = -1;
 
 // Compile-time layout assertions guaranteeing Cranelift's hardcoded struct offsets.
 const _: () = {
@@ -1058,17 +1060,31 @@ pub fn is_i32_array_eligible(
         && analyze_i32_array_body(module, proto_id, proto).is_some()
 }
 
+#[derive(Clone, Copy)]
+enum CompileProfile {
+    /// Full optimization (`opt_level = speed`, Ion register allocator).
+    Speed,
+    /// Skips mid-end e-graph optimization (`opt_level = none`) while keeping
+    /// Ion register allocation for compact register usage across calls.
+    NoOptIon,
+    /// Fast compilation (`opt_level = none`, single-pass register allocator)
+    /// for cold one-shot entry scripts and thin twin wrappers.
+    Fast,
+}
+
 /// Returns the shared Cranelift flags of SJE code generation.
-///
-/// `fast` selects the fast-compile settings (`opt_level = none`, single-pass
-/// register allocation) for cold one-shot entry scripts and thin twin
-/// wrappers.
-fn shared_flags(is_pic: bool, fast: bool) -> Result<settings::Flags, String> {
+fn shared_flags(is_pic: bool, profile: CompileProfile) -> Result<settings::Flags, String> {
     let mut flag_builder = settings::builder();
     flag_builder
-        .set("opt_level", if fast { "none" } else { "speed" })
+        .set(
+            "opt_level",
+            match profile {
+                CompileProfile::Speed => "speed",
+                CompileProfile::NoOptIon | CompileProfile::Fast => "none",
+            },
+        )
         .map_err(|e| e.to_string())?;
-    if fast {
+    if matches!(profile, CompileProfile::Fast) {
         flag_builder
             .set("regalloc_algorithm", "single_pass")
             .map_err(|e| e.to_string())?;
@@ -1092,10 +1108,10 @@ fn shared_flags(is_pic: bool, fast: bool) -> Result<settings::Flags, String> {
     Ok(settings::Flags::new(flag_builder))
 }
 
-fn create_host_isa(is_pic: bool, fast: bool) -> Result<Arc<dyn TargetIsa>, String> {
+fn create_host_isa(is_pic: bool, profile: CompileProfile) -> Result<Arc<dyn TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     isa_builder
-        .finish(shared_flags(is_pic, fast)?)
+        .finish(shared_flags(is_pic, profile)?)
         .map_err(|e| e.to_string())
 }
 
@@ -1113,7 +1129,9 @@ pub fn build_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
     static NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     static PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     let cache = if is_pic { &PIC } else { &NON_PIC };
-    cache.get_or_init(|| create_host_isa(is_pic, false)).clone()
+    cache
+        .get_or_init(|| create_host_isa(is_pic, CompileProfile::Speed))
+        .clone()
 }
 
 /// Builds a Cranelift ISA for `triple` with speed optimizations enabled.
@@ -1137,16 +1155,29 @@ pub fn build_target_isa(triple: &Triple, is_pic: bool) -> Result<Arc<dyn TargetI
         _ => format!("unsupported target `{triple}`: {e}"),
     })?;
     isa_builder
-        .finish(shared_flags(is_pic, false)?)
+        .finish(shared_flags(is_pic, CompileProfile::Speed)?)
         .map_err(|e| e.to_string())
 }
 
-/// Builds a cached fast-compile host ISA.
-fn build_fast_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
-    static NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
-    static PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
-    let cache = if is_pic { &PIC } else { &NON_PIC };
-    cache.get_or_init(|| create_host_isa(is_pic, true)).clone()
+/// Builds a cached host ISA for a non-default compile profile.
+fn build_profile_host_isa(
+    is_pic: bool,
+    profile: CompileProfile,
+) -> Result<Arc<dyn TargetIsa>, String> {
+    static FAST_NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    static FAST_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    static NOOPT_NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    static NOOPT_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    let cache = match (profile, is_pic) {
+        (CompileProfile::Fast, false) => &FAST_NON_PIC,
+        (CompileProfile::Fast, true) => &FAST_PIC,
+        (CompileProfile::NoOptIon, false) => &NOOPT_NON_PIC,
+        (CompileProfile::NoOptIon, true) => &NOOPT_PIC,
+        (CompileProfile::Speed, _) => return build_host_isa(is_pic),
+    };
+    cache
+        .get_or_init(|| create_host_isa(is_pic, profile))
+        .clone()
 }
 
 fn isa_flag_values(isa: &dyn TargetIsa) -> Vec<(&'static str, String)> {
@@ -1156,11 +1187,18 @@ fn isa_flag_values(isa: &dyn TargetIsa) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// Builds the fast-compile ISA that has the same target and CPU features as
-/// `isa`.
-fn fast_isa_for(isa: &dyn TargetIsa) -> Result<Arc<dyn TargetIsa>, String> {
+/// Builds an ISA for `profile` with the same target and CPU features as `isa`.
+fn isa_for_profile(
+    isa: &dyn TargetIsa,
+    profile: CompileProfile,
+) -> Result<Arc<dyn TargetIsa>, String> {
     let is_pic = isa.flags().is_pic();
-    let host = build_fast_host_isa(is_pic)?;
+    let host = build_profile_host_isa(is_pic, profile)?;
+    if build_host_isa(is_pic)
+        .is_ok_and(|speed_host| core::ptr::addr_eq(Arc::as_ptr(&speed_host), isa))
+    {
+        return Ok(host);
+    }
     if host.triple() == isa.triple() && isa_flag_values(host.as_ref()) == isa_flag_values(isa) {
         return Ok(host);
     }
@@ -1169,28 +1207,27 @@ fn fast_isa_for(isa: &dyn TargetIsa) -> Result<Arc<dyn TargetIsa>, String> {
         isa_builder.set(name, &value).map_err(|e| e.to_string())?;
     }
     isa_builder
-        .finish(shared_flags(is_pic, true)?)
+        .finish(shared_flags(is_pic, profile)?)
         .map_err(|e| e.to_string())
 }
 
-/// Compiles `scratch.ctx` with the fast-compile ISA for the target of
-/// `cl_module` and emits its machine code into `cl_module`.
-///
-/// `fast_isa` caches that ISA across the functions of one module.
-fn define_function_fast(
+/// Compiles `scratch.ctx` with the ISA for `profile` matching `cl_module`'s
+/// target and emits its machine code into `cl_module`.
+fn define_function_with_profile(
     cl_module: &mut dyn ClModule,
     func_id: ClFuncId,
     scratch: &mut CompilerScratch,
-    fast_isa: &mut Option<Arc<dyn TargetIsa>>,
+    cached_isa: &mut Option<Arc<dyn TargetIsa>>,
+    profile: CompileProfile,
 ) -> Result<(), String> {
-    let fast_isa = match fast_isa {
+    let target_isa = match cached_isa {
         Some(isa) => isa,
-        None => fast_isa.insert(fast_isa_for(cl_module.isa())?),
+        None => cached_isa.insert(isa_for_profile(cl_module.isa(), profile)?),
     };
     let mut ctrl_plane = ControlPlane::default();
     scratch
         .ctx
-        .compile(fast_isa.as_ref(), &mut ctrl_plane)
+        .compile(target_isa.as_ref(), &mut ctrl_plane)
         .map_err(|e| format!("{:?}", e.inner))?;
     let compiled = scratch
         .ctx
@@ -2014,6 +2051,7 @@ struct CompilerScratch {
     i32_block_init: Vec<bool>,
     i32_cur_bounds: Vec<I32Range>,
     i32_taken_bounds: Vec<I32Range>,
+    i32_inline: PureI32BodyScratch,
 }
 
 impl CompilerScratch {
@@ -2038,6 +2076,7 @@ impl CompilerScratch {
             i32_block_init: Vec::new(),
             i32_cur_bounds: Vec::new(),
             i32_taken_bounds: Vec::new(),
+            i32_inline: PureI32BodyScratch::default(),
         })
     }
 }
@@ -2132,6 +2171,7 @@ fn compile_to_cranelift_inner(
     let ptr_ty = cl_module.target_config().pointer_type();
     let mut helpers = HelperTable::new(cl_module, ptr_ty);
     let mut fast_isa = None;
+    let mut noopt_ion_isa = None;
 
     // Pass 1: Declare every eligible function AND its optional unboxed twin.
     let mut fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
@@ -2206,7 +2246,7 @@ fn compile_to_cranelift_inner(
             continue;
         };
         guard.fb_ctx_clean = false;
-        {
+        let use_fast_compile = {
             let scratch = guard.get_mut();
             cl_module.clear_context(&mut scratch.ctx);
             for _ in 0..proto.arity {
@@ -2224,12 +2264,23 @@ fn compile_to_cranelift_inner(
                 .returns
                 .push(AbiParam::new(types::I64));
 
-            lower_pure_i32_function(proto, cl_ifid, cl_module, scratch);
-        }
+            lower_pure_i32_function(proto, cl_ifid, cl_module, scratch)
+        };
         guard.fb_ctx_clean = true;
-        cl_module
-            .define_function(cl_ifid, &mut guard.get_mut().ctx)
+        if use_fast_compile {
+            define_function_with_profile(
+                cl_module,
+                cl_ifid,
+                guard.get_mut(),
+                &mut noopt_ion_isa,
+                CompileProfile::NoOptIon,
+            )
             .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
+        } else {
+            cl_module
+                .define_function(cl_ifid, &mut guard.get_mut().ctx)
+                .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
+        }
     }
 
     // Pass 2b: Define unboxed `f64` twin functions.
@@ -2412,8 +2463,14 @@ fn compile_to_cranelift_inner(
         guard.fb_ctx_clean = true;
 
         if use_fast_compile {
-            define_function_fast(cl_module, cl_fid, guard.get_mut(), &mut fast_isa)
-                .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            define_function_with_profile(
+                cl_module,
+                cl_fid,
+                guard.get_mut(),
+                &mut fast_isa,
+                CompileProfile::Fast,
+            )
+            .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
         } else {
             cl_module
                 .define_function(cl_fid, &mut guard.get_mut().ctx)
@@ -2724,179 +2781,150 @@ fn merge_target_bounds(
     }
 }
 
-/// Lowers a pure numeric function into raw unboxed `i32` Cranelift SSA with
-/// zero NaN-boxing overhead, exact hardware overflow deoptimization, wrapping
-/// bitwise-consumed arithmetic, and dominating-bounds overflow elision.
-fn lower_pure_i32_function(
-    proto: &FunctionProto,
-    self_ifid: ClFuncId,
-    cl_module: &mut dyn ClModule,
-    scratch: &mut CompilerScratch,
-) {
-    let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
-    let pc_blocks = &mut scratch.pc_blocks;
-    let vars = &mut scratch.vars;
-    let live_in = &mut scratch.i32_live_in;
-    let target_slot = &mut scratch.i32_target_slot;
-    let has_backedge = &mut scratch.i32_has_backedge;
-    let entry_consts = &mut scratch.i32_entry_consts;
-    let block_bounds = &mut scratch.i32_block_bounds;
-    let block_init = &mut scratch.i32_block_init;
-    let cur_bounds = &mut scratch.i32_cur_bounds;
-    let taken_bounds = &mut scratch.i32_taken_bounds;
-    let mut self_ref: Option<FuncRef> = None;
+/// Maximum bytecode length for 1-level self-recursion inlining in pure-`i32` twins.
+const MAX_SELF_INLINE_CODE_LEN: usize = 24;
 
+/// Reusable lowering buffers for a 1-level inlined pure-`i32` self-call body.
+#[derive(Default)]
+struct PureI32BodyScratch {
+    pc_blocks: Vec<Option<Block>>,
+    vars: Vec<Variable>,
+    block_bounds: Vec<I32Range>,
+    block_init: Vec<bool>,
+    cur_bounds: Vec<I32Range>,
+    taken_bounds: Vec<I32Range>,
+}
+
+impl PureI32BodyScratch {
+    fn as_frame(&mut self) -> PureI32Frame<'_> {
+        PureI32Frame {
+            pc_blocks: &mut self.pc_blocks,
+            vars: &mut self.vars,
+            block_bounds: &mut self.block_bounds,
+            block_init: &mut self.block_init,
+            cur_bounds: &mut self.cur_bounds,
+            taken_bounds: &mut self.taken_bounds,
+        }
+    }
+}
+
+struct PureI32Frame<'a> {
+    pc_blocks: &'a mut Vec<Option<Block>>,
+    vars: &'a mut Vec<Variable>,
+    block_bounds: &'a mut Vec<I32Range>,
+    block_init: &'a mut Vec<bool>,
+    cur_bounds: &'a mut Vec<I32Range>,
+    taken_bounds: &'a mut Vec<I32Range>,
+}
+
+struct PureI32Shared<'a> {
+    proto: &'a FunctionProto,
+    self_ifid: ClFuncId,
+    cl_module: &'a mut dyn ClModule,
+    live_in: &'a [u64],
+    target_slot: &'a [u32],
+    has_backedge: &'a [bool],
+    entry_consts: &'a [EntryConst],
+    target_count: usize,
+    zero_i32: Value,
+    self_ref: Option<FuncRef>,
+    deopt_block: Option<Block>,
+}
+
+#[inline]
+fn get_pure_i32_deopt(b: &mut FunctionBuilder<'_>, slot: &mut Option<Block>) -> Block {
+    *slot.get_or_insert_with(|| {
+        let blk = b.create_block();
+        b.set_cold_block(blk);
+        blk
+    })
+}
+
+/// Lowers one instance of a pure-`i32` function body (either the outer function
+/// or a 1-level inlined self-call when `return_merge` is `Some`).
+#[allow(clippy::too_many_arguments)]
+fn lower_pure_i32_body(
+    b: &mut FunctionBuilder<'_>,
+    shared: &mut PureI32Shared<'_>,
+    frame: &mut PureI32Frame<'_>,
+    entry_block_opt: Option<Block>,
+    init_params: &[Value],
+    init_bounds: &[I32Range],
+    mut inline_scratch: Option<&mut PureI32BodyScratch>,
+    return_merge: Option<Block>,
+) {
+    let proto = shared.proto;
     let code_len = proto.code.len();
     let num_regs = proto.num_regs as usize;
 
-    pc_blocks.clear();
-    pc_blocks.resize(code_len + 1, None);
-    target_slot.clear();
-    target_slot.resize(code_len, u32::MAX);
-    has_backedge.clear();
-    has_backedge.resize(code_len, false);
-
-    let entry_block = b.create_block();
-    pc_blocks[0] = Some(entry_block);
-
-    let mut target_count = 0u32;
-    let mut entry_prefix_end = code_len;
-    for (pc, &instr) in proto.code.iter().enumerate() {
+    frame.pc_blocks.clear();
+    frame.pc_blocks.resize(code_len + 1, None);
+    frame.pc_blocks[0] = entry_block_opt;
+    for &instr in &proto.code {
         if let Some(t) = instr_jump_target(instr) {
             let t = t as usize;
-            if t >= pc_blocks.len() {
-                pc_blocks.resize(t + 1, None);
+            if t >= frame.pc_blocks.len() {
+                frame.pc_blocks.resize(t + 1, None);
             }
-            pc_blocks[t].get_or_insert_with(|| b.create_block());
-            if t < code_len {
-                entry_prefix_end = entry_prefix_end.min(t);
-                if t > 0 && target_slot[t] == u32::MAX {
-                    target_slot[t] = target_count;
-                    target_count += 1;
-                }
-                if t <= pc {
-                    has_backedge[t] = true;
-                }
-            }
-            entry_prefix_end = entry_prefix_end.min(pc);
-        } else if matches!(instr, Instr::Return { .. }) {
-            entry_prefix_end = entry_prefix_end.min(pc);
+            frame.pc_blocks[t].get_or_insert_with(|| b.create_block());
         }
     }
 
-    // Identify registers written only once by a `LoadInt` in the unconditionally
-    // executed entry prefix; their constant value holds across loop backedges.
-    entry_consts.clear();
-    entry_consts.resize(num_regs, EntryConst::None);
-    for (pc, &instr) in proto.code.iter().enumerate() {
-        match instr {
-            Instr::LoadInt { dst, imm } if pc < entry_prefix_end => {
-                let slot = &mut entry_consts[dst as usize];
-                *slot = match *slot {
-                    EntryConst::None => EntryConst::Const { load_pc: pc, imm },
-                    EntryConst::Const { .. } | EntryConst::Invalid => EntryConst::Invalid,
-                };
-            }
-            Instr::LoadInt { dst, .. }
-            | Instr::Move { dst, .. }
-            | Instr::Add { dst, .. }
-            | Instr::AddIntImm { dst, .. }
-            | Instr::Sub { dst, .. }
-            | Instr::SubIntImm { dst, .. }
-            | Instr::Mul { dst, .. }
-            | Instr::BitAnd { dst, .. }
-            | Instr::BitOr { dst, .. }
-            | Instr::BitXor { dst, .. }
-            | Instr::Shl { dst, .. }
-            | Instr::Shr { dst, .. }
-            | Instr::BitNot { dst, .. }
-            | Instr::Neg { dst, .. }
-            | Instr::CallKnown { dst, .. } => {
-                entry_consts[dst as usize] = EntryConst::Invalid;
-            }
-            Instr::Inc { reg } | Instr::Dec { reg } => {
-                entry_consts[reg as usize] = EntryConst::Invalid;
-            }
-            Instr::Jump { .. }
-            | Instr::LtJumpFalse { .. }
-            | Instr::LeJumpFalse { .. }
-            | Instr::LtIntImmJumpFalse { .. }
-            | Instr::Return { .. }
-            | Instr::Nop => {}
-            _ => unreachable!("excluded by is_pure_int_eligible"),
-        }
-    }
-
-    compute_non_bitwise_live_in(&proto.code, num_regs, live_in);
-
-    let target_count = target_count as usize;
-    block_bounds.clear();
-    block_bounds.resize(target_count * num_regs, I32Range::TOP);
-    block_init.clear();
-    block_init.resize(target_count, false);
-    for pc in 1..code_len {
-        if has_backedge[pc] {
-            let slot = target_slot[pc] as usize;
-            let base = slot * num_regs;
-            for (r, &ec) in entry_consts.iter().enumerate() {
-                if let EntryConst::Const { load_pc, imm } = ec
-                    && load_pc < pc
-                {
-                    block_bounds[base + r] = I32Range::constant(imm);
+    frame.block_bounds.clear();
+    frame
+        .block_bounds
+        .resize(shared.target_count * num_regs, I32Range::TOP);
+    frame.block_init.clear();
+    frame.block_init.resize(shared.target_count, false);
+    if return_merge.is_none() {
+        for pc in 1..code_len {
+            if shared.has_backedge[pc] {
+                let slot = shared.target_slot[pc] as usize;
+                let base = slot * num_regs;
+                for (r, &ec) in shared.entry_consts.iter().enumerate() {
+                    if let EntryConst::Const { load_pc, imm } = ec
+                        && load_pc < pc
+                    {
+                        frame.block_bounds[base + r] = I32Range::constant(imm);
+                    }
                 }
+                frame.block_init[slot] = true;
             }
-            block_init[slot] = true;
         }
     }
 
-    cur_bounds.clear();
-    cur_bounds.resize(num_regs, I32Range::TOP);
-    let mut cur_feasible = true;
-    let mut deopt_block: Option<Block> = None;
-
-    b.append_block_params_for_function_params(entry_block);
-    b.switch_to_block(entry_block);
-
-    let params_slice = b.block_params(entry_block);
-    let mut entry_params = [params_slice[0]; MAX_DIRECT_ARITY as usize];
-    entry_params[..params_slice.len()].copy_from_slice(params_slice);
-    let zero_i32 = b.ins().iconst(types::I32, 0);
-    vars.clear();
-    vars.reserve(num_regs);
+    frame.cur_bounds.clear();
+    frame.cur_bounds.resize(num_regs, I32Range::TOP);
+    frame.vars.clear();
+    frame.vars.reserve(num_regs);
     for r in 0..proto.num_regs {
         let var = b.declare_var(types::I32);
-        let init = if r < proto.arity {
-            entry_params[r as usize]
+        let init = if (r as usize) < init_params.len() {
+            frame.cur_bounds[r as usize] = init_bounds[r as usize];
+            init_params[r as usize]
         } else {
-            zero_i32
+            shared.zero_i32
         };
         b.def_var(var, init);
-        vars.push(var);
+        frame.vars.push(var);
     }
 
-    let get_deopt = |b: &mut FunctionBuilder<'_>, slot: &mut Option<Block>| -> Block {
-        *slot.get_or_insert_with(|| {
-            let blk = b.create_block();
-            b.set_cold_block(blk);
-            blk
-        })
-    };
-
+    let mut cur_feasible = true;
     let mut terminated = false;
     let mut pc = 0usize;
     while pc < code_len {
         let instr = proto.code[pc];
         if pc > 0
-            && let Some(blk) = pc_blocks[pc]
+            && let Some(blk) = frame.pc_blocks[pc]
         {
             if !terminated {
                 if cur_feasible {
                     merge_target_bounds(
                         pc,
-                        cur_bounds,
-                        target_slot,
-                        block_bounds,
-                        block_init,
+                        frame.cur_bounds,
+                        shared.target_slot,
+                        frame.block_bounds,
+                        frame.block_init,
                         num_regs,
                     );
                 }
@@ -2904,13 +2932,15 @@ fn lower_pure_i32_function(
             }
             b.switch_to_block(blk);
             terminated = false;
-            let slot = target_slot[pc] as usize;
-            if block_init[slot] {
+            let slot = shared.target_slot[pc] as usize;
+            if frame.block_init[slot] {
                 let base = slot * num_regs;
-                cur_bounds.copy_from_slice(&block_bounds[base..base + num_regs]);
+                frame
+                    .cur_bounds
+                    .copy_from_slice(&frame.block_bounds[base..base + num_regs]);
                 cur_feasible = true;
             } else {
-                cur_bounds.fill(I32Range::TOP);
+                frame.cur_bounds.fill(I32Range::TOP);
                 cur_feasible = false;
             }
         }
@@ -2920,117 +2950,117 @@ fn lower_pure_i32_function(
         }
 
         let bitwise_only_after = |dst: u16| -> bool {
-            if live_in.is_empty() {
+            if shared.live_in.is_empty() {
                 return false;
             }
-            let next_live = live_in.get(pc + 1).copied().unwrap_or(0);
+            let next_live = shared.live_in.get(pc + 1).copied().unwrap_or(0);
             (next_live & (1u64 << dst)) == 0
         };
 
         match instr {
             Instr::LoadInt { dst, imm } => {
                 let v = if imm == 0 {
-                    zero_i32
+                    shared.zero_i32
                 } else {
                     b.ins().iconst(types::I32, i64::from(imm))
                 };
-                b.def_var(vars[dst as usize], v);
-                cur_bounds[dst as usize] = I32Range::constant(imm);
+                b.def_var(frame.vars[dst as usize], v);
+                frame.cur_bounds[dst as usize] = I32Range::constant(imm);
             }
             Instr::Move { dst, src } => {
-                let v = b.use_var(vars[src as usize]);
-                b.def_var(vars[dst as usize], v);
-                cur_bounds[dst as usize] = cur_bounds[src as usize];
+                let v = b.use_var(frame.vars[src as usize]);
+                b.def_var(frame.vars[dst as usize], v);
+                frame.cur_bounds[dst as usize] = frame.cur_bounds[src as usize];
             }
             Instr::Add { dst, lhs, rhs } => {
-                let a_range = cur_bounds[lhs as usize];
-                let b_range = cur_bounds[rhs as usize];
+                let a_range = frame.cur_bounds[lhs as usize];
+                let b_range = frame.cur_bounds[rhs as usize];
                 let exact = i32_in_range(
                     i64::from(a_range.min) + i64::from(b_range.min),
                     i64::from(a_range.max) + i64::from(b_range.max),
                 );
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let sum = if exact.is_some() || bitwise_only_after(dst) {
                     b.ins().iadd(a, c)
                 } else {
                     let (sum, ovf) = b.ins().sadd_overflow(a, c);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     sum
                 };
-                b.def_var(vars[dst as usize], sum);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], sum);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::AddIntImm { dst, lhs, imm } => {
-                let a_range = cur_bounds[lhs as usize];
+                let a_range = frame.cur_bounds[lhs as usize];
                 let exact = i32_in_range(
                     i64::from(a_range.min) + i64::from(imm),
                     i64::from(a_range.max) + i64::from(imm),
                 );
-                let a = b.use_var(vars[lhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
                 let sum = if exact.is_some() || bitwise_only_after(dst) {
                     b.ins().iadd_imm_s(a, i64::from(imm))
                 } else {
                     let c = b.ins().iconst(types::I32, i64::from(imm));
                     let (sum, ovf) = b.ins().sadd_overflow(a, c);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     sum
                 };
-                b.def_var(vars[dst as usize], sum);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], sum);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::Sub { dst, lhs, rhs } => {
-                let a_range = cur_bounds[lhs as usize];
-                let b_range = cur_bounds[rhs as usize];
+                let a_range = frame.cur_bounds[lhs as usize];
+                let b_range = frame.cur_bounds[rhs as usize];
                 let exact = i32_in_range(
                     i64::from(a_range.min) - i64::from(b_range.max),
                     i64::from(a_range.max) - i64::from(b_range.min),
                 );
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let diff = if exact.is_some() || bitwise_only_after(dst) {
                     b.ins().isub(a, c)
                 } else {
                     let (diff, ovf) = b.ins().ssub_overflow(a, c);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     diff
                 };
-                b.def_var(vars[dst as usize], diff);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], diff);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::SubIntImm { dst, lhs, imm } => {
-                let a_range = cur_bounds[lhs as usize];
+                let a_range = frame.cur_bounds[lhs as usize];
                 let exact = i32_in_range(
                     i64::from(a_range.min) - i64::from(imm),
                     i64::from(a_range.max) - i64::from(imm),
                 );
-                let a = b.use_var(vars[lhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
                 let diff = if exact.is_some() || bitwise_only_after(dst) {
                     b.ins().iadd_imm_s(a, -i64::from(imm))
                 } else {
                     let c = b.ins().iconst(types::I32, i64::from(imm));
                     let (diff, ovf) = b.ins().ssub_overflow(a, c);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     diff
                 };
-                b.def_var(vars[dst as usize], diff);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], diff);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::Mul { dst, lhs, rhs } => {
-                let a_range = cur_bounds[lhs as usize];
-                let b_range = cur_bounds[rhs as usize];
+                let a_range = frame.cur_bounds[lhs as usize];
+                let b_range = frame.cur_bounds[rhs as usize];
                 let p1 = i64::from(a_range.min) * i64::from(b_range.min);
                 let p2 = i64::from(a_range.min) * i64::from(b_range.max);
                 let p3 = i64::from(a_range.max) * i64::from(b_range.min);
@@ -3047,19 +3077,19 @@ fn lower_pure_i32_function(
                     && a_range.max_abs() * b_range.max_abs() <= MAX_EXACT_F64_MUL_ABS;
                 let prod = if exact.is_some() || wrapping_safe {
                     if let Some(imm) = b_range.as_const() {
-                        let a = b.use_var(vars[lhs as usize]);
+                        let a = b.use_var(frame.vars[lhs as usize]);
                         b.ins().imul_imm_s(a, i64::from(imm))
                     } else if let Some(imm) = a_range.as_const() {
-                        let c = b.use_var(vars[rhs as usize]);
+                        let c = b.use_var(frame.vars[rhs as usize]);
                         b.ins().imul_imm_s(c, i64::from(imm))
                     } else {
-                        let a = b.use_var(vars[lhs as usize]);
-                        let c = b.use_var(vars[rhs as usize]);
+                        let a = b.use_var(frame.vars[lhs as usize]);
+                        let c = b.use_var(frame.vars[rhs as usize]);
                         b.ins().imul(a, c)
                     }
                 } else {
-                    let a = b.use_var(vars[lhs as usize]);
-                    let c = b.use_var(vars[rhs as usize]);
+                    let a = b.use_var(frame.vars[lhs as usize]);
+                    let c = b.use_var(frame.vars[rhs as usize]);
                     let (prod, mut ovf) = b.ins().smul_overflow(a, c);
                     if can_be_neg_zero {
                         let is_zero = b.ins().icmp_imm_s(IntCC::Equal, prod, 0);
@@ -3068,114 +3098,114 @@ fn lower_pure_i32_function(
                         let neg_zero = b.ins().band(is_zero, any_neg);
                         ovf = b.ins().bor(ovf, neg_zero);
                     }
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     prod
                 };
-                b.def_var(vars[dst as usize], prod);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], prod);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::BitAnd { dst, lhs, rhs } => {
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let r = b.ins().band(a, c);
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::BitOr { dst, lhs, rhs } => {
-                if cur_bounds[rhs as usize].as_const() == Some(0) {
-                    let a = b.use_var(vars[lhs as usize]);
-                    b.def_var(vars[dst as usize], a);
-                    cur_bounds[dst as usize] = cur_bounds[lhs as usize];
-                } else if cur_bounds[lhs as usize].as_const() == Some(0) {
-                    let c = b.use_var(vars[rhs as usize]);
-                    b.def_var(vars[dst as usize], c);
-                    cur_bounds[dst as usize] = cur_bounds[rhs as usize];
+                if frame.cur_bounds[rhs as usize].as_const() == Some(0) {
+                    let a = b.use_var(frame.vars[lhs as usize]);
+                    b.def_var(frame.vars[dst as usize], a);
+                    frame.cur_bounds[dst as usize] = frame.cur_bounds[lhs as usize];
+                } else if frame.cur_bounds[lhs as usize].as_const() == Some(0) {
+                    let c = b.use_var(frame.vars[rhs as usize]);
+                    b.def_var(frame.vars[dst as usize], c);
+                    frame.cur_bounds[dst as usize] = frame.cur_bounds[rhs as usize];
                 } else {
-                    let a = b.use_var(vars[lhs as usize]);
-                    let c = b.use_var(vars[rhs as usize]);
+                    let a = b.use_var(frame.vars[lhs as usize]);
+                    let c = b.use_var(frame.vars[rhs as usize]);
                     let r = b.ins().bor(a, c);
-                    b.def_var(vars[dst as usize], r);
-                    cur_bounds[dst as usize] = I32Range::TOP;
+                    b.def_var(frame.vars[dst as usize], r);
+                    frame.cur_bounds[dst as usize] = I32Range::TOP;
                 }
             }
             Instr::BitXor { dst, lhs, rhs } => {
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let r = b.ins().bxor(a, c);
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::Shl { dst, lhs, rhs } => {
-                let a = b.use_var(vars[lhs as usize]);
-                let r = if let Some(shift) = cur_bounds[rhs as usize].as_const() {
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let r = if let Some(shift) = frame.cur_bounds[rhs as usize].as_const() {
                     b.ins().ishl_imm_s(a, i64::from(shift & 0x1f))
                 } else {
-                    let c = b.use_var(vars[rhs as usize]);
+                    let c = b.use_var(frame.vars[rhs as usize]);
                     let amt = b.ins().band_imm_s(c, 0x1f);
                     b.ins().ishl(a, amt)
                 };
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::Shr { dst, lhs, rhs } => {
-                let a = b.use_var(vars[lhs as usize]);
-                let r = if let Some(shift) = cur_bounds[rhs as usize].as_const() {
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let r = if let Some(shift) = frame.cur_bounds[rhs as usize].as_const() {
                     b.ins().sshr_imm_s(a, i64::from(shift & 0x1f))
                 } else {
-                    let c = b.use_var(vars[rhs as usize]);
+                    let c = b.use_var(frame.vars[rhs as usize]);
                     let amt = b.ins().band_imm_s(c, 0x1f);
                     b.ins().sshr(a, amt)
                 };
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::BitNot { dst, src } => {
-                let a = b.use_var(vars[src as usize]);
+                let a = b.use_var(frame.vars[src as usize]);
                 let r = b.ins().bnot(a);
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::Inc { reg } => {
-                let a_range = cur_bounds[reg as usize];
+                let a_range = frame.cur_bounds[reg as usize];
                 let exact = i32_in_range(i64::from(a_range.min) + 1, i64::from(a_range.max) + 1);
-                let a = b.use_var(vars[reg as usize]);
+                let a = b.use_var(frame.vars[reg as usize]);
                 let sum = if exact.is_some() || bitwise_only_after(reg) {
                     b.ins().iadd_imm_s(a, 1)
                 } else {
                     let one = b.ins().iconst(types::I32, 1);
                     let (sum, ovf) = b.ins().sadd_overflow(a, one);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     sum
                 };
-                b.def_var(vars[reg as usize], sum);
-                cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[reg as usize], sum);
+                frame.cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::Dec { reg } => {
-                let a_range = cur_bounds[reg as usize];
+                let a_range = frame.cur_bounds[reg as usize];
                 let exact = i32_in_range(i64::from(a_range.min) - 1, i64::from(a_range.max) - 1);
-                let a = b.use_var(vars[reg as usize]);
+                let a = b.use_var(frame.vars[reg as usize]);
                 let diff = if exact.is_some() || bitwise_only_after(reg) {
                     b.ins().iadd_imm_s(a, -1)
                 } else {
                     let one = b.ins().iconst(types::I32, 1);
                     let (diff, ovf) = b.ins().ssub_overflow(a, one);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(ovf, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     diff
                 };
-                b.def_var(vars[reg as usize], diff);
-                cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[reg as usize], diff);
+                frame.cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::Neg { dst, src } => {
-                let a_range = cur_bounds[src as usize];
+                let a_range = frame.cur_bounds[src as usize];
                 let exact = if a_range.min > i32::MIN && (a_range.min > 0 || a_range.max < 0) {
                     Some(I32Range {
                         min: -a_range.max,
@@ -3184,125 +3214,176 @@ fn lower_pure_i32_function(
                 } else {
                     None
                 };
-                let a = b.use_var(vars[src as usize]);
+                let a = b.use_var(frame.vars[src as usize]);
                 let r = if exact.is_some() || bitwise_only_after(dst) {
                     b.ins().ineg(a)
                 } else {
                     let is_zero = b.ins().icmp_imm_s(IntCC::Equal, a, 0);
                     let is_min = b.ins().icmp_imm_s(IntCC::Equal, a, i64::from(i32::MIN));
                     let bad = b.ins().bor(is_zero, is_min);
-                    let deopt = get_deopt(&mut b, &mut deopt_block);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
                     let ok = b.create_block();
                     b.ins().brif(bad, deopt, &[], ok, &[]);
                     b.switch_to_block(ok);
                     b.ins().ineg(a)
                 };
-                b.def_var(vars[dst as usize], r);
-                cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
+                b.def_var(frame.vars[dst as usize], r);
+                frame.cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
             }
             Instr::Jump { target } => {
                 let target_pc = target as usize;
                 if cur_feasible && target_pc > pc {
                     merge_target_bounds(
                         target_pc,
-                        cur_bounds,
-                        target_slot,
-                        block_bounds,
-                        block_init,
+                        frame.cur_bounds,
+                        shared.target_slot,
+                        frame.block_bounds,
+                        frame.block_init,
                         num_regs,
                     );
                 }
-                b.ins().jump(pc_blocks[target_pc].unwrap(), &[]);
+                b.ins().jump(frame.pc_blocks[target_pc].unwrap(), &[]);
                 terminated = true;
             }
             Instr::LtJumpFalse { lhs, rhs, target } => {
                 let target_pc = target as usize;
                 if cur_feasible {
                     if target_pc > pc {
-                        taken_bounds.clear();
-                        taken_bounds.extend_from_slice(cur_bounds);
-                        if refine_ge(taken_bounds, lhs, rhs) {
+                        frame.taken_bounds.clear();
+                        frame.taken_bounds.extend_from_slice(frame.cur_bounds);
+                        if refine_ge(frame.taken_bounds, lhs, rhs) {
                             merge_target_bounds(
                                 target_pc,
-                                taken_bounds,
-                                target_slot,
-                                block_bounds,
-                                block_init,
+                                frame.taken_bounds,
+                                shared.target_slot,
+                                frame.block_bounds,
+                                frame.block_init,
                                 num_regs,
                             );
                         }
                     }
-                    if !refine_lt(cur_bounds, lhs, rhs) {
+                    if !refine_lt(frame.cur_bounds, lhs, rhs) {
                         cur_feasible = false;
-                        cur_bounds.fill(I32Range::TOP);
+                        frame.cur_bounds.fill(I32Range::TOP);
                     }
                 }
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let cond = b.ins().icmp(IntCC::SignedLessThan, a, c);
-                let fall = b.create_block();
-                b.ins()
-                    .brif(cond, fall, &[], pc_blocks[target_pc].unwrap(), &[]);
-                b.switch_to_block(fall);
+                if let Some(cont_block) = return_merge
+                    && pc + 1 < code_len
+                    && frame.pc_blocks[pc + 1].is_none()
+                    && let Instr::Return { val } = proto.code[pc + 1]
+                {
+                    let ret_v = b.use_var(frame.vars[val as usize]);
+                    b.ins().brif(
+                        cond,
+                        cont_block,
+                        &[ret_v.into()],
+                        frame.pc_blocks[target_pc].unwrap(),
+                        &[],
+                    );
+                    terminated = true;
+                    pc += 1;
+                } else {
+                    let fall = b.create_block();
+                    b.ins()
+                        .brif(cond, fall, &[], frame.pc_blocks[target_pc].unwrap(), &[]);
+                    b.switch_to_block(fall);
+                }
             }
             Instr::LeJumpFalse { lhs, rhs, target } => {
                 let target_pc = target as usize;
                 if cur_feasible {
                     if target_pc > pc {
-                        taken_bounds.clear();
-                        taken_bounds.extend_from_slice(cur_bounds);
-                        if refine_gt(taken_bounds, lhs, rhs) {
+                        frame.taken_bounds.clear();
+                        frame.taken_bounds.extend_from_slice(frame.cur_bounds);
+                        if refine_gt(frame.taken_bounds, lhs, rhs) {
                             merge_target_bounds(
                                 target_pc,
-                                taken_bounds,
-                                target_slot,
-                                block_bounds,
-                                block_init,
+                                frame.taken_bounds,
+                                shared.target_slot,
+                                frame.block_bounds,
+                                frame.block_init,
                                 num_regs,
                             );
                         }
                     }
-                    if !refine_le(cur_bounds, lhs, rhs) {
+                    if !refine_le(frame.cur_bounds, lhs, rhs) {
                         cur_feasible = false;
-                        cur_bounds.fill(I32Range::TOP);
+                        frame.cur_bounds.fill(I32Range::TOP);
                     }
                 }
-                let a = b.use_var(vars[lhs as usize]);
-                let c = b.use_var(vars[rhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
+                let c = b.use_var(frame.vars[rhs as usize]);
                 let cond = b.ins().icmp(IntCC::SignedLessThanOrEqual, a, c);
-                let fall = b.create_block();
-                b.ins()
-                    .brif(cond, fall, &[], pc_blocks[target_pc].unwrap(), &[]);
-                b.switch_to_block(fall);
+                if let Some(cont_block) = return_merge
+                    && pc + 1 < code_len
+                    && frame.pc_blocks[pc + 1].is_none()
+                    && let Instr::Return { val } = proto.code[pc + 1]
+                {
+                    let ret_v = b.use_var(frame.vars[val as usize]);
+                    b.ins().brif(
+                        cond,
+                        cont_block,
+                        &[ret_v.into()],
+                        frame.pc_blocks[target_pc].unwrap(),
+                        &[],
+                    );
+                    terminated = true;
+                    pc += 1;
+                } else {
+                    let fall = b.create_block();
+                    b.ins()
+                        .brif(cond, fall, &[], frame.pc_blocks[target_pc].unwrap(), &[]);
+                    b.switch_to_block(fall);
+                }
             }
             Instr::LtIntImmJumpFalse { lhs, imm, target } => {
                 let target_pc = target as usize;
                 if cur_feasible {
                     if target_pc > pc {
-                        taken_bounds.clear();
-                        taken_bounds.extend_from_slice(cur_bounds);
-                        if refine_ge_imm(taken_bounds, lhs, imm) {
+                        frame.taken_bounds.clear();
+                        frame.taken_bounds.extend_from_slice(frame.cur_bounds);
+                        if refine_ge_imm(frame.taken_bounds, lhs, imm) {
                             merge_target_bounds(
                                 target_pc,
-                                taken_bounds,
-                                target_slot,
-                                block_bounds,
-                                block_init,
+                                frame.taken_bounds,
+                                shared.target_slot,
+                                frame.block_bounds,
+                                frame.block_init,
                                 num_regs,
                             );
                         }
                     }
-                    if !refine_lt_imm(cur_bounds, lhs, imm) {
+                    if !refine_lt_imm(frame.cur_bounds, lhs, imm) {
                         cur_feasible = false;
-                        cur_bounds.fill(I32Range::TOP);
+                        frame.cur_bounds.fill(I32Range::TOP);
                     }
                 }
-                let a = b.use_var(vars[lhs as usize]);
+                let a = b.use_var(frame.vars[lhs as usize]);
                 let cond = b.ins().icmp_imm_s(IntCC::SignedLessThan, a, i64::from(imm));
-                let fall = b.create_block();
-                b.ins()
-                    .brif(cond, fall, &[], pc_blocks[target_pc].unwrap(), &[]);
-                b.switch_to_block(fall);
+                if let Some(cont_block) = return_merge
+                    && pc + 1 < code_len
+                    && frame.pc_blocks[pc + 1].is_none()
+                    && let Instr::Return { val } = proto.code[pc + 1]
+                {
+                    let ret_v = b.use_var(frame.vars[val as usize]);
+                    b.ins().brif(
+                        cond,
+                        cont_block,
+                        &[ret_v.into()],
+                        frame.pc_blocks[target_pc].unwrap(),
+                        &[],
+                    );
+                    terminated = true;
+                    pc += 1;
+                } else {
+                    let fall = b.create_block();
+                    b.ins()
+                        .brif(cond, fall, &[], frame.pc_blocks[target_pc].unwrap(), &[]);
+                    b.switch_to_block(fall);
+                }
             }
             Instr::CallKnown {
                 dst,
@@ -3310,27 +3391,54 @@ fn lower_pure_i32_function(
                 argc,
                 ..
             } => {
-                let mut call_args = [zero_i32; MAX_DIRECT_ARITY as usize];
+                let mut call_args = [shared.zero_i32; MAX_DIRECT_ARITY as usize];
+                let mut call_arg_bounds = [I32Range::TOP; MAX_DIRECT_ARITY as usize];
                 for i in 0..argc as usize {
-                    call_args[i] = b.use_var(vars[args_start as usize + i]);
+                    call_args[i] = b.use_var(frame.vars[args_start as usize + i]);
+                    call_arg_bounds[i] = frame.cur_bounds[args_start as usize + i];
                 }
-                let callee = *self_ref
-                    .get_or_insert_with(|| cl_module.declare_func_in_func(self_ifid, b.func));
-                let call = b.ins().call(callee, &call_args[..argc as usize]);
-                let raw = b.inst_results(call)[0];
-                let is_deopt = b.ins().icmp_imm_s(IntCC::Equal, raw, I32_DEOPT_SENTINEL);
-                let deopt = get_deopt(&mut b, &mut deopt_block);
-                let ok = b.create_block();
-                b.ins().brif(is_deopt, deopt, &[], ok, &[]);
-                b.switch_to_block(ok);
-                let res_i32 = b.ins().ireduce(types::I32, raw);
-                b.def_var(vars[dst as usize], res_i32);
-                cur_bounds[dst as usize] = I32Range::TOP;
+                let res_i32 = if let Some(inl) = inline_scratch.take() {
+                    let cont_block = b.create_block();
+                    b.append_block_param(cont_block, types::I32);
+                    let mut inl_frame = inl.as_frame();
+                    lower_pure_i32_body(
+                        b,
+                        shared,
+                        &mut inl_frame,
+                        None,
+                        &call_args[..argc as usize],
+                        &call_arg_bounds[..argc as usize],
+                        None,
+                        Some(cont_block),
+                    );
+                    b.switch_to_block(cont_block);
+                    b.block_params(cont_block)[0]
+                } else {
+                    let callee = *shared.self_ref.get_or_insert_with(|| {
+                        shared
+                            .cl_module
+                            .declare_func_in_func(shared.self_ifid, b.func)
+                    });
+                    let call = b.ins().call(callee, &call_args[..argc as usize]);
+                    let raw = b.inst_results(call)[0];
+                    let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
+                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+                    let ok = b.create_block();
+                    b.ins().brif(is_deopt, deopt, &[], ok, &[]);
+                    b.switch_to_block(ok);
+                    b.ins().ireduce(types::I32, raw)
+                };
+                b.def_var(frame.vars[dst as usize], res_i32);
+                frame.cur_bounds[dst as usize] = I32Range::TOP;
             }
             Instr::Return { val } => {
-                let v = b.use_var(vars[val as usize]);
-                let ext = b.ins().sextend(types::I64, v);
-                b.ins().return_(&[ext]);
+                let v = b.use_var(frame.vars[val as usize]);
+                if let Some(cont_block) = return_merge {
+                    b.ins().jump(cont_block, &[v.into()]);
+                } else {
+                    let ext = b.ins().uextend(types::I64, v);
+                    b.ins().return_(&[ext]);
+                }
                 terminated = true;
             }
             Instr::Nop => {}
@@ -3340,18 +3448,173 @@ fn lower_pure_i32_function(
     }
 
     if !terminated {
-        let z = b.ins().iconst(types::I64, 0);
-        b.ins().return_(&[z]);
+        if let Some(cont_block) = return_merge {
+            b.ins().jump(cont_block, &[shared.zero_i32.into()]);
+        } else {
+            let z = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[z]);
+        }
+    }
+}
+
+/// Lowers a pure numeric function into raw unboxed `i32` Cranelift SSA with
+/// zero NaN-boxing overhead, exact hardware overflow deoptimization, wrapping
+/// bitwise-consumed arithmetic, dominating-bounds overflow elision, and 1-level
+/// self-recursion inlining for small loop-free recursive bodies.
+fn lower_pure_i32_function(
+    proto: &FunctionProto,
+    self_ifid: ClFuncId,
+    cl_module: &mut dyn ClModule,
+    scratch: &mut CompilerScratch,
+) -> bool {
+    let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
+    let live_in = &mut scratch.i32_live_in;
+    let target_slot = &mut scratch.i32_target_slot;
+    let has_backedge = &mut scratch.i32_has_backedge;
+    let entry_consts = &mut scratch.i32_entry_consts;
+
+    let code_len = proto.code.len();
+    let num_regs = proto.num_regs as usize;
+
+    target_slot.clear();
+    target_slot.resize(code_len, u32::MAX);
+    has_backedge.clear();
+    has_backedge.resize(code_len, false);
+
+    let mut target_count = 0u32;
+    let mut entry_prefix_end = code_len;
+    let mut any_backedge = false;
+    let mut all_targets_in_code = true;
+    let mut self_call_count = 0usize;
+    for (pc, &instr) in proto.code.iter().enumerate() {
+        if let Some(t) = instr_jump_target(instr) {
+            let t = t as usize;
+            if t < code_len {
+                entry_prefix_end = entry_prefix_end.min(t);
+                if t > 0 && target_slot[t] == u32::MAX {
+                    target_slot[t] = target_count;
+                    target_count += 1;
+                }
+                if t <= pc {
+                    has_backedge[t] = true;
+                    any_backedge = true;
+                }
+            } else {
+                all_targets_in_code = false;
+            }
+            entry_prefix_end = entry_prefix_end.min(pc);
+        } else if matches!(instr, Instr::Return { .. }) {
+            entry_prefix_end = entry_prefix_end.min(pc);
+        } else if matches!(instr, Instr::CallKnown { .. }) {
+            self_call_count += 1;
+        }
     }
 
-    if let Some(deopt_blk) = deopt_block {
+    // Identify registers written only once by a `LoadInt` in the unconditionally
+    // executed entry prefix; their constant value holds across loop backedges.
+    entry_consts.clear();
+    if any_backedge {
+        entry_consts.resize(num_regs, EntryConst::None);
+        for (pc, &instr) in proto.code.iter().enumerate() {
+            match instr {
+                Instr::LoadInt { dst, imm } if pc < entry_prefix_end => {
+                    let slot = &mut entry_consts[dst as usize];
+                    *slot = match *slot {
+                        EntryConst::None => EntryConst::Const { load_pc: pc, imm },
+                        EntryConst::Const { .. } | EntryConst::Invalid => EntryConst::Invalid,
+                    };
+                }
+                Instr::LoadInt { dst, .. }
+                | Instr::Move { dst, .. }
+                | Instr::Add { dst, .. }
+                | Instr::AddIntImm { dst, .. }
+                | Instr::Sub { dst, .. }
+                | Instr::SubIntImm { dst, .. }
+                | Instr::Mul { dst, .. }
+                | Instr::BitAnd { dst, .. }
+                | Instr::BitOr { dst, .. }
+                | Instr::BitXor { dst, .. }
+                | Instr::Shl { dst, .. }
+                | Instr::Shr { dst, .. }
+                | Instr::BitNot { dst, .. }
+                | Instr::Neg { dst, .. }
+                | Instr::CallKnown { dst, .. } => {
+                    entry_consts[dst as usize] = EntryConst::Invalid;
+                }
+                Instr::Inc { reg } | Instr::Dec { reg } => {
+                    entry_consts[reg as usize] = EntryConst::Invalid;
+                }
+                Instr::Jump { .. }
+                | Instr::LtJumpFalse { .. }
+                | Instr::LeJumpFalse { .. }
+                | Instr::LtIntImmJumpFalse { .. }
+                | Instr::Return { .. }
+                | Instr::Nop => {}
+                _ => unreachable!("excluded by is_pure_int_eligible"),
+            }
+        }
+    }
+
+    compute_non_bitwise_live_in(&proto.code, num_regs, live_in);
+
+    let entry_block = b.create_block();
+    b.append_block_params_for_function_params(entry_block);
+    b.switch_to_block(entry_block);
+
+    let params_slice = b.block_params(entry_block);
+    let mut entry_params = [params_slice[0]; MAX_DIRECT_ARITY as usize];
+    entry_params[..params_slice.len()].copy_from_slice(params_slice);
+    let entry_bounds = [I32Range::TOP; MAX_DIRECT_ARITY as usize];
+    let zero_i32 = b.ins().iconst(types::I32, 0);
+
+    let can_inline_self = code_len <= MAX_SELF_INLINE_CODE_LEN
+        && !any_backedge
+        && all_targets_in_code
+        && matches!(self_call_count, 1..=2);
+
+    let mut shared = PureI32Shared {
+        proto,
+        self_ifid,
+        cl_module,
+        live_in: live_in.as_slice(),
+        target_slot: target_slot.as_slice(),
+        has_backedge: has_backedge.as_slice(),
+        entry_consts: entry_consts.as_slice(),
+        target_count: target_count as usize,
+        zero_i32,
+        self_ref: None,
+        deopt_block: None,
+    };
+    let mut outer_frame = PureI32Frame {
+        pc_blocks: &mut scratch.pc_blocks,
+        vars: &mut scratch.vars,
+        block_bounds: &mut scratch.i32_block_bounds,
+        block_init: &mut scratch.i32_block_init,
+        cur_bounds: &mut scratch.i32_cur_bounds,
+        taken_bounds: &mut scratch.i32_taken_bounds,
+    };
+    let inline_scratch = can_inline_self.then_some(&mut scratch.i32_inline);
+
+    lower_pure_i32_body(
+        &mut b,
+        &mut shared,
+        &mut outer_frame,
+        Some(entry_block),
+        &entry_params[..proto.arity as usize],
+        &entry_bounds[..proto.arity as usize],
+        inline_scratch,
+        None,
+    );
+
+    if let Some(deopt_blk) = shared.deopt_block {
         b.switch_to_block(deopt_blk);
         let sentinel = b.ins().iconst(types::I64, I32_DEOPT_SENTINEL);
         b.ins().return_(&[sentinel]);
     }
 
     b.seal_all_blocks();
-    b.finalize(cl_module.target_config());
+    b.finalize(shared.cl_module.target_config());
+    can_inline_self
 }
 
 #[cfg(all(test, feature = "jit"))]
@@ -3434,12 +3697,11 @@ fn lower_pure_i32_wrapper(
     }
     let call = b.ins().call(twin_ref, &i32_args[..proto.arity as usize]);
     let raw = b.inst_results(call)[0];
-    let is_deopt = b.ins().icmp_imm_s(IntCC::Equal, raw, I32_DEOPT_SENTINEL);
+    let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
     b.ins().brif(is_deopt, fallback_blk, &[], ret_fast_blk, &[]);
 
     b.switch_to_block(ret_fast_blk);
-    let res_i32 = b.ins().ireduce(types::I32, raw);
-    let boxed = emit_box_i32(&mut b, res_i32);
+    let boxed = b.ins().bor_imm_s(raw, INT_TAG as i64);
     b.ins().return_(&[boxed]);
 
     // Cold VM fallback: pure-i32 functions never read `this` and callers
@@ -4764,13 +5026,12 @@ fn lower_function(
         }
         let call = b.ins().call(twin_ref, &i32_args[..proto.arity as usize]);
         let raw = b.inst_results(call)[0];
-        let is_deopt = b.ins().icmp_imm_s(IntCC::Equal, raw, I32_DEOPT_SENTINEL);
+        let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
         let ret_fast_blk = b.create_block();
         b.ins().brif(is_deopt, init_block, &[], ret_fast_blk, &[]);
 
         b.switch_to_block(ret_fast_blk);
-        let res_i32 = b.ins().ireduce(types::I32, raw);
-        let boxed = emit_box_i32(&mut b, res_i32);
+        let boxed = b.ins().bor_imm_s(raw, INT_TAG as i64);
         b.ins().return_(&[boxed]);
 
         b.switch_to_block(init_block);

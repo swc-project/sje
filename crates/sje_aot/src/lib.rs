@@ -1979,7 +1979,7 @@ mod tests {
         assert!(!mix_ir.contains("sadd_overflow"));
         assert!(!mix_ir.contains("ssub_overflow"));
         assert!(!mix_ir.contains("smul_overflow"));
-        assert!(!mix_ir.contains("-0x8000_0000_0000_0000"));
+        assert!(!mix_ir.contains("iconst.i64 -1"));
 
         let le_loop_ir = pure_i32_ir(
             "function f(n) { let s = 0; for (let i = 0; i <= n; i++) s = (s + 1) | 0; return s; }",
@@ -2109,6 +2109,80 @@ mod tests {
             "function f(n) { let s = 0; for (let i = 0; i < n; i++) { i = n; s = (s + 1) | 0; } return s; }\nf(2147483647);",
         );
         assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn pure_i32_sentinel_and_self_inline_parity() {
+        let fib_ir =
+            pure_i32_ir("function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }");
+        assert!(fib_ir.contains("uextend.i64"));
+        assert!(!fib_ir.contains("sextend.i64"));
+        assert!(fib_ir.contains("iconst.i64 -1"));
+        assert!(!fib_ir.contains("-0x8000_0000_0000_0000"));
+        assert!(fib_ir.contains("icmp slt"));
+        assert_eq!(fib_ir.matches("call fn").count(), 3);
+
+        let (vm, aot) = run_both_pure_i32("function id(x) { return x; }\nid(-1);");
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32("function id(x) { return x; }\nid(-2147483648);");
+        assert_eq!(vm, "-2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function negSum(x, n) { let r = x; for (let i = 0; i < n; i++) r = r + 0; return r; }\nnegSum(-1, 2);",
+        );
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function negSum(x, n) { let r = x; for (let i = 0; i < n; i++) r = r + 0; return r; }\nnegSum(-2147483648, 2);",
+        );
+        assert_eq!(vm, "-2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(-1);",
+        );
+        assert_eq!(vm, "-1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(-2147483648);",
+        );
+        assert_eq!(vm, "-2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(25);",
+        );
+        assert_eq!(vm, "75025");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function grow(n, v) { if (n < 1) return v; return grow(n - 1, v + v); }\ngrow(2, 1073741824);",
+        );
+        assert_eq!(vm, "4294967296");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function grow(n, v) { if (n < 1) return v; return grow(n - 1, v + v); }\ngrow(5, 1000000000);",
+        );
+        assert_eq!(vm, "32000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function tree(n, v) { if (n < 2) return v; return tree(n - 1, v) + tree(n - 2, v); }\ntree(3, 1073741824);",
+        );
+        assert_eq!(vm, "3221225472");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function tree(n, v) { if (n < 2) return v; return tree(n - 1, v) + tree(n - 2, v); }\ntree(6, 500000000);",
+        );
+        assert_eq!(vm, "6500000000");
         assert_eq!(vm, aot);
     }
 
