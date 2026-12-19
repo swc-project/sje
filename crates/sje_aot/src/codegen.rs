@@ -1016,10 +1016,7 @@ fn analyze_i32_array_body(
         return None;
     }
 
-    let mut is_target = vec![false; code_len];
-    is_target[0] = true;
     let mut min_backedge_target = usize::MAX;
-    let mut new_array_slot: Vec<Option<u8>> = vec![None; code_len];
     let mut new_array_pcs = [0usize; MAX_LOCAL_ARRAYS];
     let mut num_arrays = 0usize;
 
@@ -1029,7 +1026,6 @@ fn analyze_i32_array_body(
             if t >= code_len {
                 return None;
             }
-            is_target[t] = true;
             if t <= pc {
                 min_backedge_target = min_backedge_target.min(t);
             }
@@ -1038,7 +1034,6 @@ fn analyze_i32_array_body(
             if count != 0 || num_arrays >= MAX_LOCAL_ARRAYS {
                 return None;
             }
-            new_array_slot[pc] = Some(num_arrays as u8);
             new_array_pcs[num_arrays] = pc;
             num_arrays += 1;
         }
@@ -1052,6 +1047,14 @@ fn analyze_i32_array_body(
     for &arr_pc in &new_array_pcs[..num_arrays] {
         if arr_pc >= min_backedge_target {
             return None;
+        }
+    }
+
+    let mut is_target = vec![false; code_len];
+    is_target[0] = true;
+    for &instr in &proto.code {
+        if let Some(t) = instr_jump_target(instr) {
+            is_target[t as usize] = true;
         }
     }
 
@@ -1149,7 +1152,9 @@ fn analyze_i32_array_body(
                     set_bool(&mut state, &mut reg_uses_bool, dst)?;
                 }
                 Instr::NewArray { dst, count: 0, .. } => {
-                    let slot = new_array_slot[pc]?;
+                    let slot = new_array_pcs[..num_arrays]
+                        .iter()
+                        .position(|&arr_pc| arr_pc == pc)? as u8;
                     *state.get_mut(dst as usize)? = I32ArrRegTy::LocalArr(slot);
                 }
                 Instr::ToNumeric { dst, src } => {
@@ -2311,12 +2316,14 @@ enum Helper {
     CallKnown,
     CallSpread,
     Construct,
+    Construct1,
+    Construct2,
     Throw,
     GcSafepoint,
     DirectEval,
 }
 
-const HELPER_COUNT: usize = 64;
+const HELPER_COUNT: usize = 66;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2549,6 +2556,12 @@ impl HelperTable {
                 &[ptr_ty, i64t, ptr_ty, i32t],
                 Some(i64t),
             ),
+            Helper::Construct1 => ("sje_rt_construct_1", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::Construct2 => (
+                "sje_rt_construct_2",
+                &[ptr_ty, i64t, i64t, i64t],
+                Some(i64t),
+            ),
             Helper::Throw => ("sje_rt_throw", &[ptr_ty, i64t], Some(i64t)),
             Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
             Helper::DirectEval => (
@@ -2625,12 +2638,411 @@ impl<'a> FuncRefs<'a> {
     }
 }
 
+/// Reusable scratch storage for computing exact natural-loop PC membership.
+#[derive(Default)]
+struct LoopMembershipScratch {
+    in_loop: Vec<bool>,
+    pred_head: Vec<u32>,
+    pred_edges: Vec<u32>,
+    worklist: Vec<u32>,
+    visited: Vec<u32>,
+}
+
+impl LoopMembershipScratch {
+    fn clear(&mut self) {
+        self.in_loop.clear();
+        self.pred_head.clear();
+        self.pred_edges.clear();
+        self.worklist.clear();
+        self.visited.clear();
+    }
+
+    fn mark_backedge(&mut self, src: usize, target: usize, generation: &mut u32) {
+        *generation = generation.wrapping_add(1);
+        if *generation == 0 {
+            self.visited.fill(0);
+            *generation = 1;
+        }
+        let stamp = *generation;
+        self.in_loop[target] = true;
+        self.visited[target] = stamp;
+        if self.visited[src] != stamp {
+            self.visited[src] = stamp;
+            self.in_loop[src] = true;
+            self.worklist.push(src as u32);
+        }
+        while let Some(u) = self.worklist.pop() {
+            let start = self.pred_head[u as usize] as usize;
+            let end = self.pred_head[u as usize + 1] as usize;
+            for &p in &self.pred_edges[start..end] {
+                let p_idx = p as usize;
+                if self.visited[p_idx] != stamp {
+                    self.visited[p_idx] = stamp;
+                    self.in_loop[p_idx] = true;
+                    self.worklist.push(p);
+                }
+            }
+        }
+    }
+
+    /// Computes exact natural-loop membership for every PC in `proto.code`.
+    ///
+    /// For every backward CFG edge `src -> target` (`target <= src`), marks
+    /// `target` and every PC that can reach `src` without passing through
+    /// `target`. Respects all jump/branch opcodes, fallthrough edges, and
+    /// exception/return handler edges.
+    fn compute(&mut self, proto: &FunctionProto) -> &[bool] {
+        let code = &proto.code;
+        let code_len = code.len();
+        self.in_loop.clear();
+        self.in_loop.resize(code_len, false);
+        if code_len == 0 {
+            return &self.in_loop;
+        }
+
+        // Count incoming CFG edges for each PC in `pred_head[1..=code_len]`.
+        self.pred_head.clear();
+        self.pred_head.resize(code_len + 1, 0);
+
+        let mut has_backedge = false;
+        for (pc, &instr) in code.iter().enumerate() {
+            if let Some(t) = instr_jump_target(instr) {
+                let t = t as usize;
+                if t < code_len {
+                    self.pred_head[t + 1] += 1;
+                    if t <= pc {
+                        has_backedge = true;
+                    }
+                }
+            }
+            if instr_falls_through(instr) && pc + 1 < code_len {
+                self.pred_head[pc + 2] += 1;
+            }
+        }
+        for handler in &proto.handlers {
+            let target = handler.catch_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                if start < end {
+                    self.pred_head[target + 1] += (end - start) as u32;
+                    if target < end {
+                        has_backedge = true;
+                    }
+                }
+            }
+        }
+        for handler in &proto.return_handlers {
+            let target = handler.handler_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                if start < end {
+                    self.pred_head[target + 1] += (end - start) as u32;
+                    if target < end {
+                        has_backedge = true;
+                    }
+                }
+            }
+        }
+
+        if !has_backedge {
+            return &self.in_loop;
+        }
+
+        for i in 1..=code_len {
+            self.pred_head[i] += self.pred_head[i - 1];
+        }
+        let total_edges = self.pred_head[code_len] as usize;
+        self.pred_edges.clear();
+        self.pred_edges.resize(total_edges, 0);
+
+        // Reuse `self.visited` as temporary per-PC write cursor into `pred_edges`.
+        self.visited.clear();
+        self.visited.extend_from_slice(&self.pred_head[..code_len]);
+
+        for (pc, &instr) in code.iter().enumerate() {
+            if let Some(t) = instr_jump_target(instr) {
+                let t = t as usize;
+                if t < code_len {
+                    let slot = self.visited[t] as usize;
+                    self.pred_edges[slot] = pc as u32;
+                    self.visited[t] = (slot + 1) as u32;
+                }
+            }
+            if instr_falls_through(instr) && pc + 1 < code_len {
+                let next = pc + 1;
+                let slot = self.visited[next] as usize;
+                self.pred_edges[slot] = pc as u32;
+                self.visited[next] = (slot + 1) as u32;
+            }
+        }
+        for handler in &proto.handlers {
+            let target = handler.catch_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                for pc in start..end {
+                    let slot = self.visited[target] as usize;
+                    self.pred_edges[slot] = pc as u32;
+                    self.visited[target] = (slot + 1) as u32;
+                }
+            }
+        }
+        for handler in &proto.return_handlers {
+            let target = handler.handler_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                for pc in start..end {
+                    let slot = self.visited[target] as usize;
+                    self.pred_edges[slot] = pc as u32;
+                    self.visited[target] = (slot + 1) as u32;
+                }
+            }
+        }
+
+        self.visited.fill(0);
+        self.worklist.clear();
+        let mut generation: u32 = 0;
+
+        for (pc, &instr) in code.iter().enumerate() {
+            if let Some(t) = instr_jump_target(instr) {
+                let t = t as usize;
+                if t < code_len && t <= pc {
+                    self.mark_backedge(pc, t, &mut generation);
+                }
+            }
+        }
+        for handler in &proto.handlers {
+            let target = handler.catch_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                for pc in start..end {
+                    if target <= pc {
+                        self.mark_backedge(pc, target, &mut generation);
+                    }
+                }
+            }
+        }
+        for handler in &proto.return_handlers {
+            let target = handler.handler_pc as usize;
+            if target < code_len {
+                let start = (handler.try_start as usize).min(code_len);
+                let end = (handler.try_end as usize).min(code_len);
+                for pc in start..end {
+                    if target <= pc {
+                        self.mark_backedge(pc, target, &mut generation);
+                    }
+                }
+            }
+        }
+
+        &self.in_loop
+    }
+}
+
+/// Computes exact natural-loop membership for every PC in `proto.code`.
+#[cfg(all(test, feature = "jit"))]
+pub(crate) fn compute_in_loop_pcs(proto: &FunctionProto) -> Vec<bool> {
+    let mut scratch = LoopMembershipScratch::default();
+    scratch.compute(proto).to_vec()
+}
+
+/// Identifies functions that may execute more than once: escaped closures,
+/// functions called from looping callers, functions with more than one
+/// `CallKnown` call site, recursive functions (direct or mutual), and any
+/// function transitively called by such a function.
+///
+/// Functions returning `false` execute at most once per program run, so
+/// non-loop setup/teardown instructions inside them can use compact cold
+/// helper calls instead of inline fast paths.
+pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Vec<bool> {
+    let n = compiled.functions.len();
+    let mut hot = vec![false; n];
+    if n <= 1 {
+        return hot;
+    }
+
+    let mut unique_caller = vec![u32::MAX; n];
+    let mut hoisted_global = vec![u32::MAX; n];
+    let mut global_read = vec![false; compiled.strings.len()];
+    let mut has_dynamic_global = false;
+
+    for (caller_id, proto) in compiled.functions.iter().enumerate() {
+        let mut first_backedge_target = usize::MAX;
+        for (pc, &instr) in proto.code.iter().enumerate() {
+            if let Some(t) = instr_jump_target(instr) {
+                let t = t as usize;
+                if t <= pc {
+                    first_backedge_target = first_backedge_target.min(t);
+                }
+            }
+        }
+        let caller_has_loop = first_backedge_target != usize::MAX;
+
+        // Track the contiguous hoisted declaration prologue at the start of
+        // `functions[0]`: optional `LoadUndef` at PC 0 followed by
+        // `(MakeClosure { dst, proto_id }, SetGlobal { name, src: dst })` pairs.
+        let mut in_hoisted_prologue = caller_id == 0;
+        let mut expect_hoisted_set_global_pc = usize::MAX;
+
+        for (pc, &instr) in proto.code.iter().enumerate() {
+            if in_hoisted_prologue {
+                if pc == expect_hoisted_set_global_pc {
+                    expect_hoisted_set_global_pc = usize::MAX;
+                    continue;
+                }
+                if pc == 0 && matches!(instr, Instr::LoadUndef { .. }) {
+                    continue;
+                }
+            }
+            match instr {
+                Instr::MakeClosure { dst, proto_id } => {
+                    let pid = proto_id as usize;
+                    if pid >= n {
+                        in_hoisted_prologue = false;
+                        continue;
+                    }
+                    if in_hoisted_prologue
+                        && pc < first_backedge_target
+                        && hoisted_global[pid] == u32::MAX
+                        && let Some(&Instr::SetGlobal { name, src }) = proto.code.get(pc + 1)
+                        && src == dst
+                    {
+                        hoisted_global[pid] = name;
+                        expect_hoisted_set_global_pc = pc + 1;
+                    } else {
+                        in_hoisted_prologue = false;
+                        hot[pid] = true;
+                    }
+                }
+                Instr::GetGlobal { name, .. }
+                | Instr::GetGlobalOrUndef { name, .. }
+                | Instr::GetWithVar { name, .. } => {
+                    in_hoisted_prologue = false;
+                    let idx = name as usize;
+                    if idx < global_read.len() {
+                        global_read[idx] = true;
+                        if compiled.strings[idx] == "globalThis" {
+                            has_dynamic_global = true;
+                        }
+                    }
+                }
+                Instr::DirectEval { .. } | Instr::PushWith { .. } => {
+                    in_hoisted_prologue = false;
+                    has_dynamic_global = true;
+                }
+                Instr::LoadThis { .. } if caller_id == 0 => {
+                    in_hoisted_prologue = false;
+                    has_dynamic_global = true;
+                }
+                Instr::CallKnown { proto_id, .. } => {
+                    in_hoisted_prologue = false;
+                    let callee = proto_id as usize;
+                    if callee >= n {
+                        continue;
+                    }
+                    if callee == caller_id
+                        || callee == 0
+                        || caller_has_loop
+                        || unique_caller[callee] != u32::MAX
+                    {
+                        hot[callee] = true;
+                    } else {
+                        unique_caller[callee] = caller_id as u32;
+                    }
+                }
+                _ => {
+                    in_hoisted_prologue = false;
+                }
+            }
+        }
+    }
+
+    for pid in 0..n {
+        let gname = hoisted_global[pid];
+        if gname != u32::MAX
+            && (has_dynamic_global || global_read.get(gname as usize).copied().unwrap_or(true))
+        {
+            hot[pid] = true;
+        }
+    }
+
+    // Propagate hotness transitively through `unique_caller` chains (and mark
+    // any mutual-recursion cycle hot). State: 0 = unvisited, 1 = visiting, 2 = done.
+    let mut state = vec![0u8; n];
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        let result_hot = loop {
+            if hot[cur] {
+                break true;
+            }
+            if state[cur] == 2 {
+                break false;
+            }
+            if state[cur] == 1 {
+                break true;
+            }
+            state[cur] = 1;
+            stack.push(cur);
+            let caller = unique_caller[cur];
+            if caller == u32::MAX {
+                break false;
+            }
+            cur = caller as usize;
+        };
+        for &node in &stack {
+            hot[node] = result_hot;
+            state[node] = 2;
+        }
+    }
+
+    hot
+}
+
+/// Returns `true` if `proto` needs the per-function IC table pointer loaded in
+/// its prologue (i.e. has at least one hot `GetProp`/`SetProp` that will emit
+/// an inline IC fast path).
+pub(crate) fn function_has_hot_prop_ic(
+    compiled: &CompiledModule,
+    proto: &FunctionProto,
+    cold_fallback: bool,
+    has_loop: bool,
+    in_loop: &[bool],
+) -> bool {
+    if cold_fallback || proto.ic_count == 0 {
+        return false;
+    }
+    let use_loop_cold_sites = !in_loop.is_empty();
+    proto.code.iter().enumerate().any(|(pc, &instr)| {
+        if use_loop_cold_sites && !in_loop[pc] {
+            return false;
+        }
+        match instr {
+            Instr::GetProp { key, .. } => {
+                !(has_loop
+                    && compiled.strings.get(key as usize).map(String::as_str) == Some("length"))
+            }
+            Instr::SetProp { .. } => true,
+            _ => false,
+        }
+    })
+}
+
 /// Reusable per-thread Cranelift and lowering scratch buffers.
 struct CompilerScratch {
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     liveness: LivenessScratch,
     known_vals: KnownValScratch,
+    loop_membership: LoopMembershipScratch,
     fused_obj_known: Vec<KnownVal>,
     pc_blocks: Vec<Option<Block>>,
     vars: Vec<Variable>,
@@ -2657,6 +3069,7 @@ impl CompilerScratch {
             fb_ctx: FunctionBuilderContext::new(),
             liveness: LivenessScratch::default(),
             known_vals: KnownValScratch::default(),
+            loop_membership: LoopMembershipScratch::default(),
             fused_obj_known: Vec::new(),
             pc_blocks: Vec::new(),
             vars: Vec::new(),
@@ -2731,6 +3144,7 @@ impl Drop for CompilerScratchGuard {
         scratch.direct_refs.clear();
         scratch.relocs.clear();
         scratch.known_vals.clear();
+        scratch.loop_membership.clear();
         scratch.i32_live_in.clear();
         scratch.i32_target_slot.clear();
         scratch.i32_has_backedge.clear();
@@ -2966,6 +3380,7 @@ fn compile_to_cranelift_inner(
     }
 
     // Pass 2d: Define standard NaN-boxed functions (with fast prologue to twin if present).
+    let called_in_loop_or_escaped = compute_called_in_loop_or_escaped(compiled);
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
         let Some(cl_fid) = fn_ids[proto_id] else {
             continue;
@@ -3060,6 +3475,7 @@ fn compile_to_cranelift_inner(
                     &fn_ids,
                     i32_fn_ids[proto_id],
                     cold_fallback,
+                    called_in_loop_or_escaped[proto_id],
                     &mut helpers,
                     cl_module,
                     scratch,
@@ -5999,8 +6415,10 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
         match instr {
             Instr::Call { argc, .. }
             | Instr::DirectEval { argc, .. }
-            | Instr::CallKnown { argc, .. }
-            | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            | Instr::CallKnown { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            Instr::Construct { argc, .. } if argc > 2 => {
+                max_args = max_args.max(u32::from(argc));
+            }
             Instr::CallMethod { argc, .. } if argc > 1 => {
                 max_args = max_args.max(u32::from(argc));
             }
@@ -6079,6 +6497,7 @@ fn lower_function(
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
     cold_fallback: bool,
+    called_in_loop_or_escaped: bool,
     helpers: &mut HelperTable,
     cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
@@ -6120,6 +6539,12 @@ fn lower_function(
     // pure field-initializer constructors intercepted at runtime), emit direct
     // helper calls to keep codegen and object size lean.
     let has_loop = has_backward_jump(proto);
+    let in_loop: &[bool] = if !cold_fallback && has_loop && !called_in_loop_or_escaped {
+        scratch.loop_membership.compute(proto)
+    } else {
+        &[]
+    };
+    let use_loop_cold_sites = !in_loop.is_empty();
 
     b.append_block_params_for_function_params(entry_block);
     b.switch_to_block(entry_block);
@@ -6251,8 +6676,10 @@ fn lower_function(
     let ics_ptrs_offset = 6 * ptr_bytes;
     let upvalues_ptr_offset = 10 * ptr_bytes;
 
-    // Cache this function's IC table pointer once at function entry (IC slice never moves!).
-    let fn_ics_ptr = if !cold_fallback && proto.ic_count > 0 {
+    // Cache this function's IC table pointer once at function entry only when
+    // at least one hot property IC site exists (IC slice never moves!).
+    let fn_ics_ptr = if function_has_hot_prop_ic(compiled, proto, cold_fallback, has_loop, in_loop)
+    {
         let ics_table_base =
             b.ins()
                 .load(ptr_ty, MachMemFlags::trusted(), ctx_val, ics_ptrs_offset);
@@ -6299,6 +6726,7 @@ fn lower_function(
             pc += 1;
             continue;
         }
+        let cold_site = cold_fallback || (use_loop_cold_sites && !in_loop[pc]);
 
         // Fuse `Lt`/`Le`/`Gt`/`Ge`/`StrictEq`/`StrictNe`/`Not` followed by
         // `JumpIfFalse`/`JumpIfTrue` on a dead destination register directly
@@ -6341,7 +6769,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::Lt)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
@@ -6376,7 +6804,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::Le)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
@@ -6411,7 +6839,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::Lt)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, c, a, h);
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
@@ -6446,7 +6874,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::Le)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, c, a, h);
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
@@ -6481,7 +6909,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::StrictEq)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else {
@@ -6502,7 +6930,7 @@ fn lower_function(
                             let h = refs.helper(b.func, Helper::StrictEq)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
                                 b.ins().brif(cond, when_false, &[], when_true, &[]);
                             } else {
@@ -6522,7 +6950,7 @@ fn lower_function(
                         Instr::Not { src, .. } => {
                             let h = refs.helper(b.func, Helper::ToBoolean)?;
                             let a = b.use_var(vars[src as usize]);
-                            if cold_fallback {
+                            if cold_site {
                                 let truthy = emit_cold_to_bool(&mut b, ctx_val, a, h);
                                 b.ins().brif(truthy, when_false, &[], when_true, &[]);
                             } else {
@@ -6649,7 +7077,7 @@ fn lower_function(
                 let c = b.use_var(vars[rhs as usize]);
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if lk.is_string() || rk.is_string() {
                     if lk.is_non_object_prim() && rk.is_non_object_prim() {
@@ -6701,7 +7129,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let lk = known.get(lhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
@@ -6745,7 +7173,7 @@ fn lower_function(
                 let c = b.use_var(vars[rhs as usize]);
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if uses_floats {
                     emit_float_arith_binop(
@@ -6780,7 +7208,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Sub)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let lk = known.get(lhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
@@ -6818,7 +7246,7 @@ fn lower_function(
                 let c = b.use_var(vars[rhs as usize]);
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if uses_floats {
                     emit_float_arith_binop(
@@ -6855,7 +7283,7 @@ fn lower_function(
                 let c = b.use_var(vars[rhs as usize]);
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_float_arith_binop(
@@ -6877,7 +7305,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Rem)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_int_rem(
@@ -6907,7 +7335,9 @@ fn lower_function(
             Instr::Neg { dst, src } => {
                 let h = refs.helper(b.func, Helper::Neg)?;
                 let a = b.use_var(vars[src as usize]);
-                let res = if uses_floats {
+                let res = if cold_site {
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
+                } else if uses_floats {
                     emit_float_neg(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     roots.spill_if_object(&mut b, &[a]);
@@ -6921,7 +7351,7 @@ fn lower_function(
             Instr::BitNot { dst, src } => {
                 let h = refs.helper(b.func, Helper::BitNot)?;
                 let a = b.use_var(vars[src as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     emit_bitnot_fast(&mut b, &roots, ctx_val, a, h, &mut exc_block)
@@ -6932,7 +7362,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::BitAnd)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
@@ -6953,7 +7383,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::BitOr)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
@@ -6974,7 +7404,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::BitXor)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
@@ -6995,7 +7425,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Shl)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
@@ -7016,7 +7446,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Shr)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
@@ -7046,7 +7476,7 @@ fn lower_function(
             Instr::Inc { reg } => {
                 let h = refs.helper(b.func, Helper::Inc)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     emit_int_inc_dec(
@@ -7065,7 +7495,7 @@ fn lower_function(
             Instr::Dec { reg } => {
                 let h = refs.helper(b.func, Helper::Dec)?;
                 let a = b.use_var(vars[reg as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     emit_int_inc_dec(
@@ -7115,7 +7545,11 @@ fn lower_function(
             Instr::Not { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let a = b.use_var(vars[src as usize]);
-                let truthy = emit_to_bool(&mut b, ctx_val, a, h);
+                let truthy = if cold_site {
+                    emit_cold_to_bool(&mut b, ctx_val, a, h)
+                } else {
+                    emit_to_bool(&mut b, ctx_val, a, h)
+                };
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(truthy, f_val, t_val);
@@ -7131,7 +7565,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, a, c, h)
                 } else {
                     emit_strict_eq(&mut b, ctx_val, a, c, known.get(lhs), known.get(rhs), h)
@@ -7143,7 +7577,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::StrictEq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, a, c, h)
                 } else {
                     emit_strict_eq(&mut b, ctx_val, a, c, known.get(lhs), known.get(rhs), h)
@@ -7177,7 +7611,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
@@ -7209,7 +7643,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
@@ -7241,7 +7675,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, c, a, h)
                 } else if uses_floats {
                     emit_float_cmp(
@@ -7273,7 +7707,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Le)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let cond = if cold_fallback {
+                let cond = if cold_site {
                     emit_cold_cmp(&mut b, ctx_val, c, a, h)
                 } else if uses_floats {
                     emit_float_cmp(
@@ -7337,7 +7771,12 @@ fn lower_function(
                 let is_backedge = target as usize <= pc;
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                emit_to_bool_br(&mut b, ctx_val, v, h, fall, branch_tgt);
+                if cold_site {
+                    let truthy = emit_cold_to_bool(&mut b, ctx_val, v, h);
+                    b.ins().brif(truthy, fall, &[], branch_tgt, &[]);
+                } else {
+                    emit_to_bool_br(&mut b, ctx_val, v, h, fall, branch_tgt);
+                }
                 if is_backedge {
                     b.switch_to_block(branch_tgt);
                     emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
@@ -7355,7 +7794,12 @@ fn lower_function(
                 let is_backedge = target as usize <= pc;
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                emit_to_bool_br(&mut b, ctx_val, v, h, branch_tgt, fall);
+                if cold_site {
+                    let truthy = emit_cold_to_bool(&mut b, ctx_val, v, h);
+                    b.ins().brif(truthy, branch_tgt, &[], fall, &[]);
+                } else {
+                    emit_to_bool_br(&mut b, ctx_val, v, h, branch_tgt, fall);
+                }
                 if is_backedge {
                     b.switch_to_block(branch_tgt);
                     emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
@@ -7416,7 +7860,7 @@ fn lower_function(
                 let is_backedge = target as usize <= pc;
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
+                if cold_site {
                     let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
                     b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
@@ -7464,7 +7908,10 @@ fn lower_function(
                 let is_backedge = target as usize <= pc;
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if uses_floats {
+                if cold_site {
+                    let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
+                    b.ins().brif(cond, fall, &[], branch_tgt, &[]);
+                } else if uses_floats {
                     emit_float_cmp_br(
                         &mut b,
                         ctx_val,
@@ -7508,7 +7955,7 @@ fn lower_function(
                 let is_backedge = target as usize <= pc;
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                if cold_fallback {
+                if cold_site {
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
@@ -7548,7 +7995,7 @@ fn lower_function(
                 }
             }
             Instr::NewObject { dst, cap } => {
-                if !cold_fallback
+                if !cold_site
                     && active_fused.is_none()
                     && (1..=4).contains(&cap)
                     && let Some(fused) = scan_fused_object_literal(
@@ -7604,7 +8051,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::GetProp)?;
                 let o = b.use_var(vars[obj as usize]);
                 let obj_k = known.get(obj);
-                let res = if !cold_fallback
+                let res = if !cold_site
                     && has_loop
                     && !obj_k.is_non_object_prim()
                     && compiled.strings.get(key as usize).map(String::as_str) == Some("length")
@@ -7623,7 +8070,7 @@ fn lower_function(
                         h,
                         &mut exc_block,
                     )
-                } else if cold_fallback || obj_k.is_non_object_tag() {
+                } else if cold_site || obj_k.is_non_object_tag() {
                     let k = b.ins().iconst(types::I32, key as i64);
                     let p = b.ins().iconst(types::I32, proto_id as i64);
                     let ic_v = b.ins().iconst(types::I32, ic as i64);
@@ -7655,7 +8102,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::SetProp)?;
                 let o = b.use_var(vars[obj as usize]);
                 let v = b.use_var(vars[val as usize]);
-                if cold_fallback || known.get(obj).is_non_object_tag() {
+                if cold_site || known.get(obj).is_non_object_tag() {
                     let k = b.ins().iconst(types::I32, key as i64);
                     let p = b.ins().iconst(types::I32, proto_id as i64);
                     let ic_v = b.ins().iconst(types::I32, ic as i64);
@@ -7686,7 +8133,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::GetElem)?;
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
-                let res = if cold_fallback {
+                let res = if cold_site {
                     emit_cold_binop(&mut b, &roots, ctx_val, o, k, h, &mut exc_block)
                 } else {
                     emit_get_elem_inline(
@@ -7710,7 +8157,7 @@ fn lower_function(
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
                 let v = b.use_var(vars[val as usize]);
-                if cold_fallback {
+                if cold_site {
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, v]);
                     let r = b.inst_results(call)[0];
@@ -7921,7 +8368,7 @@ fn lower_function(
                     let o = b.use_var(vars[obj as usize]);
                     let a0 = b.use_var(vars[args_start as usize]);
                     let call_method_1 = refs.helper(b.func, Helper::CallMethod1)?;
-                    let res = if !cold_fallback
+                    let res = if !cold_site
                         && compiled.strings.get(key as usize).map(String::as_str) == Some("push")
                     {
                         let push_fn = refs.helper(b.func, Helper::ArrayPushOne)?;
@@ -7988,13 +8435,33 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
-                let h = refs.helper(b.func, Helper::Construct)?;
                 let c = b.use_var(vars[callee as usize]);
-                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
-                let cnt = b.ins().iconst(types::I32, argc as i64);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
-                let res = b.inst_results(call)[0];
+                let res = match argc {
+                    1 => {
+                        let a0 = b.use_var(vars[args_start as usize]);
+                        let h = refs.helper(b.func, Helper::Construct1)?;
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, a0]);
+                        b.inst_results(call)[0]
+                    }
+                    2 => {
+                        let a0 = b.use_var(vars[args_start as usize]);
+                        let a1 = b.use_var(vars[args_start as usize + 1]);
+                        let h = refs.helper(b.func, Helper::Construct2)?;
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, a0, a1]);
+                        b.inst_results(call)[0]
+                    }
+                    _ => {
+                        let h = refs.helper(b.func, Helper::Construct)?;
+                        let ptr =
+                            store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                        let cnt = b.ins().iconst(types::I32, argc as i64);
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
+                        b.inst_results(call)[0]
+                    }
+                };
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
@@ -8704,6 +9171,17 @@ fn emit_set_elem_inline(
     emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
+}
+
+#[inline]
+fn instr_falls_through(instr: Instr) -> bool {
+    !matches!(
+        instr,
+        Instr::Jump { .. }
+            | Instr::Return { .. }
+            | Instr::Throw { .. }
+            | Instr::ThrowTypeError { .. }
+    )
 }
 
 #[inline]

@@ -402,6 +402,27 @@ impl PreparedFuncMeta {
     }
 }
 
+/// Cached global property lookup entry in [`PreparedModule::global_cache`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalCacheEntry {
+    pub version: u64,
+    pub value: JsValue,
+}
+
+impl GlobalCacheEntry {
+    pub const EMPTY: Self = Self {
+        version: 0,
+        value: JsValue::UNDEFINED,
+    };
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GlobalCacheEntry>() == 16);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, version) == 0);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, value) == 8);
+};
+
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
@@ -419,7 +440,7 @@ pub struct PreparedModule {
     pub(crate) pure_ctors: Vec<PureCtorFastPath>,
     pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) global_cache: Vec<GlobalCacheEntry>,
     pub(crate) template_cache: Vec<JsValue>,
 }
 
@@ -444,7 +465,7 @@ impl PreparedModule {
 
     /// Returns the per-name global lookup cache.
     #[inline]
-    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+    pub fn global_cache(&self) -> &[GlobalCacheEntry] {
         &self.global_cache
     }
 
@@ -525,7 +546,7 @@ impl PreparedModule {
                 )
             })
             .collect();
-        let global_cache = vec![(0, JsValue::UNDEFINED); str_ids.len()];
+        let global_cache = vec![GlobalCacheEntry::EMPTY; str_ids.len()];
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         Self {
             module,
@@ -914,7 +935,7 @@ impl Vm {
 
     /// Returns a fixed-length mutable slice of the global lookup cache.
     #[inline]
-    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+    pub fn global_cache_mut(&mut self) -> &mut [GlobalCacheEntry] {
         &mut self.prepared.global_cache
     }
 
@@ -1387,7 +1408,7 @@ impl Vm {
         self.prepared.str_ids.extend(new_str_ids);
         self.prepared
             .global_cache
-            .resize(self.prepared.str_ids.len(), (0, JsValue::UNDEFINED));
+            .resize(self.prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
         self.prepared.consts.extend(new_consts);
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
@@ -1459,7 +1480,7 @@ impl Vm {
         if is_gen {
             let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            );
+            )?;
             heap.check_execution()?;
             return Ok(JsValue::from_obj_id(generator));
         }
@@ -1508,7 +1529,7 @@ impl Vm {
         if is_gen {
             let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            );
+            )?;
             heap.check_execution()?;
             return Ok(JsValue::from_obj_id(generator));
         }
@@ -1549,7 +1570,7 @@ impl Vm {
         args: &[JsValue],
         is_async: bool,
         is_generator: bool,
-    ) -> ObjId {
+    ) -> JsResult<ObjId> {
         let proto = &self.prepared.module.functions[proto_id as usize];
         let mut regs = vec![JsValue::UNDEFINED; proto.num_regs as usize];
         let arity = proto.arity as usize;
@@ -1606,7 +1627,56 @@ impl Vm {
         } else {
             None
         };
-        heap.alloc_exotic_object(obj_proto, ExoticObject::Generator(Box::new(state)))
+        let gen_obj = heap.alloc_exotic_object(obj_proto, ExoticObject::Generator(Box::new(state)));
+        if is_generator {
+            self.run_generator_prologue(heap, gen_obj, proto_id)?;
+        }
+        Ok(gen_obj)
+    }
+
+    /// Binds the parameters of a new generator and leaves it in the suspended-start state.
+    ///
+    /// The compiler ends the parameter binding of a generator function with its first
+    /// `Yield`. Errors from the binding are thrown to the caller of the generator function.
+    fn run_generator_prologue(
+        &mut self,
+        heap: &mut Heap,
+        gen_obj: ObjId,
+        proto_id: u32,
+    ) -> JsResult<()> {
+        let code = &self.prepared.module.functions[proto_id as usize].code;
+        if matches!(code.first(), Some(Instr::Yield { .. })) {
+            // Nothing to bind: start the body after the marker.
+            if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
+                g.pc = 1;
+            }
+            return Ok(());
+        }
+        let entry_depth = self.frames.len();
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(gen_obj);
+        let outcome = match self.push_suspended_gen_frame(heap, gen_obj, None) {
+            Ok(_) => self.run_loop_outcome(heap, entry_depth),
+            Err(e) => Err(e),
+        };
+        self.temp_roots.truncate(root_len);
+        match outcome {
+            Ok(FrameOutcome::Yielded(_)) => {
+                if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
+                    g.status = GeneratorStatus::SuspendedStart;
+                }
+                Ok(())
+            }
+            Ok(FrameOutcome::Returned(_) | FrameOutcome::Awaited(_)) => {
+                Self::mark_gen_completed(heap, gen_obj);
+                Ok(())
+            }
+            Err(e) => {
+                self.unwind_frames_to(entry_depth);
+                Self::mark_gen_completed(heap, gen_obj);
+                Err(e)
+            }
+        }
     }
 
     fn start_async_function(
@@ -1618,7 +1688,7 @@ impl Vm {
         args: &[JsValue],
     ) -> JsResult<JsValue> {
         let gen_obj =
-            self.create_generator_object(heap, proto_id, closure_id, this_val, args, true, false);
+            self.create_generator_object(heap, proto_id, closure_id, this_val, args, true, false)?;
         let result_promise = heap.alloc_promise();
         Self::set_gen_pending_promise(heap, gen_obj, Some(result_promise));
         self.drive_async_frame(heap, gen_obj, result_promise, None)?;
@@ -2549,8 +2619,8 @@ impl Vm {
                             // `global_cache.len() == str_ids.len()` only grows.
                             let entry =
                                 unsafe { *prepared.global_cache.get_unchecked(instr.d() as usize) };
-                            if entry.0 == heap.globals_version {
-                                regs[instr.a() as usize] = entry.1;
+                            if entry.version == heap.globals_version {
+                                regs[instr.a() as usize] = entry.value;
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -4305,7 +4375,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         self.regs[base + dst as usize] = v;
                         Ok(())
                     }
@@ -4324,7 +4397,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 let val = match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         v
                     }
                     None => JsValue::UNDEFINED,

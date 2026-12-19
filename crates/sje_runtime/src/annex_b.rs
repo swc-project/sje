@@ -680,29 +680,10 @@ fn to_string_or_empty(h: &mut Heap, inv: &mut dyn JsInvoker, val: JsValue) -> Js
     Ok(h.get_str(sid).to_owned())
 }
 
-/// Replaces the matcher of RegExp `oid` and refreshes its source and flag properties.
+/// Replaces the matcher of RegExp `oid`. The source and flag accessors on
+/// `RegExp.prototype` read it.
 fn reinitialize_regexp(h: &mut Heap, oid: ObjId, compiled: Arc<CompiledRegExp>) {
-    let source = JsValue::from_str_id(h.alloc_string(compiled.source.clone()));
-    let flags = JsValue::from_str_id(h.alloc_string(compiled.flags.canonical_string()));
-    let flag_props = [
-        ("global", compiled.flags.global),
-        ("ignoreCase", compiled.flags.ignore_case),
-        ("multiline", compiled.flags.multiline),
-        ("dotAll", compiled.flags.dot_all),
-        ("unicode", compiled.flags.unicode),
-        ("unicodeSets", compiled.flags.unicode_sets),
-        ("sticky", compiled.flags.sticky),
-        ("hasIndices", compiled.flags.has_indices),
-    ];
     if let Some(ExoticObject::RegExp(state)) = h.get_object_mut(oid).exotic_mut() {
         state.compiled = compiled;
-    }
-    for (name, value) in [("source", source), ("flags", flags)] {
-        let key = PropKey::Str(h.intern(name));
-        h.force_set_own_raw_value(oid, key, value);
-    }
-    for (name, value) in flag_props {
-        let key = PropKey::Str(h.intern(name));
-        h.force_set_own_raw_value(oid, key, JsValue::from_bool(value));
     }
 }
