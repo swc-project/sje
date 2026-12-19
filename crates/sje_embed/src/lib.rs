@@ -11,7 +11,10 @@
 //! # Ok::<_, sje_embed::Error>(())
 //! ```
 
+mod bindings;
 mod convert;
+
+pub use bindings::{Host, HostFunction};
 
 #[cfg(feature = "serde")]
 pub use convert::Json;
@@ -35,6 +38,8 @@ pub enum Error {
     WrongContext,
     /// A value has the wrong type or cannot be represented in the target type.
     Conversion(String),
+    /// A Rust callback failed.
+    Host(String),
     /// JavaScript failed to compile.
     Syntax(String),
     /// The VM reported a runtime error.
@@ -48,6 +53,7 @@ impl fmt::Display for Error {
         match self {
             Self::WrongContext => f.write_str("value belongs to another context"),
             Self::Conversion(message) => write!(f, "conversion failed: {message}"),
+            Self::Host(message) => f.write_str(message),
             Self::Syntax(message) => write!(f, "SyntaxError: {message}"),
             Self::Runtime { kind, message } => write!(f, "{kind}: {message}"),
             Self::Exception { message, .. } => f.write_str(message),
@@ -342,6 +348,84 @@ mod tests {
 
         let missing = cx.eval("undefined")?;
         assert!(cx.read::<Json<serde_json::Value>>(&missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bindings() -> Result<()> {
+        fn double(x: i32) -> i32 {
+            x * 2
+        }
+
+        let mut cx = context();
+        cx.register("double", double)?;
+        let result = cx.eval("double(21)")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let mut total = 0;
+        cx.register("add", move |x: i32, y: Option<i32>| {
+            total += x + y.unwrap_or_default();
+            total
+        })?;
+        let first = cx.eval("add(1, 2)")?;
+        assert_eq!(cx.read::<i32>(&first)?, 3);
+
+        cx.collect_garbage();
+        let next = cx.eval("add(39)")?;
+        assert_eq!(cx.read::<i32>(&next)?, 42);
+
+        let caught = cx.eval("try { double('21') } catch (e) { e.name }")?;
+        assert_eq!(cx.read::<String>(&caught)?, "TypeError");
+
+        cx.register("fail", || Err::<(), _>("unavailable"))?;
+        let caught = cx.eval("try { fail() } catch (e) { e.message }")?;
+        assert_eq!(cx.read::<String>(&caught)?, "unavailable");
+
+        let foreign = context().eval("({})")?;
+        cx.register("foreign", move || foreign.clone())?;
+        assert!(cx.eval("foreign()").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn objects() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let state = Rc::new(Cell::new(0));
+        let weak = Rc::downgrade(&state);
+        let counter = cx.value(Host(state.clone()))?;
+        let add = cx.function("add", move |n: i32| state.set(state.get() + n));
+        cx.define(&counter, "add", add)?;
+        cx.define(&counter, "name", "counter")?;
+        cx.set_global("counter", &counter)?;
+        cx.register("read", |counter: Host<Cell<i32>>| counter.0.get())?;
+        cx.eval("counter.add(42)")?;
+        cx.collect_garbage();
+        let result = cx.eval("read(counter)")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let name = cx.get(&counter, "name")?;
+        assert_eq!(cx.read::<String>(&name)?, "counter");
+
+        assert!(cx.eval("read({ name: 'counter' })").is_err());
+        drop(counter);
+        cx.set_global("counter", ())?;
+        cx.collect_garbage();
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn callback_conversions() -> Result<()> {
+        let mut cx = context();
+        cx.register("echo", |v: Json<serde_json::Value>| v)?;
+        let result = cx.eval("echo({n: 42}).n")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let result = cx.eval("try { echo({get n() { return echo(1) }}) } catch (e) { e.name }")?;
+        assert_eq!(cx.read::<String>(&result)?, "TypeError");
         Ok(())
     }
 

@@ -379,6 +379,9 @@ impl Drop for ObjectSlotPool {
 /// so plain object allocations and IC lookups stay compact and cache-friendly.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRareData {
+    /// Rust state owned by this object. Use persistent handles for any JS values
+    /// in the payload, as the collector cannot trace arbitrary Rust types.
+    host_data: Option<Rc<dyn std::any::Any>>,
     pub dict: Option<FxHashMap<StrId, JsValue>>,
     pub dict_order: Option<Vec<StrId>>,
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
@@ -1713,6 +1716,23 @@ impl Heap {
     #[inline]
     pub fn alloc_object(&mut self) -> ObjId {
         self.alloc_object_with_proto(Some(self.protos.object_proto))
+    }
+
+    /// Allocates an ordinary object that owns a Rust payload until collection.
+    pub fn alloc_host_object<T: 'static>(&mut self, data: Rc<T>) -> ObjId {
+        let object = self.alloc_object();
+        self.get_object_mut(object).rare_mut().host_data = Some(data);
+        object
+    }
+
+    /// Recovers a payload only from an object with the requested Rust type.
+    pub fn host_data<T: 'static>(&self, value: JsValue) -> Option<Rc<T>> {
+        let data = self
+            .get_object(value.as_obj_id()?)
+            .rare()?
+            .host_data
+            .as_ref()?;
+        data.clone().downcast().ok()
     }
 
     /// Allocates a new object with an explicit prototype.
