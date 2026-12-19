@@ -299,6 +299,12 @@ fn executable() {
     );
 
     check(
+        "eval_this",
+        "const o = { m() { return eval('this'); } };\nfunction strict() { 'use strict'; return eval('this'); }\nconsole.log(o.m() === o, strict());",
+        "true undefined\n",
+    );
+
+    check(
         "roots",
         "const root = { item: { value: 'kept' } };\nconst alias = root.item;\nfor (let i = 0; i < 8; i++) { root.tmp = { i }; }\nalias.value += '!';\nconsole.log(root.item.value, root.tmp.i, root.item === alias);",
         "kept! 7 true\n",

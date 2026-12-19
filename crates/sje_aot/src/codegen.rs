@@ -2339,7 +2339,7 @@ impl HelperTable {
             Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
             Helper::DirectEval => (
                 "sje_rt_direct_eval",
-                &[ptr_ty, i64t, ptr_ty, i32t, i32t],
+                &[ptr_ty, i64t, ptr_ty, i32t, i32t, i64t],
                 Some(i64t),
             ),
         };
@@ -7196,7 +7196,7 @@ fn lower_function(
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 let eval_ctx = b.ins().iconst(types::I32, i64::from(eval_ctx));
                 roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx]);
+                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx, this_val]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);

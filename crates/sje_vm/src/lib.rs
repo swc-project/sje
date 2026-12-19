@@ -3824,6 +3824,15 @@ mod tests {
         );
         assert_eq!(out, "true,true");
 
+        let out = run_js("const o = { m() { return eval('this'); } };\no.m() === o;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return eval('this'); }\nf() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { 'use strict'; return eval('this'); }\nf() === undefined;");
+        assert_eq!(out, "true");
+
         let out = run_js("function f() { 'use strict'; return this; }\ntypeof f();");
         assert_eq!(out, "undefined");
 

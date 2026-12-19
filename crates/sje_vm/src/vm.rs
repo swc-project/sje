@@ -4672,7 +4672,8 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
-                let result = self.perform_direct_eval(heap, arg, ctx)?;
+                let this_val = self.frames[frame_idx].this_val;
+                let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -5785,29 +5786,32 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
 
 impl Vm {
     /// Calls `callee` with `args` from an `Instr::DirectEval` call site whose static context
-    /// is the module string `ctx`: a direct eval when `callee` is `%eval%`, and a plain call
-    /// otherwise.
+    /// is the module string `ctx` and whose `this` value is `this_val`: a direct eval when
+    /// `callee` is `%eval%`, and a plain call otherwise.
     pub fn call_direct_eval(
         &mut self,
         heap: &mut Heap,
         callee: JsValue,
         args: &[JsValue],
         ctx: u32,
+        this_val: JsValue,
     ) -> JsResult<JsValue> {
         if !heap.is_intrinsic_eval(callee) {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx)
+        self.perform_direct_eval(heap, arg, ctx, this_val)
     }
 
     /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
-    /// static context is the module string `ctx`.
+    /// static context is the module string `ctx`. The eval code gets the `this` value
+    /// `this_val` of the call site.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
         arg: JsValue,
         ctx: u32,
+        this_val: JsValue,
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
@@ -5818,8 +5822,7 @@ impl Vm {
         let module = compile_direct_eval_source(&source, "<eval>", &ctx)
             .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
-        let global_this = JsValue::from_obj_id(heap.global_obj);
-        self.call_proto(heap, entry_proto, None, global_this, &[], None)
+        self.call_proto(heap, entry_proto, None, this_val, &[], None)
     }
 }
 

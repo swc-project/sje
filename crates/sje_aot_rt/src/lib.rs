@@ -1678,7 +1678,7 @@ unsafe extern "C" fn sje_rt_call(
 }
 
 /// Calls `callee` from a possible direct eval call site whose static context is the module
-/// string `eval_ctx`.
+/// string `eval_ctx` and whose `this` value is `this_val`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_direct_eval(
     ctx: *mut AotContext,
@@ -1686,6 +1686,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
     args_ptr: *const u64,
     argc: u32,
     eval_ctx: u32,
+    this_val: u64,
 ) -> u64 {
     unsafe {
         let callee_val = v(callee);
@@ -1695,7 +1696,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx);
+        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx, v(this_val));
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
