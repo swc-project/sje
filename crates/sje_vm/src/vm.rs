@@ -421,8 +421,6 @@ pub struct PreparedModule {
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
     pub(crate) global_cache: Vec<(u64, JsValue)>,
     pub(crate) template_cache: Vec<JsValue>,
-    pub(crate) call_key: StrId,
-    pub(crate) construct_key: StrId,
 }
 
 impl PreparedModule {
@@ -529,8 +527,6 @@ impl PreparedModule {
             .collect();
         let global_cache = vec![(0, JsValue::UNDEFINED); str_ids.len()];
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
-        let call_key = heap.intern("__call__");
-        let construct_key = heap.intern("__construct__");
         Self {
             module,
             str_ids,
@@ -544,8 +540,6 @@ impl PreparedModule {
             packed_code,
             global_cache,
             template_cache,
-            call_key,
-            construct_key,
         }
     }
 
@@ -4261,16 +4255,15 @@ impl Vm {
                             ..
                         }
                 )
-            ) || {
-                let no_ctor = heap.intern("__no_construct__");
-                heap.get_object_prop(oid, no_ctor).as_bool() == Some(true)
-            })
+            ) || heap
+                .native_call_slots(oid)
+                .is_some_and(|slots| !slots.is_constructor))
         {
             Err(JsError::type_error("Target is not a constructor"))
         } else if let Some(oid) = callee_val.as_obj_id()
             && let Some(nid) = heap
-                .get_object_prop(oid, self.prepared.construct_key)
-                .as_native_fn_id()
+                .native_call_slots(oid)
+                .and_then(|slots| slots.construct)
         {
             self.dispatch_call_from_regs(
                 heap,
@@ -5475,8 +5468,8 @@ impl Vm {
                 }
                 _ => {}
             }
-            let call_fn = heap.get_object_prop(oid, self.prepared.call_key);
-            if let Some(nid) = call_fn.as_native_fn_id() {
+            if let Some(slots) = heap.native_call_slots(oid) {
+                let nid = slots.call;
                 let func = heap.native_fn(nid).func;
                 let res = self.call_native_from_regs(heap, func, this_val, args_start, argc)?;
                 self.regs[dst_idx] = res;
@@ -6041,8 +6034,8 @@ impl JsInvoker for Vm {
                 }
                 _ => {}
             }
-            let call_fn = heap.get_object_prop(oid, self.prepared.call_key);
-            if let Some(nid) = call_fn.as_native_fn_id() {
+            if let Some(slots) = heap.native_call_slots(oid) {
+                let nid = slots.call;
                 let func = heap.native_fn(nid).func;
                 return func(heap, self, this_val, args);
             }
@@ -6156,8 +6149,8 @@ impl JsInvoker for Vm {
                 }
                 _ => {}
             }
-            let no_ctor = heap.intern("__no_construct__");
-            if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
+            let slots = heap.native_call_slots(oid);
+            if slots.is_some_and(|slots| !slots.is_constructor) {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
             if new_target != target
@@ -6197,9 +6190,7 @@ impl JsInvoker for Vm {
                     heap.alloc_object_with_proto(Some(proto_obj)),
                 ));
             }
-            custom_construct_nid = heap
-                .get_object_prop(oid, self.prepared.construct_key)
-                .as_native_fn_id();
+            custom_construct_nid = slots.and_then(|slots| slots.construct);
         }
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
