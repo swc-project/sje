@@ -655,7 +655,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -664,7 +664,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -673,7 +673,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -690,7 +690,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -699,7 +699,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -708,7 +708,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -717,7 +717,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -726,7 +726,7 @@ mod tests {
         );
         assert_eq!(out, "1");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let src = "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function add(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }";
