@@ -924,6 +924,8 @@ fn install_bigint(heap: &mut Heap) {
     let proto = heap.protos.bigint_proto;
     let to_str = install_method_on_obj(heap, proto, "toString", 0, bigint_to_string);
     let val_of = install_method_on_obj(heap, proto, "valueOf", 0, bigint_value_of);
+    // Not added to `bigint_methods`, so a user override on `BigInt.prototype` stays visible.
+    install_method_on_obj(heap, proto, "toLocaleString", 0, bigint_to_locale_string);
     let k_to_str = heap.intern("toString");
     let k_val_of = heap.intern("valueOf");
     heap.bigint_methods.insert(k_to_str, to_str);
@@ -1190,6 +1192,23 @@ fn bigint_to_string(
         }
     };
     let s = heap.get_bigint(bid).to_str_radix(radix);
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// ECMA-262 21.2.3.2 `BigInt.prototype.toLocaleString()` without ECMA-402: the result
+/// is the same as `toString()` with radix 10.
+fn bigint_to_locale_string(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(bid) = this_val.as_bigint_id() else {
+        return Err(JsError::type_error(
+            "BigInt.prototype.toLocaleString requires a BigInt",
+        ));
+    };
+    let s = heap.get_bigint(bid).to_str_radix(10);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
