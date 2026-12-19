@@ -1,6 +1,6 @@
 # Getting started
 
-SJE is a JavaScript runtime built on [SWC Next](https://github.com/swc-project/swc-next).
+SJE is a JavaScript engine built on [SWC Next](https://github.com/swc-project/swc-next).
 Say SJE as one word: [sɯ.dʑe] in IPA (Korean: 스제), roughly "suh-jeh" in English with unrounded lips. Do not say "soo-jeh", and do not spell out the letters.
 It runs JavaScript scripts and ES modules. Check [compatibility](./compatibility.md) before you try a script that uses Node.js or browser APIs.
 

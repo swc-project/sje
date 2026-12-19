@@ -3,7 +3,7 @@ pageType: home
 hero:
   name: SJE
   text: JavaScript, compiled ahead of time.
-  tagline: A JavaScript runtime built on SWC Next. Run scripts, save bytecode, or compile to native code with Cranelift.
+  tagline: A JavaScript engine built on SWC Next. Run scripts, save bytecode, or compile to native code with Cranelift.
   image:
     src: /chip.svg
     alt: An exploded view of a processor with SJE etched into the top layer

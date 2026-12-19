@@ -7,7 +7,7 @@ const repository = 'https://github.com/swc-project/sje';
 export default defineConfig({
   root: 'docs',
   title: 'SJE',
-  description: 'A JavaScript runtime with ahead-of-time compilation built on SWC Next.',
+  description: 'A JavaScript engine with ahead-of-time compilation, built on SWC Next.',
   siteOrigin,
   head: [
     ({ routePath }) => [
