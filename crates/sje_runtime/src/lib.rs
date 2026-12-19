@@ -1327,4 +1327,225 @@ mod tests {
             suppressed_error_val
         );
     }
+
+    #[test]
+    fn regexp_cached_non_ascii_execution_and_gc() {
+        fn match_index(heap: &mut Heap, val: JsValue) -> usize {
+            let aid = val.as_arr_id().unwrap();
+            let extra = heap.get_array(aid).extra_props.unwrap();
+            let k_index = heap.intern("index");
+            heap.to_number(heap.get_object_prop(extra, k_index)) as usize
+        }
+
+        fn exec_indices(
+            heap: &mut Heap,
+            pattern: &str,
+            flags: &str,
+            input: StrId,
+            initial_last_index: Option<i32>,
+        ) -> (Vec<usize>, f64) {
+            let re_oid = heap.alloc_regexp(pattern, flags).unwrap();
+            let k_last = heap.intern("lastIndex");
+            if let Some(li) = initial_last_index {
+                heap.set_object_prop(re_oid, k_last, JsValue::from_i32(li));
+            }
+            let re_val = JsValue::from_obj_id(re_oid);
+            let input_val = JsValue::from_str_id(input);
+            let mut indices = Vec::new();
+            loop {
+                let res =
+                    regexp::regexp_exec(heap, &mut NoopInvoker, re_val, &[input_val]).unwrap();
+                if res.is_null() {
+                    break;
+                }
+                indices.push(match_index(heap, res));
+            }
+            let final_last = heap.to_number(heap.get_object_prop(re_oid, k_last));
+            (indices, final_last)
+        }
+
+        let mut heap = Heap::new();
+        builtins::install_builtins(&mut heap);
+
+        let repeated = format!("é{}", "ab".repeat(1000));
+        let input_sid = heap.alloc_string(repeated);
+        let expected_b: Vec<usize> = (0..1000).map(|i| 2 + 2 * i).collect();
+
+        let (indices, final_last) = exec_indices(&mut heap, "b", "g", input_sid, None);
+        assert_eq!(indices.len(), 1000);
+        assert_eq!(indices, expected_b);
+        assert_eq!(final_last, 0.0);
+
+        let (indices, final_last) = exec_indices(&mut heap, "b", "gu", input_sid, None);
+        assert_eq!(indices.len(), 1000);
+        assert_eq!(indices, expected_b);
+        assert_eq!(final_last, 0.0);
+
+        let (indices, final_last) = exec_indices(&mut heap, "b", "gy", input_sid, Some(2));
+        assert_eq!(indices, vec![2]);
+        assert_eq!(final_last, 0.0);
+
+        let (indices, final_last) = exec_indices(&mut heap, "ab", "gy", input_sid, Some(1));
+        let expected_ab: Vec<usize> = (0..1000).map(|i| 1 + 2 * i).collect();
+        assert_eq!(indices.len(), 1000);
+        assert_eq!(indices, expected_ab);
+        assert_eq!(final_last, 0.0);
+
+        let astral_sid = heap.alloc_string(format!("😀{}", "ab".repeat(100)));
+        let (indices, final_last) = exec_indices(&mut heap, "b", "gu", astral_sid, None);
+        let expected_astral: Vec<usize> = (0..100).map(|i| 3 + 2 * i).collect();
+        assert_eq!(indices, expected_astral);
+        assert_eq!(final_last, 0.0);
+
+        let input_val = JsValue::from_str_id(input_sid);
+        let re_rep = JsValue::from_obj_id(heap.alloc_regexp("b", "gu").unwrap());
+        let repl_c = JsValue::from_str_id(heap.alloc_string("c".to_owned()));
+        let replaced =
+            regexp::regexp_sym_replace(&mut heap, &mut NoopInvoker, re_rep, &[input_val, repl_c])
+                .unwrap();
+        assert_eq!(
+            heap.get_str(replaced.as_str_id().unwrap()),
+            format!("é{}", "ac".repeat(1000))
+        );
+
+        let re_match = JsValue::from_obj_id(heap.alloc_regexp("b", "gu").unwrap());
+        let matched =
+            regexp::regexp_sym_match(&mut heap, &mut NoopInvoker, re_match, &[input_val]).unwrap();
+        assert_eq!(
+            heap.get_array(matched.as_arr_id().unwrap()).elements.len(),
+            1000
+        );
+
+        let re_match_all = JsValue::from_obj_id(heap.alloc_regexp("b", "gu").unwrap());
+        let iter_val =
+            regexp::regexp_sym_match_all(&mut heap, &mut NoopInvoker, re_match_all, &[input_val])
+                .unwrap();
+        let iter_oid = iter_val.as_obj_id().unwrap();
+        let match_all_len = match heap.get_object(iter_oid).exotic() {
+            Some(ExoticObject::ArrayIterator { target, .. }) => {
+                heap.get_array(target.as_arr_id().unwrap()).elements.len()
+            }
+            _ => panic!("expected ArrayIterator from Symbol.matchAll"),
+        };
+        assert_eq!(match_all_len, 1000);
+
+        let re_split = JsValue::from_obj_id(heap.alloc_regexp("b", "u").unwrap());
+        let split_val =
+            regexp::regexp_sym_split(&mut heap, &mut NoopInvoker, re_split, &[input_val]).unwrap();
+        let split_arr = heap.get_array(split_val.as_arr_id().unwrap());
+        assert_eq!(split_arr.elements.len(), 1001);
+        assert_eq!(
+            heap.get_str(split_arr.elements[0].as_str_id().unwrap()),
+            "éa"
+        );
+        assert_eq!(
+            heap.get_str(split_arr.elements[1].as_str_id().unwrap()),
+            "a"
+        );
+        assert_eq!(
+            heap.get_str(split_arr.elements[1000].as_str_id().unwrap()),
+            ""
+        );
+
+        // Reading `lastIndex` can execute user code and trigger GC before the match borrows input.
+        struct GcValueOfInvoker {
+            collections: usize,
+        }
+        impl JsInvoker for GcValueOfInvoker {
+            fn invoke(
+                &mut self,
+                heap: &mut Heap,
+                _callee: JsValue,
+                _this_val: JsValue,
+                _args: &[JsValue],
+            ) -> JsResult<JsValue> {
+                for i in 0..8 {
+                    let _ = heap.alloc_string(format!("étemp{i}"));
+                    if heap.alloc_since_gc >= heap.gc_threshold {
+                        heap.collect_garbage(&[]);
+                        self.collections += 1;
+                    }
+                }
+                Ok(JsValue::from_i32(2))
+            }
+        }
+        let mut gc_heap = Heap::new();
+        builtins::install_builtins(&mut gc_heap);
+        gc_heap.gc_threshold = 1;
+        let gc_input = gc_heap.alloc_string(format!("é{}", "ab".repeat(10)));
+        let gc_re = gc_heap.alloc_regexp("b", "g").unwrap();
+        let li_obj = gc_heap.alloc_object();
+        let k_vo = gc_heap.well_known.value_of;
+        let vo_fn =
+            JsValue::from_native_fn_id(
+                gc_heap.register_native_fn("valueOf", 0, |_, _, _, _| Ok(JsValue::from_i32(2))),
+            );
+        gc_heap.set_object_prop(li_obj, k_vo, vo_fn);
+        let k_last = gc_heap.intern("lastIndex");
+        gc_heap.set_object_prop(gc_re, k_last, JsValue::from_obj_id(li_obj));
+        let mut invoker = GcValueOfInvoker { collections: 0 };
+        let res = regexp::regexp_exec(
+            &mut gc_heap,
+            &mut invoker,
+            JsValue::from_obj_id(gc_re),
+            &[JsValue::from_str_id(gc_input)],
+        )
+        .unwrap();
+        assert!(invoker.collections > 0);
+        assert_eq!(match_index(&mut gc_heap, res), 2);
+
+        // Sweeping a cached non-ASCII string invalidates the cache before its StrId slot is reused.
+        let mut reuse_heap = Heap::new();
+        builtins::install_builtins(&mut reuse_heap);
+        let re_g = reuse_heap.alloc_regexp("b", "g").unwrap();
+        let re_gu = reuse_heap.alloc_regexp("b", "gu").unwrap();
+        let s1 = reuse_heap.alloc_string("😀b".to_owned());
+        let r1_g = regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_g),
+            &[JsValue::from_str_id(s1)],
+        )
+        .unwrap();
+        assert_eq!(match_index(&mut reuse_heap, r1_g), 2);
+        let r1_gu = regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_gu),
+            &[JsValue::from_str_id(s1)],
+        )
+        .unwrap();
+        assert_eq!(match_index(&mut reuse_heap, r1_gu), 2);
+
+        let k_last = reuse_heap.intern("lastIndex");
+        reuse_heap.set_object_prop(re_g, k_last, JsValue::from_i32(0));
+        reuse_heap.set_object_prop(re_gu, k_last, JsValue::from_i32(0));
+        let roots = [JsValue::from_obj_id(re_g), JsValue::from_obj_id(re_gu)];
+        reuse_heap.collect_garbage(&roots);
+        let mut s2 = None;
+        for _ in 0..64 {
+            let cand = reuse_heap.alloc_string("😀xxxxb".to_owned());
+            if cand == s1 {
+                s2 = Some(cand);
+                break;
+            }
+        }
+        let s2 = s2.expect("expected StrId slot reuse after GC");
+        let r2_g = regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_g),
+            &[JsValue::from_str_id(s2)],
+        )
+        .unwrap();
+        assert_eq!(match_index(&mut reuse_heap, r2_g), 6);
+        let r2_gu = regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_gu),
+            &[JsValue::from_str_id(s2)],
+        )
+        .unwrap();
+        assert_eq!(match_index(&mut reuse_heap, r2_gu), 6);
+    }
 }
