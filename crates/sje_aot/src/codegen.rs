@@ -637,7 +637,8 @@ pub(crate) fn is_pure_ctor_proto(compiled: &CompiledModule, proto: &FunctionProt
 
     for &instr in &proto.code {
         match instr {
-            Instr::Nop => {}
+            // Pure constructors run with a new object as `this`.
+            Instr::Nop | Instr::CoerceThis => {}
             Instr::LoadThis { dst } => {
                 let d = dst as usize;
                 if d >= num_regs {
@@ -1958,6 +1959,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::SetFunctionName { .. }
         | Instr::Return { .. }
         | Instr::Throw { .. }
+        | Instr::CoerceThis
         | Instr::Nop => {}
         _ => state.fill(KnownVal::Any),
     }
@@ -2070,7 +2072,7 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
 
         Instr::Inc { reg: r } | Instr::Dec { reg: r } => r == reg,
 
-        Instr::Nop => false,
+        Instr::Nop | Instr::CoerceThis => false,
 
         Instr::ArrayPush { arr: a, val: b }
         | Instr::ArraySpread { arr: a, src: b }
@@ -2321,9 +2323,10 @@ enum Helper {
     Throw,
     GcSafepoint,
     DirectEval,
+    CoerceThis,
 }
 
-const HELPER_COUNT: usize = 66;
+const HELPER_COUNT: usize = 67;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2467,6 +2470,7 @@ impl HelperTable {
             Helper::In => ("sje_rt_in", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::InstanceOf => ("sje_rt_instanceof", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetGlobal => ("sje_rt_get_global", &[ptr_ty, i32t], Some(i64t)),
+            Helper::CoerceThis => ("sje_rt_coerce_this", &[ptr_ty, i64t], Some(i64t)),
             Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t], None),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
             Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
@@ -2566,7 +2570,7 @@ impl HelperTable {
             Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
             Helper::DirectEval => (
                 "sje_rt_direct_eval",
-                &[ptr_ty, i64t, ptr_ty, i32t, i32t],
+                &[ptr_ty, i64t, ptr_ty, i32t, i32t, i64t],
                 Some(i64t),
             ),
         };
@@ -6623,6 +6627,35 @@ fn lower_function(
         b.switch_to_block(init_block);
     }
 
+    // `CoerceThis` (ECMA-262 OrdinaryCallBindThis for a non-strict function) is the first
+    // instruction, so bind the coerced `this` once here. Only a `this` that is not an object
+    // calls the runtime.
+    let this_val = if proto.code.contains(&Instr::CoerceThis) {
+        let rel = b
+            .ins()
+            .iadd_imm_s(this_val, (OBJECT_TAG as i64).wrapping_neg());
+        let is_object = b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            rel,
+            (SYMBOL_TAG - OBJECT_TAG) as i64,
+        );
+        let coerce_blk = b.create_block();
+        b.set_cold_block(coerce_blk);
+        let bound_blk = b.create_block();
+        let bound_this = b.append_block_param(bound_blk, types::I64);
+        b.ins()
+            .brif(is_object, bound_blk, &[this_val.into()], coerce_blk, &[]);
+        b.switch_to_block(coerce_blk);
+        let h = refs.helper(b.func, Helper::CoerceThis)?;
+        let call = b.ins().call(h, &[ctx_val, this_val]);
+        let coerced = b.inst_results(call)[0];
+        b.ins().jump(bound_blk, &[coerced.into()]);
+        b.switch_to_block(bound_blk);
+        bound_this
+    } else {
+        this_val
+    };
+
     let undef_val = b
         .ins()
         .iconst(types::I64, JsValue::UNDEFINED.raw_bits() as i64);
@@ -7053,6 +7086,8 @@ fn lower_function(
             Instr::LoadThis { dst } => {
                 b.def_var(vars[dst as usize], this_val);
             }
+            // Bound at function entry.
+            Instr::CoerceThis => {}
             Instr::Move { dst, src } => {
                 let v = b.use_var(vars[src as usize]);
                 b.def_var(vars[dst as usize], v);
@@ -8351,7 +8386,7 @@ fn lower_function(
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 let eval_ctx = b.ins().iconst(types::I32, i64::from(eval_ctx));
                 roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx]);
+                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx, this_val]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);

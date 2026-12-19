@@ -116,6 +116,8 @@ pub(crate) const OP_INC_LE_BACK: u8 = 85;
 pub(crate) const OP_INC_LT_INT_IMM_BACK: u8 = 86;
 pub(crate) const OP_ADD_LE_BACK: u8 = 87;
 pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 88;
+/// `CoerceThis`: falls back to the original instruction only when `this` is not an object.
+pub(crate) const OP_COERCE_THIS: u8 = 89;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -799,6 +801,7 @@ fn lower_single(
             Some(a) => PackedInstr::new(OP_LOAD_THIS, a, 0, 0, 0),
             None => orig(),
         },
+        Instr::CoerceThis => PackedInstr::new(OP_COERCE_THIS, 0, 0, 0, 0),
         Instr::Move { dst, src } => match (fit_reg(dst, num_regs), fit_reg(src, num_regs)) {
             (Some(a), Some(b)) => PackedInstr::new(OP_MOVE, a, b, 0, 0),
             _ => orig(),
@@ -1358,6 +1361,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
         | Instr::PopWith
+        | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
@@ -1820,6 +1824,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
         | Instr::PopWith
+        | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
@@ -2175,6 +2180,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::SetPrivate { .. }
         | Instr::PushWith { .. }
         | Instr::PopWith
+        | Instr::CoerceThis
         | Instr::Dispose { .. }
         | Instr::ThrowTypeError { .. }
         | Instr::Return { .. }

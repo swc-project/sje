@@ -14,7 +14,7 @@ use crate::ir::{
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -32,7 +32,7 @@ const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
 const FAST_TAIL_MARGIN: usize = 11;
-const FUNC_HEADER_BYTES: usize = 19;
+const FUNC_HEADER_BYTES: usize = 21;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -505,12 +505,13 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     if (f.captured_params.len() | f.upvalues.len() | f.handlers.len() | f.return_handlers.len())
         == 0
     {
-        w.write_u64_at(15, f.ic_count as u64);
+        w.write_u64_at(15, (f.ic_count as u64) | ((f.length as u64) << 32));
         w.write_u64_at(23, 0);
-        w.write_u64_at(31, (f.code.len() as u32 as u64) << 32);
+        w.write_u64_at(29, 0);
+        w.write_u64_at(33, (f.code.len() as u32 as u64) << 32);
         w.advance(FUNC_MIN_BYTES);
     } else {
-        w.write_u32_at(15, f.ic_count);
+        w.write_u64_at(15, (f.ic_count as u64) | ((f.length as u64) << 32));
         w.advance(FUNC_HEADER_BYTES);
 
         w.write_u32(f.captured_params.len() as u32);
@@ -571,9 +572,9 @@ unsafe fn decode_function_into(
     };
 
     // Fast path when all four metadata tables (`captured_params`, `upvalues`, `handlers`,
-    // `return_handlers`) are empty: 16 zero bytes at `prefix[19..35]`, followed by `code_len`
-    // at `prefix[35..39]`.
-    // SAFETY: `prefix` has length `FUNC_MIN_BYTES == 39`, so `19..27` and `27..35` are in bounds.
+    // `return_handlers`) are empty: 16 zero bytes at `prefix[21..37]`, followed by `code_len`
+    // at `prefix[37..41]`.
+    // SAFETY: `prefix` has length `FUNC_MIN_BYTES == 41`, so `21..29` and `29..37` are in bounds.
     let tables_zero = unsafe {
         let base = prefix.as_ptr().add(FUNC_HEADER_BYTES);
         let lo = base.cast::<u64>().read_unaligned();
@@ -583,7 +584,7 @@ unsafe fn decode_function_into(
     if tables_zero {
         cur.rest = after_prefix;
         let code_len =
-            u32::from_le_bytes([prefix[35], prefix[36], prefix[37], prefix[38]]) as usize;
+            u32::from_le_bytes([prefix[37], prefix[38], prefix[39], prefix[40]]) as usize;
         let code = decode_code(cur, code_len)?;
         // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
         unsafe {
@@ -647,6 +648,7 @@ unsafe fn write_function_proto(
         dst.write(FunctionProto {
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
+            length: u16::from_le_bytes([prefix[19], prefix[20]]),
             has_rest: prefix[6] != 0,
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
@@ -712,7 +714,7 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 121;
+const OPCODE_COUNT: usize = 122;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -738,7 +740,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=120` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -762,12 +764,12 @@ macro_rules! dispatch_op_shape {
     ) => {
         #[allow(clippy::manual_range_patterns)]
         match $op {
-            73 | 92 => $empty,
+            73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
             45 | 96 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
-            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 120 => $u16x2,
+            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 => $u16x3,
@@ -812,11 +814,11 @@ macro_rules! dispatch_le_decode_shape {
     ) => {{
         #[allow(clippy::manual_range_patterns)]
         match $op {
-            73 | 92 => $empty,
+            73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 120 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
@@ -1110,7 +1112,7 @@ const _: () = {
             Instr::Inc { reg } => check_u16(&instr, 30, reg),
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
-            Instr::ToNumeric { dst, src } => check_u16x2(&instr, 120, dst, src),
+            Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1242,6 +1244,7 @@ const _: () = {
             Instr::HasPrivate { .. } => check_rare(instr, 90),
             Instr::PushWith { obj } => check_u16(&instr, 91, obj),
             Instr::PopWith => check_empty(instr, 92),
+            Instr::CoerceThis => check_empty(instr, 120),
             Instr::GetWithVar { .. } => check_rare(instr, 93),
             Instr::SetWithVar {
                 handled,
@@ -1680,6 +1683,7 @@ const _: () = {
             argc: 0,
             ctx: 0,
         },
+        Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
 
@@ -3053,6 +3057,7 @@ mod tests {
         for (dec, orig) in decoded.functions.iter().zip(&module.functions) {
             assert_eq!(dec.name_str, orig.name_str);
             assert_eq!(dec.arity, orig.arity);
+            assert_eq!(dec.length, orig.length);
             assert_eq!(dec.has_rest, orig.has_rest);
             assert_eq!(dec.is_arrow, orig.is_arrow);
             assert_eq!(dec.is_generator, orig.is_generator);
@@ -3073,6 +3078,7 @@ mod tests {
         FunctionProto {
             name_str: 0,
             arity: 2,
+            length: 1,
             has_rest: true,
             is_arrow: false,
             is_generator: true,
@@ -3415,6 +3421,7 @@ mod tests {
             },
             Instr::PushWith { obj: 1 },
             Instr::PopWith,
+            Instr::CoerceThis,
             Instr::GetWithVar {
                 dst: 1,
                 name: 806,
@@ -4232,6 +4239,10 @@ mod tests {
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
+        let instr = Instr::CoerceThis;
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
         let instr = Instr::GetWithVar {
             dst: 1,
             name: 806,
@@ -4448,6 +4459,7 @@ mod tests {
         FunctionProto {
             name_str: 0,
             arity: 1,
+            length: 1,
             has_rest: false,
             is_arrow: true,
             is_generator: false,
@@ -4468,6 +4480,7 @@ mod tests {
         FunctionProto {
             name_str: 0x1122_3344,
             arity: 0x5566,
+            length: 0x0ff0,
             has_rest: true,
             is_arrow: true,
             is_generator: false,
@@ -4988,7 +5001,7 @@ mod tests {
             payload_code.clone(),
         )));
 
-        // Verify exact 19B header + 16B zero metadata tables + 4B code_len for an empty function.
+        // Verify exact 21B header + 16B zero metadata tables + 4B code_len for an empty function.
         let empty_fn_bytes = encode_single_function(&empty_metadata_function(vec![]));
         assert_eq!(
             empty_fn_bytes,
@@ -4999,6 +5012,7 @@ mod tests {
                 0x88, 0x77, // num_regs
                 0xaa, 0x99, // num_local_cells
                 0xee, 0xdd, 0xcc, 0xbb, // ic_count
+                0xf0, 0x0f, // length
                 0, 0, 0, 0, // captured_params
                 0, 0, 0, 0, // upvalues
                 0, 0, 0, 0, // handlers
@@ -5058,8 +5072,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x02\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(2)), true));
+        let res = decode_rejection(b"SJEC\x03\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(3)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5099,17 +5113,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[121]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(121)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[122]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[121, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[123, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(121)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));
@@ -5710,6 +5724,7 @@ mod tests {
         bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
         bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
         bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // length
         bytes.extend_from_slice(&0u32.to_le_bytes()); // captured_params
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 upvalue
         bytes.extend_from_slice(&[0x42, 0x05, 0x00]); // is_local = 0x42 -> true, index = 5
@@ -6142,9 +6157,9 @@ mod tests {
         let mut empty_cur = Reader { rest: &[] };
         assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
 
-        assert_unknown_opcode_boundaries(121);
-
         assert_unknown_opcode_boundaries(122);
+
+        assert_unknown_opcode_boundaries(123);
 
         assert_unknown_opcode_boundaries(200);
 
