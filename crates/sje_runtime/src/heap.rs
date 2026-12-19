@@ -465,6 +465,7 @@ struct StringArena {
     cur_rem: usize,
     cur_live_count: u32,
     cur_live_bytes: u32,
+    has_pending_releases: bool,
 }
 
 impl StringArena {
@@ -478,6 +479,7 @@ impl StringArena {
             cur_rem: 0,
             cur_live_count: 0,
             cur_live_bytes: 0,
+            has_pending_releases: false,
         }
     }
 
@@ -567,6 +569,7 @@ impl StringArena {
 
     #[inline]
     fn release_string_live(&mut self, chunk_id: u32, len: usize) {
+        self.has_pending_releases = true;
         if chunk_id == self.cur_chunk_id {
             self.cur_live_count -= 1;
             self.cur_live_bytes -= len as u32;
@@ -578,6 +581,7 @@ impl StringArena {
 
     #[inline]
     fn release_string_flushed(&mut self, chunk_id: u32, len: usize) {
+        self.has_pending_releases = true;
         if let Some(chunk) = self.chunks[chunk_id as usize].as_mut() {
             chunk.live_count -= 1;
             chunk.live_bytes -= len as u32;
@@ -587,6 +591,7 @@ impl StringArena {
     #[cold]
     #[inline(never)]
     fn reclaim_and_compact(&mut self, strings: &mut [Option<JsString>]) {
+        self.has_pending_releases = false;
         let mut sparse_count = 0usize;
         let mut sparse_chunks: Vec<bool> = Vec::new();
         let num_chunks = self.chunks.len();
@@ -5422,7 +5427,7 @@ impl Heap {
                 freed += 1;
             }
         }
-        if had_arena_frees {
+        if had_arena_frees || self.string_arena.has_pending_releases {
             self.string_arena.reclaim_and_compact(&mut self.strings);
         }
         self.regexp_input_cache.invalidate_dead(&self.strings);

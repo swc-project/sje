@@ -1673,6 +1673,16 @@ mod tests {
         heap.collect_garbage(&[]);
         assert_eq!(heap.get_str(promoted), "arena-promoted-key");
 
+        // Promoting every string across multiple chunks must reclaim empty chunks on GC.
+        for i in 0..16_000usize {
+            let sid = heap.alloc_str(&format!("promoted-key-{i}"));
+            let interned = heap.intern_str_id(sid);
+            assert_eq!(interned, sid);
+        }
+        assert!(heap.string_arena_active_chunks() >= 3);
+        heap.collect_garbage(&[]);
+        assert!(heap.string_arena_active_chunks() <= 1);
+
         // Long (> 256 byte) concat, case conversion, split (mixed arena + owned), and join.
         let long_prefix = heap.alloc_string("a".repeat(300));
         let long_concat = heap
