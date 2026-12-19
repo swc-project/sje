@@ -2090,11 +2090,17 @@ impl Heap {
         a == b || self.get_bigint(a) == self.get_bigint(b)
     }
 
+    #[inline]
+    fn bump_globals_version(&mut self) {
+        let next = self.globals_version.wrapping_add(1);
+        self.globals_version = if next == 0 { 1 } else { next };
+    }
+
     /// Defines a global binding both in the fast global map and on `globalThis`.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
         self.globals.insert(key, value);
-        self.globals_version = self.globals_version.wrapping_add(1);
+        self.bump_globals_version();
         self.set_object_prop(self.global_obj, key, value);
     }
 
@@ -2102,7 +2108,7 @@ impl Heap {
     #[inline]
     pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
         self.globals.insert(key, value);
-        self.globals_version = self.globals_version.wrapping_add(1);
+        self.bump_globals_version();
     }
 
     /// Gets a global binding by interned key.
@@ -3731,10 +3737,17 @@ impl Heap {
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.
+    #[inline]
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         if let Some(proto) = self.get_closure(func_id).prototype {
             return proto;
         }
+        self.init_closure_prototype(func_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         let proto = self.alloc_object();
         self.set_object_prop(
             proto,

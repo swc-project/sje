@@ -42,6 +42,25 @@ impl PrimitiveHint {
     }
 }
 
+/// Concatenates two string slices into a newly allocated `String` with a single
+/// allocation and no intermediate capacity checks.
+#[inline]
+fn concat_two_strs(a: &str, b: &str) -> String {
+    let a_len = a.len();
+    let b_len = b.len();
+    let total = a_len.checked_add(b_len).expect("string length overflow");
+    let mut out = String::with_capacity(total);
+    // SAFETY: `a` and `b` are valid UTF-8 and `out` has capacity >= `total`.
+    unsafe {
+        let vec = out.as_mut_vec();
+        let ptr = vec.as_mut_ptr();
+        core::ptr::copy_nonoverlapping(a.as_ptr(), ptr, a_len);
+        core::ptr::copy_nonoverlapping(b.as_ptr(), ptr.add(a_len), b_len);
+        vec.set_len(total);
+    }
+    out
+}
+
 impl Heap {
     /// Evaluates ECMAScript `ToBoolean`.
     #[inline(always)]
@@ -589,48 +608,54 @@ impl Heap {
         Ok((a, b))
     }
 
-    /// Fast path for JavaScript `+` on `(StrId, StrId)`, `(StrId, i32)`, and
+    #[inline]
+    fn concat_str_str(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
+        let sa = self.get_string(sa_id);
+        let sb = self.get_string(sb_id);
+        if sa.data.is_empty() {
+            return sb_id;
+        }
+        if sb.data.is_empty() {
+            return sa_id;
+        }
+        let is_ascii = sa.is_ascii && sb.is_ascii;
+        let out = concat_two_strs(&sa.data, &sb.data);
+        self.alloc_string_with_ascii(out, is_ascii)
+    }
+
+    #[inline]
+    fn concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+        let mut buf = [0u8; 12];
+        let num = sje_value::format_i32_buf(n, &mut buf);
+        let sa = self.get_string(sa_id);
+        let is_ascii = sa.is_ascii;
+        let out = concat_two_strs(&sa.data, num);
+        self.alloc_string_with_ascii(out, is_ascii)
+    }
+
+    #[inline]
+    fn concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+        let mut buf = [0u8; 12];
+        let num = sje_value::format_i32_buf(n, &mut buf);
+        let sb = self.get_string(sb_id);
+        let is_ascii = sb.is_ascii;
+        let out = concat_two_strs(num, &sb.data);
+        self.alloc_string_with_ascii(out, is_ascii)
+    }
+
+    /// Fast path for JavaScript `+` on `(StrId, i32)`, `(StrId, StrId)`, and
     /// `(i32, StrId)` operands without invoking `ToPrimitive` or throwing.
     #[inline(always)]
     pub fn add_str_fast(&mut self, a: JsValue, b: JsValue) -> Option<JsValue> {
         if let Some(sa_id) = a.as_str_id() {
-            if let Some(sb_id) = b.as_str_id() {
-                let sa = self.get_string(sa_id);
-                let sb = self.get_string(sb_id);
-                if sa.data.is_empty() {
-                    return Some(JsValue::from_str_id(sb_id));
-                }
-                if sb.data.is_empty() {
-                    return Some(JsValue::from_str_id(sa_id));
-                }
-                let is_ascii = sa.is_ascii && sb.is_ascii;
-                let mut out = String::with_capacity(sa.data.len() + sb.data.len());
-                out.push_str(&sa.data);
-                out.push_str(&sb.data);
-                let id = self.alloc_string_with_ascii(out, is_ascii);
-                return Some(JsValue::from_str_id(id));
-            }
             if let Some(n) = b.as_i32() {
-                let mut buf = [0u8; 12];
-                let num = sje_value::format_i32_buf(n, &mut buf);
-                let sa = self.get_string(sa_id);
-                let is_ascii = sa.is_ascii;
-                let mut out = String::with_capacity(sa.data.len() + num.len());
-                out.push_str(&sa.data);
-                out.push_str(num);
-                let id = self.alloc_string_with_ascii(out, is_ascii);
-                return Some(JsValue::from_str_id(id));
+                return Some(JsValue::from_str_id(self.concat_str_i32(sa_id, n)));
+            }
+            if let Some(sb_id) = b.as_str_id() {
+                return Some(JsValue::from_str_id(self.concat_str_str(sa_id, sb_id)));
             }
         } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
-            let mut buf = [0u8; 12];
-            let num = sje_value::format_i32_buf(n, &mut buf);
-            let sb = self.get_string(sb_id);
-            let is_ascii = sb.is_ascii;
-            let mut out = String::with_capacity(num.len() + sb.data.len());
-            out.push_str(num);
-            out.push_str(&sb.data);
-            let id = self.alloc_string_with_ascii(out, is_ascii);
-            return Some(JsValue::from_str_id(id));
+            return Some(JsValue::from_str_id(self.concat_i32_str(n, sb_id)));
         }
         None
     }
@@ -646,6 +671,20 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.add_numbers(b));
         }
+        if let Some(res) = self.add_str_fast(a, b) {
+            return Ok(res);
+        }
+        self.add_checked_slow(invoker, a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_checked_slow(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<JsValue> {
         let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Default)?;
         if a.is_string() || b.is_string() {
             if a.is_symbol() || b.is_symbol() {
@@ -658,9 +697,7 @@ impl Heap {
             }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
-            let mut out = String::with_capacity(sa.len() + sb.len());
-            out.push_str(&sa);
-            out.push_str(&sb);
+            let out = concat_two_strs(&sa, &sb);
             let id = self.alloc_string(out);
             return Ok(JsValue::from_str_id(id));
         }
