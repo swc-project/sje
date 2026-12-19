@@ -2909,8 +2909,11 @@ pub fn json_stringify_full(
         JsonReplacer::Func(repl_arg)
     } else if let Some(aid) = repl_arg.as_arr_id() {
         let mut list = Vec::new();
-        let elems = heap.get_array(aid).elements.clone();
-        for e in elems {
+        // Read each entry when it is processed: the conversion of a wrapper entry
+        // can run JavaScript code that changes later entries.
+        let len = heap.get_array(aid).elements.len();
+        for i in 0..len {
+            let e = heap.get_element_invoker(invoker, repl_arg, JsValue::from_number(i as f64))?;
             let is_wrapper = heap
                 .primitive_wrapper_value(e)
                 .is_some_and(|p| p.is_string() || p.is_number());

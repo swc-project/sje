@@ -788,6 +788,13 @@ mod tests {
 
         assert_eq!(
             run_js(
+                "const keys = [new String('a'), 'b']; keys[0].toString = () => { keys[1] = 'c'; return 'a'; }; JSON.stringify({ a: 1, b: 2, c: 3 }, keys);"
+            ),
+            "{\"a\":1,\"c\":3}"
+        );
+
+        assert_eq!(
+            run_js(
                 "class S extends String {} const s = new S('ab'); (s instanceof S) + ':' + s.length + s[1];"
             ),
             "true:2b"
