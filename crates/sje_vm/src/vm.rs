@@ -38,10 +38,10 @@ use crate::packed::{
     compute_needs_reg_init, lower_function,
 };
 
-/// Unified inline cache state stored per IC site in [`PreparedModule::vm_ics`],
+/// Unified inline cache state stored per IC site in [`PreparedModule`],
 /// shared by the VM and `sje_aot` runtime helpers while keeping
-/// `#[repr(C)] ShapeIc` in [`PreparedModule::ics`] unchanged for inline
-/// machine-code access in `sje_aot`.
+/// `#[repr(C)] ShapeIc` tables unchanged for inline machine-code access in
+/// `sje_aot`.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum VmIc {
     #[default]
@@ -103,21 +103,53 @@ impl PreparedFuncMeta {
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
+///
+/// The backing tables are crate-private so external callers cannot shrink or
+/// replace validated bytecode tables after preparation.
 pub struct PreparedModule {
-    pub module: CompiledModule,
-    pub str_ids: Vec<StrId>,
-    pub consts: Vec<JsValue>,
-    pub ics: Vec<Vec<ShapeIc>>,
-    pub vm_ics: Vec<Vec<VmIc>>,
-    pub func_meta: Vec<PreparedFuncMeta>,
+    pub(crate) module: CompiledModule,
+    pub(crate) str_ids: Vec<StrId>,
+    pub(crate) consts: Vec<JsValue>,
+    pub(crate) ics: Vec<Vec<ShapeIc>>,
+    pub(crate) vm_ics: Vec<Vec<VmIc>>,
+    pub(crate) func_meta: Vec<PreparedFuncMeta>,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub global_cache: Vec<(u64, JsValue)>,
-    pub template_cache: Vec<JsValue>,
-    pub call_key: StrId,
-    pub construct_key: StrId,
+    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) template_cache: Vec<JsValue>,
+    pub(crate) call_key: StrId,
+    pub(crate) construct_key: StrId,
 }
 
 impl PreparedModule {
+    /// Returns the underlying compiled bytecode module.
+    #[inline]
+    pub fn module(&self) -> &CompiledModule {
+        &self.module
+    }
+
+    /// Returns the pre-interned string ID table.
+    #[inline]
+    pub fn str_ids(&self) -> &[StrId] {
+        &self.str_ids
+    }
+
+    /// Returns the materialized constant pool.
+    #[inline]
+    pub fn consts(&self) -> &[JsValue] {
+        &self.consts
+    }
+
+    /// Returns the per-name global lookup cache.
+    #[inline]
+    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+        &self.global_cache
+    }
+
+    /// Returns the VM inline cache slice for `proto_id`.
+    #[inline]
+    pub fn vm_ics(&self, proto_id: usize) -> &[VmIc] {
+        &self.vm_ics[proto_id]
+    }
     /// Interns all module strings, lowers per-function 8-byte bytecode, and
     /// materializes constants onto `heap`.
     pub fn prepare(module: CompiledModule, heap: &mut Heap) -> Self {
@@ -479,7 +511,7 @@ enum ModuleEvalState {
 
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
-    pub prepared: PreparedModule,
+    pub(crate) prepared: PreparedModule,
     script_referrer: Option<String>,
     regs: Vec<JsValue>,
     regs_top: usize,
@@ -522,6 +554,39 @@ impl Vm {
     #[inline]
     fn scrub_unused_regs(&mut self) {
         self.regs[self.regs_top..].fill(JsValue::UNDEFINED);
+    }
+
+    /// Returns a read-only view of the prepared bytecode tables.
+    #[inline]
+    pub fn prepared(&self) -> &PreparedModule {
+        &self.prepared
+    }
+
+    /// Returns a fixed-length mutable slice of the global lookup cache.
+    #[inline]
+    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+        &mut self.prepared.global_cache
+    }
+
+    /// Returns fixed-length mutable slices of the AOT and VM IC tables for `proto_id`.
+    #[inline]
+    pub fn ic_slots_mut(&mut self, proto_id: usize) -> (&mut [ShapeIc], &mut [VmIc]) {
+        (
+            &mut self.prepared.ics[proto_id],
+            &mut self.prepared.vm_ics[proto_id],
+        )
+    }
+
+    /// Returns a fixed-length mutable slice of the VM IC table for `proto_id`.
+    #[inline]
+    pub fn vm_ics_mut(&mut self, proto_id: usize) -> &mut [VmIc] {
+        &mut self.prepared.vm_ics[proto_id]
+    }
+
+    /// Returns mutable base pointers to each function's inline `ShapeIc` table.
+    #[inline]
+    pub fn ic_table_ptrs(&mut self) -> Vec<*mut ShapeIc> {
+        self.prepared.ics.iter_mut().map(Vec::as_mut_ptr).collect()
     }
 
     #[inline]
