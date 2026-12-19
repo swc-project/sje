@@ -1722,12 +1722,13 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
 }
 
 /// Returns `true` if `instr` can invoke user JavaScript (and thus trigger GC)
-/// given the static [`KnownVal`] state at the instruction.
+/// given the static [`KnownVal`] state slice at the instruction.
 #[inline]
-fn instr_may_run_js_with_known(instr: Instr, known: &KnownValScratch) -> bool {
+fn instr_may_run_js_with_known_slice(instr: Instr, known: &[KnownVal]) -> bool {
     if !may_run_js(instr) {
         return false;
     }
+    let get = |reg: u16| known.get(reg as usize).copied().unwrap_or(KnownVal::Any);
     match instr {
         Instr::Add { lhs, rhs, .. }
         | Instr::Sub { lhs, rhs, .. }
@@ -1741,17 +1742,269 @@ fn instr_may_run_js_with_known(instr: Instr, known: &KnownValScratch) -> bool {
         | Instr::Shl { lhs, rhs, .. }
         | Instr::Shr { lhs, rhs, .. }
         | Instr::Ushr { lhs, rhs, .. } => {
-            !(known.get(lhs).is_non_object_prim() && known.get(rhs).is_non_object_prim())
+            !(get(lhs).is_non_object_prim() && get(rhs).is_non_object_prim())
         }
         Instr::AddIntImm { lhs: src, .. }
         | Instr::SubIntImm { lhs: src, .. }
         | Instr::Neg { src, .. }
         | Instr::BitNot { src, .. }
         | Instr::ToNumber { src, .. }
-        | Instr::ToString { src, .. } => !known.get(src).is_non_object_prim(),
-        Instr::Inc { reg } | Instr::Dec { reg } => !known.get(reg).is_non_object_prim(),
+        | Instr::ToString { src, .. } => !get(src).is_non_object_prim(),
+        Instr::Inc { reg } | Instr::Dec { reg } => !get(reg).is_non_object_prim(),
         _ => true,
     }
+}
+
+/// Returns `true` if `instr` can invoke user JavaScript (and thus trigger GC)
+/// given the static [`KnownVal`] state at the instruction.
+#[inline]
+fn instr_may_run_js_with_known(instr: Instr, known: &KnownValScratch) -> bool {
+    instr_may_run_js_with_known_slice(instr, &known.cur)
+}
+
+/// Returns `true` if `instr` reads or writes bytecode register `reg`
+/// (conservatively returns `true` for any instruction not explicitly listed).
+fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
+    match instr {
+        Instr::LoadConst { dst, .. }
+        | Instr::LoadInt { dst, .. }
+        | Instr::LoadUndef { dst }
+        | Instr::LoadNull { dst }
+        | Instr::LoadTrue { dst }
+        | Instr::LoadFalse { dst }
+        | Instr::LoadThis { dst }
+        | Instr::GetGlobal { dst, .. }
+        | Instr::NewObject { dst, .. }
+        | Instr::MakeClosure { dst, .. } => dst == reg,
+
+        Instr::Move { dst, src }
+        | Instr::Neg { dst, src }
+        | Instr::BitNot { dst, src }
+        | Instr::ToNumber { dst, src }
+        | Instr::ToString { dst, src }
+        | Instr::Not { dst, src }
+        | Instr::TypeOf { dst, src }
+        | Instr::AddIntImm { dst, lhs: src, .. }
+        | Instr::SubIntImm { dst, lhs: src, .. }
+        | Instr::GetProp { dst, obj: src, .. }
+        | Instr::ObjectKeys { dst, obj: src } => dst == reg || src == reg,
+
+        Instr::SetGlobal { src, .. } => src == reg,
+
+        Instr::Add { dst, lhs, rhs }
+        | Instr::Sub { dst, lhs, rhs }
+        | Instr::Mul { dst, lhs, rhs }
+        | Instr::Div { dst, lhs, rhs }
+        | Instr::Rem { dst, lhs, rhs }
+        | Instr::Pow { dst, lhs, rhs }
+        | Instr::BitAnd { dst, lhs, rhs }
+        | Instr::BitOr { dst, lhs, rhs }
+        | Instr::BitXor { dst, lhs, rhs }
+        | Instr::Shl { dst, lhs, rhs }
+        | Instr::Shr { dst, lhs, rhs }
+        | Instr::Ushr { dst, lhs, rhs }
+        | Instr::StrictEq { dst, lhs, rhs }
+        | Instr::StrictNe { dst, lhs, rhs }
+        | Instr::Eq { dst, lhs, rhs }
+        | Instr::Ne { dst, lhs, rhs }
+        | Instr::Lt { dst, lhs, rhs }
+        | Instr::Le { dst, lhs, rhs }
+        | Instr::Gt { dst, lhs, rhs }
+        | Instr::Ge { dst, lhs, rhs }
+        | Instr::In { dst, lhs, rhs }
+        | Instr::InstanceOf { dst, lhs, rhs }
+        | Instr::GetElem {
+            dst,
+            obj: lhs,
+            key: rhs,
+        }
+        | Instr::DeleteElem {
+            dst,
+            obj: lhs,
+            key: rhs,
+        } => dst == reg || lhs == reg || rhs == reg,
+
+        Instr::Inc { reg: r } | Instr::Dec { reg: r } => r == reg,
+
+        Instr::Nop => false,
+
+        Instr::ArrayPush { arr: a, val: b }
+        | Instr::ArraySpread { arr: a, src: b }
+        | Instr::ObjectSpread { obj: a, src: b }
+        | Instr::SetProp { obj: a, val: b, .. }
+        | Instr::DefineOwnProp { obj: a, val: b, .. }
+        | Instr::SetProto { obj: a, proto: b } => a == reg || b == reg,
+
+        Instr::SetElem { obj, key, val } | Instr::DefineDataProp { obj, key, val } => {
+            obj == reg || key == reg || val == reg
+        }
+
+        Instr::DefineAccessor { obj, key, func, .. } => obj == reg || key == reg || func == reg,
+
+        Instr::NewArray { dst, start, count } => {
+            dst == reg || (reg >= start && reg < start.saturating_add(count))
+        }
+
+        _ => true,
+    }
+}
+
+/// Deferred state for a `NewObject` fused with 1..=4 distinct `DefineOwnProp`
+/// instructions in the same straight-line basic block.
+struct ActiveFusedObj {
+    obj_reg: u16,
+    count: u8,
+    next_idx: u8,
+    def_pcs: [usize; 4],
+    keys: [u32; 4],
+    vals: [Value; 4],
+}
+
+/// Scans ahead from `Instr::NewObject { dst: obj_reg, cap }` (`1 <= cap <= 4`)
+/// within the same basic block to collect up to 4 distinct `DefineOwnProp`
+/// instructions whose intervening code cannot reference `obj_reg`, branch, run
+/// JS, or trigger GC.
+#[allow(clippy::too_many_arguments)]
+fn scan_fused_object_literal(
+    code: &[Instr],
+    start_pc: usize,
+    obj_reg: u16,
+    pc_blocks: &[Option<Block>],
+    compiled: &CompiledModule,
+    known: &KnownValScratch,
+    scan_known: &mut Vec<KnownVal>,
+    undef_val: Value,
+) -> Option<ActiveFusedObj> {
+    scan_known.clear();
+    scan_known.extend_from_slice(&known.cur);
+    if !scan_known.is_empty() {
+        transfer_known_val(code[start_pc], &compiled.constants, scan_known);
+    }
+
+    let mut def_pcs = [0usize; 4];
+    let mut keys = [0u32; 4];
+    let mut count = 0usize;
+
+    let mut scan_pc = start_pc + 1;
+    while scan_pc < code.len() && count < 4 {
+        if pc_blocks[scan_pc].is_some() {
+            break;
+        }
+        let instr = code[scan_pc];
+        if let Instr::DefineOwnProp { obj, key, val } = instr
+            && obj == obj_reg
+        {
+            if val == obj_reg {
+                break;
+            }
+            let Some(key_str) = compiled.strings.get(key as usize).map(String::as_str) else {
+                break;
+            };
+            let dup = (0..count).any(|i| {
+                keys[i] == key
+                    || compiled.strings.get(keys[i] as usize).map(String::as_str) == Some(key_str)
+            });
+            if dup {
+                break;
+            }
+            def_pcs[count] = scan_pc;
+            keys[count] = key;
+            count += 1;
+            scan_pc += 1;
+            continue;
+        }
+        if instr_jump_target(instr).is_some()
+            || matches!(
+                instr,
+                Instr::Return { .. } | Instr::Throw { .. } | Instr::ObjectSpread { .. }
+            )
+            || instr_touches_reg(instr, obj_reg)
+            || instr_may_run_js_with_known_slice(instr, scan_known)
+        {
+            break;
+        }
+        if !scan_known.is_empty() {
+            transfer_known_val(instr, &compiled.constants, scan_known);
+        }
+        scan_pc += 1;
+    }
+
+    if count == 0 {
+        return None;
+    }
+    Some(ActiveFusedObj {
+        obj_reg,
+        count: count as u8,
+        next_idx: 0,
+        def_pcs,
+        keys,
+        vals: [undef_val; 4],
+    })
+}
+
+fn emit_fused_new_object(
+    b: &mut FunctionBuilder<'_>,
+    refs: &mut FuncRefs<'_>,
+    ctx_val: Value,
+    fused: &ActiveFusedObj,
+) -> Result<Value, String> {
+    let pack_keys = |k0: u32, k1: u32| -> i64 { (u64::from(k0) | (u64::from(k1) << 32)) as i64 };
+    let call = match fused.count {
+        1 => {
+            let h = refs.helper(b.func, Helper::NewObjectLit1)?;
+            let k0 = b.ins().iconst(types::I32, i64::from(fused.keys[0]));
+            b.ins().call(h, &[ctx_val, k0, fused.vals[0]])
+        }
+        2 => {
+            let h = refs.helper(b.func, Helper::NewObjectLit2)?;
+            let k01 = b
+                .ins()
+                .iconst(types::I64, pack_keys(fused.keys[0], fused.keys[1]));
+            b.ins()
+                .call(h, &[ctx_val, k01, fused.vals[0], fused.vals[1]])
+        }
+        3 => {
+            let h = refs.helper(b.func, Helper::NewObjectLit3)?;
+            let k01 = b
+                .ins()
+                .iconst(types::I64, pack_keys(fused.keys[0], fused.keys[1]));
+            let k2 = b.ins().iconst(types::I32, i64::from(fused.keys[2]));
+            b.ins().call(
+                h,
+                &[
+                    ctx_val,
+                    k01,
+                    k2,
+                    fused.vals[0],
+                    fused.vals[1],
+                    fused.vals[2],
+                ],
+            )
+        }
+        4 => {
+            let h = refs.helper(b.func, Helper::NewObjectLit4)?;
+            let k01 = b
+                .ins()
+                .iconst(types::I64, pack_keys(fused.keys[0], fused.keys[1]));
+            let k23 = b
+                .ins()
+                .iconst(types::I64, pack_keys(fused.keys[2], fused.keys[3]));
+            b.ins().call(
+                h,
+                &[
+                    ctx_val,
+                    k01,
+                    k23,
+                    fused.vals[0],
+                    fused.vals[1],
+                    fused.vals[2],
+                    fused.vals[3],
+                ],
+            )
+        }
+        _ => unreachable!("fused object literal count is in 1..=4"),
+    };
+    Ok(b.inst_results(call)[0])
 }
 
 #[derive(Clone, Copy)]
@@ -1786,6 +2039,10 @@ enum Helper {
     GetGlobal,
     SetGlobal,
     NewObject,
+    NewObjectLit1,
+    NewObjectLit2,
+    NewObjectLit3,
+    NewObjectLit4,
     NewArray,
     ArrayPush,
     LocalBufGrow,
@@ -1812,7 +2069,7 @@ enum Helper {
     GcSafepoint,
 }
 
-const HELPER_COUNT: usize = 53;
+const HELPER_COUNT: usize = 57;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -1957,6 +2214,22 @@ impl HelperTable {
             Helper::GetGlobal => ("sje_rt_get_global", &[ptr_ty, i32t], Some(i64t)),
             Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t], None),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
+            Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
+            Helper::NewObjectLit2 => (
+                "sje_rt_new_object_lit_2",
+                &[ptr_ty, i64t, i64t, i64t],
+                Some(i64t),
+            ),
+            Helper::NewObjectLit3 => (
+                "sje_rt_new_object_lit_3",
+                &[ptr_ty, i64t, i32t, i64t, i64t, i64t],
+                Some(i64t),
+            ),
+            Helper::NewObjectLit4 => (
+                "sje_rt_new_object_lit_4",
+                &[ptr_ty, i64t, i64t, i64t, i64t, i64t, i64t],
+                Some(i64t),
+            ),
             Helper::NewArray => ("sje_rt_new_array", &[ptr_ty, ptr_ty, i32t], Some(i64t)),
             Helper::ArrayPush => ("sje_rt_array_push", &[ptr_ty, i64t, i64t], None),
             Helper::LocalBufGrow => ("sje_rt_local_buf_grow", &[ptr_ty, i32t], Some(i64t)),
@@ -2092,6 +2365,7 @@ struct CompilerScratch {
     fb_ctx: FunctionBuilderContext,
     liveness: LivenessScratch,
     known_vals: KnownValScratch,
+    fused_obj_known: Vec<KnownVal>,
     pc_blocks: Vec<Option<Block>>,
     vars: Vec<Variable>,
     root_values: Vec<Value>,
@@ -2117,6 +2391,7 @@ impl CompilerScratch {
             fb_ctx: FunctionBuilderContext::new(),
             liveness: LivenessScratch::default(),
             known_vals: KnownValScratch::default(),
+            fused_obj_known: Vec::new(),
             pc_blocks: Vec::new(),
             vars: Vec::new(),
             root_values: Vec::new(),
@@ -5128,6 +5403,7 @@ fn lower_function(
             .liveness
             .analyze(proto, &compiled.constants, may_gc_any, need_live_out);
     let known = &mut scratch.known_vals;
+    let scan_known = &mut scratch.fused_obj_known;
     if cold_fallback {
         known.clear();
     } else {
@@ -5174,6 +5450,7 @@ fn lower_function(
     }
 
     let mut terminated = false;
+    let mut active_fused: Option<ActiveFusedObj> = None;
     let code_len = proto.code.len();
     let mut pc = 0usize;
 
@@ -5182,6 +5459,7 @@ fn lower_function(
         if pc > 0
             && let Some(blk) = pc_blocks[pc]
         {
+            debug_assert!(active_fused.is_none());
             if !terminated {
                 b.ins().jump(blk, &[]);
             }
@@ -5199,7 +5477,7 @@ fn lower_function(
         // Fuse `Lt`/`Le`/`Gt`/`Ge`/`StrictEq`/`StrictNe`/`Not` followed by
         // `JumpIfFalse`/`JumpIfTrue` on a dead destination register directly
         // into a conditional branch without boxing a JS boolean.
-        if pc + 1 < code_len && pc_blocks[pc + 1].is_none() {
+        if active_fused.is_none() && pc + 1 < code_len && pc_blocks[pc + 1].is_none() {
             let branch = match proto.code[pc + 1] {
                 Instr::JumpIfFalse { cond, target } => Some((cond, target, false)),
                 Instr::JumpIfTrue { cond, target } => Some((cond, target, true)),
@@ -5445,8 +5723,16 @@ fn lower_function(
             }
         }
 
-        if cold_fallback || is_backward_jump(pc, instr) || instr_may_run_js_with_known(instr, known)
+        let is_fused_def = active_fused
+            .as_ref()
+            .is_some_and(|f| f.def_pcs[f.next_idx as usize] == pc);
+        if is_fused_def {
+            roots.skip(pc, instr);
+        } else if cold_fallback
+            || is_backward_jump(pc, instr)
+            || instr_may_run_js_with_known(instr, known)
         {
+            debug_assert!(active_fused.is_none());
             roots.begin(&mut b, pc, instr);
         } else {
             roots.skip(pc, instr);
@@ -6390,10 +6676,27 @@ fn lower_function(
                 }
             }
             Instr::NewObject { dst, cap } => {
-                let h = refs.helper(b.func, Helper::NewObject)?;
-                let cap_v = b.ins().iconst(types::I32, cap as i64);
-                let call = b.ins().call(h, &[ctx_val, cap_v]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                if !cold_fallback
+                    && active_fused.is_none()
+                    && (1..=4).contains(&cap)
+                    && let Some(fused) = scan_fused_object_literal(
+                        &proto.code,
+                        pc,
+                        dst,
+                        pc_blocks,
+                        compiled,
+                        known,
+                        scan_known,
+                        undef_val,
+                    )
+                {
+                    active_fused = Some(fused);
+                } else {
+                    let h = refs.helper(b.func, Helper::NewObject)?;
+                    let cap_v = b.ins().iconst(types::I32, cap as i64);
+                    let call = b.ins().call(h, &[ctx_val, cap_v]);
+                    b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                }
             }
             Instr::NewArray { dst, start, count } => {
                 let h = refs.helper(b.func, Helper::NewArray)?;
@@ -6553,14 +6856,29 @@ fn lower_function(
                 }
             }
             Instr::DefineOwnProp { obj, key, val } => {
-                let h = refs.helper(b.func, Helper::DefineOwnProp)?;
-                let o = b.use_var(vars[obj as usize]);
-                let k = b.ins().iconst(types::I32, i64::from(key));
-                let v = b.use_var(vars[val as usize]);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, o, k, v]);
-                let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                if let Some(fused) = active_fused.as_mut()
+                    && fused.def_pcs[fused.next_idx as usize] == pc
+                {
+                    debug_assert_eq!(fused.obj_reg, obj);
+                    debug_assert_eq!(fused.keys[fused.next_idx as usize], key);
+                    let idx = fused.next_idx as usize;
+                    fused.vals[idx] = b.use_var(vars[val as usize]);
+                    fused.next_idx += 1;
+                    if fused.next_idx == fused.count {
+                        let fused = active_fused.take().unwrap();
+                        let res = emit_fused_new_object(&mut b, &mut refs, ctx_val, &fused)?;
+                        b.def_var(vars[fused.obj_reg as usize], res);
+                    }
+                } else {
+                    let h = refs.helper(b.func, Helper::DefineOwnProp)?;
+                    let o = b.use_var(vars[obj as usize]);
+                    let k = b.ins().iconst(types::I32, i64::from(key));
+                    let v = b.use_var(vars[val as usize]);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, o, k, v]);
+                    let res = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, res, exc_block);
+                }
             }
             Instr::DefineDataProp { obj, key, val } => {
                 let h = refs.helper(b.func, Helper::DefineDataProp)?;
@@ -6791,6 +7109,7 @@ fn lower_function(
         }
         pc += 1;
     }
+    debug_assert!(active_fused.is_none());
 
     if !terminated {
         let u = b
