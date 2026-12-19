@@ -636,7 +636,7 @@ fn disposable_stack_adopt(
     }
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_dispose = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");
@@ -666,7 +666,7 @@ fn disposable_stack_defer(
         ));
     }
     let on_dispose = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");
@@ -4165,7 +4165,7 @@ fn parse_property_descriptor(
         };
         let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
             let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
-            if !g.is_undefined() && !g.is_callable() {
+            if !g.is_undefined() && !heap.is_callable_val(g) {
                 return Err(JsError::type_error("Getter must be a function"));
             }
             heap.push_temp_root(g);
@@ -4175,7 +4175,7 @@ fn parse_property_descriptor(
         };
         let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
             let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
-            if !s.is_undefined() && !s.is_callable() {
+            if !s.is_undefined() && !heap.is_callable_val(s) {
                 return Err(JsError::type_error("Setter must be a function"));
             }
             heap.push_temp_root(s);

@@ -5021,7 +5021,7 @@ impl Vm {
         if let Some(soid) = super_target.as_obj_id() {
             if let Some((_, attrs, raw)) = heap.lookup_prop_in_chain(soid, pkey) {
                 if let sje_runtime::PropKind::Accessor { get, .. } = attrs.kind {
-                    if get.is_callable() {
+                    if heap.is_callable_val(get) {
                         return self.invoke(heap, get, receiver, &[]);
                     }
                     return Ok(JsValue::UNDEFINED);

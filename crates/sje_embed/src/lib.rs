@@ -11,7 +11,10 @@
 //! # Ok::<_, sje_embed::Error>(())
 //! ```
 
+mod bindings;
 mod convert;
+
+pub use bindings::{Host, HostFunction};
 
 #[cfg(feature = "serde")]
 pub use convert::Json;
@@ -35,6 +38,8 @@ pub enum Error {
     WrongContext,
     /// A value has the wrong type or cannot be represented in the target type.
     Conversion(String),
+    /// A Rust callback failed.
+    Host(String),
     /// JavaScript failed to compile.
     Syntax(String),
     /// The VM reported a runtime error.
@@ -48,6 +53,7 @@ impl fmt::Display for Error {
         match self {
             Self::WrongContext => f.write_str("value belongs to another context"),
             Self::Conversion(message) => write!(f, "conversion failed: {message}"),
+            Self::Host(message) => f.write_str(message),
             Self::Syntax(message) => write!(f, "SyntaxError: {message}"),
             Self::Runtime { kind, message } => write!(f, "{kind}: {message}"),
             Self::Exception { message, .. } => f.write_str(message),
@@ -342,6 +348,201 @@ mod tests {
 
         let missing = cx.eval("undefined")?;
         assert!(cx.read::<Json<serde_json::Value>>(&missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bindings() -> Result<()> {
+        fn double(x: i32) -> i32 {
+            x * 2
+        }
+
+        let mut cx = context();
+        cx.register("double", double)?;
+        let result = cx.eval("double(21)")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let mut total = 0;
+        cx.register("add", move |x: i32, y: Option<i32>| {
+            total += x + y.unwrap_or_default();
+            total
+        })?;
+        let first = cx.eval("add(1, 2)")?;
+        assert_eq!(cx.read::<i32>(&first)?, 3);
+
+        cx.collect_garbage();
+        let next = cx.eval("add(39)")?;
+        assert_eq!(cx.read::<i32>(&next)?, 42);
+
+        let caught = cx.eval("try { double('21') } catch (e) { e.name }")?;
+        assert_eq!(cx.read::<String>(&caught)?, "TypeError");
+
+        cx.register("fail", || Err::<(), _>("unavailable"))?;
+        let caught = cx.eval("try { fail() } catch (e) { e.message }")?;
+        assert_eq!(cx.read::<String>(&caught)?, "unavailable");
+
+        let foreign = context().eval("({})")?;
+        cx.register("foreign", move || foreign.clone())?;
+        assert!(cx.eval("foreign()").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn primitive_conversion() -> Result<()> {
+        let mut cx = context();
+        cx.register("read", || 42)?;
+
+        let value = cx.eval("+({ valueOf: read })")?;
+        assert_eq!(cx.read::<f64>(&value)?, 42.0);
+
+        let value = cx.eval("String({ toString: read })")?;
+        assert_eq!(cx.read::<String>(&value)?, "42");
+
+        cx.register("hint", |hint: String| hint)?;
+        let value = cx.eval("String({ [Symbol.toPrimitive]: hint })")?;
+        assert_eq!(cx.read::<String>(&value)?, "string");
+        Ok(())
+    }
+
+    #[test]
+    fn iterator_callbacks() -> Result<()> {
+        let mut cx = context();
+        cx.register("double", |n: i32| n * 2)?;
+        let value = cx.eval("[1, 2].values().map(double).toArray().join(',')")?;
+        assert_eq!(cx.read::<String>(&value)?, "2,4");
+
+        cx.register("sum", |a: i32, b: i32| a + b)?;
+        let value = cx.eval("[1, 2].values().reduce(sum, 0)")?;
+        assert_eq!(cx.read::<i32>(&value)?, 3);
+
+        let iter = cx.eval("[42].values()")?;
+        cx.register("values", move || iter.clone())?;
+        let value = cx.eval("Iterator.from({ [Symbol.iterator]: values }).next().value")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn disposal_callbacks() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let total = Rc::new(Cell::new(0));
+        let deferred = total.clone();
+        cx.register("release", move || deferred.set(deferred.get() + 1))?;
+        let adopted = total.clone();
+        cx.register("add", move |n: i32| adopted.set(adopted.get() + n))?;
+
+        cx.eval("var stack = new DisposableStack()")?;
+        cx.eval("stack.defer(release)")?;
+        cx.eval("stack.adopt(41, add)")?;
+        cx.eval("stack.dispose()")?;
+        assert_eq!(total.get(), 42);
+
+        cx.eval("{ using x = { [Symbol.dispose]: release }; }")?;
+        assert_eq!(total.get(), 43);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_checks() -> Result<()> {
+        let mut cx = context();
+        cx.register("matches", |n: i32| n == 42)?;
+        let value = cx.eval("42 instanceof { [Symbol.hasInstance]: matches }")?;
+        assert!(cx.read::<bool>(&value)?);
+        Ok(())
+    }
+
+    #[test]
+    fn accessors() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let state = Rc::new(Cell::new(21));
+        let reader = state.clone();
+        cx.register("read", move || reader.get())?;
+        cx.register("write", move |n: i32| state.set(n))?;
+
+        cx.eval("var obj = Object.defineProperty({}, 'x', {get: read, set: write})")?;
+        let value = cx.eval("obj.x")?;
+        assert_eq!(cx.read::<i32>(&value)?, 21);
+
+        cx.eval("obj.x = 42")?;
+        let value = cx.eval("obj.x")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+
+        cx.eval("class Base {}")?;
+        cx.eval("Object.defineProperty(Base.prototype, 'x', { get: read })")?;
+        let value = cx.eval("new (class extends Base { getX() { return super.x } })().getX()")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn property_microtasks() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let count = Rc::new(Cell::new(0));
+        let notified = count.clone();
+        cx.register("notify", move || notified.set(notified.get() + 1))?;
+
+        let obj = cx.eval("({ get x() { Promise.resolve().then(notify); return 1 } })")?;
+        let value = cx.get(&obj, "x")?;
+        assert_eq!(count.get(), 1);
+        assert_eq!(cx.read::<i32>(&value)?, 1);
+
+        let obj = cx.eval("({ get x() { queueMicrotask(notify); throw 42 } })")?;
+        let result = cx.get(&obj, "x");
+        assert!(matches!(result, Err(Error::Exception { .. })));
+        assert_eq!(count.get(), 2);
+
+        let src = "new Proxy({}, { defineProperty() { queueMicrotask(notify); return true } })";
+        let obj = cx.eval(src)?;
+        cx.define(&obj, "x", 1)?;
+        assert_eq!(count.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn objects() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let state = Rc::new(Cell::new(0));
+        let weak = Rc::downgrade(&state);
+        let counter = cx.value(Host(state.clone()))?;
+        let add = cx.function("add", move |n: i32| state.set(state.get() + n));
+        cx.define(&counter, "add", add)?;
+        cx.define(&counter, "name", "counter")?;
+        cx.set_global("counter", &counter)?;
+        cx.register("read", |counter: Host<Cell<i32>>| counter.0.get())?;
+        cx.eval("counter.add(42)")?;
+        cx.collect_garbage();
+        let result = cx.eval("read(counter)")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let name = cx.get(&counter, "name")?;
+        assert_eq!(cx.read::<String>(&name)?, "counter");
+
+        assert!(cx.eval("read({ name: 'counter' })").is_err());
+        drop(counter);
+        cx.set_global("counter", ())?;
+        cx.collect_garbage();
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn callback_conversions() -> Result<()> {
+        let mut cx = context();
+        cx.register("echo", |v: Json<serde_json::Value>| v)?;
+        let result = cx.eval("echo({n: 42}).n")?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let result = cx.eval("try { echo({get n() { return echo(1) }}) } catch (e) { e.name }")?;
+        assert_eq!(cx.read::<String>(&result)?, "TypeError");
         Ok(())
     }
 
