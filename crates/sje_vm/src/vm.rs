@@ -655,7 +655,8 @@ impl Vm {
         if let Some(key) = self.virtual_modules.find(spec, referrer) {
             return Ok(key);
         }
-        self.module_loader.resolve(spec, referrer)
+        self.module_loader
+            .resolve_with_cache(spec, referrer, &|key| self.module_cache.contains_key(key))
     }
 
     fn rollback_modules(&mut self, entries: &[(String, ObjId)]) {

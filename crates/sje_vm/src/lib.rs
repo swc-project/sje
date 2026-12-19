@@ -2382,6 +2382,21 @@ mod tests {
     }
 
     #[test]
+    fn module_cycles() {
+        let src = "export function f() { return 9; } export {default} from './dep';";
+        let dep = "import {f} from './main'; export default f();";
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("app/dep.js", ModuleSource::Source(dep.into()));
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "9");
+
+        let dep = "import {f} from './entry'; export default f();";
+        let out = run_esm(src, &[("dep.js", dep)]);
+        assert_eq!(out, "9");
+    }
+
+    #[test]
     fn module_identity() {
         use std::sync::{Arc, Mutex};
 

@@ -17,6 +17,17 @@ pub trait ModuleLoader: Send + Sync {
     /// anonymous script. A prepared entry only needs a key and is never loaded.
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> JsResult<String>;
 
+    /// Resolve with access to keys already linked by the VM, including the
+    /// prepared entry. The default preserves the host's resolution policy.
+    fn resolve_with_cache(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+        _cached: &dyn Fn(&str) -> bool,
+    ) -> JsResult<String> {
+        self.resolve(specifier, referrer)
+    }
+
     /// Supply a module on a cache miss. A failed link can cause a later retry.
     fn load(&self, key: &str) -> JsResult<ModuleSource>;
 
@@ -64,6 +75,15 @@ pub struct FileSystemLoader;
 
 impl ModuleLoader for FileSystemLoader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> JsResult<String> {
+        self.resolve_with_cache(specifier, referrer, &|_| false)
+    }
+
+    fn resolve_with_cache(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+        cached: &dyn Fn(&str) -> bool,
+    ) -> JsResult<String> {
         if specifier.starts_with('<') {
             return Ok(specifier.to_owned());
         }
@@ -72,7 +92,12 @@ impl ModuleLoader for FileSystemLoader {
             && relative(specifier)
         {
             let joined = parent.join(specifier);
+            let key = join_key(base, specifier);
             for ext in EXTENSIONS {
+                let name = format!("{key}{ext}");
+                if cached(&name) {
+                    return Ok(name);
+                }
                 let mut candidate = joined.as_os_str().to_owned();
                 candidate.push(ext);
                 match fs::canonicalize(candidate) {
@@ -86,7 +111,7 @@ impl ModuleLoader for FileSystemLoader {
                 }
             }
             // A prepared entry may have no file on disk.
-            return Ok(join_key(base, specifier));
+            return Ok(key);
         }
         Ok(fs::canonicalize(specifier)
             .map(|path| path.to_string_lossy().into_owned())
@@ -145,6 +170,15 @@ impl MemoryLoader {
         if self.modules.is_empty() {
             return None;
         }
+        self.find_with_cache(specifier, referrer, &|_| false)
+    }
+
+    fn find_with_cache(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+        cached: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
         if self.modules.contains_key(specifier) {
             return Some(specifier.to_owned());
         }
@@ -155,7 +189,7 @@ impl MemoryLoader {
         EXTENSIONS
             .into_iter()
             .map(|ext| format!("{joined}{ext}"))
-            .find(|key| self.modules.contains_key(key))
+            .find(|key| self.modules.contains_key(key) || cached(key))
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<ModuleSource> {
@@ -165,7 +199,16 @@ impl MemoryLoader {
 
 impl ModuleLoader for MemoryLoader {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> JsResult<String> {
-        if let Some(key) = self.find(specifier, referrer) {
+        self.resolve_with_cache(specifier, referrer, &|_| false)
+    }
+
+    fn resolve_with_cache(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+        cached: &dyn Fn(&str) -> bool,
+    ) -> JsResult<String> {
+        if let Some(key) = self.find_with_cache(specifier, referrer, cached) {
             return Ok(key);
         }
         // A cycle can point back to a prepared entry absent from the map.
