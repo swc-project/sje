@@ -208,6 +208,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
         | Instr::AddIntImm { dst, lhs: src, .. }
         | Instr::SubIntImm { dst, lhs: src, .. }
         | Instr::GetProp { dst, obj: src, .. }
+        | Instr::ToPropKey { dst, src }
         | Instr::ObjectKeys { dst, obj: src } => {
             slice_insert(uses, src);
             InstrDef::Reg(dst)
@@ -281,6 +282,11 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
+        }
+        | Instr::SetFunctionName {
+            func: lhs,
+            key: rhs,
+            ..
         } => {
             slice_insert(uses, lhs);
             slice_insert(uses, rhs);

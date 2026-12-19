@@ -118,6 +118,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::SetElem { .. }
             | Instr::DefineOwnProp { .. }
             | Instr::DefineDataProp { .. }
+            | Instr::ToPropKey { .. }
             | Instr::DeleteElem { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
@@ -413,7 +414,6 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
             | Instr::GetTemplateObject { .. }
-            | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }
@@ -1602,6 +1602,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::NewObject { dst, .. }
         | Instr::GetProp { dst, .. }
         | Instr::GetElem { dst, .. }
+        | Instr::ToPropKey { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::DeleteElem { dst, .. }
         | Instr::CallKnown { dst, .. }
@@ -1728,6 +1729,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::DefineDataProp { .. }
         | Instr::SetProto { .. }
         | Instr::DefineAccessor { .. }
+        | Instr::SetFunctionName { .. }
         | Instr::Return { .. }
         | Instr::Throw { .. }
         | Instr::Nop => {}
@@ -2074,6 +2076,8 @@ enum Helper {
     ObjectKeys,
     SetProto,
     DefineAccessor,
+    ToPropKey,
+    SetFunctionName,
     MakeClosure,
     Call,
     CallMethod,
@@ -2085,7 +2089,7 @@ enum Helper {
     GcSafepoint,
 }
 
-const HELPER_COUNT: usize = 59;
+const HELPER_COUNT: usize = 61;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2278,6 +2282,12 @@ impl HelperTable {
             Helper::DeleteElem => ("sje_rt_delete_elem", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::ObjectKeys => ("sje_rt_object_keys", &[ptr_ty, i64t], Some(i64t)),
             Helper::SetProto => ("sje_rt_set_proto", &[ptr_ty, i64t, i64t], None),
+            Helper::ToPropKey => ("sje_rt_to_prop_key", &[ptr_ty, i64t], Some(i64t)),
+            Helper::SetFunctionName => (
+                "sje_rt_set_function_name",
+                &[ptr_ty, i64t, i64t, i32t],
+                None,
+            ),
             Helper::DefineAccessor => (
                 "sje_rt_define_accessor",
                 &[ptr_ty, i64t, i64t, i64t, i32t],
@@ -6999,6 +7009,22 @@ fn lower_function(
                 let s = b.ins().iconst(types::I32, i64::from(is_setter));
                 b.ins().call(h, &[ctx_val, o, k, f, s]);
             }
+            Instr::ToPropKey { dst, src } => {
+                let h = refs.helper(b.func, Helper::ToPropKey)?;
+                let a = b.use_var(vars[src as usize]);
+                roots.spill_if_object(&mut b, &[a]);
+                let call = b.ins().call(h, &[ctx_val, a]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::SetFunctionName { func, key, prefix } => {
+                let h = refs.helper(b.func, Helper::SetFunctionName)?;
+                let f = b.use_var(vars[func as usize]);
+                let k = b.use_var(vars[key as usize]);
+                let p = b.ins().iconst(types::I32, i64::from(prefix));
+                b.ins().call(h, &[ctx_val, f, k, p]);
+            }
             Instr::MakeClosure {
                 dst,
                 proto_id: child_id,
@@ -7224,7 +7250,6 @@ fn lower_function(
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
             | Instr::GetTemplateObject { .. }
-            | Instr::ToPropKey { .. }
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }

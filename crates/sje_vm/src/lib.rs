@@ -346,6 +346,173 @@ mod tests {
     }
 
     #[test]
+    fn function_and_class_names() {
+        let out = run_js("var f = function () {};\nf.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js("var a = () => 1;\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var c = class {};\nc.name;");
+        assert_eq!(out, "c");
+
+        let out = run_js("let g = function* () {};\ng.name;");
+        assert_eq!(out, "g");
+
+        let out = run_js("const h = async () => {};\nh.name;");
+        assert_eq!(out, "h");
+
+        let out = run_js("var f = function inner() {};\nf.name;");
+        assert_eq!(out, "inner");
+
+        let out = run_js("(function () {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("(() => {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("(class {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var cover = (function () {});\ncover.name;");
+        assert_eq!(out, "cover");
+
+        let out = run_js("var comma = (0, function () {});\ncomma.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var x;\nx = () => {};\nx.name;");
+        assert_eq!(out, "x");
+
+        let out = run_js("var y;\n(y) = () => {};\ny.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var o = {};\no.m = () => {};\no.m.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var x;\nx ??= function () {};\nx.name;");
+        assert_eq!(out, "x");
+
+        let out = run_js("var [a = function () {}] = [];\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var { b = class {} } = {};\nb.name;");
+        assert_eq!(out, "b");
+
+        let out = run_js("var { k: c = () => {} } = {};\nc.name;");
+        assert_eq!(out, "c");
+
+        let out = run_js("var a;\n[a = function () {}] = [];\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var b;\n({ b = () => {} } = {});\nb.name;");
+        assert_eq!(out, "b");
+
+        let out = run_js("({ m() {} }).m.name;");
+        assert_eq!(out, "m");
+
+        let out = run_js("({ f: function () {} }).f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js("({ 1: () => {} })[1].name;");
+        assert_eq!(out, "1");
+
+        let out = run_js("({ ['c' + 'k']: class {} }).ck.name;");
+        assert_eq!(out, "ck");
+
+        let out =
+            run_js("Object.getOwnPropertyDescriptor({ get x() { return 1; } }, 'x').get.name;");
+        assert_eq!(out, "get x");
+
+        let out = run_js("Object.getOwnPropertyDescriptor({ set x(v) {} }, 'x').set.name;");
+        assert_eq!(out, "set x");
+
+        let out = run_js("var s = Symbol('desc');\n({ [s]: function () {} })[s].name;");
+        assert_eq!(out, "[desc]");
+
+        let out = run_js("var t = Symbol();\n({ [t]: () => {} })[t].name;");
+        assert_eq!(out, "");
+
+        let out = run_js("({ __proto__: function () {} }).__proto__.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("({ [Symbol.iterator]() {} })[Symbol.iterator].name;");
+        assert_eq!(out, "[Symbol.iterator]");
+
+        let out = run_js(
+            "Object.getOwnPropertyDescriptor({ get ['g' + 1]() { return 1; } }, 'g1').get.name;",
+        );
+        assert_eq!(out, "get g1");
+
+        let out = run_js("class C {}\nC.name;");
+        assert_eq!(out, "C");
+
+        let out = run_js("class C { m() {} }\nC.prototype.m.name;");
+        assert_eq!(out, "m");
+
+        let out = run_js("class C { static s() {} }\nC.s.name;");
+        assert_eq!(out, "s");
+
+        let out = run_js(
+            "class C { get g() { return 1; } }\nObject.getOwnPropertyDescriptor(C.prototype, 'g').get.name;",
+        );
+        assert_eq!(out, "get g");
+
+        let out = run_js("class C { #m() {} t() { return this.#m.name; } }\nnew C().t();");
+        assert_eq!(out, "#m");
+
+        let out = run_js("class C { f = () => {}; }\nnew C().f.name;");
+        assert_eq!(out, "f");
+
+        let out =
+            run_js("class C { #p = function () {}; t() { return this.#p.name; } }\nnew C().t();");
+        assert_eq!(out, "#p");
+
+        let out = run_js("class C { ['k' + 1] = class {}; }\nnew C().k1.name;");
+        assert_eq!(out, "k1");
+
+        let out = run_js("class C { static f = function () {}; }\nC.f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js("var k = 'dyn';\nclass C { static [k] = () => {}; }\nC.dyn.name;");
+        assert_eq!(out, "dyn");
+
+        let out = run_js(
+            "class C { static ['x'] = class { static observed = this.name; }; }\nC.x.observed;",
+        );
+        assert_eq!(out, "x");
+
+        let out =
+            run_js("var o = { ['x']: class { static observed = this.name; } };\no.x.observed;");
+        assert_eq!(out, "x");
+
+        let out = run_js("class C { static [Symbol.iterator]() {} }\nC[Symbol.iterator].name;");
+        assert_eq!(out, "[Symbol.iterator]");
+
+        let out = run_js("var C = class { constructor() {} };\nC.name;");
+        assert_eq!(out, "C");
+
+        let out = run_js("var D = class { static name() { return 1; } };\ntypeof D.name;");
+        assert_eq!(out, "function");
+
+        let out = run_js("var E = class { static get name() { return 'e'; } };\nE.name;");
+        assert_eq!(out, "e");
+
+        let out = run_js(
+            "var o = { [Symbol('s')]: class { static name = 'own'; } };\no[Object.getOwnPropertySymbols(o)[0]].name;",
+        );
+        assert_eq!(out, "own");
+
+        let out = run_js("function f() {}\nf.bind().name;");
+        assert_eq!(out, "bound f");
+
+        let out = run_js("(() => {}).bind().name;");
+        assert_eq!(out, "bound ");
+
+        let out = run_js("String(function () {});");
+        assert_eq!(out, "function () { [native code] }");
+    }
+
+    #[test]
     fn function_name_property() {
         let out = run_js(
             "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'name'); [d.value, d.writable, d.enumerable, d.configurable, f.hasOwnProperty('name')].join(',');",
@@ -3321,6 +3488,16 @@ mod tests {
             )],
         );
         assert_eq!(out, "42,10,20,10,[object Module]");
+
+        let out = run_esm(
+            "import f from './f.mjs'; import c from './c.mjs'; import a from './a.mjs'; export default [f.name, c.name, a.name].join(',');",
+            &[
+                ("f.mjs", "export default function () {}"),
+                ("c.mjs", "export default class {}"),
+                ("a.mjs", "export default (() => {});"),
+            ],
+        );
+        assert_eq!(out, "default,default,default");
 
         let out = run_esm(
             "import { count, inc } from './counter.mjs'; const before = count; inc(); inc(); export default before + '->' + count;",

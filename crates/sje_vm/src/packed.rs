@@ -1471,6 +1471,11 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             error: lhs,
             suppressed: rhs,
             ..
+        }
+        | Instr::SetFunctionName {
+            func: lhs,
+            key: rhs,
+            ..
         } => reg == lhs || reg == rhs,
 
         Instr::SetElem { obj, key, val }
@@ -1907,6 +1912,11 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             error: lhs,
             suppressed: rhs,
             ..
+        }
+        | Instr::SetFunctionName {
+            func: lhs,
+            key: rhs,
+            ..
         } => Some(reg_bit(lhs, num_regs)? | reg_bit(rhs, num_regs)?),
 
         Instr::SetElem { obj, key, val }
@@ -2116,6 +2126,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::SetHomeObject { .. }
         | Instr::SetSuperCtor { .. }
         | Instr::SetFieldInit { .. }
+        | Instr::SetFunctionName { .. }
         | Instr::DefinePrivate { .. }
         | Instr::SetPrivate { .. }
         | Instr::PushWith { .. }

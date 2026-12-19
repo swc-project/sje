@@ -541,6 +541,15 @@ mod tests {
         assert_eq!(vm, "2,3,0");
         assert_eq!(vm, aot);
 
+        // Functions named by computed keys stay AOT-eligible
+        let names_src = "const k = 'dyn'; const s = Symbol('s'); const o = { [k]: function () {}, [s]() {}, get [k + 2]() { return 1; } }; [o.dyn.name, o[s].name, Object.getOwnPropertyDescriptor(o, 'dyn2').get.name].join(',');";
+        let names_eng =
+            AotEngine::compile(&compile_source(names_src, "names.js").unwrap()).unwrap();
+        assert!(names_eng.entry_ptr.is_some());
+        let (vm, aot) = run_both(names_src);
+        assert_eq!(vm, "dyn,[s],get dyn2");
+        assert_eq!(vm, aot);
+
         // Layer 2 syntax, classes, private fields, optional chaining, and try/finally parity
         let (vm, aot) = run_both(
             "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",
