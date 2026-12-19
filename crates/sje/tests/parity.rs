@@ -263,6 +263,12 @@ fn executable() {
     );
 
     check(
+        "method_and_push",
+        "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(0, 0); const step = new Point(2, 3); const parts = []; for (let i = 0; i < 10; i++) { p = p.add(step); parts.push('p-' + i); } const extra = [1]; extra.tag = 7; extra.push(2); const text = parts.join(','); return [p.x, p.y, extra.length, extra.tag, text.indexOf('p-9')].join(','); }\nconsole.log(run());",
+        "20,30,2,7,36\n",
+    );
+
+    check(
         "closures",
         "const add = (a) => (b) => a + b;\nconsole.log([1, 2, 3].map(add(10)).join(','));",
         "11,12,13\n",

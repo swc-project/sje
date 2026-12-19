@@ -32,7 +32,7 @@ use sje_value::{
     NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
 };
 
-use sje_aot_rt::{AotContext, EXCEPTION_SENTINEL, LocalBufState};
+use sje_aot_rt::{ARRAY_PUSH_MISS_SENTINEL, AotContext, EXCEPTION_SENTINEL, LocalBufState};
 use target_lexicon::{Architecture, Triple};
 
 use crate::liveness::{LivenessScratch, RegSetTable};
@@ -2059,6 +2059,7 @@ enum Helper {
     NewObjectLit4,
     NewArray,
     ArrayPush,
+    ArrayPushOne,
     LocalBufGrow,
     LocalBufFree,
     ArraySpread,
@@ -2076,6 +2077,7 @@ enum Helper {
     MakeClosure,
     Call,
     CallMethod,
+    CallMethod1,
     CallKnown,
     CallSpread,
     Construct,
@@ -2083,7 +2085,7 @@ enum Helper {
     GcSafepoint,
 }
 
-const HELPER_COUNT: usize = 57;
+const HELPER_COUNT: usize = 59;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2246,6 +2248,7 @@ impl HelperTable {
             ),
             Helper::NewArray => ("sje_rt_new_array", &[ptr_ty, ptr_ty, i32t], Some(i64t)),
             Helper::ArrayPush => ("sje_rt_array_push", &[ptr_ty, i64t, i64t], None),
+            Helper::ArrayPushOne => ("sje_rt_array_push_one", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::LocalBufGrow => ("sje_rt_local_buf_grow", &[ptr_ty, i32t], Some(i64t)),
             Helper::LocalBufFree => ("sje_rt_local_buf_free", &[ptr_ty, ptr_ty, i32t], None),
             Helper::ArraySpread => ("sje_rt_array_spread", &[ptr_ty, i64t, i64t], Some(i64t)),
@@ -2285,6 +2288,11 @@ impl HelperTable {
             Helper::CallMethod => (
                 "sje_rt_call_method",
                 &[ptr_ty, i64t, i32t, ptr_ty, i32t, i32t, i32t],
+                Some(i64t),
+            ),
+            Helper::CallMethod1 => (
+                "sje_rt_call_method_1",
+                &[ptr_ty, i64t, i32t, i64t, i64t],
                 Some(i64t),
             ),
             Helper::CallKnown => (
@@ -5240,9 +5248,11 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
     for &instr in &proto.code {
         match instr {
             Instr::Call { argc, .. }
-            | Instr::CallMethod { argc, .. }
             | Instr::CallKnown { argc, .. }
             | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            Instr::CallMethod { argc, .. } if argc > 1 => {
+                max_args = max_args.max(u32::from(argc));
+            }
             Instr::NewArray { count, .. } => max_args = max_args.max(u32::from(count)),
             _ => {}
         }
@@ -7066,18 +7076,54 @@ fn lower_function(
                 argc,
                 ic,
             } => {
-                let h = refs.helper(b.func, Helper::CallMethod)?;
-                let o = b.use_var(vars[obj as usize]);
-                let k = b.ins().iconst(types::I32, key as i64);
-                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
-                let cnt = b.ins().iconst(types::I32, argc as i64);
-                let p = b.ins().iconst(types::I32, proto_id as i64);
-                let ic_v = b.ins().iconst(types::I32, ic as i64);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
-                let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
-                b.def_var(vars[dst as usize], res);
+                if argc == 1 {
+                    let o = b.use_var(vars[obj as usize]);
+                    let a0 = b.use_var(vars[args_start as usize]);
+                    let call_method_1 = refs.helper(b.func, Helper::CallMethod1)?;
+                    let res = if !cold_fallback
+                        && compiled.strings.get(key as usize).map(String::as_str) == Some("push")
+                    {
+                        let push_fn = refs.helper(b.func, Helper::ArrayPushOne)?;
+                        emit_array_push_one_inline(
+                            &mut b,
+                            &roots,
+                            ctx_val,
+                            o,
+                            a0,
+                            known.get(obj),
+                            key,
+                            proto_id,
+                            ic,
+                            push_fn,
+                            call_method_1,
+                            exc_block,
+                        )
+                    } else {
+                        let k = b.ins().iconst(types::I32, key as i64);
+                        let packed_ic = b
+                            .ins()
+                            .iconst(types::I64, (((proto_id as u64) << 32) | (ic as u64)) as i64);
+                        roots.spill(&mut b);
+                        let call = b.ins().call(call_method_1, &[ctx_val, o, k, a0, packed_ic]);
+                        let res = b.inst_results(call)[0];
+                        emit_exc_check(&mut b, res, exc_block);
+                        res
+                    };
+                    b.def_var(vars[dst as usize], res);
+                } else {
+                    let h = refs.helper(b.func, Helper::CallMethod)?;
+                    let o = b.use_var(vars[obj as usize]);
+                    let k = b.ins().iconst(types::I32, key as i64);
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                    let cnt = b.ins().iconst(types::I32, argc as i64);
+                    let p = b.ins().iconst(types::I32, proto_id as i64);
+                    let ic_v = b.ins().iconst(types::I32, ic as i64);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
+                    let res = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, res, exc_block);
+                    b.def_var(vars[dst as usize], res);
+                }
             }
             Instr::CallSpread {
                 dst,
@@ -7541,6 +7587,59 @@ fn emit_get_length_inline(
     let call = b.ins().call(slow_fn, &[ctx, obj, k, p, ic_v]);
     let res = b.inst_results(call)[0];
     emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[res.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.block_params(merge_blk)[0]
+}
+
+/// Inline-guarded `arr.push(val)` fast path avoiding GC root spills and
+/// `args_slot` traffic on dense mutable arrays.
+#[allow(clippy::too_many_arguments)]
+fn emit_array_push_one_inline(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    ctx: Value,
+    obj: Value,
+    val: Value,
+    obj_k: KnownVal,
+    key: u32,
+    proto_id: u32,
+    ic: u32,
+    push_fn: FuncRef,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
+    let slow_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+
+    if !obj_k.is_array() {
+        let arr_blk = b.create_block();
+        let arr_idx64 = b.ins().bxor_imm_s(obj, ARRAY_TAG as i64);
+        let arr_hi = b.ins().ushr_imm_s(arr_idx64, 32);
+        let is_arr = b.ins().icmp_imm_s(IntCC::Equal, arr_hi, 0);
+        b.ins().brif(is_arr, arr_blk, &[], slow_blk, &[]);
+        b.switch_to_block(arr_blk);
+    }
+
+    let fast_call = b.ins().call(push_fn, &[ctx, obj, val]);
+    let fast_res = b.inst_results(fast_call)[0];
+    let is_miss = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, fast_res, ARRAY_PUSH_MISS_SENTINEL as i64);
+    b.ins()
+        .brif(is_miss, slow_blk, &[], merge_blk, &[fast_res.into()]);
+
+    b.switch_to_block(slow_blk);
+    let k = b.ins().iconst(types::I32, key as i64);
+    let packed_ic = b
+        .ins()
+        .iconst(types::I64, (((proto_id as u64) << 32) | (ic as u64)) as i64);
+    roots.spill(b);
+    let slow_call = b.ins().call(slow_fn, &[ctx, obj, k, val, packed_ic]);
+    let slow_res = b.inst_results(slow_call)[0];
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
