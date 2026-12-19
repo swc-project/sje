@@ -3701,6 +3701,11 @@ mod tests {
         let out = run_js("[...Array.prototype.values.call({ length: 2, 0: 'p', 1: 'q' })].join();");
         assert_eq!(out, "p,q");
 
+        let out = run_js(
+            "const r = Array.prototype.map.call({ length: 2, 0: 'a' }, (x) => x); `${r.length}:${0 in r}:${1 in r}:${r.hasOwnProperty(1)}`;",
+        );
+        assert_eq!(out, "2:true:false:false");
+
         let out = run_js_err_name("Array.prototype.forEach.call({ length: 1 }, 1);");
         assert_eq!(out, "TypeError");
 

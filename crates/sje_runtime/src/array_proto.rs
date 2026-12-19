@@ -645,7 +645,8 @@ pub(crate) fn map(
                 for k in 0..len {
                     let mapped = match get_if_present(heap, inv, o, k)? {
                         Some(v) => inv.invoke(heap, cb, this_arg, &[v, index_value(k), o])?,
-                        None => JsValue::UNDEFINED,
+                        // `ArrayCreate(len)` leaves absent indices as holes.
+                        None => JsValue::EMPTY,
                     };
                     push_fresh(heap, aid, mapped);
                 }
