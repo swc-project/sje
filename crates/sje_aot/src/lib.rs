@@ -3082,6 +3082,12 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
+            "Array.prototype[1] = 'p';\nfunction f(a) { let r = ''; for (let i = 0; i < a.length; i++) r += String(a[i]); return r; }\nconst a = [1, , 3, 4]; delete a[3];\nf(a);",
+        );
+        assert_eq!(vm, "1p3undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
             "function f(a) { for (let i = 0; i < 2; i++) a[0] = 99; return [a.length, a[0]].join(','); }\nf(Object.freeze([10, 20]));",
         );
         assert_eq!(vm, "2,10");
