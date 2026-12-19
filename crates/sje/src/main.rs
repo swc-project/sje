@@ -5,7 +5,9 @@
 
 use std::{env, fs, path::Path, process::ExitCode, time::Instant};
 
-use sje_aot::{AotEngine, emit_object_bytes};
+#[cfg(feature = "jit")]
+use sje_aot::AotEngine;
+use sje_aot::emit_object_bytes;
 use sje_compiler::{
     CompiledModule, compile_module_source, compile_source, decode_module, encode_module,
 };
@@ -13,11 +15,17 @@ use sje_malloc as _;
 use sje_runtime::Heap;
 use sje_vm::Vm;
 
+/// Selects how `run` and `eval` execute a script.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EngineMode {
-    Auto,
-    Aot,
+    /// Interpret the bytecode in the VM. This mode generates no machine code
+    /// at run time.
     Vm,
+    /// Compile functions to machine code in memory with Cranelift before
+    /// execution, and run the other functions in the VM. Only binaries built
+    /// with the `jit` feature have this mode.
+    #[cfg(feature = "jit")]
+    Jit,
 }
 
 fn main() -> ExitCode {
@@ -29,7 +37,7 @@ fn main() -> ExitCode {
 
     let mut profile = false;
     let mut is_module = false;
-    let mut engine_mode = EngineMode::Auto;
+    let mut engine_mode = EngineMode::Vm;
     let mut positional: Vec<&str> = Vec::new();
     let mut eval_code: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -51,9 +59,27 @@ fn main() -> ExitCode {
             "--module" => {
                 is_module = true;
             }
-            "--engine=aot" | "--aot" => engine_mode = EngineMode::Aot,
             "--engine=vm" | "--vm" => engine_mode = EngineMode::Vm,
-            "--engine=auto" => engine_mode = EngineMode::Auto,
+            "--engine=jit" | "--jit" => {
+                #[cfg(feature = "jit")]
+                {
+                    engine_mode = EngineMode::Jit;
+                }
+                #[cfg(not(feature = "jit"))]
+                {
+                    eprintln!(
+                        "error: this sje binary was built without the `jit` feature; rebuild it with `--features jit` to use `--engine=jit`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            arg if arg.starts_with("--engine=") => {
+                eprintln!(
+                    "error: unknown engine `{}`; expected `vm` or `jit`",
+                    &arg[9..]
+                );
+                return ExitCode::FAILURE;
+            }
             "-e" | "--eval" | "eval" => {
                 i += 1;
                 if i >= args.len() {
@@ -129,68 +155,90 @@ fn execute_module(
     frontend_label: &str,
     frontend_ms: f64,
 ) -> ExitCode {
-    let mut heap = Heap::new();
-
     match engine_mode {
-        EngineMode::Vm => {
-            let t_exec = Instant::now();
-            let mut vm = Vm::new(module, &mut heap);
-            match vm.run(&mut heap) {
-                Ok(val) => {
-                    let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
-                    if print_eval && !val.is_undefined() {
-                        println!("{}", heap.format_console_value(val, 0));
-                    }
-                    if profile {
-                        eprintln!(
-                            "[sje profile/vm] {frontend_label}: {frontend_ms:.3}ms | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            heap.gc_collections
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::FAILURE
-                }
-            }
+        EngineMode::Vm => execute_vm(module, profile, print_eval, t0, frontend_label, frontend_ms),
+        #[cfg(feature = "jit")]
+        EngineMode::Jit => {
+            execute_jit(module, profile, print_eval, t0, frontend_label, frontend_ms)
         }
-        EngineMode::Auto | EngineMode::Aot => {
-            let t_aot = Instant::now();
-            let engine = match AotEngine::compile(&module) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("AOT compilation error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let aot_ms = t_aot.elapsed().as_secs_f64() * 1000.0;
+    }
+}
 
-            let t_exec = Instant::now();
-            let mut vm = Vm::new(module, &mut heap);
-            match engine.execute(&mut vm, &mut heap) {
-                Ok(val) => {
-                    let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
-                    if print_eval && !val.is_undefined() {
-                        println!("{}", heap.format_console_value(val, 0));
-                    }
-                    if profile {
-                        eprintln!(
-                            "[sje profile/aot] {frontend_label}: {frontend_ms:.3}ms | codegen: {aot_ms:.3}ms ({}/{} fns) | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
-                            engine.compiled_count,
-                            engine.total_count,
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            heap.gc_collections
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::FAILURE
-                }
+fn execute_vm(
+    module: CompiledModule,
+    profile: bool,
+    print_eval: bool,
+    t0: Instant,
+    frontend_label: &str,
+    frontend_ms: f64,
+) -> ExitCode {
+    let mut heap = Heap::new();
+    let t_exec = Instant::now();
+    let mut vm = Vm::new(module, &mut heap);
+    match vm.run(&mut heap) {
+        Ok(val) => {
+            let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+            if print_eval && !val.is_undefined() {
+                println!("{}", heap.format_console_value(val, 0));
             }
+            if profile {
+                eprintln!(
+                    "[sje profile/vm] {frontend_label}: {frontend_ms:.3}ms | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    heap.gc_collections
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+fn execute_jit(
+    module: CompiledModule,
+    profile: bool,
+    print_eval: bool,
+    t0: Instant,
+    frontend_label: &str,
+    frontend_ms: f64,
+) -> ExitCode {
+    let mut heap = Heap::new();
+    let t_codegen = Instant::now();
+    let engine = match AotEngine::compile(&module) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("JIT compilation error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let codegen_ms = t_codegen.elapsed().as_secs_f64() * 1000.0;
+
+    let t_exec = Instant::now();
+    let mut vm = Vm::new(module, &mut heap);
+    match engine.execute(&mut vm, &mut heap) {
+        Ok(val) => {
+            let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+            if print_eval && !val.is_undefined() {
+                println!("{}", heap.format_console_value(val, 0));
+            }
+            if profile {
+                eprintln!(
+                    "[sje profile/jit] {frontend_label}: {frontend_ms:.3}ms | codegen: {codegen_ms:.3}ms ({}/{} fns) | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
+                    engine.compiled_count,
+                    engine.total_count,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    heap.gc_collections
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -362,11 +410,9 @@ fn print_usage() {
     println!("sje {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage:");
-    println!(
-        "  sje run <file.js|file.mjs|file.sjec> [--module] [--engine=auto|aot|vm] [--profile]"
-    );
-    println!("  sje eval <code> [--module] [--engine=auto|aot|vm] [--profile]");
-    println!("  sje -e <code> [--module] [--engine=auto|aot|vm] [--profile]");
+    println!("  sje run <file.js|file.mjs|file.sjec> [--module] [--engine=vm|jit] [--profile]");
+    println!("  sje eval <code> [--module] [--engine=vm|jit] [--profile]");
+    println!("  sje -e <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje compile <file.js> -o <out.sjec> [--profile]");
     println!("  sje build <file.js> -o <out.o> [--profile]");
 }

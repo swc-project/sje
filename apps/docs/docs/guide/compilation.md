@@ -8,12 +8,14 @@ The examples use [hello.js](./getting-started.md#run-a-script).
 
 ## Choose an execution engine
 
-By default, SJE compiles functions to native code in memory before execution.
-The VM handles functions that the AOT compiler does not support.
-To run the entire script in the VM, use `--engine=vm`.
+By default, SJE executes the bytecode in the VM. It generates no machine code at run time.
+
+A binary built with the `jit` feature can also compile functions to native code in memory before execution.
+The VM handles functions that Cranelift does not support.
 
 ```sh
-sje run hello.js --engine=vm
+cargo build --release -p sje --features jit
+sje run hello.js --engine=jit
 ```
 
 The VM runs all [ES modules](./modules.md). SJE ignores `--engine` for a module.
@@ -38,11 +40,11 @@ Compare these runs to see how much time SJE spends compiling source, loading byt
 ```sh
 sje run hello.js --profile
 sje run hello.sjec --profile
-sje run hello.sjec --engine=vm --profile
+sje run hello.sjec --engine=jit --profile
 ```
 
 Look for `compile` when you run source and `load` when you run bytecode.
-The AOT profile also reports `codegen` time and the number of functions compiled to native code.
+With `--engine=jit`, the profile also reports `codegen` time and the number of functions compiled to native code.
 For an ES module, the profile reports only `compile` and `exec` time.
 
 ## Emit a native object file

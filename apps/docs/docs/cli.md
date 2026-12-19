@@ -5,7 +5,7 @@
 ## run
 
 ```sh
-sje run <file.js|file.mjs|file.sjec> [--module] [--engine=auto|aot|vm] [--profile]
+sje run <file.js|file.mjs|file.sjec> [--module] [--engine=vm|jit] [--profile]
 ```
 
 Run a script, an ES module, or a compiled bytecode file. SJE treats files with the `.sjec` extension as bytecode.
@@ -15,7 +15,7 @@ You can omit `run` and pass the file path directly.
 ## eval
 
 ```sh
-sje eval <code> [--module] [--engine=auto|aot|vm] [--profile]
+sje eval <code> [--module] [--engine=vm|jit] [--profile]
 ```
 
 Evaluate inline JavaScript and print the result unless it is `undefined`.
@@ -45,9 +45,8 @@ If you omit `-o`, SJE replaces the input extension with `.o`.
 
 | Option | Effect |
 | --- | --- |
-| `--engine=auto` | Use AOT compilation with VM fallback. This is the default. |
-| `--engine=aot`, `--aot` | Select the AOT engine. It currently uses the same fallback as `auto`. |
-| `--engine=vm`, `--vm` | Execute bytecode in the VM without native code generation. |
+| `--engine=vm`, `--vm` | Execute bytecode in the VM. This is the default. |
+| `--engine=jit`, `--jit` | Compile functions to machine code in memory before execution, and run the other functions in the VM. Only a binary built with the `jit` feature accepts it. |
 | `--module` | Run the file or the inline code as an ES module. ES modules always run in the VM. |
 | `-o`, `--out` | Set the output path for `compile` or `build`. |
 | `--profile` | Write timing data to standard error. |

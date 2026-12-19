@@ -95,6 +95,9 @@ jobs:
         run: |
           read -ra args <<< "$CARGO_ARGS"
           cargo clippy "${args[@]}" --all-targets -- -D warnings
+          # Optional features such as `jit` add code that the default build
+          # does not compile.
+          cargo clippy "${args[@]}" --all-targets --all-features -- -D warnings
 
   # cargo-shear checks the dependencies of every package, so it checks the
   # whole workspace when any package changes.
@@ -153,7 +156,8 @@ jobs:
           CARGO_ARGS: ${{ needs.changes.outputs.cargo-args }}
         run: |
           read -ra args <<< "$CARGO_ARGS"
-          cargo test "${args[@]}" --locked
+          # Enable the optional features, for example `jit`, to run their tests.
+          cargo test "${args[@]}" --all-features --locked
 
   ci-done:
     name: CI Done

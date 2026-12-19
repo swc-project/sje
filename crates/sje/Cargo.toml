@@ -9,6 +9,10 @@ publish               = false
 repository.workspace  = true
 version               = "0.0.0"
 
+[features]
+# Adds `--engine=jit`, which generates machine code in memory at run time.
+jit = ["sje_aot/jit"]
+
 [dependencies]
 sje_aot      = { workspace = true }
 sje_compiler = { workspace = true }

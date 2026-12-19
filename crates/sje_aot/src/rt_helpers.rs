@@ -24,6 +24,7 @@ pub(crate) const MAX_NATIVE_STACK_BYTES: u32 = 256 * 1024;
 /// helper-dispatched function and its direct native `CallKnown` callees.
 /// Functions that contain loops or exceed this bound retain [`Vm`] dispatch so
 /// GC thresholds are polled continuously during execution.
+#[cfg(feature = "jit")]
 pub(crate) const MAX_HELPER_UNPOLLED_ALLOC_OPS: u32 = 64;
 
 const _: () = {
@@ -173,6 +174,7 @@ macro_rules! define_runtime_symbols {
         }
 
         /// Resolves a runtime helper symbol pointer by name without heap allocation.
+        #[cfg(feature = "jit")]
         pub(crate) fn lookup_runtime_symbol(name: &str) -> Option<*const u8> {
             match name {
                 $(stringify!($name) => Some($name as *const u8),)*
