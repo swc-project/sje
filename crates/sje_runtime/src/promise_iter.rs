@@ -15,6 +15,8 @@ use crate::{
     heap::{Heap, IteratorKindNextFns, JsInvoker, NativeCallSlots, NativeFn, PropKey, PropKind},
 };
 
+mod join;
+
 /// Adds one key and value entry to a collection for
 /// [`Heap::add_entries_from_iterable`].
 pub type AddEntry<'a> =
@@ -1975,6 +1977,7 @@ fn install_iterator_builtins(heap: &mut Heap) {
         ("flatMap", 1, iter_helper_flat_map),
         ("reduce", 1, iter_helper_reduce),
         ("toArray", 0, iter_helper_to_array),
+        ("join", 1, join::iter_helper_join),
         ("forEach", 1, iter_helper_for_each),
         ("some", 1, iter_helper_some),
         ("includes", 1, includes::iter_helper_includes),
