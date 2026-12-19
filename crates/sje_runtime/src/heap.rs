@@ -2637,7 +2637,10 @@ impl Heap {
             if proto.has_exotic() {
                 return false;
             }
-            if proto.may_intercept_proto_set() {
+            if keys
+                .iter()
+                .any(|&key| proto.may_intercept_proto_set_of(PropKey::Str(key)))
+            {
                 may_intercept = true;
             }
             cur = proto.prototype;
