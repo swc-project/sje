@@ -3681,6 +3681,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             BindingPatternData::ObjectPattern(obj_pat) => {
+                // RequireObjectCoercible(value).
+                let coercible = self.cur_mut().emit(Instr::JumpIfNotNullish {
+                    val: val_reg,
+                    target: 0,
+                });
+                let msg = self.intern_str("Cannot destructure 'undefined' or 'null'.");
+                self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                let after_check = self.cur().current_pc();
+                self.cur_mut().patch_jump(coercible, after_check);
                 let save_outer = self.cur().next_reg;
                 for id in obj_pat.properties(self.ast).iter() {
                     let prop = self.ast.get_node_in_sub_range(id);

@@ -1007,6 +1007,15 @@ mod tests {
 
         let out = run_js("let [fn = function () {}] = [];\nfn.name;");
         assert_eq!(out, "fn");
+
+        let out = run_js_err_name("function f({}) {}\nf(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("let {} = undefined;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("({} = null);");
+        assert_eq!(out, "TypeError");
     }
 
     #[test]
