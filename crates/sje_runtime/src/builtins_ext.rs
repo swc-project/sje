@@ -22,6 +22,7 @@ use crate::{
 const MAX_TIME_MS: f64 = 8.64e15;
 
 /// Installs all extended ECMAScript 2025/2026 built-ins onto `heap`.
+#[cold]
 pub fn install_extended_builtins(heap: &mut Heap) {
     install_full_date(heap);
     install_extended_math(heap);
@@ -33,6 +34,7 @@ pub fn install_extended_builtins(heap: &mut Heap) {
     install_extended_function_and_json(heap);
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -40,10 +42,7 @@ fn install_method(
     arity: u16,
     func: NativeFn,
 ) -> sje_value::NativeFnId {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
-    fid
+    heap.install_method(obj, name, arity, func)
 }
 
 // ============================================================================
@@ -315,9 +314,7 @@ fn install_full_date(heap: &mut Heap) {
         ("toString", 0, date_to_utc_string),
         ("toJSON", 1, date_to_json),
     ];
-    for &(name, arity, f) in methods {
-        install_method(heap, proto, name, arity, f);
-    }
+    heap.install_methods(proto, methods);
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let tag_v = JsValue::from_str_id(heap.intern("Date"));
     heap.set_object_symbol_prop(proto, sym_tag, tag_v);
@@ -751,59 +748,64 @@ fn install_extended_math(heap: &mut Heap) {
     let Some(math_oid) = heap.get_global(k_math).and_then(JsValue::as_obj_id) else {
         return;
     };
-    install_method(heap, math_oid, "acosh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .acosh(),
-        ))
-    });
-    install_method(heap, math_oid, "asinh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .asinh(),
-        ))
-    });
-    install_method(heap, math_oid, "atanh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .atanh(),
-        ))
-    });
-    install_method(heap, math_oid, "cosh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .cosh(),
-        ))
-    });
-    install_method(heap, math_oid, "sinh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .sinh(),
-        ))
-    });
-    install_method(heap, math_oid, "tanh", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .tanh(),
-        ))
-    });
-    install_method(heap, math_oid, "expm1", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .exp_m1(),
-        ))
-    });
-    install_method(heap, math_oid, "log1p", 1, |h, inv, _, a| {
-        Ok(JsValue::from_number(
-            h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
-                .ln_1p(),
-        ))
-    });
-    install_method(heap, math_oid, "f16round", 1, |h, inv, _, a| {
-        let n = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
-        Ok(JsValue::from_number(f16_bits_to_f64(f64_to_f16_bits(n))))
-    });
-    install_method(heap, math_oid, "sumPrecise", 1, math_sum_precise);
+    heap.install_methods(
+        math_oid,
+        &[
+            ("acosh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .acosh(),
+                ))
+            }),
+            ("asinh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .asinh(),
+                ))
+            }),
+            ("atanh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .atanh(),
+                ))
+            }),
+            ("cosh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .cosh(),
+                ))
+            }),
+            ("sinh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .sinh(),
+                ))
+            }),
+            ("tanh", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .tanh(),
+                ))
+            }),
+            ("expm1", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .exp_m1(),
+                ))
+            }),
+            ("log1p", 1, |h, inv, _, a| {
+                Ok(JsValue::from_number(
+                    h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?
+                        .ln_1p(),
+                ))
+            }),
+            ("f16round", 1, |h, inv, _, a| {
+                let n = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
+                Ok(JsValue::from_number(f16_bits_to_f64(f64_to_f16_bits(n))))
+            }),
+            ("sumPrecise", 1, math_sum_precise),
+        ],
+    );
 }
 
 /// ES2026 `Math.sumPrecise(iterable)` using an exact stack-allocated Kulisch superaccumulator.

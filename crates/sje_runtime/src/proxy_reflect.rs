@@ -1982,6 +1982,7 @@ impl Heap {
 }
 
 /// Installs global `Proxy` (with `Proxy.revocable`) and `Reflect` (all 13 methods).
+#[cold]
 pub fn install_proxy_and_reflect(heap: &mut Heap) {
     // --- Proxy ---
     let proxy_ctor = heap.alloc_object();
@@ -1993,37 +1994,35 @@ pub fn install_proxy_and_reflect(heap: &mut Heap) {
 
     // --- Reflect ---
     let reflect = heap.alloc_object();
-    install_method(heap, reflect, "apply", 3, reflect_apply);
-    install_method(heap, reflect, "construct", 2, reflect_construct);
-    install_method(heap, reflect, "defineProperty", 3, reflect_define_property);
-    install_method(heap, reflect, "deleteProperty", 2, reflect_delete_property);
-    install_method(heap, reflect, "get", 2, reflect_get);
-    install_method(
-        heap,
+    heap.install_methods(
         reflect,
-        "getOwnPropertyDescriptor",
-        2,
-        reflect_get_own_property_descriptor,
+        &[
+            ("apply", 3, reflect_apply),
+            ("construct", 2, reflect_construct),
+            ("defineProperty", 3, reflect_define_property),
+            ("deleteProperty", 2, reflect_delete_property),
+            ("get", 2, reflect_get),
+            (
+                "getOwnPropertyDescriptor",
+                2,
+                reflect_get_own_property_descriptor,
+            ),
+            ("getPrototypeOf", 1, reflect_get_prototype_of),
+            ("has", 2, reflect_has),
+            ("isExtensible", 1, reflect_is_extensible),
+            ("ownKeys", 1, reflect_own_keys),
+            ("preventExtensions", 1, reflect_prevent_extensions),
+            ("set", 3, reflect_set),
+            ("setPrototypeOf", 2, reflect_set_prototype_of),
+        ],
     );
-    install_method(heap, reflect, "getPrototypeOf", 1, reflect_get_prototype_of);
-    install_method(heap, reflect, "has", 2, reflect_has);
-    install_method(heap, reflect, "isExtensible", 1, reflect_is_extensible);
-    install_method(heap, reflect, "ownKeys", 1, reflect_own_keys);
-    install_method(
-        heap,
-        reflect,
-        "preventExtensions",
-        1,
-        reflect_prevent_extensions,
-    );
-    install_method(heap, reflect, "set", 3, reflect_set);
-    install_method(heap, reflect, "setPrototypeOf", 2, reflect_set_prototype_of);
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let tag_v = JsValue::from_str_id(heap.intern("Reflect"));
     heap.set_object_symbol_prop(reflect, sym_tag, tag_v);
     heap.set_global("Reflect", JsValue::from_obj_id(reflect));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -2031,9 +2030,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResult<ObjId> {

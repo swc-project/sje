@@ -21,9 +21,10 @@ pub enum JsonParseNode {
 
 /// Parses a JSON string into a heap `JsValue`.
 pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
-    let mut parser = JsonParser::<false> {
+    let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        track_nodes: false,
     };
     parser.skip_ws();
     let (val, _) = parser.parse_value(heap)?;
@@ -40,9 +41,10 @@ pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
 /// Parses a JSON string into a heap `JsValue` together with its parse-node tree
 /// for `JSON.parse` reviver `context.source` tracking.
 pub fn json_parse_with_nodes(heap: &mut Heap, input: &str) -> JsResult<(JsValue, JsonParseNode)> {
-    let mut parser = JsonParser::<true> {
+    let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        track_nodes: true,
     };
     parser.skip_ws();
     let (val, node) = parser.parse_value(heap)?;
@@ -53,15 +55,16 @@ pub fn json_parse_with_nodes(heap: &mut Heap, input: &str) -> JsResult<(JsValue,
             parser.pos
         )));
     }
-    Ok((val, node.expect("TRACK_NODES always produces a node")))
+    Ok((val, node.expect("track_nodes always produces a node")))
 }
 
-struct JsonParser<'a, const TRACK_NODES: bool> {
+struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    track_nodes: bool,
 }
 
-impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
+impl<'a> JsonParser<'a> {
     #[inline]
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
@@ -86,30 +89,40 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
         match b {
             b'n' => {
                 let val = self.parse_literal(b"null", JsValue::NULL)?;
-                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                let node = self
+                    .track_nodes
+                    .then_some(JsonParseNode::Primitive(val, start..self.pos));
                 Ok((val, node))
             }
             b't' => {
                 let val = self.parse_literal(b"true", JsValue::TRUE)?;
-                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                let node = self
+                    .track_nodes
+                    .then_some(JsonParseNode::Primitive(val, start..self.pos));
                 Ok((val, node))
             }
             b'f' => {
                 let val = self.parse_literal(b"false", JsValue::FALSE)?;
-                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                let node = self
+                    .track_nodes
+                    .then_some(JsonParseNode::Primitive(val, start..self.pos));
                 Ok((val, node))
             }
             b'"' => {
                 let s = self.parse_string()?;
                 let val = JsValue::from_str_id(heap.alloc_string(s));
-                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                let node = self
+                    .track_nodes
+                    .then_some(JsonParseNode::Primitive(val, start..self.pos));
                 Ok((val, node))
             }
             b'[' => self.parse_array(heap),
             b'{' => self.parse_object(heap),
             b'-' | b'0'..=b'9' => {
                 let val = self.parse_number()?;
-                let node = TRACK_NODES.then_some(JsonParseNode::Primitive(val, start..self.pos));
+                let node = self
+                    .track_nodes
+                    .then_some(JsonParseNode::Primitive(val, start..self.pos));
                 Ok((val, node))
             }
             _ => Err(JsError::syntax_error(format!(
@@ -269,14 +282,16 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
         if self.peek() == Some(b']') {
             self.pos += 1;
             let aid = heap.alloc_array(elements);
-            let node = TRACK_NODES.then_some(JsonParseNode::Array(aid, child_nodes));
+            let node = self
+                .track_nodes
+                .then_some(JsonParseNode::Array(aid, child_nodes));
             return Ok((JsValue::from_arr_id(aid), node));
         }
         loop {
             let (v, child_node) = self.parse_value(heap)?;
             elements.push(v);
-            if TRACK_NODES {
-                child_nodes.push(child_node.expect("TRACK_NODES always produces a node"));
+            if self.track_nodes {
+                child_nodes.push(child_node.expect("track_nodes always produces a node"));
             }
             self.skip_ws();
             match self.peek() {
@@ -286,7 +301,9 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
                 Some(b']') => {
                     self.pos += 1;
                     let aid = heap.alloc_array(elements);
-                    let node = TRACK_NODES.then_some(JsonParseNode::Array(aid, child_nodes));
+                    let node = self
+                        .track_nodes
+                        .then_some(JsonParseNode::Array(aid, child_nodes));
                     return Ok((JsValue::from_arr_id(aid), node));
                 }
                 _ => {
@@ -306,7 +323,9 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            let node = TRACK_NODES.then_some(JsonParseNode::Object(obj_id, child_nodes));
+            let node = self
+                .track_nodes
+                .then_some(JsonParseNode::Object(obj_id, child_nodes));
             return Ok((JsValue::from_obj_id(obj_id), node));
         }
         loop {
@@ -329,10 +348,10 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
             self.pos += 1;
             let (val, child_node) = self.parse_value(heap)?;
             heap.set_object_prop(obj_id, key_id, val);
-            if TRACK_NODES {
+            if self.track_nodes {
                 child_nodes.insert(
                     key_id,
-                    child_node.expect("TRACK_NODES always produces a node"),
+                    child_node.expect("track_nodes always produces a node"),
                 );
             }
             self.skip_ws();
@@ -342,7 +361,9 @@ impl<'a, const TRACK_NODES: bool> JsonParser<'a, TRACK_NODES> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
-                    let node = TRACK_NODES.then_some(JsonParseNode::Object(obj_id, child_nodes));
+                    let node = self
+                        .track_nodes
+                        .then_some(JsonParseNode::Object(obj_id, child_nodes));
                     return Ok((JsValue::from_obj_id(obj_id), node));
                 }
                 _ => {

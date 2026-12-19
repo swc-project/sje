@@ -1300,4 +1300,31 @@ mod tests {
         assert_eq!(heap.get_str(inline_str), "gc-inline-slot-live");
         assert_eq!(heap.get_str(spilled_str), "gc-spilled-slot-live");
     }
+
+    #[test]
+    fn global_builtin_functions_on_global_object() {
+        let mut heap = Heap::new();
+        builtins::install_builtins(&mut heap);
+
+        let parse_int = heap.intern("parseInt");
+        let parse_int_val = heap.get_global(parse_int).unwrap();
+        assert!(parse_int_val.is_native_fn());
+        assert_eq!(
+            heap.get_object_prop(heap.global_obj, parse_int),
+            parse_int_val
+        );
+
+        let is_nan = heap.intern("isNaN");
+        let is_nan_val = heap.get_global(is_nan).unwrap();
+        assert!(is_nan_val.is_native_fn());
+        assert_eq!(heap.get_object_prop(heap.global_obj, is_nan), is_nan_val);
+
+        let suppressed_error = heap.intern("SuppressedError");
+        let suppressed_error_val = heap.get_global(suppressed_error).unwrap();
+        assert!(suppressed_error_val.is_native_fn());
+        assert_eq!(
+            heap.get_object_prop(heap.global_obj, suppressed_error),
+            suppressed_error_val
+        );
+    }
 }

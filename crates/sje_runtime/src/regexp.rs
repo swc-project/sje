@@ -2571,6 +2571,7 @@ impl Heap {
 }
 
 /// Installs the global `RegExp` constructor, `RegExp.escape`, and `RegExp.prototype` methods.
+#[cold]
 pub fn install_regexp_builtins(heap: &mut Heap) {
     let proto = heap.protos.regexp_proto;
     install_method(heap, proto, "exec", 1, regexp_exec);
@@ -2614,6 +2615,7 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     heap.set_global("RegExp", JsValue::from_obj_id(ctor));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -2621,9 +2623,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 fn regexp_ctor(

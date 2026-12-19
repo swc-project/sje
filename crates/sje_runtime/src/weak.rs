@@ -59,6 +59,7 @@ impl Heap {
 }
 
 /// Installs `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
+#[cold]
 pub fn install_weak_builtins(heap: &mut Heap) {
     let proto_key = heap.well_known.prototype;
     let call_key = heap.intern("__call__");
@@ -66,10 +67,15 @@ pub fn install_weak_builtins(heap: &mut Heap) {
 
     // --- WeakMap ---
     let wm_proto = heap.protos.weak_map_proto;
-    install_method(heap, wm_proto, "get", 1, weak_map_get);
-    install_method(heap, wm_proto, "set", 2, weak_map_set);
-    install_method(heap, wm_proto, "has", 1, weak_map_has);
-    install_method(heap, wm_proto, "delete", 1, weak_map_delete);
+    heap.install_methods(
+        wm_proto,
+        &[
+            ("get", 1, weak_map_get),
+            ("set", 2, weak_map_set),
+            ("has", 1, weak_map_has),
+            ("delete", 1, weak_map_delete),
+        ],
+    );
     let wm_tag = JsValue::from_str_id(heap.intern("WeakMap"));
     heap.set_object_symbol_prop(wm_proto, sym_tag, wm_tag);
     let wm_ctor = heap.alloc_object();
@@ -80,9 +86,14 @@ pub fn install_weak_builtins(heap: &mut Heap) {
 
     // --- WeakSet ---
     let ws_proto = heap.protos.weak_set_proto;
-    install_method(heap, ws_proto, "add", 1, weak_set_add);
-    install_method(heap, ws_proto, "has", 1, weak_set_has);
-    install_method(heap, ws_proto, "delete", 1, weak_set_delete);
+    heap.install_methods(
+        ws_proto,
+        &[
+            ("add", 1, weak_set_add),
+            ("has", 1, weak_set_has),
+            ("delete", 1, weak_set_delete),
+        ],
+    );
     let ws_tag = JsValue::from_str_id(heap.intern("WeakSet"));
     heap.set_object_symbol_prop(ws_proto, sym_tag, ws_tag);
     let ws_ctor = heap.alloc_object();
@@ -115,6 +126,7 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     heap.set_global("FinalizationRegistry", JsValue::from_obj_id(fr_ctor));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -122,9 +134,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 // --- WeakMap methods ---
