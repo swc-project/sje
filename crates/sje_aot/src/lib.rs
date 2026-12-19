@@ -2597,4 +2597,189 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
+
+    fn run_both_i32_array(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(codegen::is_i32_array_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
+    #[test]
+    fn dense_array_fast_paths_and_edge_cases() {
+        let (vm, aot) = run_both(
+            "function f(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }\nf([10, 20, 30]);",
+        );
+        assert_eq!(vm, "60");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a, idx) { let r = 0; for (let i = 0; i < 2; i++) r = a[idx]; return String(r); }\n[f([1, 2], 5), f([1, 2], -1), f([1, 2], -2147483648), f([1, 2], 0.5)].join(',');",
+        );
+        assert_eq!(vm, "undefined,undefined,undefined,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a) { for (let i = 0; i < 2; i++) { a[4] = 99; a[-1] = 7; } return [a.length, a[4], a[-1], String(a[2])].join(','); }\nf([1]);",
+        );
+        assert_eq!(vm, "5,99,7,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "Array.prototype[5] = 77;\nfunction f(a) { let s = 0; for (let i = 0; i < 2; i++) s = a[5]; return s; }\nconst a = [1, , 3]; delete a[0];\n[String(a[0]), String(a[1]), f(a)].join(',');",
+        );
+        assert_eq!(vm, "undefined,undefined,77");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a) { for (let i = 0; i < 2; i++) a[0] = 99; return [a.length, a[0]].join(','); }\nf(Object.freeze([10, 20]));",
+        );
+        assert_eq!(vm, "2,10");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function f(a) { for (let i = 0; i < 1; i++) a.push(3); return a.length; }\nf(Object.freeze([1, 2])); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (vm, aot) = run_both(
+            "function f(a) { for (let i = 0; i < 2; i++) { a[0] = 5; a[3] = 8; } return [a.length, a[0], String(a[3])].join(','); }\nconst a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false });\nf(a);",
+        );
+        assert_eq!(vm, "2,5,undefined");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function f(a) { for (let i = 0; i < 1; i++) a.push(3); return a.length; }\nconst a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false });\nf(a); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (vm, aot) = run_both(
+            "function f(a) { let r = 0; for (let i = 0; i < 2; i++) r = a.push(10 + i); return [r, a.length, a.tag].join(','); }\nconst a = [1]; a.tag = 99;\nf(a);",
+        );
+        assert_eq!(vm, "3,3,99");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a) { let s = 0; for (let i = 0; i < a.length; i++) { a[i] = a[i] + 1; s += a[i]; } return s; }\nconst a = [10, 20]; Reflect.defineProperty(a, '0', { value: 10, writable: false });\nf(a);",
+        );
+        assert_eq!(vm, "31");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }\nconst a = [1, 20]; Reflect.defineProperty(a, '0', { get() { return 55; }, configurable: true });\nf(a);",
+        );
+        assert_eq!(vm, "75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(t) { let s = 0; for (let i = 0; i < t.length; i++) { t[i] = t[i] * 2; s += t[i]; } return s; }\nf(new Int32Array([3, 4, 5]));",
+        );
+        assert_eq!(vm, "24");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(s) { let out = ''; for (let i = 0; i < s.length; i++) out += s[i]; return [out, String(s[-1]), String(s[9])].join(','); }\nf('abc');",
+        );
+        assert_eq!(vm, "abc,undefined,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(o) { let r = 0; for (let i = 0; i < o.length; i++) r += o[i]; return [r, o.push(7)].join(','); }\nf({ 0: 4, 1: 6, length: 2, push(x) { return x + 100; } });",
+        );
+        assert_eq!(vm, "10,107");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function grow(n) { const a = []; for (let i = 0; i < n; i++) a.push({ v: i }); let s = 0; for (let i = 0; i < a.length; i++) s += a[i].v; return s; }\ngrow(100);",
+        );
+        assert_eq!(vm, "4950");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function run(n) { const a = []; const extra = { tag: 9 }; const sink = { push(x) { const tmp = { k: x }; return tmp.k; } }; for (let i = 0; i < n; i++) { a.push({ v: i }); sink.push(i); } let s = 0; for (let i = 0; i < a.length; i++) s += a[i].v; return s + extra.tag; }\nrun(20);",
+        );
+        assert_eq!(out, "199");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn i32_array_twin_and_deopt_parity() {
+        let sieve_src = "function sieve(n) { const flags = []; for (let i = 0; i <= n; i++) flags.push(true); let count = 0; for (let i = 2; i <= n; i++) { if (flags[i]) { count++; for (let j = i * 2; j <= n; j += i) flags[j] = false; } } return count; }\nsieve(100);";
+        let (vm, aot) = run_both_i32_array(sieve_src);
+        assert_eq!(vm, "25");
+        assert_eq!(vm, aot);
+        let obj =
+            emit_object_bytes(&compile_source(sieve_src, "sieve.js").unwrap(), "sieve").unwrap();
+        assert!(!obj.is_empty());
+
+        let (vm, aot) = run_both_i32_array(
+            "function dp(n) { const a = []; const b = a; for (let i = 0; i < n; i++) a.push(i < 2 ? 1 : a[i - 1] + b[i - 2]); return b[b.length - 1]; }\ndp(20);",
+        );
+        assert_eq!(vm, "6765");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function two(n) { const a = []; const b = []; for (let i = 0; i < n; i++) { a.push(i * 3); b.push((i & 1) === 0); } let s = 0; for (let i = 0; i < a.length; i++) { if (b[i]) { a[i] = a[i] + 1; s += a[i]; } } return s; }\ntwo(30);",
+        );
+        assert_eq!(vm, "645");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function oobRead(n, k) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); return a[k]; }\nArray.prototype[5] = 88;\n[oobRead(3, 5), String(oobRead(3, -1)), oobRead(6, 5)].join(',');",
+        );
+        assert_eq!(vm, "88,undefined,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function oobWrite(n, k) { const a = []; for (let i = 0; i < n; i++) a.push(i); a[k] = 42; return a.length; }\n[oobWrite(3, 1), oobWrite(3, 5)].join(',');",
+        );
+        assert_eq!(vm, "3,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function ovf(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a[0] + a[1]; }\n[ovf(2, 10), ovf(2, 2147483647), ovf(2, 1.5), ovf('2', 3)].join(',');",
+        );
+        assert_eq!(vm, "20,4294967294,3,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function mulZero(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a[0] * 0; }\n[1 / mulZero(2, -1), 1 / mulZero(2, 1)].join(',');",
+        );
+        assert_eq!(vm, "-Infinity,Infinity");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function neg(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return -a[0]; }\n[1 / neg(2, 0), neg(2, -2147483648), neg(2, 5)].join(',');",
+        );
+        assert_eq!(vm, "-Infinity,2147483648,-5");
+        assert_eq!(vm, aot);
+
+        let mixed = compile_source("function f(n) { const a = []; for (let i = 0; i < n; i++) a.push(i === 0 ? true : i); return a.length; }\nf(3);", "mixed.js").unwrap();
+        assert!(!codegen::is_i32_array_eligible(
+            &mixed,
+            1,
+            &mixed.functions[1]
+        ));
+
+        let loop_alloc = compile_source("function f(n) { let s = 0; for (let i = 0; i < n; i++) { const a = []; a.push(i); s += a[0]; } return s; }\nf(5);", "loop_alloc.js").unwrap();
+        assert!(!codegen::is_i32_array_eligible(
+            &loop_alloc,
+            1,
+            &loop_alloc.functions[1]
+        ));
+
+        let escaping = compile_source("function f(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a; }\nf(5).length;", "escaping.js").unwrap();
+        assert!(!codegen::is_i32_array_eligible(
+            &escaping,
+            1,
+            &escaping.functions[1]
+        ));
+    }
 }
