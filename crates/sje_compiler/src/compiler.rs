@@ -978,6 +978,15 @@ enum VarStorage {
     Upvalue(u16),
 }
 
+/// A `var`-scoped name found by [`ModuleCompiler::collect_hoisted_vars`].
+#[derive(Clone, Copy, Debug)]
+struct HoistedVar<'a> {
+    name: &'a str,
+    captured: bool,
+    /// Whether the name is the Annex B.3.2 var binding of a block-level function.
+    annex_b: bool,
+}
+
 #[derive(Clone, Debug)]
 struct LocalBinding<'a> {
     name: Cow<'a, str>,
@@ -1058,6 +1067,7 @@ struct ReturnUnwindEntry {
 struct FunctionBuilder<'a, B> {
     name_str: u32,
     arity: u16,
+    length: u16,
     has_rest: bool,
     is_arrow: bool,
     is_generator: bool,
@@ -1088,6 +1098,10 @@ struct FunctionBuilder<'a, B> {
     in_formal_params: bool,
     /// Whether this function evaluates class field initializers.
     is_field_init: bool,
+    /// Whether this function is strict mode code.
+    strict: bool,
+    /// Whether this function, or an arrow function nested in it, reads `this`.
+    uses_this: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1116,6 +1130,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
         Self {
             name_str,
             arity,
+            length: arity,
             has_rest,
             is_arrow,
             is_generator: false,
@@ -1143,6 +1158,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             completion_reg: None,
             in_formal_params: false,
             is_field_init: false,
+            strict: false,
+            uses_this: false,
         }
     }
 
@@ -1175,6 +1192,15 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     #[inline]
     fn emit(&mut self, instr: Instr) -> usize {
+        if matches!(
+            instr,
+            Instr::LoadThis { .. }
+                | Instr::GetSuperProp { .. }
+                | Instr::GetSuperElem { .. }
+                | Instr::DirectEval { .. }
+        ) {
+            self.uses_this = true;
+        }
         let pc = self.code.len();
         self.code.push(instr);
         pc
@@ -1382,6 +1408,15 @@ impl<'a, B> FunctionBuilder<'a, B> {
         }
     }
 
+    /// Makes the `Nop` at the start of a non-arrow function body a `CoerceThis` when the
+    /// function is not strict and reads `this` (ECMA-262 OrdinaryCallBindThis).
+    fn finish_this_binding(&mut self) {
+        if !self.is_arrow && !self.strict && self.uses_this {
+            debug_assert_eq!(self.code.first(), Some(&Instr::Nop));
+            self.code[0] = Instr::CoerceThis;
+        }
+    }
+
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
         for b in self.locals.iter().rev() {
             if b.name == name {
@@ -1395,6 +1430,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
         FunctionProto {
             name_str: self.name_str,
             arity: self.arity,
+            length: self.length,
             has_rest: self.has_rest,
             is_arrow: self.is_arrow,
             is_generator: self.is_generator,
@@ -1416,6 +1452,7 @@ fn placeholder_proto() -> FunctionProto {
     FunctionProto {
         name_str: 0,
         arity: 0,
+        length: 0,
         has_rest: false,
         is_arrow: false,
         is_generator: false,
@@ -1725,6 +1762,11 @@ struct ModuleCompiler<'a, 's, B> {
     next_synth_id: u32,
     /// Static ES module dependencies recorded in source order during compilation.
     module_deps: Vec<ModuleDep>,
+    /// Number of classes being compiled. All parts of a class are strict mode code.
+    class_depth: u32,
+    /// Name nodes of function declarations already instantiated at the start of their
+    /// block, which their statement only re-evaluates for Annex B.3.2.
+    hoisted_block_fns: FxHashSet<NodeId>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1753,6 +1795,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            class_depth: 0,
+            hoisted_block_fns: FxHashSet::default(),
         }
     }
 
@@ -1795,6 +1839,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            class_depth: 0,
+            hoisted_block_fns: FxHashSet::default(),
         }
     }
 
@@ -1838,6 +1884,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         FastCaptureScanner::scan(self.ast, params, body, &mut fast.captured)
     }
 
+    fn is_symbol_captured(&self, sym: SymbolId) -> bool {
+        match &self.semantic {
+            SemanticData::Fast(_) => false,
+            SemanticData::Full { captured, .. } => !captured.is_empty() && captured.contains(sym),
+        }
+    }
+
+    /// Returns the `var`-scoped binding that Annex B.3.2 links to the block-level function
+    /// declaration named `id`, or `None` when the declaration is not eligible (strict code,
+    /// generators, async functions, or a conflicting lexical or parameter binding).
+    fn annex_b_companion(&self, id: BindingIdentifier<B>) -> Option<SymbolId> {
+        let SemanticData::Full { semantic, .. } = &self.semantic else {
+            return None;
+        };
+        let lexical = semantic.symbol_of(id.node_id().into_raw())?;
+        semantic.linked_symbols(lexical).find(|&sym| {
+            sym != lexical
+                && semantic
+                    .scope(semantic.scope_of_symbol(sym))
+                    .kind
+                    .is_hoist_target()
+        })
+    }
+
     fn push_builder(
         &mut self,
         name_str: u32,
@@ -1848,7 +1918,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> &mut FunctionBuilder<'a, B> {
         let locals = std::mem::take(&mut self.recycled_locals);
         let loops = std::mem::take(&mut self.recycled_loops);
-        let builder = FunctionBuilder::with_buffers(
+        let mut builder = FunctionBuilder::with_buffers(
             name_str,
             arity,
             has_rest,
@@ -1857,12 +1927,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             locals,
             loops,
         );
+        builder.strict = self.is_module
+            || self.class_depth > 0
+            || self.fn_stack.last().is_some_and(|parent| parent.strict);
         self.fn_stack.push(builder);
         self.fn_stack.last_mut().unwrap()
     }
 
     fn pop_builder(&mut self) -> FunctionProto {
         let mut builder = self.fn_stack.pop().unwrap();
+        // An arrow function reads the `this` of its enclosing function.
+        if builder.is_arrow
+            && builder.uses_this
+            && let Some(parent) = self.fn_stack.last_mut()
+        {
+            parent.uses_this = true;
+        }
         if builder.locals.capacity() > self.recycled_locals.capacity() {
             builder.locals.clear();
             self.recycled_locals = std::mem::take(&mut builder.locals);
@@ -2084,7 +2164,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
+        let strict = self.has_use_strict(program.directives(self.ast));
         let builder = self.push_builder(main_name, 0, false, false, true);
+        builder.strict |= strict;
         if is_module {
             builder.scope_depth = 1;
         }
@@ -2149,10 +2231,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                             SemanticData::Full { semantic, .. } => {
                                 if let Some(sym_id) = semantic.symbol_of(id.node_id().into_raw()) {
-                                    let never_reassigned = semantic
-                                        .uses(sym_id)
-                                        .iter()
-                                        .all(|&r| !semantic.reference(r).flags.is_write());
+                                    // A linked symbol (such as an Annex B block-level function
+                                    // that updates this binding) can also reassign it.
+                                    let never_reassigned = semantic.linked_symbols(sym_id).count()
+                                        == 1
+                                        && semantic
+                                            .uses(sym_id)
+                                            .iter()
+                                            .all(|&r| !semantic.reference(r).flags.is_write());
                                     if never_reassigned {
                                         self.known_functions.insert(Some(sym_id), name, proto_id);
                                     }
@@ -2199,6 +2285,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.compile_export_named(exp)?;
                 }
             }
+        }
+
+        // Annex B.3.2.2: create the global `var` binding of each eligible block-level function,
+        // initialized to `undefined` unless the global already exists.
+        if !self.is_module && self.has_any_var {
+            let mut hoisted_vars = Vec::new();
+            self.collect_hoisted_vars(body_stmts, &mut hoisted_vars);
+            let tmp = self.cur_mut().alloc_reg();
+            for var in hoisted_vars.into_iter().filter(|var| var.annex_b) {
+                let name_id = self.intern_str(var.name);
+                self.cur_mut().emit(Instr::GetGlobalOrUndef {
+                    dst: tmp,
+                    name: name_id,
+                });
+                self.cur_mut().emit(Instr::SetGlobal {
+                    name: name_id,
+                    src: tmp,
+                });
+            }
+            self.cur_mut().next_reg = tmp;
         }
 
         // Compile hoisted top-level functions and bind them to globals (script) or module locals.
@@ -2660,7 +2766,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             let d = self.ast.get_node_in_sub_range(id);
                             let mut names = Vec::new();
                             self.collect_pat_idents(d.id(self.ast), &mut names);
-                            for (name, _) in names {
+                            for HoistedVar { name, .. } in names {
                                 self.cur_mut().declare_local_with_const(
                                     Cow::Borrowed(name),
                                     true,
@@ -2690,7 +2796,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.collect_hoisted_vars(stmts, &mut hoisted_vars);
             let save = self.cur().next_reg;
             let mut undef_reg = None;
-            for (name, _) in hoisted_vars {
+            for HoistedVar { name, .. } in hoisted_vars {
                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
                 if self.exported_locals.contains_key(name) {
                     let reg = *undef_reg.get_or_insert_with(|| {
@@ -2716,7 +2822,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let d = self.ast.get_node_in_sub_range(id);
                                 let mut names = Vec::new();
                                 self.collect_pat_idents(d.id(self.ast), &mut names);
-                                for (n, _) in names {
+                                for HoistedVar { name: n, .. } in names {
                                     self.exported_locals
                                         .entry(Cow::Borrowed(n))
                                         .or_default()
@@ -3092,6 +3198,201 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         cur.scope_depth -= 1;
     }
 
+    /// Binds the `let`, `const`, `using`, `await using`, and `class` names that `stmt` declares
+    /// in the current scope before the scope's code runs, so closures created earlier in the
+    /// scope (such as hoisted function declarations) resolve these names to the scope's
+    /// bindings. A `using` declaration still registers its resource when it runs.
+    fn predeclare_lexical_stmt(&mut self, stmt: Stmt<B>) {
+        let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+            return;
+        };
+        match self.ast.decl_data(decl) {
+            DeclData::VariableDeclaration(vd) => {
+                let is_const = match vd.kind(self.ast) {
+                    VariableKind::Let => false,
+                    VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing => true,
+                    VariableKind::Var => return,
+                };
+                let mut names = Vec::new();
+                self.collect_var_decl_idents(vd, &mut names);
+                for HoistedVar { name, captured, .. } in names {
+                    self.cur_mut().declare_local_with_const(
+                        Cow::Borrowed(name),
+                        captured,
+                        is_const,
+                    );
+                }
+            }
+            DeclData::Class(cls) => {
+                if let Some(id) = cls.id(self.ast) {
+                    let name = self.ast.get_utf8(id.name(self.ast));
+                    let captured = self.is_captured(id.node_id().into_raw());
+                    self.cur_mut().declare_local(Cow::Borrowed(name), captured);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the function declaration that `stmt` contributes to the lexically scoped
+    /// declarations of its statement list, looking through labels.
+    fn block_function_decl(
+        &self,
+        mut stmt: Stmt<B>,
+    ) -> Option<(Function<B>, BindingIdentifier<B>)> {
+        while let StmtData::LabeledStatement(labeled) = self.ast.stmt_data(stmt) {
+            stmt = labeled.body(self.ast);
+        }
+        if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+            && let DeclData::Function(func) = self.ast.decl_data(decl)
+        {
+            return func.id(self.ast).map(|id| (func, id));
+        }
+        None
+    }
+
+    /// Binds the name of the function declaration in `stmt`, if any, in the current block
+    /// scope. Returns whether `stmt` declares a function.
+    ///
+    /// The fast path has no Annex B.3.2 `var` bindings, so it bails on a block-level function.
+    fn declare_block_function(&mut self, stmt: Stmt<B>) -> CompileResult<bool> {
+        let Some((_, id)) = self.block_function_decl(stmt) else {
+            return Ok(false);
+        };
+        if self.is_fast() {
+            return Err(CompileFailure::Bail);
+        }
+        let name = self.ast.get_utf8(id.name(self.ast));
+        let captured = self.is_captured(id.node_id().into_raw());
+        self.cur_mut().declare_local(Cow::Borrowed(name), captured);
+        Ok(true)
+    }
+
+    /// Second pass of BlockDeclarationInstantiation over a statement list whose function names
+    /// [`Self::declare_block_function`] bound: initializes each function binding with a
+    /// closure, while `pending` counts the functions not yet initialized.
+    ///
+    /// Lexical names are bound only when declared before a function. The VM has no temporal
+    /// dead zone, so a name declared after every function stays unbound until its declaration
+    /// runs, and earlier references to it still throw a `ReferenceError`.
+    fn instantiate_block_stmt(&mut self, stmt: Stmt<B>, pending: &mut usize) -> CompileResult {
+        if *pending == 0 {
+            return Ok(());
+        }
+        let Some((func, id)) = self.block_function_decl(stmt) else {
+            self.predeclare_lexical_stmt(stmt);
+            return Ok(());
+        };
+        *pending -= 1;
+        let proto_id = self.compile_function_into(func, None, false, None)?;
+        let name = self.ast.get_utf8(id.name(self.ast));
+        let storage = self
+            .cur()
+            .lookup_local(name)
+            .expect("block function binding must be declared");
+        let tmp = self.cur_mut().alloc_reg();
+        self.cur_mut()
+            .emit(Instr::MakeClosure { dst: tmp, proto_id });
+        self.emit_store_storage(storage, tmp);
+        self.cur_mut().next_reg = tmp;
+        self.hoisted_block_fns.insert(id.node_id().into_raw());
+        Ok(())
+    }
+
+    /// Performs BlockDeclarationInstantiation for the statement list of a block in the
+    /// current scope.
+    fn instantiate_block_declarations(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        let mut pending = 0;
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            pending += usize::from(self.declare_block_function(stmt)?);
+        }
+        for id in stmts.iter() {
+            if pending == 0 {
+                break;
+            }
+            let stmt = self.ast.get_node_in_sub_range(id);
+            self.instantiate_block_stmt(stmt, &mut pending)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles a statement list that forms its own block scope.
+    fn compile_block_body(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        self.enter_scope();
+        self.instantiate_block_declarations(stmts)?;
+        for id in stmts.iter() {
+            let s = self.ast.get_node_in_sub_range(id);
+            self.compile_stmt(s)?;
+        }
+        self.leave_scope();
+        Ok(())
+    }
+
+    /// Compiles an `if` clause. A function declaration in a clause (Annex B.3.3) behaves as
+    /// if it were the only statement of a block.
+    fn compile_if_clause(&mut self, stmt: Stmt<B>) -> CompileResult {
+        if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+            && matches!(self.ast.decl_data(decl), DeclData::Function(_))
+        {
+            self.enter_scope();
+            let mut pending = usize::from(self.declare_block_function(stmt)?);
+            self.instantiate_block_stmt(stmt, &mut pending)?;
+            self.compile_stmt(stmt)?;
+            self.leave_scope();
+            return Ok(());
+        }
+        self.compile_stmt(stmt)
+    }
+
+    /// Evaluates a block-level function declaration that its block already instantiated.
+    /// When Annex B.3.2 gives the function a `var` binding, copies the block-scoped value
+    /// into that binding.
+    fn emit_annex_b_function_update(&mut self, id: BindingIdentifier<B>) {
+        let Some(companion) = self.annex_b_companion(id) else {
+            return;
+        };
+        let SemanticData::Full { semantic, .. } = &self.semantic else {
+            return;
+        };
+        let is_global = semantic.scope(semantic.scope_of_symbol(companion)).kind
+            == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        let name = self.ast.get_utf8(id.name(self.ast));
+        let Some(src) = self.cur().lookup_local(name) else {
+            return;
+        };
+        let save = self.cur().next_reg;
+        let val = match src {
+            VarStorage::LocalReg(r) => r,
+            VarStorage::LocalCell(slot) => {
+                let tmp = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::GetLocalCell { dst: tmp, slot });
+                tmp
+            }
+            VarStorage::Upvalue(idx) => {
+                let tmp = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::GetUpval { dst: tmp, idx });
+                tmp
+            }
+        };
+        if is_global {
+            let name_id = self.intern_str(name);
+            self.cur_mut().emit(Instr::SetGlobal {
+                name: name_id,
+                src: val,
+            });
+        } else if let Some(target) = self
+            .cur()
+            .locals
+            .iter()
+            .find(|b| b.scope_depth == 0 && b.name == name)
+            .map(|b| b.storage)
+        {
+            self.emit_store_storage(target, val);
+        }
+        self.cur_mut().next_reg = save;
+    }
+
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
         self.emit_active_disposals_between(min_depth, u32::MAX);
     }
@@ -3302,12 +3603,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             popped.finallies.push(entry);
             let fin_start = self.cur().current_pc();
-            self.enter_scope();
-            for id in entry.stmts.iter() {
-                let s = self.ast.get_node_in_sub_range(id);
-                self.compile_stmt(s)?;
-            }
-            self.leave_scope();
+            self.compile_block_body(entry.stmts)?;
             let fin_end = self.cur().current_pc();
             let cur = self.cur_mut();
             for ex in &mut cur.try_exclusions[entry.try_depth..] {
@@ -3652,15 +3948,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_stmt(&mut self, stmt: Stmt<B>) -> CompileResult {
         match self.ast.stmt_data(stmt) {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
-            StmtData::BlockStatement(block) => {
-                self.enter_scope();
-                for id in block.body(self.ast).iter() {
-                    let s = self.ast.get_node_in_sub_range(id);
-                    self.compile_stmt(s)?;
-                }
-                self.leave_scope();
-                Ok(())
-            }
+            StmtData::BlockStatement(block) => self.compile_block_body(block.body(self.ast)),
             StmtData::ExpressionStatement(expr_stmt) => {
                 let expr = expr_stmt.expression(self.ast);
                 if let Some(comp_reg) = self.cur().completion_reg {
@@ -3684,13 +3972,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 });
                 self.cur_mut().next_reg = save;
 
-                self.compile_stmt(if_stmt.consequent(self.ast))?;
+                self.compile_if_clause(if_stmt.consequent(self.ast))?;
 
                 if let Some(alt) = if_stmt.alternate(self.ast) {
                     let jump_end = self.cur_mut().emit(Instr::Jump { target: 0 });
                     let else_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(jump_else, else_pc);
-                    self.compile_stmt(alt)?;
+                    self.compile_if_clause(alt)?;
                     let end_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(jump_end, end_pc);
                 } else {
@@ -3837,6 +4125,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if self.is_fast() {
                     return Err(CompileFailure::Bail);
                 }
+                if let Some(id) = func.id(self.ast)
+                    && self.hoisted_block_fns.contains(&id.node_id().into_raw())
+                {
+                    self.emit_annex_b_function_update(id);
+                    return Ok(());
+                }
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 if let Some(id) = func.id(self.ast) {
                     let name = self.ast.get_utf8(id.name(self.ast));
@@ -3871,6 +4165,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether a `var` declaration of `name` in the current scope binds a global: in script
+    /// code outside functions, unless a binding such as a catch parameter shadows the name.
+    fn script_var_is_global(&self, name: &str) -> bool {
+        !self.is_module
+            && self.fn_stack.len() == 1
+            && self.cur().is_top_level
+            && self.cur().lookup_local(name).is_none()
     }
 
     fn emit_store_storage(&mut self, storage: VarStorage, src: u16) {
@@ -3915,18 +4218,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return Err(CompileFailure::Bail);
                 }
                 let binding_fn_name = Some(FnName::Static(Cow::Borrowed(name)));
-                if is_global_top && !is_using {
+                let is_global =
+                    is_global_top || (kind == VariableKind::Var && self.script_var_is_global(name));
+                if is_global && !is_using {
                     if let SemanticData::Fast(fast) = &mut self.semantic {
                         fast.insert_top_binding(name)?;
                     }
                     let save = self.cur().next_reg;
                     let tmp = self.cur_mut().alloc_reg();
+                    let name_id = self.intern_str(name);
                     if let Some(expr) = init {
                         self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
+                    } else if kind == VariableKind::Var {
+                        // `var x;` keeps the value of an existing global.
+                        self.cur_mut().emit(Instr::GetGlobalOrUndef {
+                            dst: tmp,
+                            name: name_id,
+                        });
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    let name_id = self.intern_str(name);
                     self.cur_mut().emit(Instr::SetGlobal {
                         name: name_id,
                         src: tmp,
@@ -4108,7 +4419,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             BindingPatternData::BindingIdentifier(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 if declare {
-                    if is_global_top {
+                    if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
                         self.cur_mut().emit(Instr::SetGlobal {
                             name: name_id,
@@ -4767,6 +5078,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let len_reg = self.cur_mut().alloc_reg();
         let item_reg = self.cur_mut().alloc_reg();
 
+        // Annex B.3.5: `for (var x = init in obj)` assigns `init` before `obj` is evaluated.
+        let left = fin.left(self.ast);
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(left)
+            && let Some(first) = vd.declarators(self.ast).iter().next()
+            && let decl = self.ast.get_node_in_sub_range(first)
+            && let Some(init) = decl.init(self.ast)
+        {
+            let fn_name = self.binding_target_fn_name(decl.id(self.ast));
+            self.compile_named_expr_into(init, item_reg, fn_name)?;
+            self.bind_for_left(left, item_reg)?;
+        }
+
         self.compile_expr_into(fin.right(self.ast), obj_reg)?;
         self.cur_mut().emit(Instr::ObjectKeys {
             dst: keys_reg,
@@ -4853,6 +5177,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let cases = sw.cases(self.ast);
 
+        // The case block is one block scope for every clause.
+        self.enter_scope();
+        let mut pending = 0;
+        for id in cases.iter() {
+            let case = self.ast.get_node_in_sub_range(id);
+            for cid in case.consequent(self.ast).iter() {
+                let s = self.ast.get_node_in_sub_range(cid);
+                pending += usize::from(self.declare_block_function(s)?);
+            }
+        }
+        for id in cases.iter() {
+            let case = self.ast.get_node_in_sub_range(id);
+            for cid in case.consequent(self.ast).iter() {
+                let s = self.ast.get_node_in_sub_range(cid);
+                self.instantiate_block_stmt(s, &mut pending)?;
+            }
+        }
+        let tests_base = self.cur().next_reg;
+
         let mut case_jumps: Vec<(usize, usize)> = Vec::new();
         let mut default_idx: Option<usize> = None;
 
@@ -4872,7 +5215,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     target: 0,
                 });
                 case_jumps.push((i, jp));
-                self.cur_mut().next_reg = disc_reg + 1;
+                self.cur_mut().next_reg = tests_base;
             } else {
                 default_idx = Some(i);
             }
@@ -4896,6 +5239,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_stmt(s)?;
             }
         }
+        self.leave_scope();
 
         let end_pc = self.cur().current_pc();
         for (idx, jp) in case_jumps {
@@ -4946,12 +5290,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let outer_try_start = self.cur().current_pc();
         let try_start = outer_try_start;
-        self.enter_scope();
-        for id in try_stmt.block(self.ast).body(self.ast).iter() {
-            let s = self.ast.get_node_in_sub_range(id);
-            self.compile_stmt(s)?;
-        }
-        self.leave_scope();
+        self.compile_block_body(try_stmt.block(self.ast).body(self.ast))?;
         let try_end = self.cur().current_pc();
 
         if let Some(catch) = handler {
@@ -4972,10 +5311,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let Some(param) = catch.param(self.ast) {
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
-            for id in catch.body(self.ast).body(self.ast).iter() {
-                let s = self.ast.get_node_in_sub_range(id);
-                self.compile_stmt(s)?;
-            }
+            self.compile_block_body(catch.body(self.ast).body(self.ast))?;
             self.leave_scope();
 
             let after_catch = self.cur().current_pc();
@@ -4994,12 +5330,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             };
 
             // Normal completion path: execute finally, then jump past exception-rethrow finally.
-            self.enter_scope();
-            for id in stmts.iter() {
-                let s = self.ast.get_node_in_sub_range(id);
-                self.compile_stmt(s)?;
-            }
-            self.leave_scope();
+            self.compile_block_body(stmts)?;
             let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
 
             // Abrupt exception path: catch any uncaught throw from try/catch, run finally, then rethrow.
@@ -5012,12 +5343,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exc_reg,
                 &exclusions,
             );
-            self.enter_scope();
-            for id in stmts.iter() {
-                let s = self.ast.get_node_in_sub_range(id);
-                self.compile_stmt(s)?;
-            }
-            self.leave_scope();
+            self.compile_block_body(stmts)?;
             self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
             if let Some(unwind) = gen_unwind {
@@ -5031,12 +5357,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     handler_pc: ret_finally_pc,
                     ret_reg: unwind.ret_reg,
                 });
-                self.enter_scope();
-                for id in stmts.iter() {
-                    let s = self.ast.get_node_in_sub_range(id);
-                    self.compile_stmt(s)?;
-                }
-                self.leave_scope();
+                self.compile_block_body(stmts)?;
                 self.emit_generator_return_exit(unwind.ret_reg);
             }
 
@@ -5220,27 +5541,36 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
+        let strict = self.has_use_strict(body.directives(self.ast));
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_generator = is_generator;
         builder.is_async = is_async;
+        builder.strict |= strict;
+        if !is_arrow {
+            // Placeholder for `CoerceThis`, which `finish_this_binding` sets when needed.
+            // The optimizer removes it otherwise.
+            builder.emit(Instr::Nop);
+        }
 
         self.bind_formal_params(items, rest)?;
 
+        if is_generator {
+            // A generator call binds its parameters before it creates the generator object
+            // (EvaluateGeneratorBody and EvaluateAsyncGeneratorBody). This first `Yield`
+            // marks the end of that binding: the VM runs the function up to it at call time
+            // and leaves the generator in the suspended-start state there. The parameter
+            // list cannot contain `yield`, so this is always the first `Yield` of the code.
+            let marker = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Yield {
+                dst: marker,
+                val: marker,
+            });
+            self.cur_mut().next_reg = marker;
+        }
+
         let stmts = body.body(self.ast);
 
-        // Hoist inner `var` declarations (shallow/nested in blocks/ifs/loops) initialized to undefined
-        if self.has_any_var {
-            let mut hoisted_vars: Vec<(&'a str, bool)> = Vec::new();
-            self.collect_hoisted_vars(stmts, &mut hoisted_vars);
-            for (vname, captured) in hoisted_vars {
-                if self.cur().lookup_local(vname).is_none() {
-                    let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
-                    if let VarStorage::LocalReg(r) = storage {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: r });
-                    }
-                }
-            }
-        }
+        self.hoist_var_declarations(stmts);
 
         if self.is_fast() {
             // Fast path forbids nested function declarations; compile_decl bails if one appears.
@@ -5264,15 +5594,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     hoisted.push((f, inner_id, storage));
                 }
             }
-            for (f, inner_id, storage) in hoisted {
-                self.compile_function_into(f, Some(inner_id), false, None)?;
-                let tmp = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::MakeClosure {
-                    dst: tmp,
-                    proto_id: inner_id,
-                });
-                self.emit_store_storage(storage, tmp);
-                self.cur_mut().next_reg = tmp;
+            // Compile each function after binding the lexical names declared before it, so its
+            // body resolves them to this function's bindings (see `instantiate_block_stmt`).
+            let mut hoisted = hoisted.into_iter();
+            let mut pending = hoisted.len();
+            for id in stmts.iter() {
+                if pending == 0 {
+                    break;
+                }
+                let stmt = self.ast.get_node_in_sub_range(id);
+                if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                    && let DeclData::Function(f) = self.ast.decl_data(decl)
+                    && f.id(self.ast).is_some()
+                {
+                    let (f, inner_id, storage) = hoisted.next().expect("hoisted function");
+                    pending -= 1;
+                    self.compile_function_into(f, Some(inner_id), false, None)?;
+                    let tmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::MakeClosure {
+                        dst: tmp,
+                        proto_id: inner_id,
+                    });
+                    self.emit_store_storage(storage, tmp);
+                    self.cur_mut().next_reg = tmp;
+                } else {
+                    self.predeclare_lexical_stmt(stmt);
+                }
             }
 
             for id in stmts.iter() {
@@ -5291,30 +5638,72 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
 
+        self.cur_mut().finish_this_binding();
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
     }
 
-    fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<(&'a str, bool)>) {
+    /// Returns whether `directives` contain a Use Strict Directive.
+    fn has_use_strict(&self, directives: SubRange<Directive<B>>) -> bool {
+        directives.iter().any(|id| {
+            let directive = self.ast.get_node_in_sub_range(id);
+            self.ast.get_utf8(directive.value(self.ast)) == "use strict"
+        })
+    }
+
+    /// Binds the `var` names that `stmts` declares, also in nested blocks, `if` statements,
+    /// and loops, in the current function and initializes them to `undefined`, so functions
+    /// compiled before a declaration runs resolve the names to these bindings.
+    fn hoist_var_declarations(&mut self, stmts: SubRange<Stmt<B>>) {
+        if !self.has_any_var {
+            return;
+        }
+        let mut hoisted_vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for HoistedVar {
+            name: vname,
+            captured,
+            ..
+        } in hoisted_vars
+        {
+            if self.cur().lookup_local(vname).is_none() {
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
+                if let VarStorage::LocalReg(r) = storage {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: r });
+                }
+            }
+        }
+    }
+
+    fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             self.collect_hoisted_vars_stmt(stmt, out);
         }
     }
 
-    fn collect_hoisted_vars_stmt(&self, stmt: Stmt<B>, out: &mut Vec<(&'a str, bool)>) {
+    fn collect_hoisted_vars_stmt(&self, stmt: Stmt<B>, out: &mut Vec<HoistedVar<'a>>) {
         match self.ast.stmt_data(stmt) {
-            StmtData::Declaration(decl) => {
-                if let DeclData::VariableDeclaration(vd) = self.ast.decl_data(decl)
-                    && vd.kind(self.ast) == VariableKind::Var
-                {
-                    for id in vd.declarators(self.ast).iter() {
-                        let d = self.ast.get_node_in_sub_range(id);
-                        self.collect_pat_idents(d.id(self.ast), out);
+            StmtData::Declaration(decl) => match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) if vd.kind(self.ast) == VariableKind::Var => {
+                    self.collect_var_decl_idents(vd, out);
+                }
+                DeclData::Function(f) => {
+                    // Annex B.3.2: an eligible block-level function also binds its name in the
+                    // enclosing var scope, initialized to `undefined`.
+                    if let Some(id) = f.id(self.ast)
+                        && let Some(companion) = self.annex_b_companion(id)
+                    {
+                        out.push(HoistedVar {
+                            name: self.ast.get_utf8(id.name(self.ast)),
+                            captured: self.is_symbol_captured(companion),
+                            annex_b: true,
+                        });
                     }
                 }
-            }
+                _ => {}
+            },
             StmtData::BlockStatement(b) => {
                 self.collect_hoisted_vars(b.body(self.ast), out);
             }
@@ -5336,12 +5725,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.ast.for_statement_init_data(init)
                     && vd.kind(self.ast) == VariableKind::Var
                 {
-                    for id in vd.declarators(self.ast).iter() {
-                        let d = self.ast.get_node_in_sub_range(id);
-                        self.collect_pat_idents(d.id(self.ast), out);
-                    }
+                    self.collect_var_decl_idents(vd, out);
                 }
                 self.collect_hoisted_vars_stmt(f.body(self.ast), out);
+            }
+            StmtData::ForInStatement(f) => {
+                self.collect_for_left_var_idents(f.left(self.ast), out);
+                self.collect_hoisted_vars_stmt(f.body(self.ast), out);
+            }
+            StmtData::ForOfStatement(f) => {
+                self.collect_for_left_var_idents(f.left(self.ast), out);
+                self.collect_hoisted_vars_stmt(f.body(self.ast), out);
+            }
+            StmtData::SwitchStatement(sw) => {
+                for id in sw.cases(self.ast).iter() {
+                    let case = self.ast.get_node_in_sub_range(id);
+                    self.collect_hoisted_vars(case.consequent(self.ast), out);
+                }
+            }
+            StmtData::LabeledStatement(l) => {
+                self.collect_hoisted_vars_stmt(l.body(self.ast), out);
+            }
+            StmtData::WithStatement(w) => {
+                self.collect_hoisted_vars_stmt(w.body(self.ast), out);
             }
             StmtData::TryStatement(t) => {
                 self.collect_hoisted_vars(t.block(self.ast).body(self.ast), out);
@@ -5356,12 +5762,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn collect_pat_idents(&self, pat: BindingPattern<B>, out: &mut Vec<(&'a str, bool)>) {
+    fn collect_var_decl_idents(&self, vd: VariableDeclaration<B>, out: &mut Vec<HoistedVar<'a>>) {
+        for id in vd.declarators(self.ast).iter() {
+            let d = self.ast.get_node_in_sub_range(id);
+            self.collect_pat_idents(d.id(self.ast), out);
+        }
+    }
+
+    fn collect_for_left_var_idents(
+        &self,
+        left: ForStatementLeft<B>,
+        out: &mut Vec<HoistedVar<'a>>,
+    ) {
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(left)
+            && vd.kind(self.ast) == VariableKind::Var
+        {
+            self.collect_var_decl_idents(vd, out);
+        }
+    }
+
+    fn collect_pat_idents(&self, pat: BindingPattern<B>, out: &mut Vec<HoistedVar<'a>>) {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast));
-                let captured = self.is_captured(ident.node_id().into_raw());
-                out.push((name, captured));
+                out.push(HoistedVar {
+                    name: self.ast.get_utf8(ident.name(self.ast)),
+                    captured: self.is_captured(ident.node_id().into_raw()),
+                    annex_b: false,
+                });
             }
             BindingPatternData::AssignmentPattern(ap) => {
                 self.collect_pat_idents(ap.left(self.ast), out);
@@ -5470,6 +5898,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
     ) -> CompileResult {
+        // ECMA-262 ExpectedArgumentCount: the parameters before the first one with an
+        // initializer. The rest parameter is not in `items`.
+        let length = items
+            .iter()
+            .position(|id| {
+                let item = self.ast.get_node_in_sub_range(id);
+                matches!(
+                    self.ast.formal_parameter_item_data(item),
+                    FormalParameterItemData::FormalParameter(fp) if fp.initializer(self.ast).is_some()
+                )
+            })
+            .unwrap_or(items.len());
+        self.cur_mut().length = length as u16;
         self.cur_mut().in_formal_params = true;
         let res = self.bind_formal_params_inner(items, rest);
         self.cur_mut().in_formal_params = false;
@@ -5594,6 +6035,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ///
     /// An anonymous class is named by `inferred_name` (ECMA-262 NamedEvaluation), else `""`.
     fn compile_class_into(
+        &mut self,
+        cls: Class<B>,
+        dst: u16,
+        bind_decl: bool,
+        inferred_name: Option<FnName<'a>>,
+    ) -> CompileResult<Option<&'a str>> {
+        self.class_depth += 1;
+        let res = self.compile_class_body_into(cls, dst, bind_decl, inferred_name);
+        self.class_depth -= 1;
+        res
+    }
+
+    fn compile_class_body_into(
         &mut self,
         cls: Class<B>,
         dst: u16,
@@ -6123,6 +6577,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let sb_id = self.reserve_proto();
                     let sb_name = self.intern_str("<static_block>");
                     self.push_builder(sb_name, 0, false, false, false);
+                    self.hoist_var_declarations(sb.body(self.ast));
+                    self.instantiate_block_declarations(sb.body(self.ast))?;
                     for id in sb.body(self.ast).iter() {
                         let s = self.ast.get_node_in_sub_range(id);
                         self.compile_stmt(s)?;
@@ -8183,14 +8639,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let key_reg = if static_key.is_none() {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(key, key_reg)?;
-                        // `SetFunctionName` needs the property key itself; other values leave
-                        // the conversion to the define instruction.
-                        if self.anonymous_fn_def(p.value(self.ast)).is_some() {
-                            self.cur_mut().emit(Instr::ToPropKey {
-                                dst: key_reg,
-                                src: key_reg,
-                            });
-                        }
+                        // ECMA-262 PropertyDefinitionEvaluation converts the key with
+                        // ToPropertyKey before it evaluates the value.
+                        self.cur_mut().emit(Instr::ToPropKey {
+                            dst: key_reg,
+                            src: key_reg,
+                        });
                         Some(key_reg)
                     } else {
                         None
@@ -8250,6 +8704,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             key: key_reg,
                             func: val_reg,
                             is_setter: kind == PropertyKind::Set,
+                        });
+                    } else if is_proto_setter {
+                        // Annex B `__proto__: value` (ECMA-262 PropertyDefinitionEvaluation).
+                        self.cur_mut().emit(Instr::SetProto {
+                            obj: dst,
+                            proto: val_reg,
                         });
                     } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
@@ -8464,6 +8924,60 @@ mod tests {
     }
 
     #[test]
+    fn coerce_this() {
+        fn coerced(module: &CompiledModule) -> usize {
+            let count = module
+                .functions
+                .iter()
+                .filter(|f| f.code.first() == Some(&Instr::CoerceThis))
+                .count();
+            let total = module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .filter(|i| **i == Instr::CoerceThis)
+                .count();
+            assert_eq!(count, total);
+            count
+        }
+        fn script(src: &str) -> usize {
+            coerced(&compile_source(src, "this.js").unwrap())
+        }
+
+        assert_eq!(script("function f() { return this; }"), 1);
+
+        assert_eq!(script("function f() { return () => this; }"), 1);
+
+        assert_eq!(script("function f() { let x; return this; }"), 1);
+
+        assert_eq!(script("({ m() { return super.x; } });"), 1);
+
+        assert_eq!(script("function f() { return 1; }"), 0);
+
+        assert_eq!(script("() => this;"), 0);
+
+        assert_eq!(script("function f() { 'use strict'; return this; }"), 0);
+
+        assert_eq!(script("'use strict';\nfunction f() { return this; }"), 0);
+
+        assert_eq!(
+            script("function f() { 'use strict'; return function () { return this; }; }"),
+            0
+        );
+
+        assert_eq!(
+            script(
+                "class C { m() { return this; } static n() { return function () { return this; }; } }"
+            ),
+            0
+        );
+
+        let module =
+            compile_module_source("export function f() { return this; }", "this.mjs").unwrap();
+        assert_eq!(coerced(&module), 0);
+    }
+
+    #[test]
     fn parser_allocator_handles_reentrant_compilation() {
         let outer = with_parser_allocator(|_| compile_source("1 + 2;", "nested.js").unwrap());
         assert_eq!(outer.functions.len(), 1);
@@ -8637,8 +9151,14 @@ mod tests {
         assert_eq!(block_lexical.functions[1].upvalues.len(), 2);
 
         let block_var = compile("{ var x = 1; const f = () => x; }");
-        assert_eq!(block_var.functions[0].num_local_cells, 1);
-        assert_eq!(block_var.functions[1].upvalues.len(), 1);
+        assert_eq!(block_var.functions[0].num_local_cells, 0);
+        assert!(block_var.functions[1].upvalues.is_empty());
+        assert!(
+            block_var.functions[1]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::GetGlobal { .. }))
+        );
 
         let overflow = compile(&overflow_capture_src());
         assert!(overflow.functions[1].num_local_cells >= 1);

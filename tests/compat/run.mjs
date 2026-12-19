@@ -22,7 +22,6 @@ const cases = {
   },
   lodash: {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
-    known: 'Uncaught JsValue::Object(ObjId(_))',
   },
   'lodash-compact': { result: [['red', 'blue'], 7] },
   prettier: {
@@ -32,7 +31,7 @@ const cases = {
   rxjs: { result: [[4], true] },
   zod: {
     result: [{ id: 'a', count: 3 }, [[['id'], 'invalid_type'], [['count'], 'too_small']]],
-    known: 'ReferenceError: initialized is not defined',
+    known: 'ReferenceError: _parse2 is not defined',
   },
 }
 

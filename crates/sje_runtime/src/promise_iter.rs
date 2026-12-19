@@ -1,6 +1,7 @@
 //! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
 //! Promises, AggregateError, and FIFO microtask queue.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
@@ -21,7 +22,9 @@ pub type AddEntry<'a> =
 
 pub use crate::exotic::IteratorRecord;
 
+mod chunking;
 mod concat;
+mod zip;
 
 /// Creates an `{ value, done }` IteratorResult object.
 fn to_length_f64(n: f64) -> u64 {
@@ -1503,6 +1506,13 @@ impl Heap {
     ) -> JsResult<(JsValue, bool)> {
         match state {
             IteratorHelperState::Wrap { .. } => unreachable!(),
+            IteratorHelperState::Zip {
+                iters,
+                mode,
+                padding,
+                keys,
+                ..
+            } => self.run_zip(invoker, oid, iters, mode, &padding, keys.as_deref()),
             IteratorHelperState::Map {
                 inner,
                 callback,
@@ -1578,6 +1588,13 @@ impl Heap {
                 }
                 self.iterator_record_step(invoker, inner)
             }
+            IteratorHelperState::Chunks {
+                inner,
+                size,
+                exhausted,
+                ..
+            } => self.run_chunks(invoker, oid, inner, size, exhausted),
+            IteratorHelperState::Windows { .. } => self.run_windows(invoker, oid),
             IteratorHelperState::FlatMap {
                 inner,
                 callback,
@@ -1664,10 +1681,13 @@ impl Heap {
 impl IteratorHelperState {
     fn status_mut(&mut self) -> &mut GeneratorStatus {
         match self {
-            Self::Map { status, .. }
+            Self::Zip { status, .. }
+            | Self::Map { status, .. }
             | Self::Filter { status, .. }
             | Self::Take { status, .. }
             | Self::Drop { status, .. }
+            | Self::Chunks { status, .. }
+            | Self::Windows { status, .. }
             | Self::FlatMap { status, .. }
             | Self::Concat { status, .. } => status,
             Self::Wrap { .. } => unreachable!(),
@@ -1679,12 +1699,14 @@ impl IteratorHelperState {
         // Keep the inner iterator rooted until all close callbacks have returned.
         match self {
             Self::FlatMap { current_inner, .. } => *current_inner = None,
+            Self::Windows { buffer, .. } => *buffer = VecDeque::new(),
             Self::Concat {
                 iterables, current, ..
             } => {
                 *iterables = Rc::from([]);
                 *current = None;
             }
+            Self::Zip { iters, .. } => iters.clear(),
             _ => {}
         }
     }
@@ -1956,6 +1978,8 @@ fn install_iterator_builtins(heap: &mut Heap) {
         ("some", 1, iter_helper_some),
         ("every", 1, iter_helper_every),
         ("find", 1, iter_helper_find),
+        ("chunks", 1, chunking::iter_helper_chunks),
+        ("windows", 1, chunking::iter_helper_windows),
     ];
     for &(name, arity, func) in methods {
         define_builtin_method(heap, iter_proto, name, arity, func);
@@ -2067,6 +2091,8 @@ fn install_iterator_builtins(heap: &mut Heap) {
     define_builtin_data(heap, ctor, k_proto, proto_val, false, false);
     define_builtin_method(heap, ctor, "from", 1, iterator_from);
     define_builtin_method(heap, ctor, "concat", 0, concat::iterator_concat);
+    define_builtin_method(heap, ctor, "zip", 1, zip::iterator_zip);
+    define_builtin_method(heap, ctor, "zipKeyed", 1, zip::iterator_zip_keyed);
     heap.iterator_ctor = Some(ctor);
 
     let ctor_val = JsValue::from_obj_id(ctor);
@@ -2283,18 +2309,34 @@ fn iterator_helper_return(
         unreachable!("receiver was checked to be an iterator helper");
     };
     if helper.resume(GeneratorResumeKind::Return)? {
+        if let IteratorHelperState::Zip { iters, .. } = helper {
+            let iters = iters.clone();
+            let result = heap.close_zip_iters(invoker, &iters);
+            if let Some(helper) = heap.helper_state_mut(oid) {
+                helper.complete();
+            }
+            result?;
+            return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
+        }
         let (inner, current) = match *helper {
             IteratorHelperState::Map { inner, .. }
             | IteratorHelperState::Filter { inner, .. }
             | IteratorHelperState::Take { inner, .. }
             | IteratorHelperState::Drop { inner, .. } => (Some(inner), None),
+            // An exhausted helper has no underlying iterator left to close.
+            IteratorHelperState::Chunks {
+                inner, exhausted, ..
+            }
+            | IteratorHelperState::Windows {
+                inner, exhausted, ..
+            } => ((!exhausted).then_some(inner), None),
             IteratorHelperState::FlatMap {
                 inner,
                 current_inner,
                 ..
             } => (Some(inner), current_inner),
             IteratorHelperState::Concat { current, .. } => (None, current),
-            IteratorHelperState::Wrap { .. } => unreachable!(),
+            IteratorHelperState::Zip { .. } | IteratorHelperState::Wrap { .. } => unreachable!(),
         };
         let result = if let Some(current) = current
             && let Err(err) = heap.iterator_close_normal(invoker, current.iterator)
