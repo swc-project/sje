@@ -23,52 +23,104 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
 #[inline(always)]
 fn is_ascii_simd<S: Simd>(simd: S, bytes: &[u8]) -> bool {
     let lanes = S::u8s::LEN;
+    if bytes.len() < lanes {
+        return bytes.iter().all(|&b| b < 0x80);
+    }
     let quad = lanes * 4;
-    let zero_u8 = S::u8s::splat(simd, 0);
     let zero_i8 = S::i8s::splat(simd, 0);
-    let mut blocks = bytes.chunks_exact(quad * 16);
-    for block in &mut blocks {
-        let mut acc0 = zero_u8;
-        let mut acc1 = zero_u8;
-        let mut acc2 = zero_u8;
-        let mut acc3 = zero_u8;
-        for chunk in block.chunks_exact(quad) {
-            acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
-            acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-            acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-            acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+
+    if bytes.len() < quad {
+        let mut acc = S::u8s::from_slice(simd, &bytes[..lanes]);
+        let mut chunks = bytes[lanes..].chunks_exact(lanes);
+        for chunk in &mut chunks {
+            acc |= S::u8s::from_slice(simd, chunk);
         }
-        if ((acc0 | acc1) | (acc2 | acc3))
-            .cast_signed()
-            .simd_lt(zero_i8)
-            .any_true()
-        {
-            return false;
+        if !chunks.remainder().is_empty() {
+            acc |= S::u8s::from_slice(simd, &bytes[bytes.len() - lanes..]);
         }
+        return !acc.cast_signed().simd_lt(zero_i8).any_true();
     }
-    let mut acc0 = zero_u8;
-    let mut acc1 = zero_u8;
-    let mut acc2 = zero_u8;
-    let mut acc3 = zero_u8;
-    let mut quad_chunks = blocks.remainder().chunks_exact(quad);
-    for chunk in &mut quad_chunks {
-        acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
-        acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-        acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-        acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
-    }
-    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
-    for chunk in &mut chunks {
-        acc0 |= S::u8s::from_slice(simd, chunk);
-    }
-    if ((acc0 | acc1) | (acc2 | acc3))
+
+    // Check the first `quad` bytes before entering wide blocks so early
+    // non-ASCII inputs exit without scanning a full block.
+    let p0 = S::u8s::from_slice(simd, &bytes[..lanes]);
+    let p1 = S::u8s::from_slice(simd, &bytes[lanes..lanes * 2]);
+    let p2 = S::u8s::from_slice(simd, &bytes[lanes * 2..lanes * 3]);
+    let p3 = S::u8s::from_slice(simd, &bytes[lanes * 3..quad]);
+    if ((p0 | p1) | (p2 | p3))
         .cast_signed()
         .simd_lt(zero_i8)
         .any_true()
     {
         return false;
     }
-    chunks.remainder().iter().all(|&b| b < 0x80)
+
+    let rest = &bytes[quad..];
+    if rest.is_empty() {
+        return true;
+    }
+
+    // Bitwise OR is monotone on bit 7, so `acc0..acc7` never need resetting
+    // between blocks: if a block passes, every lane still has bit 7 cleared.
+    let oct = lanes * 8;
+    let zero_u8 = S::u8s::splat(simd, 0);
+    let mut acc0 = zero_u8;
+    let mut acc1 = zero_u8;
+    let mut acc2 = zero_u8;
+    let mut acc3 = zero_u8;
+    let mut acc4 = zero_u8;
+    let mut acc5 = zero_u8;
+    let mut acc6 = zero_u8;
+    let mut acc7 = zero_u8;
+
+    let mut blocks = rest.chunks_exact(oct * 32);
+    for block in &mut blocks {
+        for chunk in block.chunks_exact(oct) {
+            acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+            acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4]);
+            acc4 |= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5]);
+            acc5 |= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6]);
+            acc6 |= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7]);
+            acc7 |= S::u8s::from_slice(simd, &chunk[lanes * 7..]);
+        }
+        let any = ((acc0 | acc1) | (acc2 | acc3)) | ((acc4 | acc5) | (acc6 | acc7));
+        if any.cast_signed().simd_lt(zero_i8).any_true() {
+            return false;
+        }
+    }
+
+    let mut oct_chunks = blocks.remainder().chunks_exact(oct);
+    for chunk in &mut oct_chunks {
+        acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+        acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+        acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+        acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4]);
+        acc4 |= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5]);
+        acc5 |= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6]);
+        acc6 |= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7]);
+        acc7 |= S::u8s::from_slice(simd, &chunk[lanes * 7..]);
+    }
+    let rem = oct_chunks.remainder();
+    let rem = if rem.len() >= quad {
+        acc0 |= S::u8s::from_slice(simd, &rem[..lanes]);
+        acc1 |= S::u8s::from_slice(simd, &rem[lanes..lanes * 2]);
+        acc2 |= S::u8s::from_slice(simd, &rem[lanes * 2..lanes * 3]);
+        acc3 |= S::u8s::from_slice(simd, &rem[lanes * 3..quad]);
+        &rem[quad..]
+    } else {
+        rem
+    };
+    let mut chunks = rem.chunks_exact(lanes);
+    for chunk in &mut chunks {
+        acc0 |= S::u8s::from_slice(simd, chunk);
+    }
+    if !chunks.remainder().is_empty() {
+        acc0 |= S::u8s::from_slice(simd, &bytes[bytes.len() - lanes..]);
+    }
+    let any = ((acc0 | acc1) | (acc2 | acc3)) | ((acc4 | acc5) | (acc6 | acc7));
+    !any.cast_signed().simd_lt(zero_i8).any_true()
 }
 
 /// Finds the first index of `needle` in `haystack`.
