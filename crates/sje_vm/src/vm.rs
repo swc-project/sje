@@ -4874,10 +4874,7 @@ impl Vm {
                         .map(JsValue::from_str_id)
                         .collect()
                 } else if let Some(aid) = target.as_arr_id() {
-                    let len = heap.get_array(aid).elements.len();
-                    (0..len)
-                        .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                        .collect()
+                    heap.array_enumerable_index_keys(aid)
                 } else {
                     Vec::new()
                 };

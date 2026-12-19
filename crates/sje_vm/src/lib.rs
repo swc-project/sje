@@ -4635,6 +4635,37 @@ mod tests {
     }
 
     #[test]
+    fn object_own_property_reflection() {
+        let out = run_js(
+            "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js(
+            "const a = [1];\n[a.propertyIsEnumerable('0'), a.propertyIsEnumerable('length')].join(',');",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor([7], '0');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "7,true,true,true");
+
+        let out = run_js(
+            "const m = new Map(); m.k = 1;\n[m.hasOwnProperty('k'), Object.hasOwn(function () {}, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { getOwnPropertyDescriptor() { return { value: 1, configurable: true }; } });\n[p.hasOwnProperty('x'), p.propertyIsEnumerable('x'), Object.hasOwn(p, 'x'), Object.getOwnPropertyDescriptor(p, 'x').value].join(',');",
+        );
+        assert_eq!(out, "true,false,true,1");
+
+        let out = run_js_err_name("Object.hasOwn(undefined, 'x');");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn proxy_and_reflect() {
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
@@ -5718,6 +5749,41 @@ mod tests {
 
         let out = run_js_err_name("let a = []; a[2 ** 31] = 1;");
         assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn array_holes() {
+        let out = run_js("const a = [0, , 2];\n[a.length, 1 in a, a.hasOwnProperty(1)].join(',');");
+        assert_eq!(out, "3,false,false");
+
+        let out = run_js("const a = [0, ...[1], , 3];\n[a.length, 2 in a, a[3]].join(',');");
+        assert_eq!(out, "4,false,3");
+
+        let out = run_js("const a = [0];\na.length = 3;\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out = run_js("const a = [];\na[2] = 'x';\n[0 in a, 2 in a].join(',');");
+        assert_eq!(out, "false,true");
+
+        let out = run_js("const a = [1, 2, 3];\ndelete a[1];\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out =
+            run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
+        assert_eq!(out, "0,2");
+
+        let out = run_js("const [x = 23] = [,];\nx;");
+        assert_eq!(out, "23");
+
+        let out = run_js(
+            "function f(a) { return a === undefined; }\n[f(...[,]), Reflect.apply(f, null, [,])].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "Array.prototype[0] = 'p';\nconst r = [[, 1].shift(), [, 1].indexOf('p'), [...[, 1]][0]].join(',');\ndelete Array.prototype[0];\nr;",
+        );
+        assert_eq!(out, "p,0,p");
     }
 
     #[test]

@@ -1192,6 +1192,7 @@ impl Heap {
         // or overridden Iterator.prototype.next.
         if let Some(aid) = iterable.as_arr_id()
             && self.get_array(aid).extra_props.is_none()
+            && !self.get_array(aid).elements.iter().any(|v| v.is_empty())
             && self.is_builtin_proto_symbol_fn(
                 self.protos.array_proto,
                 self.well_known_symbols.iterator,
