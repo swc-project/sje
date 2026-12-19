@@ -1048,6 +1048,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sje_aot_launcher"
+version = "0.0.0"
+dependencies = [
+ "sje_aot_rt",
+ "sje_malloc",
+]
+
+[[package]]
 name = "sje_aot_rt"
 version = "0.0.0"
 dependencies = [

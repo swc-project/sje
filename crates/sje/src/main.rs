@@ -3,7 +3,14 @@
 //! Say SJE as one word: \[sɯ.dʑe\] in IPA (Korean: 스제), roughly "suh-jeh"
 //! in English with unrounded lips. Do not say "soo-jeh".
 
-use std::{env, fs, path::Path, process::ExitCode, time::Instant};
+mod link;
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
 
 #[cfg(feature = "jit")]
 use sje_aot::AotEngine;
@@ -14,6 +21,17 @@ use sje_compiler::{
 use sje_malloc as _;
 use sje_runtime::Heap;
 use sje_vm::Vm;
+
+use crate::link::{LinkOptions, link_executable};
+
+/// Selects the output of `build`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitKind {
+    /// A native executable, linked with the launcher library.
+    Exe,
+    /// A native object file.
+    Obj,
+}
 
 /// Selects how `run` and `eval` execute a script.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +59,8 @@ fn main() -> ExitCode {
     let mut positional: Vec<&str> = Vec::new();
     let mut eval_code: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut emit: Option<EmitKind> = None;
+    let mut link_options = LinkOptions::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -96,6 +116,31 @@ fn main() -> ExitCode {
                 }
                 out_path = Some(args[i].clone());
             }
+            "--emit=exe" => emit = Some(EmitKind::Exe),
+            "--emit=obj" => emit = Some(EmitKind::Obj),
+            arg if arg.starts_with("--emit=") => {
+                eprintln!(
+                    "error: unknown output kind `{}`; expected `exe` or `obj`",
+                    &arg[7..]
+                );
+                return ExitCode::FAILURE;
+            }
+            "--runtime-lib" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: missing path for --runtime-lib");
+                    return ExitCode::FAILURE;
+                }
+                link_options.runtime_lib = Some(PathBuf::from(&args[i]));
+            }
+            "--linker" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: missing command for --linker");
+                    return ExitCode::FAILURE;
+                }
+                link_options.linker = Some(args[i].clone());
+            }
             arg => positional.push(arg),
         }
         i += 1;
@@ -125,13 +170,19 @@ fn main() -> ExitCode {
         },
         Some("build") => match positional.get(1).copied() {
             Some(path) => {
-                let output = out_path.unwrap_or_else(|| {
-                    Path::new(path)
-                        .with_extension("o")
-                        .to_string_lossy()
-                        .into_owned()
+                let emit = emit.unwrap_or_else(|| match out_path.as_deref() {
+                    Some(out) if has_object_extension(out) => EmitKind::Obj,
+                    _ => EmitKind::Exe,
                 });
-                build_object_file(path, &output, profile)
+                let output = out_path.unwrap_or_else(|| {
+                    let input = Path::new(path);
+                    let output = match emit {
+                        EmitKind::Obj => input.with_extension("o"),
+                        EmitKind::Exe => input.with_extension(env::consts::EXE_EXTENSION),
+                    };
+                    output.to_string_lossy().into_owned()
+                });
+                build_native(path, &output, emit, &link_options, profile)
             }
             None => {
                 eprintln!("error: missing file path for `sje build`");
@@ -365,7 +416,20 @@ fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn build_object_file(input: &str, output: &str, profile: bool) -> ExitCode {
+fn has_object_extension(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("o" | "obj")
+    )
+}
+
+fn build_native(
+    input: &str,
+    output: &str,
+    emit: EmitKind,
+    link_options: &LinkOptions,
+    profile: bool,
+) -> ExitCode {
     let t0 = Instant::now();
     let source = match fs::read_to_string(input) {
         Ok(s) => s,
@@ -392,13 +456,24 @@ fn build_object_file(input: &str, output: &str, profile: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = fs::write(output, &obj_bytes) {
-        eprintln!("error: failed to write `{output}`: {e}");
+    let codegen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let result = match emit {
+        EmitKind::Obj => {
+            fs::write(output, &obj_bytes).map_err(|e| format!("failed to write `{output}`: {e}"))
+        }
+        EmitKind::Exe => link_executable(&obj_bytes, Path::new(output), link_options),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
     if profile {
+        let kind = match emit {
+            EmitKind::Obj => "native object",
+            EmitKind::Exe => "native executable",
+        };
         eprintln!(
-            "[sje profile] built native object `{input}` -> `{output}` ({} bytes) in {:.3}ms",
+            "[sje profile] built {kind} `{input}` -> `{output}` (object: {} bytes) | codegen: {codegen_ms:.3}ms | total: {:.3}ms",
             obj_bytes.len(),
             t0.elapsed().as_secs_f64() * 1000.0
         );
@@ -414,5 +489,7 @@ fn print_usage() {
     println!("  sje eval <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje -e <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje compile <file.js> -o <out.sjec> [--profile]");
-    println!("  sje build <file.js> -o <out.o> [--profile]");
+    println!(
+        "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--runtime-lib <path>] [--linker <cmd>] [--profile]"
+    );
 }

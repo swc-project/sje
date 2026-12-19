@@ -17,11 +17,11 @@ hero:
 features:
   - title: Run JavaScript
     icon: /terminal.svg
-    details: Evaluate an expression, run a script, or run an ES module. SJE uses the virtual machine for functions it can't compile to native code.
+    details: Evaluate an expression, run a script, or run an ES module in the bytecode virtual machine.
   - title: Save bytecode
     icon: /layers.svg
     details: Compile a script once to a .sjec file. Load it directly to skip parsing and bytecode generation on later runs.
-  - title: Build native objects
+  - title: Build native executables
     icon: /cpu.svg
-    details: Use Cranelift to generate a native .o file for your platform. Inspect the machine code with standard tools.
+    details: Use Cranelift to compile a script ahead of time into an executable or a .o file for your platform. No machine code is generated at run time.
 ---

@@ -1,0 +1,21 @@
+[package]
+description = "Program entry point of native executables that `sje build` links"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_aot_launcher"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+# `sje build` links this static library with the native object file of a
+# script. The library defines `main`, so no Rust crate can depend on it.
+[lib]
+crate-type = ["staticlib"]
+doctest = false
+test = false
+
+[dependencies]
+sje_aot_rt = { workspace = true }
+sje_malloc = { workspace = true }
