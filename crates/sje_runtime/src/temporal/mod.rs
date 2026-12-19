@@ -18,6 +18,7 @@ pub mod plain_date_time;
 pub mod plain_time;
 pub mod tz;
 pub mod year_month;
+pub mod zoned;
 
 use sje_value::{JsValue, ObjId};
 
@@ -88,6 +89,7 @@ pub fn install_temporal(heap: &mut Heap) {
     year_month::install(heap, ns);
     month_day::install(heap, ns);
     duration::install(heap, ns);
+    zoned::install(heap, ns);
     now::install(heap, ns);
     let key = heap.intern("Temporal");
     heap.set_global_by_id(key, JsValue::from_obj_id(ns));

@@ -2,7 +2,7 @@
 //! fixed-offset `Etc/GMT±N` zones, and offset time zones such as `+05:30`.
 
 use super::math::{
-    IsoDateTime, NS_PER_DAY, balance_date_time, check_iso_days_range, date_time_from_epoch_ns,
+    IsoDateTime, balance_date_time, check_iso_days_range, date_time_from_epoch_ns,
     is_valid_epoch_ns, range_error, utc_epoch_ns,
 };
 use super::parse;
@@ -182,9 +182,4 @@ pub fn format_offset_rounded(ns: i128) -> String {
     let rounded =
         super::math::round_to_increment(ns, 60_000_000_000, super::math::RoundingMode::HalfExpand);
     format_offset_minutes((rounded / 60_000_000_000) as i32)
-}
-
-/// Whether `ns` is a valid UTC offset (strictly inside one day).
-pub fn is_valid_offset_ns(ns: i128) -> bool {
-    ns.abs() < NS_PER_DAY
 }

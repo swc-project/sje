@@ -55,6 +55,11 @@ pub(super) fn install(heap: &mut Heap, ns: ObjId) {
             ("toPlainYearMonth", 0, to_plain_year_month),
             ("toPlainMonthDay", 0, to_plain_month_day),
             ("toPlainDateTime", 0, to_plain_date_time),
+            (
+                "toZonedDateTime",
+                1,
+                super::zoned::plain_date_to_zoned_date_time,
+            ),
             ("toString", 0, to_string),
             ("toLocaleString", 0, to_json),
             ("toJSON", 0, to_json),

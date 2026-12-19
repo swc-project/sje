@@ -21,6 +21,7 @@ pub(super) fn install(heap: &mut Heap, ns: ObjId) {
             ("timeZoneId", 0, time_zone_id),
             ("instant", 0, instant),
             ("plainDateTimeISO", 0, plain_date_time_iso),
+            ("zonedDateTimeISO", 0, super::zoned::now_zoned_date_time_iso),
             ("plainDateISO", 0, plain_date_iso),
             ("plainTimeISO", 0, plain_time_iso),
         ],
