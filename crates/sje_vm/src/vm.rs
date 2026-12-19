@@ -6,8 +6,8 @@ use std::{
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, Instr,
-    compile_module_source, compile_source,
+    CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
+    FunctionProto, Instr, compile_direct_eval_source, compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
@@ -4601,6 +4601,36 @@ impl Vm {
         instr: Instr,
     ) -> JsResult<Option<FrameOutcome>> {
         match instr {
+            Instr::DirectEval {
+                dst,
+                callee,
+                args_start,
+                argc,
+                ctx,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                if !heap.is_intrinsic_eval(callee_val) {
+                    return self
+                        .dispatch_call_from_regs(
+                            heap,
+                            callee_val,
+                            JsValue::UNDEFINED,
+                            base + args_start as usize,
+                            argc as usize,
+                            base + dst as usize,
+                            None,
+                        )
+                        .map(|()| None);
+                }
+                let arg = if argc == 0 {
+                    JsValue::UNDEFINED
+                } else {
+                    self.regs[base + args_start as usize]
+                };
+                let result = self.perform_direct_eval(heap, arg, ctx)?;
+                self.regs[base + dst as usize] = result;
+                Ok(None)
+            }
             Instr::ReboxLocalCell { slot } => {
                 let cells = &mut self.ensure_top_frame_rare(frame_idx).local_cells;
                 let old_uid = cells[slot as usize];
@@ -5648,6 +5678,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
         Instr::ThrowTypeError { msg } => *msg += str_off,
+        Instr::DirectEval { ctx, .. } => *ctx += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;
         }
@@ -5662,6 +5693,46 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
             *src_name += str_off;
         }
         _ => {}
+    }
+}
+
+impl Vm {
+    /// Calls `callee` with `args` from an `Instr::DirectEval` call site whose static context
+    /// is the module string `ctx`: a direct eval when `callee` is `%eval%`, and a plain call
+    /// otherwise.
+    pub fn call_direct_eval(
+        &mut self,
+        heap: &mut Heap,
+        callee: JsValue,
+        args: &[JsValue],
+        ctx: u32,
+    ) -> JsResult<JsValue> {
+        if !heap.is_intrinsic_eval(callee) {
+            return self.invoke(heap, callee, JsValue::UNDEFINED, args);
+        }
+        let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        self.perform_direct_eval(heap, arg, ctx)
+    }
+
+    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
+    /// static context is the module string `ctx`.
+    fn perform_direct_eval(
+        &mut self,
+        heap: &mut Heap,
+        arg: JsValue,
+        ctx: u32,
+    ) -> JsResult<JsValue> {
+        let Some(sid) = arg.as_str_id() else {
+            return Ok(arg);
+        };
+        let source = heap.get_str(sid).to_owned();
+        let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
+        heap.check_execution()?;
+        let module = compile_direct_eval_source(&source, "<eval>", &ctx)
+            .map_err(|e| JsError::syntax_error(e.message))?;
+        let entry_proto = self.append_module(module, heap);
+        let global_this = JsValue::from_obj_id(heap.global_obj);
+        self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }
 }
 

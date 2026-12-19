@@ -1519,6 +1519,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             argc,
             ..
         }
+        | Instr::DirectEval {
+            callee,
+            args_start,
+            argc,
+            ..
+        }
         | Instr::Construct {
             callee,
             args_start,
@@ -1615,6 +1621,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::MakeSuppressedError { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallWithThis { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallKnown { dst, .. }
@@ -1972,6 +1979,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             argc,
             ..
         }
+        | Instr::DirectEval {
+            callee,
+            args_start,
+            argc,
+            ..
+        }
         | Instr::Construct {
             callee,
             args_start,
@@ -2073,6 +2086,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::MakeSuppressedError { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallWithThis { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallKnown { dst, .. }

@@ -122,6 +122,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::DeleteElem { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
+            | Instr::DirectEval { .. }
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
@@ -1607,6 +1608,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::DeleteElem { dst, .. }
         | Instr::CallKnown { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallSpread { dst, .. }
         | Instr::Construct { dst, .. } => set(state, dst, KnownVal::Any),
@@ -2087,9 +2089,10 @@ enum Helper {
     Construct,
     Throw,
     GcSafepoint,
+    DirectEval,
 }
 
-const HELPER_COUNT: usize = 61;
+const HELPER_COUNT: usize = 62;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2322,6 +2325,11 @@ impl HelperTable {
             ),
             Helper::Throw => ("sje_rt_throw", &[ptr_ty, i64t], Some(i64t)),
             Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
+            Helper::DirectEval => (
+                "sje_rt_direct_eval",
+                &[ptr_ty, i64t, ptr_ty, i32t, i32t],
+                Some(i64t),
+            ),
         };
 
         module.clear_signature(&mut self.sig);
@@ -5258,6 +5266,7 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
     for &instr in &proto.code {
         match instr {
             Instr::Call { argc, .. }
+            | Instr::DirectEval { argc, .. }
             | Instr::CallKnown { argc, .. }
             | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
             Instr::CallMethod { argc, .. } if argc > 1 => {
@@ -7090,6 +7099,24 @@ fn lower_function(
                 let cnt = b.ins().iconst(types::I32, argc as i64);
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::DirectEval {
+                dst,
+                callee,
+                args_start,
+                argc,
+                ctx: eval_ctx,
+            } => {
+                let h = refs.helper(b.func, Helper::DirectEval)?;
+                let c = b.use_var(vars[callee as usize]);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                let cnt = b.ins().iconst(types::I32, argc as i64);
+                let eval_ctx = b.ins().iconst(types::I32, i64::from(eval_ctx));
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, exc_block);
                 b.def_var(vars[dst as usize], res);

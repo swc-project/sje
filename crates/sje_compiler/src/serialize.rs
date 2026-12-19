@@ -755,7 +755,7 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 117;
+const OPCODE_COUNT: usize = 118;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -781,7 +781,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=116` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=117` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -823,7 +823,7 @@ macro_rules! dispatch_op_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 => $rare,
+            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 | 117 => $rare,
             _ => $invalid,
         }
     };
@@ -1138,6 +1138,7 @@ const _: () = {
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
+            Instr::DirectEval { .. } => check_rare(instr, 117),
             Instr::GetIterator { .. } => check_rare(instr, 98),
             Instr::IterStep {
                 dst_val,
@@ -1544,6 +1545,13 @@ const _: () = {
             key: 0,
             prefix: 0,
         },
+        Instr::DirectEval {
+            dst: 0,
+            callee: 0,
+            args_start: 0,
+            argc: 0,
+            ctx: 0,
+        },
     ];
 
     let mut i = 0;
@@ -1834,6 +1842,21 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 write_le_u32(dst, 7, (args_start as u32) | ((argc as u32) << 16));
                 11
             }
+            Instr::DirectEval {
+                dst: a,
+                callee,
+                args_start,
+                argc,
+                ctx,
+            } => {
+                write_le_u64(dst, 0, 117u64 | ((a as u64) << 8) | ((callee as u64) << 24));
+                write_le_u64(
+                    dst,
+                    5,
+                    (args_start as u64) | ((argc as u64) << 16) | ((ctx as u64) << 32),
+                );
+                13
+            }
             Instr::GetIterator {
                 dst: a,
                 src,
@@ -2096,6 +2119,16 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 argc: read_u16_at(buf, 9),
             },
             11,
+        ),
+        117 => (
+            Instr::DirectEval {
+                dst: read_u16_at(buf, 1),
+                callee: read_u16_at(buf, 3),
+                args_start: read_u16_at(buf, 5),
+                argc: read_u16_at(buf, 7),
+                ctx: read_u32_at(buf, 9),
+            },
+            13,
         ),
         98 => (
             Instr::GetIterator {
@@ -3133,6 +3166,13 @@ mod tests {
                 this_reg: 3,
                 args_start: 4,
                 argc: 5,
+            },
+            Instr::DirectEval {
+                dst: 1,
+                callee: 2,
+                args_start: 3,
+                argc: 4,
+                ctx: 0x0102_0304,
             },
             Instr::GetIterator {
                 dst: 1,
@@ -4776,17 +4816,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[117]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(117)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[118]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(118)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[118, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[119, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(118)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(119)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));

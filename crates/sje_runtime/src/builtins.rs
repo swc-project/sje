@@ -32,6 +32,8 @@ pub fn install_builtins(heap: &mut Heap) {
         ("eval", 1, global_eval),
         ("Boolean", 1, builtin_boolean),
     ]);
+    let eval_key = heap.intern("eval");
+    heap.eval_fn = heap.get_global(eval_key).and_then(JsValue::as_native_fn_id);
 
     install_symbol(heap);
     install_bigint(heap);
