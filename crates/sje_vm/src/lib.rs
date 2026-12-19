@@ -1578,6 +1578,49 @@ mod tests {
     }
 
     #[test]
+    fn iterator_zip() {
+        let out = run_js("Iterator.zip([[1, 2, 3], 'ab'.split('')]).toArray().join('|')");
+        assert_eq!(out, "1,a|2,b");
+
+        let out = run_js(
+            "Iterator.zip([[1, 2], [3]], { mode: 'longest', padding: [8, 9] }).toArray().join('|')",
+        );
+        assert_eq!(out, "1,3|2,9");
+
+        let out = run_js_err_name("Iterator.zip([[1, 2], [3]], { mode: 'strict' }).toArray()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Iterator.zip([], { mode: 'short' })");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Iterator.zip(['ab'])");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const log = []; const iter = (name) => ({ next() { return { value: name, done: false }; }, return() { log.push(name); return {}; } }); const it = Iterator.zip([iter('a'), iter('b')]); it.next(); it.return(); log.join()",
+        );
+        assert_eq!(out, "b,a");
+
+        let out = run_js(
+            "const log = []; const iter = { next() { return { done: false }; }, return() { log.push('closed'); return {}; } }; Iterator.zip([iter, [1]]).toArray(); log.join()",
+        );
+        assert_eq!(out, "closed");
+    }
+
+    #[test]
+    fn iterator_zip_keyed() {
+        let out = run_js(
+            "const r = Iterator.zipKeyed({ a: [1, 2], b: [3, 4], c: undefined }).toArray(); [Object.getPrototypeOf(r[0]), Object.keys(r[1]).join(), r[1].a, r[1].b].join()",
+        );
+        assert_eq!(out, ",a,b,2,4");
+
+        let out = run_js(
+            "const r = Iterator.zipKeyed({ a: [1], b: [] }, { mode: 'longest', padding: { b: 0 } }).toArray(); r.map(o => o.a + ':' + o.b).join()",
+        );
+        assert_eq!(out, "1:0");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
