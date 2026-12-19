@@ -1005,7 +1005,7 @@ mod tests {
         heap.set_object_prop(anchor, kx, JsValue::from_i32(11));
         heap.set_object_prop(anchor, ky, JsValue::from_i32(22));
         let saved_ptr = heap.fast_objects[anchor.index()].slots;
-        let initial_objects_cap = heap.objects.capacity();
+        let initial_objects_cap = heap.objects_capacity();
 
         // Allocate > 2 chunks worth of objects to grow both `Heap::objects` and `slot_pool.chunks`.
         let mut created = Vec::with_capacity(2500);
@@ -1017,7 +1017,7 @@ mod tests {
         }
         let (chunks, _, _) = heap.slot_pool_stats();
         assert!(chunks >= 3);
-        assert!(heap.objects.capacity() > initial_objects_cap);
+        assert!(heap.objects_capacity() > initial_objects_cap);
         assert_eq!(heap.fast_objects[anchor.index()].slots, saved_ptr);
 
         // Mutating `anchor` via `set_object_prop` writes through the exact same fixed-address block.

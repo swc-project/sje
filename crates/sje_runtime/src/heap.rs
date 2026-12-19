@@ -892,7 +892,7 @@ pub struct Heap {
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
 
-    pub objects: Vec<Option<JsObject>>,
+    objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
     free_objects: Vec<u32>,
     slot_pool: ObjectSlotPool,
@@ -1668,14 +1668,86 @@ impl Heap {
         self.bump_proto_set_version();
     }
 
+    /// Returns the number of allocated object slab entries (including freed slots).
+    #[inline]
+    pub fn objects_len(&self) -> usize {
+        self.objects.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn objects_capacity(&self) -> usize {
+        self.objects.capacity()
+    }
+
     #[inline(always)]
     pub fn get_object(&self, id: ObjId) -> &JsObject {
         self.objects[id.index()].as_ref().expect("valid ObjId")
     }
 
     #[inline(always)]
-    pub fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
+    pub(crate) fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
         self.objects[id.index()].as_mut().expect("valid ObjId")
+    }
+
+    /// Returns a mutable reference to an object's exotic payload without
+    /// exposing `&mut JsObject` outside `sje_runtime`.
+    #[inline(always)]
+    pub fn get_object_exotic_mut(&mut self, id: ObjId) -> Option<&mut ExoticObject> {
+        self.get_object_mut(id).exotic_mut()
+    }
+
+    /// Writes `value` to an existing shape-mode property slot when the object
+    /// still has `expected_shape` and fast-shape storage.
+    #[inline(always)]
+    pub fn set_fast_shape_slot(
+        &mut self,
+        id: ObjId,
+        expected_shape: u32,
+        slot: usize,
+        value: JsValue,
+    ) -> bool {
+        let obj = self.get_object_mut(id);
+        if obj.shape_id == expected_shape && obj.is_fast_shape() {
+            obj.set_slot(slot, value);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a cached fast-shape property-addition transition in place,
+    /// updating both the object and `fast_objects[id]`.
+    #[inline(always)]
+    pub fn apply_fast_shape_transition(
+        &mut self,
+        id: ObjId,
+        expected_proto: Option<ObjId>,
+        from_shape: u32,
+        to_shape: u32,
+        value: JsValue,
+    ) -> bool {
+        let idx = id.index();
+        let obj = self.get_object_mut(id);
+        if obj.shape_id == from_shape && obj.prototype == expected_proto && obj.is_fast_shape() {
+            obj.shape_id = to_shape;
+            if obj.try_push_inline_slot(value) {
+                let expected_slots = obj.slots_ptr_u64();
+                debug_assert_eq!(self.fast_objects[idx].slots, expected_slots);
+                debug_assert_eq!(self.fast_objects[idx].flags, 0);
+                self.fast_objects[idx].shape_id = to_shape;
+            } else {
+                let slots_ptr = self.push_object_slot_slow(id, value);
+                self.fast_objects[idx] = FastObjectView {
+                    slots: slots_ptr,
+                    shape_id: to_shape,
+                    flags: 0,
+                };
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Allocates a dense array from a `Vec<JsValue>`.

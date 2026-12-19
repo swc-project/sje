@@ -10,9 +10,9 @@ use sje_compiler::{
     CompiledModule, ConstValue, FunctionProto, Instr, compile_module_source, compile_source,
 };
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, FastObjectView, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn,
-    PrivateSlot, PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId, from_usize_len,
+    AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap,
+    IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn, PrivateSlot,
+    PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
@@ -1075,7 +1075,7 @@ impl Vm {
             yield_dst,
             was_yield,
         ) = {
-            let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() else {
+            let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) else {
                 return Err(JsError::type_error("Incompatible generator receiver"));
             };
             let was_yield = matches!(
@@ -1154,7 +1154,7 @@ impl Vm {
         ret_reg: u16,
     ) -> JsResult<()> {
         let (proto_id, closure_id, this_val, mut regs, local_cells, arguments_obj) = {
-            let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() else {
+            let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) else {
                 return Err(JsError::type_error("Incompatible generator receiver"));
             };
             g.status = GeneratorStatus::Executing;
@@ -1197,13 +1197,13 @@ impl Vm {
     }
 
     fn set_gen_pending_promise(heap: &mut Heap, gen_obj: ObjId, promise: Option<ObjId>) {
-        if let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() {
+        if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
             g.pending_promise = promise;
         }
     }
 
     fn mark_gen_completed(heap: &mut Heap, gen_obj: ObjId) {
-        if let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() {
+        if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
             g.status = GeneratorStatus::Completed;
             g.regs.clear();
             g.local_cells.clear();
@@ -1279,7 +1279,7 @@ impl Vm {
     }
 
     fn pop_async_gen_request(heap: &mut Heap, gen_obj: ObjId) -> Option<AsyncGenRequest> {
-        if let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() {
+        if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
             g.async_queue.pop_front()
         } else {
             None
@@ -1398,7 +1398,7 @@ impl Vm {
         promise_id: ObjId,
         val: JsValue,
     ) -> JsResult<()> {
-        if let Some(ExoticObject::Generator(g)) = heap.get_object_mut(gen_obj).exotic_mut() {
+        if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
             g.status = GeneratorStatus::SuspendedAwait;
             g.pending_promise = Some(promise_id);
         }
@@ -1463,7 +1463,7 @@ impl Vm {
                     if req.kind == GeneratorResumeKind::Return {
                         if self.find_return_handler(heap, gen_obj).is_some() {
                             if let Some(ExoticObject::Generator(g)) =
-                                heap.get_object_mut(gen_obj).exotic_mut()
+                                heap.get_object_exotic_mut(gen_obj)
                             {
                                 g.awaiting_return_resume = true;
                             }
@@ -4151,8 +4151,7 @@ impl Vm {
                 let saved_regs = self.regs.split_off(finished.base as usize);
                 if let Some(rare) = rare
                     && let Some(gen_obj) = rare.active_gen
-                    && let Some(ExoticObject::Generator(g)) =
-                        heap.get_object_mut(gen_obj).exotic_mut()
+                    && let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj)
                 {
                     g.regs = saved_regs;
                     g.pc = finished.pc as usize;
@@ -4171,7 +4170,7 @@ impl Vm {
                     if let Some(rare) = rare
                         && let Some(gen_obj) = rare.active_gen
                         && let Some(ExoticObject::Generator(g)) =
-                            heap.get_object_mut(gen_obj).exotic_mut()
+                            heap.get_object_exotic_mut(gen_obj)
                     {
                         g.regs = saved_regs;
                         g.pc = finished.pc as usize;
@@ -4835,7 +4834,7 @@ impl JsInvoker for Vm {
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
         let step_promise = heap.alloc_promise();
-        let should_drain = match heap.get_object_mut(gen_obj).exotic_mut() {
+        let should_drain = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => {
                 g.async_queue.push_back(AsyncGenRequest {
                     kind,
@@ -4876,7 +4875,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_rejected: bool,
     ) -> JsResult<()> {
-        let resume = match heap.get_object_mut(gen_obj).exotic_mut() {
+        let resume = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) => {
                 let r = g.awaiting_return_resume;
                 g.awaiting_return_resume = false;
@@ -5183,13 +5182,7 @@ impl VmIc {
     pub fn set_prop_fast(&self, heap: &mut Heap, oid: ObjId, value: JsValue) -> bool {
         match *self {
             Self::OwnSlot { shape_id, slot } => {
-                let obj = heap.get_object_mut(oid);
-                if obj.shape_id == shape_id && obj.is_fast_shape() {
-                    obj.set_slot(slot as usize, value);
-                    true
-                } else {
-                    false
-                }
+                heap.set_fast_shape_slot(oid, shape_id, slot as usize, value)
             }
             Self::TransitionStore { .. } => self.set_transition_prop_fast(heap, oid, value),
             Self::Uninit | Self::ProtoRead { .. } => false,
@@ -5208,26 +5201,13 @@ impl VmIc {
         } = *self
             && proto_set_version == heap.proto_set_version
         {
-            let idx = oid.index();
-            let obj = heap.get_object_mut(oid);
-            if obj.shape_id == from_shape && obj.prototype == expected_proto && obj.is_fast_shape()
-            {
-                obj.shape_id = to_shape;
-                if obj.try_push_inline_slot(value) {
-                    let expected_slots = obj.slots_ptr_u64();
-                    debug_assert_eq!(heap.fast_objects[idx].slots, expected_slots);
-                    debug_assert_eq!(heap.fast_objects[idx].flags, 0);
-                    heap.fast_objects[idx].shape_id = to_shape;
-                } else {
-                    let slots_ptr = heap.push_object_slot_slow(oid, value);
-                    heap.fast_objects[idx] = FastObjectView {
-                        slots: slots_ptr,
-                        shape_id: to_shape,
-                        flags: 0,
-                    };
-                }
-                return true;
-            }
+            return heap.apply_fast_shape_transition(
+                oid,
+                expected_proto,
+                from_shape,
+                to_shape,
+                value,
+            );
         }
         false
     }
