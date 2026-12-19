@@ -4194,4 +4194,122 @@ mod tests {
         );
         assert_eq!(out, "55,175,true");
     }
+
+    #[test]
+    fn define_own_prop_inline_and_fallbacks() {
+        let has_define_own_prop = |src: &str| -> (String, bool) {
+            let module = compile_source(src, "define_own_prop.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let lowered = vm
+                .prepared
+                .packed_code
+                .iter()
+                .flatten()
+                .any(|instr| instr.op() == crate::packed::OP_DEFINE_OWN_PROP);
+            let val = vm.run(&mut heap).unwrap();
+            (heap.value_to_string(val), lowered)
+        };
+
+        let (out, lowered) = has_define_own_prop(
+            "const o = { id: 1, name: 'a', score: 9 };\n[o.id, o.name, o.score].join(',');",
+        );
+        assert!(lowered);
+        assert_eq!(out, "1,a,9");
+
+        let out = run_js(
+            "const o = { a: 1, b: 2, a: 3 };\n[o.a, o.b, Object.keys(o).join('-')].join(',');",
+        );
+        assert_eq!(out, "3,2,a-b");
+
+        let out = run_js(
+            "const o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };\n[o.a, o.d, o.e, o.f, Object.keys(o).length].join(',');",
+        );
+        assert_eq!(out, "1,4,5,6,6");
+
+        let out = run_js(
+            "const o = { get x() { return 1; }, x: 2 };\n[o.x, Object.getOwnPropertyDescriptor(o, 'x').value].join(',');",
+        );
+        assert_eq!(out, "2,2");
+
+        let out = run_js_err_name(
+            "class Base { constructor(x) { return x; } }\nclass Sub extends Base { f = 1; }\nnew Sub(Object.freeze({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class Base { constructor(x) { return x; } }\nclass Sub extends Base { f = 1; }\nnew Sub(Object.preventExtensions({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const log = [];\nclass Base { constructor(x) { return x; } }\nclass Sub extends Base { f = 7; }\nconst p = new Proxy({}, { defineProperty(t, k, d) { log.push(k); return Reflect.defineProperty(t, k, d); } });\nnew Sub(p);\n[p.f, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "7:f");
+
+        let out = run_js(
+            "class C { __proto__ = 42; }\nconst c = new C();\n[Object.hasOwn(c, '__proto__'), Object.getOwnPropertyDescriptor(c, '__proto__').value, Object.getPrototypeOf(c) === C.prototype].join(',');",
+        );
+        assert_eq!(out, "true,42,true");
+
+        let out = run_js(
+            "class Base { constructor(x) { return x; } }\nclass Sub extends Base { f = 7; }\nconst arr = new Sub([1, 2]);\n[arr.f, arr.length, arr[0]].join(',');",
+        );
+        assert_eq!(out, "7,2,1");
+
+        let out = run_js(
+            "class Base { constructor(x) { return x; } }\nclass Sub extends Base { f = 7; }\nconst o = {};\nfor (let i = 0; i < 80; i++) o['p' + i] = i;\nnew Sub(o);\n[o.f, o.p0, o.p79].join(',');",
+        );
+        assert_eq!(out, "7,0,79");
+
+        let (out, gcs) = run_js_gc(
+            "const list = [];\nfor (let i = 0; i < 64; i++) list.push({ id: i, name: 'k' + i, a: i + 1, b: i + 2, c: i + 3 });\n[list.length, list[0].name, list[63].name, list[63].c].join(',');",
+            4,
+        );
+        assert_eq!(out, "64,k0,k63,66");
+        assert!(gcs > 0);
+    }
+
+    #[test]
+    fn add_string_fast_path_and_gc_rooting() {
+        let out = run_js(
+            "const a = 'hel';\nconst b = 'lo';\n[a + b, '' + b, a + '', '' + ''].join(',');",
+        );
+        assert_eq!(out, "hello,lo,hel,");
+
+        let out = run_js(
+            "const a = 'café';\nconst b = '😀';\nconst s = a + b;\n[s, s.length].join(',');",
+        );
+        assert_eq!(out, "café😀,6");
+
+        let out = run_js(
+            "const p = 'item-';\nconst i = 42;\nconst neg = -7;\nconst min = -2147483648;\n[p + i, p + 0, p + neg, p + min].join(',');",
+        );
+        assert_eq!(out, "item-42,item-0,item--7,item--2147483648");
+
+        let out = run_js(
+            "const s = '-end';\nconst i = 42;\nconst neg = -7;\n[i + s, 0 + s, neg + s].join(',');",
+        );
+        assert_eq!(out, "42-end,0-end,-7-end");
+
+        let out = run_js(
+            "const s = 'v:';\nconst f = 1.5;\n[s + f, f + s, s + (-0), s + NaN, s + Infinity].join(',');",
+        );
+        assert_eq!(out, "v:1.5,1.5v:,v:0,v:NaN,v:Infinity");
+
+        let out = run_js(
+            "const o = { toString() { return 'ok'; } };\nconst p = { [Symbol.toPrimitive]() { return 'prim'; } };\n['x:' + o, o + ':y', p + '!', 'n:' + { valueOf() { return 7; } }].join(',');",
+        );
+        assert_eq!(out, "x:ok,ok:y,prim!,n:7");
+
+        let out = run_js_err_name("const s = 'x';\ns + Symbol('s');");
+        assert_eq!(out, "TypeError");
+
+        let (out, gcs) = run_js_gc(
+            "let acc = '';\nconst out = [];\nfor (let i = 0; i < 64; i++) {\n  const s = 'item-' + i;\n  const t = i + '-tail';\n  acc = acc + 'a';\n  if (i === 0 || i === 63) out.push(s + '|' + t);\n}\n[out.join(','), acc.length].join(';');",
+            1,
+        );
+        assert_eq!(out, "item-0|0-tail,item-63|63-tail;64");
+        assert!(gcs > 0);
+    }
 }

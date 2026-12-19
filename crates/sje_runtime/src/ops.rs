@@ -589,6 +589,52 @@ impl Heap {
         Ok((a, b))
     }
 
+    /// Fast path for JavaScript `+` on `(StrId, StrId)`, `(StrId, i32)`, and
+    /// `(i32, StrId)` operands without invoking `ToPrimitive` or throwing.
+    #[inline(always)]
+    pub fn add_str_fast(&mut self, a: JsValue, b: JsValue) -> Option<JsValue> {
+        if let Some(sa_id) = a.as_str_id() {
+            if let Some(sb_id) = b.as_str_id() {
+                let sa = self.get_string(sa_id);
+                let sb = self.get_string(sb_id);
+                if sa.data.is_empty() {
+                    return Some(JsValue::from_str_id(sb_id));
+                }
+                if sb.data.is_empty() {
+                    return Some(JsValue::from_str_id(sa_id));
+                }
+                let is_ascii = sa.is_ascii && sb.is_ascii;
+                let mut out = String::with_capacity(sa.data.len() + sb.data.len());
+                out.push_str(&sa.data);
+                out.push_str(&sb.data);
+                let id = self.alloc_string_with_ascii(out, is_ascii);
+                return Some(JsValue::from_str_id(id));
+            }
+            if let Some(n) = b.as_i32() {
+                let mut buf = [0u8; 12];
+                let num = sje_value::format_i32_buf(n, &mut buf);
+                let sa = self.get_string(sa_id);
+                let is_ascii = sa.is_ascii;
+                let mut out = String::with_capacity(sa.data.len() + num.len());
+                out.push_str(&sa.data);
+                out.push_str(num);
+                let id = self.alloc_string_with_ascii(out, is_ascii);
+                return Some(JsValue::from_str_id(id));
+            }
+        } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
+            let mut buf = [0u8; 12];
+            let num = sje_value::format_i32_buf(n, &mut buf);
+            let sb = self.get_string(sb_id);
+            let is_ascii = sb.is_ascii;
+            let mut out = String::with_capacity(num.len() + sb.data.len());
+            out.push_str(num);
+            out.push_str(&sb.data);
+            let id = self.alloc_string_with_ascii(out, is_ascii);
+            return Some(JsValue::from_str_id(id));
+        }
+        None
+    }
+
     /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.
     #[inline]
     pub fn add_checked(
@@ -607,44 +653,8 @@ impl Heap {
                     "Cannot convert a Symbol value to a string",
                 ));
             }
-            if let Some(sa_id) = a.as_str_id() {
-                if let Some(sb_id) = b.as_str_id() {
-                    let sa = self.get_string(sa_id);
-                    let sb = self.get_string(sb_id);
-                    if sa.data.is_empty() {
-                        return Ok(JsValue::from_str_id(sb_id));
-                    }
-                    if sb.data.is_empty() {
-                        return Ok(JsValue::from_str_id(sa_id));
-                    }
-                    let is_ascii = sa.is_ascii && sb.is_ascii;
-                    let mut out = String::with_capacity(sa.data.len() + sb.data.len());
-                    out.push_str(&sa.data);
-                    out.push_str(&sb.data);
-                    let id = self.alloc_string_with_ascii(out, is_ascii);
-                    return Ok(JsValue::from_str_id(id));
-                }
-                if let Some(n) = b.as_i32() {
-                    let mut buf = [0u8; 12];
-                    let num = sje_value::format_i32_buf(n, &mut buf);
-                    let sa = self.get_string(sa_id);
-                    let is_ascii = sa.is_ascii;
-                    let mut out = String::with_capacity(sa.data.len() + num.len());
-                    out.push_str(&sa.data);
-                    out.push_str(num);
-                    let id = self.alloc_string_with_ascii(out, is_ascii);
-                    return Ok(JsValue::from_str_id(id));
-                }
-            } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
-                let mut buf = [0u8; 12];
-                let num = sje_value::format_i32_buf(n, &mut buf);
-                let sb = self.get_string(sb_id);
-                let is_ascii = sb.is_ascii;
-                let mut out = String::with_capacity(num.len() + sb.data.len());
-                out.push_str(num);
-                out.push_str(&sb.data);
-                let id = self.alloc_string_with_ascii(out, is_ascii);
-                return Ok(JsValue::from_str_id(id));
+            if let Some(res) = self.add_str_fast(a, b) {
+                return Ok(res);
             }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
