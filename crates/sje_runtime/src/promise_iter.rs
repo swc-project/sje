@@ -1,6 +1,8 @@
 //! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
 //! Promises, AggregateError, and FIFO microtask queue.
 
+use std::rc::Rc;
+
 use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
 
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
         ExoticObject, GeneratorResumeKind, GeneratorStatus, IterKind, IteratorHelperState,
         Microtask, PromiseReaction, PromiseState, PromiseStatus,
     },
-    heap::{Heap, IteratorKindNextFns, JsInvoker, NativeFn, PropKey, PropKind},
+    heap::{Heap, IteratorKindNextFns, JsInvoker, NativeCallSlots, NativeFn, PropKey, PropKind},
 };
 
 /// Adds one key and value entry to a collection for
@@ -19,6 +21,7 @@ pub type AddEntry<'a> =
 
 pub use crate::exotic::IteratorRecord;
 
+mod concat;
 mod includes;
 
 /// Creates an `{ value, done }` IteratorResult object.
@@ -57,7 +60,6 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     // --- Iterator, Iterator.prototype & the built-in iterator prototypes ---
     install_iterator_builtins(heap);
     let sym_iter = heap.well_known_symbols.iterator;
-    let proto_key = heap.well_known.prototype;
 
     // AsyncIterator.prototype
     let async_iter_proto = heap.protos.async_iterator_proto;
@@ -165,10 +167,12 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(promise_proto, sym_tag, promise_tag);
 
     let promise_ctor = heap.alloc_object();
-    heap.set_object_prop(promise_ctor, proto_key, JsValue::from_obj_id(promise_proto));
-    let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("Promise", 1, promise_ctor_fn);
-    heap.set_object_prop(promise_ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.init_builtin_function(
+        promise_ctor,
+        NativeCallSlots::constructor(ctor_fn),
+        Some(promise_proto),
+    );
     heap.install_methods(
         promise_ctor,
         &[
@@ -182,8 +186,6 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
             ("try", 1, promise_static_try),
         ],
     );
-    let k_ctor = heap.well_known.constructor;
-    heap.set_object_prop(promise_proto, k_ctor, JsValue::from_obj_id(promise_ctor));
     heap.set_global("Promise", JsValue::from_obj_id(promise_ctor));
 
     // --- queueMicrotask ---
@@ -230,9 +232,6 @@ impl Heap {
         let flag = self.alloc_object();
         let k_done = self.intern("done");
         self.set_object_prop(flag, k_done, JsValue::FALSE);
-        let call_key = self.intern("__call__");
-        let res_fn = self.register_native_fn("resolve", 1, promise_resolver_invoke);
-        let rej_fn = self.register_native_fn("reject", 1, promise_resolver_invoke);
 
         let res_obj = self.alloc_exotic_object(
             Some(self.protos.function_proto),
@@ -242,7 +241,6 @@ impl Heap {
                 already_resolved: flag,
             },
         );
-        self.set_object_prop(res_obj, call_key, JsValue::from_native_fn_id(res_fn));
 
         let rej_obj = self.alloc_exotic_object(
             Some(self.protos.function_proto),
@@ -252,7 +250,6 @@ impl Heap {
                 already_resolved: flag,
             },
         );
-        self.set_object_prop(rej_obj, call_key, JsValue::from_native_fn_id(rej_fn));
 
         (JsValue::from_obj_id(res_obj), JsValue::from_obj_id(rej_obj))
     }
@@ -1629,6 +1626,7 @@ impl Heap {
                     *slot = current_inner;
                 }
             },
+            IteratorHelperState::Concat { .. } => self.run_concat(invoker, oid),
         }
     }
 
@@ -1671,7 +1669,8 @@ impl IteratorHelperState {
             | Self::Filter { status, .. }
             | Self::Take { status, .. }
             | Self::Drop { status, .. }
-            | Self::FlatMap { status, .. } => status,
+            | Self::FlatMap { status, .. }
+            | Self::Concat { status, .. } => status,
             Self::Wrap { .. } => unreachable!(),
         }
     }
@@ -1679,8 +1678,15 @@ impl IteratorHelperState {
     fn complete(&mut self) {
         *self.status_mut() = GeneratorStatus::Completed;
         // Keep the inner iterator rooted until all close callbacks have returned.
-        if let Self::FlatMap { current_inner, .. } = self {
-            *current_inner = None;
+        match self {
+            Self::FlatMap { current_inner, .. } => *current_inner = None,
+            Self::Concat {
+                iterables, current, ..
+            } => {
+                *iterables = Rc::from([]);
+                *current = None;
+            }
+            _ => {}
         }
     }
 
@@ -2062,6 +2068,7 @@ fn install_iterator_builtins(heap: &mut Heap) {
     let proto_val = JsValue::from_obj_id(iter_proto);
     define_builtin_data(heap, ctor, k_proto, proto_val, false, false);
     define_builtin_method(heap, ctor, "from", 1, iterator_from);
+    define_builtin_method(heap, ctor, "concat", 0, concat::iterator_concat);
     heap.iterator_ctor = Some(ctor);
 
     let ctor_val = JsValue::from_obj_id(ctor);
@@ -2282,21 +2289,26 @@ fn iterator_helper_return(
             IteratorHelperState::Map { inner, .. }
             | IteratorHelperState::Filter { inner, .. }
             | IteratorHelperState::Take { inner, .. }
-            | IteratorHelperState::Drop { inner, .. } => (inner, None),
+            | IteratorHelperState::Drop { inner, .. } => (Some(inner), None),
             IteratorHelperState::FlatMap {
                 inner,
                 current_inner,
                 ..
-            } => (inner, current_inner),
+            } => (Some(inner), current_inner),
+            IteratorHelperState::Concat { current, .. } => (None, current),
             IteratorHelperState::Wrap { .. } => unreachable!(),
         };
         let result = if let Some(current) = current
             && let Err(err) = heap.iterator_close_normal(invoker, current.iterator)
         {
-            heap.iterator_close_on_error(invoker, inner.iterator, &err);
+            if let Some(inner) = inner {
+                heap.iterator_close_on_error(invoker, inner.iterator, &err);
+            }
             Err(err)
-        } else {
+        } else if let Some(inner) = inner {
             heap.iterator_close_normal(invoker, inner.iterator)
+        } else {
+            Ok(())
         };
         if let Some(helper) = heap.helper_state_mut(oid) {
             helper.complete();
@@ -3081,19 +3093,13 @@ fn async_generator_throw(
 // Native Built-in Callbacks: Promise, queueMicrotask
 // ============================================================================
 
-fn promise_resolver_invoke(
+/// Invokes a `PromiseResolver` exotic object directly (called by VM/invoker when calling an object).
+pub fn invoke_promise_resolver(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
+    oid: ObjId,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    // Note: when called via `resolve(x)` from JS, `this_val` is the resolver object
-    // because `__call__` dispatch passes the callable object as `this_val` (wait — let's check!).
-    // Wait: if `Vm::dispatch_call_from_regs` passes `recv` (`UNDEFINED`) for `callee.is_obj_id()`,
-    // we also support invoking `ExoticObject::PromiseResolver` directly in `Vm`!
-    let Some(oid) = this_val.as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
     let Some(ExoticObject::PromiseResolver {
         promise_id,
         is_reject,
@@ -3114,16 +3120,6 @@ fn promise_resolver_invoke(
         heap.resolve_promise(invoker, promise_id, val)?;
     }
     Ok(JsValue::UNDEFINED)
-}
-
-/// Invokes a `PromiseResolver` exotic object directly (called by VM/invoker when calling an object).
-pub fn invoke_promise_resolver(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    resolver_oid: ObjId,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    promise_resolver_invoke(heap, invoker, JsValue::from_obj_id(resolver_oid), args)
 }
 
 fn promise_ctor_fn(
