@@ -53,6 +53,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::weak::install_weak_builtins(heap);
     crate::binary::install_binary_builtins(heap);
     crate::builtins_ext::install_extended_builtins(heap);
+    crate::temporal::install_temporal(heap);
 }
 
 #[inline(always)]

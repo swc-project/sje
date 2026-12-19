@@ -219,6 +219,8 @@ pub enum ExoticObject {
     Date(f64),
     /// ECMAScript Module Namespace exotic object with live re-export forwarding.
     ModuleNamespace(Box<ModuleNamespaceState>),
+    /// A `Temporal` object (`Temporal.Duration`, `Temporal.PlainDate`, and so on).
+    Temporal(Box<crate::temporal::Temporal>),
 }
 
 /// Forwarding state for an ES Module Namespace exotic object.
