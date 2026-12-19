@@ -154,9 +154,12 @@ pub unsafe fn execute_native(
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
     let native_roots_head = heap.native_roots_head();
+    let heap_ptr = heap as *mut Heap;
+    let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
+    let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
 
     let mut ctx = AotContext {
-        heap: heap as *mut Heap,
+        heap: heap_ptr,
         vm: vm as *mut Vm,
         consts_ptr,
         str_ids_ptr,
@@ -164,6 +167,8 @@ pub unsafe fn execute_native(
         fast_objects_ptr,
         ics_ptrs: ics_ptrs_vec.as_ptr(),
         native_roots_head,
+        alloc_since_gc_ptr,
+        gc_threshold_ptr,
         last_error: None,
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),

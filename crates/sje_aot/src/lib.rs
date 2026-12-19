@@ -246,12 +246,25 @@ mod object_tests {
         assert!(unsupported.is_err());
     }
 
+    fn has_symbol(bytes: &[u8], name: &str) -> bool {
+        let file = object::File::parse(bytes).unwrap();
+        file.symbols()
+            .any(|s| s.name().is_ok_and(|n| n.trim_start_matches('_') == name))
+    }
+
     #[test]
     fn object_file_linked_module() {
-        let (version, relocs) =
-            linked_module(&emit("function add(a, b) { return a + b; }\nadd(1, 2);"));
+        let loop_free = emit("function add(a, b) { return a + b; }\nadd(1, 2);");
+        let (version, relocs) = linked_module(&loop_free);
         assert_eq!(version, AOT_ABI_VERSION);
         assert_eq!(relocs, 3);
+        assert!(!has_symbol(&loop_free, "sje_rt_gc_safepoint"));
+
+        let for_loop = emit("let last = null; for (let i = 0; i < 10; i++) { last = { a: i }; }");
+        assert!(has_symbol(&for_loop, "sje_rt_gc_safepoint"));
+
+        let do_while = emit("let i = 0; do { const o = { a: i }; i++; } while (i < 10);");
+        assert!(has_symbol(&do_while, "sje_rt_gc_safepoint"));
     }
 }
 
@@ -734,6 +747,64 @@ mod tests {
         );
         assert_eq!(out, "399");
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn native_loops_poll_gc() {
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "let last = null; for (let i = 0; i < 1000; i++) { last = { a: i }; }\nlast.a;",
+            32,
+        );
+        assert_eq!(out, "999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects_len() < 500);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "const arr = []; for (let i = 0; i < 100; i++) { arr.push({ a: i }); } let sum = 0; for (let i = 0; i < arr.length; i++) { sum += arr[i].a; }\nsum;",
+            1,
+        );
+        assert_eq!(out, "4950");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "let last = null; for (let i = 0; i < 40; i++) { for (let j = 0; j < 25; j++) { last = { a: i * 25 + j }; } }\nlast.a;",
+            32,
+        );
+        assert_eq!(out, "999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects_len() < 500);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "let i = 0; let last = null; do { last = { a: i }; i++; } while (i < 1000);\nlast.a;",
+            32,
+        );
+        assert_eq!(out, "999");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects_len() < 500);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function allocOnly(cond) { let last = null; while (cond) { last = {}; cond = false; } return last; }\ntypeof allocOnly(true);",
+            1,
+        );
+        assert_eq!(out, "object");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let need = proto_needs_root_frame(
+            "function allocOnly(cond) { let last = null; while (cond) { last = {}; cond = false; } return last; }",
+            "allocOnly",
+        );
+        assert!(need);
+
+        let need = proto_needs_root_frame(
+            "function numericOnly(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }",
+            "numericOnly",
+        );
+        assert!(!need);
     }
 
     #[test]

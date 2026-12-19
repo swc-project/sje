@@ -111,7 +111,8 @@ const _: () = {
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
-/// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, and `ics_ptrs` directly
+/// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, `ics_ptrs`,
+/// `native_roots_head`, `alloc_since_gc_ptr`, and `gc_threshold_ptr` directly
 /// at constant byte offsets from `ctx`.
 #[repr(C)]
 pub struct AotContext {
@@ -131,6 +132,10 @@ pub struct AotContext {
     pub ics_ptrs: *const *mut ShapeIc,
     /// Offset 7 * ptr_bytes: head of the heap's native GC root frame list.
     pub native_roots_head: *mut *const NativeRootFrame,
+    /// Offset 8 * ptr_bytes: pointer to `Heap::alloc_since_gc`.
+    pub alloc_since_gc_ptr: *const usize,
+    /// Offset 9 * ptr_bytes: pointer to `Heap::gc_threshold`.
+    pub gc_threshold_ptr: *const usize,
     pub last_error: Option<JsError>,
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
@@ -247,6 +252,7 @@ define_runtime_symbols!(
     sje_rt_call_spread,
     sje_rt_construct,
     sje_rt_throw,
+    sje_rt_gc_safepoint,
 );
 
 #[inline(always)]
@@ -1184,7 +1190,12 @@ unsafe fn run_gc_safepoint(ctx: *mut AotContext) {
     }
 }
 
-/// Dispatches a verified loop-free, allocation-bounded native entry point after
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_gc_safepoint(ctx: *mut AotContext) {
+    unsafe { run_gc_safepoint(ctx) };
+}
+
+/// Dispatches a verified stack- and allocation-bounded native entry point after
 /// polling the GC threshold on entry.
 #[inline]
 unsafe fn invoke_native_entry(
