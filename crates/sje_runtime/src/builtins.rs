@@ -5228,6 +5228,7 @@ fn set_clear(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let set = heap.get_set_mut(sid);
+    set.cleared_slots += set.entries.len();
     set.entries.clear();
     set.index.clear();
     set.len = 0;
