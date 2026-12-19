@@ -11,6 +11,12 @@
 //! # Ok::<_, sje_embed::Error>(())
 //! ```
 
+mod convert;
+
+#[cfg(feature = "serde")]
+pub use convert::Json;
+pub use convert::{FromJs, IntoJs, Scope};
+
 use std::fmt;
 
 use sje_compiler::{CompiledModule, compile_source};
@@ -27,6 +33,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The value belongs to another context, possibly one that has been dropped.
     WrongContext,
+    /// A value has the wrong type or cannot be represented in the target type.
+    Conversion(String),
     /// JavaScript failed to compile.
     Syntax(String),
     /// The VM reported a runtime error.
@@ -39,6 +47,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongContext => f.write_str("value belongs to another context"),
+            Self::Conversion(message) => write!(f, "conversion failed: {message}"),
             Self::Syntax(message) => write!(f, "SyntaxError: {message}"),
             Self::Runtime { kind, message } => write!(f, "{kind}: {message}"),
             Self::Exception { message, .. } => f.write_str(message),
@@ -268,6 +277,56 @@ mod tests {
         let check = cx.eval("ref => ref.deref()")?;
         let result = cx.call(&check, &[reference])?;
         assert_eq!(cx.display(&result)?, "undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn conversions() -> Result<()> {
+        let mut cx = context();
+        let value = cx.value("你好")?;
+        assert_eq!(cx.read::<String>(&value)?, "你好");
+        assert!(cx.read::<bool>(&value).is_err());
+
+        let value = cx.value(u32::MAX)?;
+        assert_eq!(cx.read::<u32>(&value)?, u32::MAX);
+        assert!(cx.read::<i32>(&value).is_err());
+
+        let value = cx.value(1.5)?;
+        assert!(cx.read::<i32>(&value).is_err());
+
+        let value = cx.value(None::<bool>)?;
+        assert_eq!(cx.read::<Option<bool>>(&value)?, None);
+        assert!(matches!(context().value(&value), Err(Error::WrongContext)));
+
+        let value = cx.value(-0.0)?;
+        assert!(cx.read::<f64>(&value)?.is_sign_negative());
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json() -> Result<()> {
+        use std::collections::BTreeMap;
+
+        let mut cx = context();
+        let data = BTreeMap::from([("scores".to_owned(), vec![1, 2])]);
+        let value = cx.value(Json(&data))?;
+        let update = cx.eval("o => ({ scores: o.scores.map(x => x * 2) })")?;
+        let output = cx.call(&update, &[value])?;
+        let Json(result) = cx.read::<Json<BTreeMap<String, Vec<i32>>>>(&output)?;
+        assert_eq!(result["scores"], [2, 4]);
+
+        let cycle = cx.eval("(() => { const o = {}; return o.self = o })()")?;
+        assert!(cx.read::<Json<serde_json::Value>>(&cycle).is_err());
+
+        let object = cx.eval("({ get x() { throw 42 } })")?;
+        assert!(matches!(
+            cx.read::<Json<serde_json::Value>>(&object),
+            Err(Error::Exception { .. })
+        ));
+
+        let missing = cx.eval("undefined")?;
+        assert!(cx.read::<Json<serde_json::Value>>(&missing).is_err());
         Ok(())
     }
 
