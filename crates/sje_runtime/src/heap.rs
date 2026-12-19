@@ -156,6 +156,8 @@ pub struct NativeFnEntry {
     pub arity: u16,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
     /// Whether the function has a `[[Construct]]` internal method. Built-in methods
     /// and other non-constructor functions do not.
@@ -1194,15 +1196,17 @@ impl JsArray {
     }
 }
 
-/// State of the `name` own property of a closure or native function.
+/// State of the `length` or `name` own property of a closure or native function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnNameSlot {
-    /// `name` is the built-in non-writable string backed by the function's name slot.
+    /// The property is the built-in non-writable value backed by the function's
+    /// `arity` or `name` slot.
     Builtin,
-    /// `name` was redefined and lives in `extra_props`, but keeps its original
-    /// position (after `length`) in the own property key order.
+    /// The property was redefined and lives in `extra_props`, but keeps its original
+    /// position (`length`, then `name`) in the own property key order.
     Redefined,
-    /// `name` was deleted; a later definition is an ordinary `extra_props` property.
+    /// The property was deleted; a later definition is an ordinary `extra_props`
+    /// property.
     Removed,
 }
 
@@ -1214,6 +1218,8 @@ pub struct JsClosure {
     pub name: StrId,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub arity: u16,
     pub prototype: Option<ObjId>,
     pub prototype_writable: bool,
@@ -3155,6 +3161,7 @@ impl Heap {
             func,
             arity,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             extra_props: None,
             is_constructor: false,
         });
@@ -3921,9 +3928,9 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key
-                && self.is_builtin_fn_name(target, s)
+                && self.is_builtin_fn_prop(target, s)
             {
-                self.materialize_builtin_fn_name(target);
+                self.materialize_builtin_fn_prop(target, s);
             }
             let extra = match self.get_closure(fid).extra_props {
                 Some(e) => e,

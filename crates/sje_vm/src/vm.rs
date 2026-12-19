@@ -4558,6 +4558,7 @@ impl Vm {
                     upvalues,
                     name: self.prepared.str_ids[child.name_str as usize],
                     name_slot: FnNameSlot::Builtin,
+                    length_slot: FnNameSlot::Builtin,
                     arity: child.arity,
                     prototype: None,
                     prototype_writable: true,

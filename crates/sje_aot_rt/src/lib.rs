@@ -1284,6 +1284,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             upvalues: Default::default(),
             name,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
             prototype_writable: true,

@@ -1597,12 +1597,8 @@ impl Heap {
                 let proto = self.closure_prototype(fid);
                 return Ok(JsValue::from_obj_id(proto));
             }
-            if key == self.well_known.name && self.get_closure(fid).name_slot == FnNameSlot::Builtin
-            {
-                return Ok(JsValue::from_str_id(self.get_closure(fid).name));
-            }
-            if key == self.well_known.length {
-                return Ok(JsValue::from_i32(self.get_closure(fid).arity as i32));
+            if self.is_builtin_fn_prop(target, key) {
+                return Ok(self.builtin_fn_prop_value(target, key));
             }
             if let Some(extra) = self.get_closure(fid).extra_props
                 && self.has_own_object_prop(extra, key)
@@ -1627,11 +1623,8 @@ impl Heap {
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
-            if key == self.well_known.name && self.native_fn(nid).name_slot == FnNameSlot::Builtin {
-                return Ok(JsValue::from_str_id(self.native_fn(nid).name));
-            }
-            if key == self.well_known.length {
-                return Ok(JsValue::from_i32(self.native_fn(nid).arity as i32));
+            if self.is_builtin_fn_prop(target, key) {
+                return Ok(self.builtin_fn_prop_value(target, key));
             }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1974,7 +1967,7 @@ impl Heap {
                 return Ok(());
             }
             if let PropKey::Str(key) = pkey
-                && self.is_builtin_fn_name(target, key)
+                && self.is_builtin_fn_prop(target, key)
             {
                 return Ok(());
             }
@@ -2031,7 +2024,7 @@ impl Heap {
 
         if let Some(nid) = target.as_native_fn_id() {
             if let PropKey::Str(key) = pkey
-                && self.is_builtin_fn_name(target, key)
+                && self.is_builtin_fn_prop(target, key)
             {
                 return Ok(());
             }
@@ -2514,9 +2507,9 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
-            if key_id == self.well_known.name {
-                if self.is_builtin_fn_name(target, key_id) {
-                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+            if self.fn_prop_slot(target, key_id).is_some() {
+                if self.is_builtin_fn_prop(target, key_id) {
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                     return true;
                 }
                 let deleted = self
@@ -2524,7 +2517,7 @@ impl Heap {
                     .extra_props
                     .is_none_or(|extra| self.delete_object_prop(extra, key_id));
                 if deleted {
-                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                 }
                 return deleted;
             }
@@ -2534,9 +2527,9 @@ impl Heap {
             return true;
         }
         if let Some(nid) = target.as_native_fn_id() {
-            if key_id == self.well_known.name {
-                if self.is_builtin_fn_name(target, key_id) {
-                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+            if self.fn_prop_slot(target, key_id).is_some() {
+                if self.is_builtin_fn_prop(target, key_id) {
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                     return true;
                 }
                 let deleted = self
@@ -2544,7 +2537,7 @@ impl Heap {
                     .extra_props
                     .is_none_or(|extra| self.delete_object_prop(extra, key_id));
                 if deleted {
-                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                 }
                 return deleted;
             }
