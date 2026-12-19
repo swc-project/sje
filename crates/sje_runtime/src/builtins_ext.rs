@@ -3163,7 +3163,8 @@ enum JsonReplacer {
     AllowList(Vec<String>),
 }
 
-fn json_stringify_full(
+/// Invokes the original JSON.stringify implementation even if a script replaced it.
+pub fn json_stringify_full(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
