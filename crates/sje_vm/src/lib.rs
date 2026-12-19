@@ -1451,6 +1451,21 @@ mod tests {
         assert_eq!(out, "r,fin,caught:finErr");
 
         let out = run_js(
+            "const log = []; function f() { for (const x of [1]) { try { using r = { [Symbol.dispose]() { log.push('dispose'); } }; return; } finally { log.push('finally'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "dispose,finally");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\nfunction f() { using o = { [Symbol.dispose]() { log.push('outer'); } }; for (const x of it) { using r = { [Symbol.dispose]() { log.push('inner'); } }; try { return; } finally { log.push('fin'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "fin,inner,close,outer");
+
+        let out = run_js(
+            "const log = []; function f() { using o = { [Symbol.dispose]() { log.push('dispose'); throw 'd'; } }; try { return; } finally { log.push('fin'); } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "fin,dispose,caught:d");
+
+        let out = run_js(
             "try { using r = { [Symbol.dispose]() { throw 'dispose'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
         );
         assert_eq!(out, "SuppressedError,dispose,body");
@@ -1765,6 +1780,21 @@ mod tests {
         assert_eq!(out, "a,b,end");
 
         let out = run_js(
+            "function* inner() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nfunction* outer() { yield* inner(); }\nconst g = outer(); g.next(); g.throw('x').value;",
+        );
+        assert_eq!(out, "caught:x");
+
+        let out = run_js(
+            "const log = []; function* inner() { try { yield 1; } finally { log.push('inner'); } }\nfunction* outer() { yield* inner(); }\nconst g = outer(); g.next(); const r = g.return(5); [r.value, r.done, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "5:true:inner");
+
+        let out = run_js(
+            "const log = []; function mk(name) { return { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push(name); return {}; } }; } }; }\nfunction f() { for (const a of mk('A')) { try { for (const b of mk('B')) { try { return; } finally { log.push('f1'); } } } finally { log.push('f2'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "f1,B,f2,A");
+
+        let out = run_js(
             "function* catcher() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nconst g = catcher(); [g.next().value, g.throw('err').value, g.next().done].join(',');",
         );
         assert_eq!(out, "1,caught:err,true");
@@ -1864,6 +1894,46 @@ mod tests {
             "async function* g() { yield* [Promise.resolve(1), Promise.resolve(2)]; }\n(async () => { const a = []; for await (const x of g()) a.push(x); console.log(a.join(',')); })();",
         );
         assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const p = Promise.resolve(1); const it = { [Symbol.asyncIterator]() { return { next() { return { value: p, done: false }; } }; } };\nasync function* g() { yield* it; }\ng().next().then(r => console.log(r.value === p));",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: Promise.reject('bad'), done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { try { for await (const x of it) {} } catch (e) { console.log(e + ':' + log.join(',')); } })();",
+        );
+        assert_eq!(out, "bad:close");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('return'); return {}; } }; } };\n(async () => { for await (const x of it) break; console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "return");
+
+        let out = run_js(
+            "let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; throw new Error('x'); } }; } };\n(async () => { try { for await (const x of it) break; } catch (e) { console.log('caught:' + n); } })();",
+        );
+        assert_eq!(out, "caught:1");
+
+        let out = run_js(
+            "let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; throw new Error('x'); } }; } };\n(async () => { try { for await (const x of it) { try { break; } catch (e) { console.log('inner'); } } } catch (e) { console.log('caught:' + n); } })();",
+        );
+        assert_eq!(out, "caught:1");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { for await (const x of it) { try { break; } finally { log.push('finally'); } } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "finally,close");
+
+        let out = run_js(
+            "const log = []; let i = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: i++ > 1 }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { for await (const x of it) { try { break; } finally { log.push('finally'); continue; } } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "finally,finally");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { try { for await (const x of it) { try { return; } finally { log.push('inner'); } } } finally { log.push('outer'); } })().then(() => console.log(log.join(',')));",
+        );
+        assert_eq!(out, "inner,close,outer");
 
         let out = run_js(
             "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.resolve(88)).then(r => console.log(r.value + ':' + r.done));",
