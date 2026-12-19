@@ -646,6 +646,36 @@ mod tests {
     }
 
     #[test]
+    fn define_property_on_any_object() {
+        let out =
+            run_js("let a = [1]; Object.defineProperty(a, '0', { get() { return 2; } }); a[0];");
+        assert_eq!(out, "2");
+
+        let out = run_js("let m = new Map(); Object.defineProperty(m, 'x', { value: 1 }); m.x;");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("let f = function () {}; Object.defineProperties(f, { x: { value: 1 } }); f.x;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let a = []; Object.defineProperties(a, [{ value: 1, enumerable: true }]); [a.length, a[0]].join()",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "let log = []; let desc = new Proxy({}, { has(t, k) { log.push(k); return false; } }); Object.defineProperty({}, 'x', desc); log.join();",
+        );
+        assert_eq!(out, "enumerable,configurable,value,writable,get,set");
+
+        let out = run_js_err_name("Object.defineProperties({}, 'a');");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.defineProperty([], 'length', { get() {} });");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn bigint_symbols_and_property_descriptors() {
         assert_eq!(
             run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),

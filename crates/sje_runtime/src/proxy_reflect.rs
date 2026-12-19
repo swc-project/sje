@@ -19,6 +19,18 @@ pub struct ProxyState {
     pub is_constructor: bool,
 }
 
+/// A property descriptor whose fields are present only when the descriptor
+/// object that it was read from has them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropertyDescriptor {
+    pub value: Option<JsValue>,
+    pub writable: Option<bool>,
+    pub get: Option<JsValue>,
+    pub set: Option<JsValue>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
 pub(crate) fn parse_canonical_array_index(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1647,6 +1659,27 @@ impl Heap {
         desc
     }
 
+    /// Creates a descriptor object with the present fields of `desc` per ECMA-262
+    /// `FromPropertyDescriptor`.
+    fn alloc_descriptor_obj(&mut self, desc: PropertyDescriptor) -> ObjId {
+        let obj = self.alloc_object_with_capacity(4);
+        let values = [
+            ("value", desc.value),
+            ("writable", desc.writable.map(JsValue::from_bool)),
+            ("get", desc.get),
+            ("set", desc.set),
+            ("enumerable", desc.enumerable.map(JsValue::from_bool)),
+            ("configurable", desc.configurable.map(JsValue::from_bool)),
+        ];
+        for (name, v) in values {
+            if let Some(v) = v {
+                let k = self.intern(name);
+                self.set_object_prop(obj, k, v);
+            }
+        }
+        obj
+    }
+
     /// Evaluates `HasOwnProperty(target, key)` per ECMA-262 7.3.12, dispatching
     /// `[[GetOwnProperty]]` through `Proxy` traps when `target` is a `Proxy`.
     pub fn has_own_property_invoker(
@@ -1720,7 +1753,11 @@ impl Heap {
         Ok(false)
     }
 
-    /// Helper: defines an own property from a JS descriptor object (returning bool success).
+    /// Defines an own property from a JS descriptor object (returning bool success).
+    ///
+    /// A `Proxy` target receives `desc_val` as is. Any other target reads it with
+    /// [`Self::to_property_descriptor`] and defines it with
+    /// [`Self::define_own_property_with_descriptor`].
     pub fn define_property_from_desc(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -1736,6 +1773,19 @@ impl Heap {
         {
             return self.proxy_define_property(invoker, oid, key, desc_val);
         }
+        let desc = self.to_property_descriptor(invoker, desc_val)?;
+        self.define_own_property_with_descriptor(invoker, target, key, desc)
+    }
+
+    /// Reads a property descriptor from the object `desc_val` per ECMA-262
+    /// `ToPropertyDescriptor`, in the order the specification gives.
+    ///
+    /// The returned values are not rooted; root them before the next allocation.
+    pub fn to_property_descriptor(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        desc_val: JsValue,
+    ) -> JsResult<PropertyDescriptor> {
         if !desc_val.is_object_like() {
             return Err(JsError::type_error(
                 "Property description must be an object",
@@ -1743,7 +1793,7 @@ impl Heap {
         }
         let root_mark = self.temp_roots_mark();
         self.push_temp_root(desc_val);
-        let res = (|| -> JsResult<bool> {
+        let res = (|| -> JsResult<PropertyDescriptor> {
             let read_opt = |heap: &mut Heap,
                             inv: &mut dyn JsInvoker,
                             name: &str|
@@ -1757,6 +1807,8 @@ impl Heap {
                     Ok(None)
                 }
             };
+            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
+            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
             let value = read_opt(self, invoker, "value")?;
             let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
             let get = read_opt(self, invoker, "get")?;
@@ -1767,15 +1819,59 @@ impl Heap {
             if set.is_some_and(|s| !s.is_undefined() && !self.is_callable_val(s)) {
                 return Err(JsError::type_error("Setter must be a function"));
             }
-            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
-            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-            let is_accessor = get.is_some() || set.is_some();
-            let is_data = value.is_some() || writable.is_some();
-            if is_accessor && is_data {
+            if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
                 return Err(JsError::type_error(
                     "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
                 ));
             }
+            Ok(PropertyDescriptor {
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            })
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Defines an own property of any object `target` from `desc`, dispatching
+    /// through the `defineProperty` trap when `target` is a `Proxy`.
+    ///
+    /// Returns `Ok(false)` when `target` rejects the definition.
+    pub fn define_own_property_with_descriptor(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+        desc: PropertyDescriptor,
+    ) -> JsResult<bool> {
+        if !target.is_object_like() {
+            return Err(JsError::type_error("Target must be an object"));
+        }
+        let PropertyDescriptor {
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        } = desc;
+        let root_mark = self.temp_roots_mark();
+        for v in [value, get, set].into_iter().flatten() {
+            self.push_temp_root(v);
+        }
+        let res = (|| -> JsResult<bool> {
+            if let Some(oid) = target.as_obj_id()
+                && self.is_proxy_obj(oid)
+            {
+                let desc_obj = JsValue::from_obj_id(self.alloc_descriptor_obj(desc));
+                self.push_temp_root(desc_obj);
+                return self.proxy_define_property(invoker, oid, key, desc_obj);
+            }
+            let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
                 return self.object_define_own_property_invoker(
                     invoker,
