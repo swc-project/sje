@@ -6,7 +6,7 @@ use sje_runtime::{ExecutionLimits, Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
-use crate::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, RUNTIME_SYMBOLS};
+use crate::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, PureCtorMruCache, RUNTIME_SYMBOLS};
 
 /// Name of the [`LinkedModule`] data symbol that a native object file defines.
 pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
@@ -184,6 +184,7 @@ pub unsafe fn execute_native(
 
     let consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
     let str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
+    let global_cache_ptr = vm.prepared().global_cache().as_ptr();
     let ics_ptrs_vec = vm.ic_table_ptrs();
     let fast_arrays_ptr = heap.fast_arrays.as_ptr();
     let fast_objects_ptr = heap.fast_objects.as_ptr();
@@ -192,6 +193,7 @@ pub unsafe fn execute_native(
     let heap_ptr = heap as *mut Heap;
     let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
     let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
+    let globals_version_ptr = unsafe { &raw const (*heap_ptr).globals_version };
     let upvalues_ptr = unsafe { (*heap_ptr).upvalues.as_mut_ptr() as *mut u64 };
 
     let mut ctx = AotContext {
@@ -210,6 +212,9 @@ pub unsafe fn execute_native(
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),
         native_stack_bytes: 0,
+        global_cache_ptr,
+        globals_version_ptr,
+        pure_ctor_mru: PureCtorMruCache::EMPTY,
     };
 
     // SAFETY: The caller guarantees that `entry` is the native entry function

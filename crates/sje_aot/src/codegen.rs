@@ -2143,12 +2143,14 @@ enum Helper {
     CallKnown,
     CallSpread,
     Construct,
+    Construct1,
+    Construct2,
     Throw,
     GcSafepoint,
     DirectEval,
 }
 
-const HELPER_COUNT: usize = 62;
+const HELPER_COUNT: usize = 64;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2377,6 +2379,12 @@ impl HelperTable {
             Helper::Construct => (
                 "sje_rt_construct",
                 &[ptr_ty, i64t, ptr_ty, i32t],
+                Some(i64t),
+            ),
+            Helper::Construct1 => ("sje_rt_construct_1", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::Construct2 => (
+                "sje_rt_construct_2",
+                &[ptr_ty, i64t, i64t, i64t],
                 Some(i64t),
             ),
             Helper::Throw => ("sje_rt_throw", &[ptr_ty, i64t], Some(i64t)),
@@ -5814,8 +5822,10 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
         match instr {
             Instr::Call { argc, .. }
             | Instr::DirectEval { argc, .. }
-            | Instr::CallKnown { argc, .. }
-            | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            | Instr::CallKnown { argc, .. } => max_args = max_args.max(u32::from(argc)),
+            Instr::Construct { argc, .. } if argc > 2 => {
+                max_args = max_args.max(u32::from(argc));
+            }
             Instr::CallMethod { argc, .. } if argc > 1 => {
                 max_args = max_args.max(u32::from(argc));
             }
@@ -7784,13 +7794,33 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
-                let h = refs.helper(b.func, Helper::Construct)?;
                 let c = b.use_var(vars[callee as usize]);
-                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
-                let cnt = b.ins().iconst(types::I32, argc as i64);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
-                let res = b.inst_results(call)[0];
+                let res = match argc {
+                    1 => {
+                        let a0 = b.use_var(vars[args_start as usize]);
+                        let h = refs.helper(b.func, Helper::Construct1)?;
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, a0]);
+                        b.inst_results(call)[0]
+                    }
+                    2 => {
+                        let a0 = b.use_var(vars[args_start as usize]);
+                        let a1 = b.use_var(vars[args_start as usize + 1]);
+                        let h = refs.helper(b.func, Helper::Construct2)?;
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, a0, a1]);
+                        b.inst_results(call)[0]
+                    }
+                    _ => {
+                        let h = refs.helper(b.func, Helper::Construct)?;
+                        let ptr =
+                            store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                        let cnt = b.ins().iconst(types::I32, argc as i64);
+                        roots.spill(&mut b);
+                        let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
+                        b.inst_results(call)[0]
+                    }
+                };
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }

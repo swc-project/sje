@@ -284,6 +284,23 @@ mod object_tests {
         );
         assert!(has_symbol(&method2, "sje_rt_call_method"));
         assert!(!has_symbol(&method2, "sje_rt_call_method_1"));
+
+        let ctor1 = emit("function Box(x) { this.x = x; }\nnew Box(1);");
+        assert!(has_symbol(&ctor1, "sje_rt_construct_1"));
+        assert!(!has_symbol(&ctor1, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor1, "sje_rt_construct_2"));
+
+        let ctor2 = emit("function Point(x, y) { this.x = x; this.y = y; }\nnew Point(1, 2);");
+        assert!(has_symbol(&ctor2, "sje_rt_construct_2"));
+        assert!(!has_symbol(&ctor2, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor2, "sje_rt_construct_1"));
+
+        let ctor3 = emit(
+            "function Vec3(x, y, z) { this.x = x; this.y = y; this.z = z; }\nnew Vec3(1, 2, 3);",
+        );
+        assert!(has_symbol(&ctor3, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor3, "sje_rt_construct_1"));
+        assert!(!has_symbol(&ctor3, "sje_rt_construct_2"));
     }
 
     #[test]
@@ -3360,6 +3377,79 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn construct_mru_and_global_cache_invalidation() {
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nlet sum = 0; for (let i = 0; i < 20; i++) sum += new Box(i).x; const extra = new Box(7, 99); [sum, extra.x, Object.keys(extra).join(':')].join(',');",
+        );
+        assert_eq!(vm, "190,7,x");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nBox.prototype.tag = 'a';\nlet before = null; for (let i = 0; i < 8; i++) before = new Box(i);\nconst nextProto = { tag: 'b' }; Box.prototype = nextProto;\nlet after = null; for (let i = 0; i < 8; i++) after = new Box(i + 10);\n[before.x, before.tag, before instanceof Box, after.x, after.tag, Object.getPrototypeOf(after) === nextProto].join(',');",
+        );
+        assert_eq!(vm, "7,a,false,17,b,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.sum = function() { return this.x + this.y; };\nlet p1 = null; for (let i = 0; i < 8; i++) p1 = new Point(i, i + 1);\nconst p2Proto = { sum() { return this.x * 10 + this.y; } }; Point.prototype = p2Proto;\nlet p2 = null; for (let i = 0; i < 8; i++) p2 = new Point(i, i + 2);\n[p1.sum(), p1 instanceof Point, p2.sum(), p2 instanceof Point, Object.getPrototypeOf(p2) === p2Proto].join(',');",
+        );
+        assert_eq!(vm, "15,false,79,true,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfor (let i = 0; i < 5; i++) new Point(i, i);\nlet seen = 0; Point.prototype = { set x(v) { seen += v; this._x = v; }, get x() { return this._x; } };\nconst p = new Point(12, 34); [p.x, p.y, seen, p.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "12,34,12,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfunction Pair(a, b) { this.a = a; this.b = b; }\nlet total = 0; for (let i = 0; i < 10; i++) { const p = new Point(i, 1); const q = new Pair(2, i); total += p.x + p.y + q.a + q.b; } total;",
+        );
+        assert_eq!(vm, "120");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Box(x) { this.x = x; }\nlet last = null; for (let i = 0; i < 300; i++) last = new Box({ n: i }); last.x.n;",
+            8,
+        );
+        assert_eq!(out, "299");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function makeCtor(mode) { return mode ? function A(x, y) { this.x = x; this.y = y; } : function B(x, y) { this.x = x + 100; this.y = y + 100; }; }\nlet sum = 0; for (let i = 0; i < 200; i++) { const C = makeCtor(i % 2 === 0); const o = new C(i, 1); sum += o.x + o.y; } sum;",
+            8,
+        );
+        assert_eq!(out, "40100");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both_native(
+            "var g = 1;\nfunction readG() { let s = 0; for (let i = 0; i < 5; i++) s += g; return s; }\nconst a = readG(); g = 10; const b = readG(); g = 100; const c = readG(); [a, b, c].join(',');",
+        );
+        assert_eq!(vm, "5,50,500");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfunction make(x, y) { return new Point(x, y); }\nlet a = null; for (let i = 0; i < 5; i++) a = make(i, i + 1);\nPoint = function(x, y) { this.x = x * 10; this.y = y * 10; };\nconst b = make(3, 4); [a.x, a.y, b.x, b.y].join(',');",
+        );
+        assert_eq!(vm, "4,5,30,40");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "var g = 2;\nfunction readG() { return g; }\nconst a = readG(); eval('var dyn1 = 1, dyn2 = 2, dyn3 = 3, dyn4 = 4, dyn5 = 5; g = 9;'); const b = readG(); [a, b].join(',');",
+        );
+        assert_eq!(vm, "2,9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function readMissing() { return missingGlobalForCacheTest; }\nlet errName = 'none'; try { readMissing(); } catch (e) { errName = e.name; } errName;",
+        );
+        assert_eq!(vm, "ReferenceError");
+        assert_eq!(vm, aot);
     }
 
     #[test]
