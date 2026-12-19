@@ -1,6 +1,13 @@
 //! Contiguous slab heap, string interner, closures, collections, and mark-and-sweep GC.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    fmt,
+    mem::MaybeUninit,
+    ptr::NonNull,
+    rc::{Rc, Weak},
+    time::Instant,
+};
 
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -175,42 +182,499 @@ impl UpvalueId {
 }
 
 /// Heap-allocated mutable cell shared by closures capturing the same variable.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct UpvalueCell {
     pub value: JsValue,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<UpvalueCell>() == 8);
+    assert!(core::mem::offset_of!(UpvalueCell, value) == 0);
+    assert!(core::mem::size_of::<UpvalueId>() == 4);
+};
+
+/// Maximum byte length of a non-interned string stored in [`StringArena`].
+pub(crate) const STRING_ARENA_MAX_LEN: usize = 256;
+
+/// Size of each bump-allocated byte chunk in [`StringArena`] (64 KiB).
+const STRING_ARENA_CHUNK_SIZE: usize = 64 * 1024;
+
+pub(crate) const STR_FLAG_ASCII: u32 = 1 << 31;
+const STR_FLAG_INTERNED: u32 = 1 << 30;
+const STR_FLAG_ARENA: u32 = 1 << 29;
+const STR_CHUNK_MASK: u32 = (1 << 29) - 1;
+
 /// Heap-allocated JavaScript string with cached ASCII flag.
-#[derive(Clone, Debug)]
+///
+/// Stores a direct non-null UTF-8 byte pointer and byte length so `as_str()`
+/// has zero branches and `Option<JsString>` occupies 16 bytes via the `NonNull`
+/// niche. Short dynamic strings point into [`StringArena`] chunks; longer and
+/// interned strings own an exact-sized `Box<[u8]>`.
 pub struct JsString {
-    pub data: String,
-    pub is_ascii: bool,
-    pub interned: bool,
+    ptr: NonNull<u8>,
+    len: u32,
+    meta: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<JsString>>() == 16);
+
+impl fmt::Debug for JsString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsString")
+            .field("data", &self.as_str())
+            .field("is_ascii", &self.is_ascii())
+            .field("interned", &self.is_interned())
+            .finish()
+    }
+}
+
+impl Drop for JsString {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.is_arena() && self.len > 0 {
+            // SAFETY: Non-arena `JsString` with `len > 0` owns a `Box<[u8]>` of exact
+            // length `self.len` produced via `Box::into_raw`.
+            unsafe {
+                let slice =
+                    core::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize);
+                drop(Box::from_raw(slice));
+            }
+        }
+    }
 }
 
 impl JsString {
     #[inline]
     pub fn new(data: String, interned: bool) -> Self {
         let is_ascii = simd_str::is_ascii(data.as_bytes());
+        Self::from_owned_with_ascii(data, is_ascii, interned)
+    }
+
+    #[inline]
+    fn empty_with_flags(is_ascii: bool, interned: bool) -> Self {
+        let mut meta = 0u32;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        if interned {
+            meta |= STR_FLAG_INTERNED;
+        }
         Self {
-            data,
-            is_ascii,
-            interned,
+            ptr: NonNull::dangling(),
+            len: 0,
+            meta,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_owned_with_ascii(data: String, is_ascii: bool, interned: bool) -> Self {
+        let len = data.len();
+        if len == 0 {
+            return Self::empty_with_flags(is_ascii, interned);
+        }
+        let len_u32 = u32::try_from(len).expect("string length exceeds u32::MAX");
+        let boxed: Box<[u8]> = data.into_bytes().into_boxed_slice();
+        let raw = Box::into_raw(boxed) as *mut u8;
+        let mut meta = 0u32;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        if interned {
+            meta |= STR_FLAG_INTERNED;
+        }
+        Self {
+            // SAFETY: `Box::into_raw` on a non-empty boxed slice is non-null.
+            ptr: unsafe { NonNull::new_unchecked(raw) },
+            len: len_u32,
+            meta,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_owned_bytes(bytes: &[u8], is_ascii: bool, interned: bool) -> Self {
+        if bytes.is_empty() {
+            return Self::empty_with_flags(is_ascii, interned);
+        }
+        let len_u32 = u32::try_from(bytes.len()).expect("string length exceeds u32::MAX");
+        let boxed: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+        let raw = Box::into_raw(boxed) as *mut u8;
+        let mut meta = 0u32;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        if interned {
+            meta |= STR_FLAG_INTERNED;
+        }
+        Self {
+            // SAFETY: `Box::into_raw` on a non-empty boxed slice is non-null.
+            ptr: unsafe { NonNull::new_unchecked(raw) },
+            len: len_u32,
+            meta,
         }
     }
 
     #[inline(always)]
+    fn from_arena(
+        ptr: NonNull<u8>,
+        len: usize,
+        chunk_id: u32,
+        is_ascii: bool,
+        interned: bool,
+    ) -> Self {
+        debug_assert!(len > 0 && len <= STRING_ARENA_MAX_LEN);
+        debug_assert!(chunk_id <= STR_CHUNK_MASK);
+        let mut meta = STR_FLAG_ARENA | chunk_id;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        if interned {
+            meta |= STR_FLAG_INTERNED;
+        }
+        Self {
+            ptr,
+            len: len as u32,
+            meta,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` readable UTF-8 bytes for the lifetime
+        // of `self` (either an owned `Box<[u8]>`, `NonNull::dangling()` for `len == 0`, or
+        // a live chunk in `Heap::string_arena`).
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+    }
+
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
-        &self.data
+        // SAFETY: Every `JsString` constructor only stores valid UTF-8 bytes.
+        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn is_ascii(&self) -> bool {
+        (self.meta & STR_FLAG_ASCII) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_interned(&self) -> bool {
+        (self.meta & STR_FLAG_INTERNED) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_meta(&self) -> u32 {
+        self.meta
+    }
+
+    #[inline(always)]
+    fn is_arena(&self) -> bool {
+        (self.meta & STR_FLAG_ARENA) != 0
+    }
+
+    #[inline(always)]
+    fn chunk_id(&self) -> u32 {
+        debug_assert!(self.is_arena());
+        self.meta & STR_CHUNK_MASK
+    }
+
+    #[inline(always)]
+    fn set_interned(&mut self) {
+        self.meta |= STR_FLAG_INTERNED;
+    }
+
+    #[inline(always)]
+    fn set_chunk_id(&mut self, chunk_id: u32) {
+        debug_assert!(self.is_arena());
+        debug_assert!(chunk_id <= STR_CHUNK_MASK);
+        self.meta = (self.meta & !STR_CHUNK_MASK) | chunk_id;
     }
 
     /// Length in UTF-16 code units per ECMAScript semantics.
     #[inline]
     pub fn utf16_len(&self) -> usize {
-        if self.is_ascii {
-            self.data.len()
+        if self.is_ascii() {
+            self.len as usize
         } else {
-            self.data.encode_utf16().count()
+            self.as_str().encode_utf16().count()
+        }
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst` inline without calling libc `memcpy`
+/// for short slices (`len <= 32`), using overlapping unaligned fixed-width loads/stores.
+///
+/// # Safety
+/// - `src` must be valid for reads of `len` bytes.
+/// - `dst` must be valid for writes of `len` bytes.
+/// - `src..src+len` and `dst..dst+len` must not overlap.
+#[inline(always)]
+pub(crate) unsafe fn copy_short_nonoverlapping(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe {
+        if len <= 16 {
+            if len >= 8 {
+                let first = src.cast::<u64>().read_unaligned();
+                let last = src.add(len - 8).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(first);
+                dst.add(len - 8).cast::<u64>().write_unaligned(last);
+            } else if len >= 4 {
+                let first = src.cast::<u32>().read_unaligned();
+                let last = src.add(len - 4).cast::<u32>().read_unaligned();
+                dst.cast::<u32>().write_unaligned(first);
+                dst.add(len - 4).cast::<u32>().write_unaligned(last);
+            } else if len >= 2 {
+                let first = src.cast::<u16>().read_unaligned();
+                let last = src.add(len - 2).cast::<u16>().read_unaligned();
+                dst.cast::<u16>().write_unaligned(first);
+                dst.add(len - 2).cast::<u16>().write_unaligned(last);
+            } else if len == 1 {
+                *dst = *src;
+            }
+        } else if len <= 32 {
+            let v0 = src.cast::<u128>().read_unaligned();
+            let v1 = src.add(len - 16).cast::<u128>().read_unaligned();
+            dst.cast::<u128>().write_unaligned(v0);
+            dst.add(len - 16).cast::<u128>().write_unaligned(v1);
+        } else {
+            core::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+}
+
+struct StringArenaChunk {
+    ptr: NonNull<u8>,
+    live_count: u32,
+    live_bytes: u32,
+}
+
+/// Chunked bump allocator for short dynamic string payloads (`<= STRING_ARENA_MAX_LEN`).
+///
+/// Each chunk is an independent `Box<[MaybeUninit<u8>]>` of `STRING_ARENA_CHUNK_SIZE`
+/// bytes so growing the chunk list never moves existing string bytes. During GC sweep,
+/// empty chunks are reset or freed immediately, and sparse chunks (`< 25%` live) are
+/// evacuated into fresh space so long-running programs never retain fragmented chunks.
+struct StringArena {
+    chunks: Vec<Option<StringArenaChunk>>,
+    free_chunk_ids: Vec<u32>,
+    cached_chunk: Option<NonNull<u8>>,
+    cur_chunk_id: u32,
+    cur_ptr: *mut u8,
+    cur_rem: usize,
+    cur_live_count: u32,
+    cur_live_bytes: u32,
+    has_pending_releases: bool,
+}
+
+impl StringArena {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            free_chunk_ids: Vec::new(),
+            cached_chunk: None,
+            cur_chunk_id: u32::MAX,
+            cur_ptr: core::ptr::null_mut(),
+            cur_rem: 0,
+            cur_live_count: 0,
+            cur_live_bytes: 0,
+            has_pending_releases: false,
+        }
+    }
+
+    #[inline]
+    fn drop_raw_chunk(ptr: NonNull<u8>) {
+        // SAFETY: Every chunk pointer came from `Box::into_raw(Box::new_uninit_slice(STRING_ARENA_CHUNK_SIZE))`.
+        unsafe {
+            let slice = core::ptr::slice_from_raw_parts_mut(
+                ptr.as_ptr().cast::<MaybeUninit<u8>>(),
+                STRING_ARENA_CHUNK_SIZE,
+            );
+            drop(Box::from_raw(slice));
+        }
+    }
+
+    #[inline]
+    fn recycle_or_drop_chunk(&mut self, ptr: NonNull<u8>) {
+        if self.cached_chunk.is_none() {
+            self.cached_chunk = Some(ptr);
+        } else {
+            Self::drop_raw_chunk(ptr);
+        }
+    }
+
+    #[inline(always)]
+    fn alloc_bytes(&mut self, len: usize) -> (NonNull<u8>, u32) {
+        debug_assert!(len > 0 && len <= STRING_ARENA_MAX_LEN);
+        if len <= self.cur_rem {
+            let ptr = self.cur_ptr;
+            // SAFETY: `len <= self.cur_rem`, so `ptr..ptr.add(len)` lies within the current chunk.
+            unsafe {
+                self.cur_ptr = ptr.add(len);
+                self.cur_rem -= len;
+                self.cur_live_count += 1;
+                self.cur_live_bytes += len as u32;
+                return (NonNull::new_unchecked(ptr), self.cur_chunk_id);
+            }
+        }
+        self.alloc_bytes_slow(len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_bytes_slow(&mut self, len: usize) -> (NonNull<u8>, u32) {
+        self.flush_current();
+        let chunk_ptr = if let Some(ptr) = self.cached_chunk.take() {
+            ptr
+        } else {
+            let boxed = Box::<[MaybeUninit<u8>]>::new_uninit_slice(STRING_ARENA_CHUNK_SIZE);
+            let raw = Box::into_raw(boxed) as *mut u8;
+            // SAFETY: `Box::into_raw` for a non-empty boxed slice is non-null.
+            unsafe { NonNull::new_unchecked(raw) }
+        };
+        let raw = chunk_ptr.as_ptr();
+        let chunk = StringArenaChunk {
+            ptr: chunk_ptr,
+            live_count: 0,
+            live_bytes: 0,
+        };
+        let chunk_id = if let Some(id) = self.free_chunk_ids.pop() {
+            self.chunks[id as usize] = Some(chunk);
+            id
+        } else {
+            let id = self.chunks.len();
+            assert!(id <= STR_CHUNK_MASK as usize, "string arena exhausted");
+            self.chunks.push(Some(chunk));
+            id as u32
+        };
+        self.cur_chunk_id = chunk_id;
+        // SAFETY: `len <= STRING_ARENA_MAX_LEN < STRING_ARENA_CHUNK_SIZE`.
+        self.cur_ptr = unsafe { raw.add(len) };
+        self.cur_rem = STRING_ARENA_CHUNK_SIZE - len;
+        self.cur_live_count = 1;
+        self.cur_live_bytes = len as u32;
+        (chunk_ptr, chunk_id)
+    }
+
+    #[inline]
+    fn flush_current(&mut self) {
+        if self.cur_chunk_id != u32::MAX
+            && let Some(chunk) = self.chunks[self.cur_chunk_id as usize].as_mut()
+        {
+            chunk.live_count = self.cur_live_count;
+            chunk.live_bytes = self.cur_live_bytes;
+        }
+    }
+
+    #[inline]
+    fn release_string_live(&mut self, chunk_id: u32, len: usize) {
+        self.has_pending_releases = true;
+        if chunk_id == self.cur_chunk_id {
+            self.cur_live_count -= 1;
+            self.cur_live_bytes -= len as u32;
+        } else if let Some(chunk) = self.chunks[chunk_id as usize].as_mut() {
+            chunk.live_count -= 1;
+            chunk.live_bytes -= len as u32;
+        }
+    }
+
+    #[inline]
+    fn release_string_flushed(&mut self, chunk_id: u32, len: usize) {
+        self.has_pending_releases = true;
+        if let Some(chunk) = self.chunks[chunk_id as usize].as_mut() {
+            chunk.live_count -= 1;
+            chunk.live_bytes -= len as u32;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaim_and_compact(&mut self, strings: &mut [Option<JsString>]) {
+        self.has_pending_releases = false;
+        let mut sparse_count = 0usize;
+        let mut sparse_chunks: Vec<bool> = Vec::new();
+        let num_chunks = self.chunks.len();
+
+        for cid in 0..num_chunks {
+            let Some(chunk) = self.chunks[cid].as_mut() else {
+                continue;
+            };
+            if chunk.live_count == 0 {
+                if cid as u32 == self.cur_chunk_id {
+                    self.cur_ptr = chunk.ptr.as_ptr();
+                    self.cur_rem = STRING_ARENA_CHUNK_SIZE;
+                    self.cur_live_count = 0;
+                    self.cur_live_bytes = 0;
+                } else {
+                    let removed = self.chunks[cid].take().expect("checked Some");
+                    self.recycle_or_drop_chunk(removed.ptr);
+                    self.free_chunk_ids.push(cid as u32);
+                }
+            } else if cid as u32 == self.cur_chunk_id {
+                self.cur_live_count = chunk.live_count;
+                self.cur_live_bytes = chunk.live_bytes;
+            } else if (chunk.live_bytes as usize) < STRING_ARENA_CHUNK_SIZE / 4 {
+                if sparse_chunks.is_empty() {
+                    sparse_chunks.resize(num_chunks, false);
+                }
+                sparse_chunks[cid] = true;
+                sparse_count += 1;
+            }
+        }
+
+        if sparse_count < 2 {
+            return;
+        }
+
+        for js_str in strings.iter_mut().flatten() {
+            if !js_str.is_arena() {
+                continue;
+            }
+            let old_cid = js_str.chunk_id() as usize;
+            if old_cid < sparse_chunks.len() && sparse_chunks[old_cid] {
+                let len = js_str.len();
+                let (new_ptr, new_cid) = self.alloc_bytes(len);
+                // SAFETY: `old_cid` is a non-current sparse chunk, so `alloc_bytes`
+                // returns disjoint memory in another chunk.
+                unsafe {
+                    copy_short_nonoverlapping(js_str.ptr.as_ptr(), new_ptr.as_ptr(), len);
+                }
+                js_str.ptr = new_ptr;
+                js_str.set_chunk_id(new_cid);
+            }
+        }
+
+        for (cid, &is_sparse) in sparse_chunks.iter().enumerate() {
+            if is_sparse && let Some(removed) = self.chunks[cid].take() {
+                self.recycle_or_drop_chunk(removed.ptr);
+                self.free_chunk_ids.push(cid as u32);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_chunk_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.is_some()).count()
+    }
+}
+
+impl Drop for StringArena {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.cached_chunk.take() {
+            Self::drop_raw_chunk(ptr);
+        }
+        for slot in &mut self.chunks {
+            if let Some(chunk) = slot.take() {
+                Self::drop_raw_chunk(chunk.ptr);
+            }
         }
     }
 }
@@ -375,6 +839,9 @@ impl Drop for ObjectSlotPool {
 /// so plain object allocations and IC lookups stay compact and cache-friendly.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRareData {
+    /// Rust state owned by this object. Use persistent handles for any JS values
+    /// in the payload, as the collector cannot trace arbitrary Rust types.
+    host_data: Option<Rc<dyn std::any::Any>>,
     pub dict: Option<FxHashMap<StrId, JsValue>>,
     pub dict_order: Option<Vec<StrId>>,
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
@@ -396,8 +863,8 @@ const OBJ_FLAG_FROZEN: u8 = 1 << 2;
 const OBJ_FLAG_HAS_DICT: u8 = 1 << 3;
 const OBJ_FLAG_HAS_ATTRS: u8 = 1 << 4;
 const OBJ_FLAG_HAS_EXOTIC: u8 = 1 << 5;
-const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
-    OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_ATTRS | OBJ_FLAG_HAS_EXOTIC;
+/// Flags that make an object intercept a child's set of any key.
+const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 = OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_EXOTIC;
 
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 ///
@@ -427,13 +894,30 @@ const _: () = {
 impl JsObject {
     #[inline(always)]
     fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
+        Self::new_inline_with_shape(
+            prototype,
+            inline_block,
+            slots_ptr,
+            ShapeTable::EMPTY_SHAPE_ID,
+            0,
+        )
+    }
+
+    #[inline(always)]
+    fn new_inline_with_shape(
+        prototype: Option<ObjId>,
+        inline_block: u32,
+        slots_ptr: *mut JsValue,
+        shape_id: u32,
+        slot_len: u8,
+    ) -> Self {
         Self {
             slots_ptr,
             rare: None,
             prototype,
-            shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            shape_id,
             inline_block,
-            slot_len: 0,
+            slot_len,
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
@@ -573,11 +1057,27 @@ impl JsObject {
         self.flags & OBJ_FLAG_HAS_EXOTIC != 0
     }
 
-    /// Returns `true` if this object may carry an inherited setter, non-writable
-    /// data property, or exotic behavior that can intercept a child property set.
+    /// Returns `true` when own properties live in shape slots and reads have no exotic
+    /// behavior. Unlike [`Self::is_fast_shape`], the object may have non-default
+    /// property attributes or integrity flags.
     #[inline(always)]
-    pub fn may_intercept_proto_set(&self) -> bool {
-        self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0
+    pub fn is_slot_backed(&self) -> bool {
+        self.flags & (OBJ_FLAG_HAS_DICT | OBJ_FLAG_HAS_EXOTIC) == 0
+    }
+
+    /// Returns `true` if this object may intercept a child's set of `key`: it is
+    /// frozen or exotic, or it has `key` as an accessor or non-writable data property.
+    ///
+    /// Every change to property attributes bumps [`Heap::proto_set_version`], so
+    /// a cache that relies on this answer stays valid until the next bump.
+    #[inline]
+    pub fn may_intercept_proto_set_of(&self, key: PropKey) -> bool {
+        if self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0 {
+            return true;
+        }
+        self.attrs()
+            .and_then(|m| m.get(&key))
+            .is_some_and(|a| a.kind != PropKind::Data { writable: true })
     }
 
     #[inline(always)]
@@ -723,6 +1223,11 @@ pub struct JsSet {
     pub entries: Vec<Option<JsValue>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[SetData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
@@ -791,6 +1296,19 @@ pub struct WellKnownSymbols {
     pub async_dispose: SymId,
 }
 
+/// Names of the NativeError constructors (ECMA-262 20.5.5), plus `AggregateError` and
+/// `SuppressedError`, in the order of [`BuiltinPrototypes::native_error_protos`].
+pub const NATIVE_ERROR_NAMES: [&str; 8] = [
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "AggregateError",
+    "SuppressedError",
+];
+
 /// Built-in prototype object handles.
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinPrototypes {
@@ -823,6 +1341,8 @@ pub struct BuiltinPrototypes {
     pub date_proto: ObjId,
     /// Prototypes of the Temporal types, indexed by `temporal::Kind`.
     pub temporal_protos: [ObjId; crate::temporal::KIND_COUNT],
+    /// Prototypes of the errors named in [`NATIVE_ERROR_NAMES`], in the same order.
+    pub native_error_protos: [ObjId; 8],
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -895,10 +1415,30 @@ pub struct BuiltinIterFns {
     pub next_key: Option<StrId>,
 }
 
+/// A host root that can outlive its heap without keeping the heap alive.
+#[derive(Clone)]
+pub struct Persistent {
+    owner: Weak<()>,
+    value: Rc<JsValue>,
+}
+
+impl Persistent {
+    /// Returns the value only when the supplied heap owns this root.
+    pub fn get(&self, heap: &Heap) -> Option<JsValue> {
+        let owner = heap.host_owner.as_ref()?;
+        Weak::ptr_eq(&self.owner, &Rc::downgrade(owner)).then_some(*self.value)
+    }
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
+    pub(crate) execution: Option<Box<crate::limits::ExecutionState>>,
     pub shapes: ShapeTable,
-    pub strings: Vec<Option<JsString>>,
+    // `strings` MUST be declared before `string_arena` so `JsString` entries drop
+    // before the arena chunks they may reference. Kept crate-private so callers
+    // cannot move an arena-backed `JsString` out of its owning `Heap`.
+    pub(crate) strings: Vec<Option<JsString>>,
+    string_arena: StringArena,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
@@ -916,7 +1456,8 @@ pub struct Heap {
     pub closures: Vec<Option<JsClosure>>,
     free_closures: Vec<u32>,
 
-    pub upvalues: Vec<Option<UpvalueCell>>,
+    pub upvalues: Vec<UpvalueCell>,
+    upvalue_live: Vec<bool>,
     free_upvalues: Vec<u32>,
 
     pub native_fns: Vec<NativeFnEntry>,
@@ -985,6 +1526,8 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    host_owner: Option<Rc<()>>,
+    host_roots: Vec<Weak<JsValue>>,
     /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
     pub(crate) active_array_joins: Vec<ArrId>,
     /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
@@ -1078,6 +1621,8 @@ impl Heap {
         let map_proto = alloc_proto(Some(object_proto));
         let set_proto = alloc_proto(Some(object_proto));
         let error_proto = alloc_proto(Some(object_proto));
+        let native_error_protos =
+            [(); NATIVE_ERROR_NAMES.len()].map(|()| alloc_proto(Some(error_proto)));
         let iterator_proto = alloc_proto(Some(object_proto));
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
@@ -1139,8 +1684,10 @@ impl Heap {
         };
 
         Self {
+            execution: None,
             shapes: ShapeTable::new(),
             strings,
+            string_arena: StringArena::new(),
             intern_map,
             free_strings: Vec::new(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
@@ -1154,6 +1701,7 @@ impl Heap {
             closures: Vec::with_capacity(128),
             free_closures: Vec::new(),
             upvalues: Vec::with_capacity(64),
+            upvalue_live: Vec::with_capacity(64),
             free_upvalues: Vec::new(),
             native_fns: Vec::with_capacity(128),
             maps: Vec::new(),
@@ -1198,6 +1746,7 @@ impl Heap {
                 typed_array_protos,
                 date_proto,
                 temporal_protos,
+                native_error_protos,
             },
             object_ctor: None,
             global_obj,
@@ -1225,10 +1774,28 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            host_owner: None,
+            host_roots: Vec::new(),
             active_array_joins: Vec::new(),
             error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
+    }
+
+    /// Keeps a value alive until the host drops the last copy of its handle.
+    pub fn persist(&mut self, value: JsValue) -> Persistent {
+        let owner = Rc::downgrade(self.host_owner.get_or_insert_with(Default::default));
+        let value = Rc::new(value);
+        if value.is_heap_ref() {
+            // Hosts can make and drop handles without allocating in the JS heap.
+            // Prune dead entries even when no collection occurs between calls.
+            if self.host_roots.len() == self.host_roots.capacity() {
+                self.host_roots.retain(|root| root.strong_count() != 0);
+                self.host_roots.reserve(self.host_roots.len() / 2);
+            }
+            self.host_roots.push(Rc::downgrade(&value));
+        }
+        Persistent { owner, value }
     }
 
     /// Pushes a temporary GC root and returns the previous stack length.
@@ -1273,12 +1840,6 @@ impl Heap {
         self.captured_output.as_deref().unwrap_or(&[])
     }
 
-    /// Looks up an already-interned string without allocating.
-    #[inline]
-    pub(crate) fn lookup_intern(&self, s: &str) -> Option<StrId> {
-        self.intern_map.get(s).copied()
-    }
-
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
     #[inline]
     pub fn intern(&mut self, s: &str) -> StrId {
@@ -1294,17 +1855,26 @@ impl Heap {
     #[inline]
     pub fn intern_str_id(&mut self, sid: StrId) -> StrId {
         let s = self.get_string(sid);
-        if s.interned {
+        if s.is_interned() {
             return sid;
         }
-        if let Some(&id) = self.intern_map.get(s.data.as_str()) {
+        if let Some(&id) = self.intern_map.get(s.as_str()) {
             return id;
         }
-        let key = s.data.clone();
-        self.strings[sid.index()]
-            .as_mut()
-            .expect("valid StrId")
-            .interned = true;
+        let key = s.as_str().to_owned();
+        let is_ascii = s.is_ascii();
+        if s.is_arena() {
+            let chunk_id = s.chunk_id();
+            let len = s.len();
+            let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
+            self.strings[sid.index()] = Some(owned);
+            self.string_arena.release_string_live(chunk_id, len);
+        } else {
+            self.strings[sid.index()]
+                .as_mut()
+                .expect("valid StrId")
+                .set_interned();
+        }
         self.intern_map.insert(key, sid);
         sid
     }
@@ -1325,11 +1895,7 @@ impl Heap {
         if s.is_empty() {
             return self.well_known.empty;
         }
-        self.alloc_string_raw(JsString {
-            data: s,
-            is_ascii,
-            interned: false,
-        })
+        self.alloc_string_raw(JsString::from_owned_with_ascii(s, is_ascii, false))
     }
 
     /// Allocates a runtime string from a borrowed slice without interning so
@@ -1339,20 +1905,211 @@ impl Heap {
         if s.is_empty() {
             return self.well_known.empty;
         }
-        self.alloc_string_raw(JsString::new(s.to_owned(), false))
+        let is_ascii = simd_str::is_ascii(s.as_bytes());
+        self.alloc_str_with_ascii(s, is_ascii)
     }
 
     /// Allocates a runtime string from a borrowed slice when ASCII status is already known.
     #[inline]
     pub fn alloc_str_with_ascii(&mut self, s: &str, is_ascii: bool) -> StrId {
-        if s.is_empty() {
+        let len = s.len();
+        if len == 0 {
             return self.well_known.empty;
         }
-        self.alloc_string_raw(JsString {
-            data: s.to_owned(),
-            is_ascii,
-            interned: false,
-        })
+        if len <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(len);
+            // SAFETY: `dst` points to `len` freshly bump-allocated bytes disjoint from `s`.
+            unsafe {
+                copy_short_nonoverlapping(s.as_ptr(), dst.as_ptr(), len);
+            }
+            return self
+                .alloc_arena_string_raw(JsString::from_arena(dst, len, chunk_id, is_ascii, false));
+        }
+        self.alloc_string_raw(JsString::from_owned_bytes(s.as_bytes(), is_ascii, false))
+    }
+
+    /// Allocates a new string by concatenating two valid UTF-8 byte slices directly
+    /// into [`StringArena`] when `a_len + b_len <= STRING_ARENA_MAX_LEN`.
+    ///
+    /// # Safety
+    /// - `a_ptr..a_ptr+a_len` and `b_ptr..b_ptr+b_len` must be valid readable UTF-8
+    ///   byte ranges that remain valid across `self.string_arena` and `self.strings`
+    ///   growth (e.g. stack buffers or existing `JsString` backing buffers).
+    /// - `is_ascii` must accurately reflect whether all concatenated bytes are `< 0x80`.
+    #[inline]
+    pub(crate) unsafe fn alloc_concat_two_raw(
+        &mut self,
+        a_ptr: *const u8,
+        a_len: usize,
+        b_ptr: *const u8,
+        b_len: usize,
+        is_ascii: bool,
+    ) -> StrId {
+        let total = a_len.checked_add(b_len).expect("string length overflow");
+        if total == 0 {
+            return self.well_known.empty;
+        }
+        if total <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
+            // SAFETY: `dst` points to `total` freshly bump-allocated bytes disjoint from
+            // `a_ptr` and `b_ptr`.
+            unsafe {
+                copy_short_nonoverlapping(a_ptr, dst.as_ptr(), a_len);
+                copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(a_len), b_len);
+            }
+            return self.alloc_arena_string_raw(JsString::from_arena(
+                dst, total, chunk_id, is_ascii, false,
+            ));
+        }
+        let mut out = Vec::<u8>::with_capacity(total);
+        // SAFETY: `out` has capacity >= `total`, and `a` + `b` are valid UTF-8.
+        unsafe {
+            let dst = out.as_mut_ptr();
+            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
+            core::ptr::copy_nonoverlapping(b_ptr, dst.add(a_len), b_len);
+            out.set_len(total);
+            let s = String::from_utf8_unchecked(out);
+            self.alloc_string_with_ascii(s, is_ascii)
+        }
+    }
+
+    /// Allocates a new string by concatenating `sa_id` with base-10 `n` directly
+    /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
+    #[inline]
+    pub(crate) fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+        let num_len = sje_value::i32_decimal_len(n);
+        let sa = self.get_string(sa_id);
+        let a_len = sa.len();
+        let is_ascii = sa.is_ascii();
+        let a_ptr = sa.as_bytes().as_ptr();
+        let total = a_len.checked_add(num_len).expect("string length overflow");
+        if total <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
+            // SAFETY: `a_ptr` points into a fixed owned/arena buffer disjoint from `dst`,
+            // and `dst..dst.add(total)` has `a_len + num_len` writable bytes.
+            unsafe {
+                copy_short_nonoverlapping(a_ptr, dst.as_ptr(), a_len);
+                let num_out = core::slice::from_raw_parts_mut(
+                    dst.as_ptr().add(a_len).cast::<MaybeUninit<u8>>(),
+                    num_len,
+                );
+                sje_value::write_i32_exact(n, num_out);
+            }
+            return self.alloc_arena_string_raw(JsString::from_arena(
+                dst, total, chunk_id, is_ascii, false,
+            ));
+        }
+        let mut out = Vec::<u8>::with_capacity(total);
+        // SAFETY: `out` has capacity >= `total`, and both parts are valid UTF-8.
+        unsafe {
+            let dst = out.as_mut_ptr();
+            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
+            let num_out =
+                core::slice::from_raw_parts_mut(dst.add(a_len).cast::<MaybeUninit<u8>>(), num_len);
+            sje_value::write_i32_exact(n, num_out);
+            out.set_len(total);
+            let s = String::from_utf8_unchecked(out);
+            self.alloc_string_with_ascii(s, is_ascii)
+        }
+    }
+
+    /// Allocates a new string by concatenating base-10 `n` with `sb_id` directly
+    /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
+    #[inline]
+    pub(crate) fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+        let num_len = sje_value::i32_decimal_len(n);
+        let sb = self.get_string(sb_id);
+        let b_len = sb.len();
+        let is_ascii = sb.is_ascii();
+        let b_ptr = sb.as_bytes().as_ptr();
+        let total = num_len.checked_add(b_len).expect("string length overflow");
+        if total <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
+            // SAFETY: `b_ptr` points into a fixed owned/arena buffer disjoint from `dst`,
+            // and `dst..dst.add(total)` has `num_len + b_len` writable bytes.
+            unsafe {
+                let num_out = core::slice::from_raw_parts_mut(
+                    dst.as_ptr().cast::<MaybeUninit<u8>>(),
+                    num_len,
+                );
+                sje_value::write_i32_exact(n, num_out);
+                copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(num_len), b_len);
+            }
+            return self.alloc_arena_string_raw(JsString::from_arena(
+                dst, total, chunk_id, is_ascii, false,
+            ));
+        }
+        let mut out = Vec::<u8>::with_capacity(total);
+        // SAFETY: `out` has capacity >= `total`, and both parts are valid UTF-8.
+        unsafe {
+            let dst = out.as_mut_ptr();
+            let num_out = core::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), num_len);
+            sje_value::write_i32_exact(n, num_out);
+            core::ptr::copy_nonoverlapping(b_ptr, dst.add(num_len), b_len);
+            out.set_len(total);
+            let s = String::from_utf8_unchecked(out);
+            self.alloc_string_with_ascii(s, is_ascii)
+        }
+    }
+
+    /// Allocates an ASCII-lowercased copy of `sid` directly into [`StringArena`]
+    /// for short strings or an exact-capacity owned buffer for long strings.
+    #[inline]
+    pub(crate) fn alloc_ascii_lowercase(&mut self, sid: StrId) -> StrId {
+        let js_str = self.get_string(sid);
+        debug_assert!(js_str.is_ascii());
+        let len = js_str.len();
+        if len == 0 {
+            return self.well_known.empty;
+        }
+        let src_ptr = js_str.as_bytes().as_ptr();
+        if len <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(len);
+            // SAFETY: `src_ptr..src_ptr+len` is an existing immutable string in an owned
+            // box or earlier arena region disjoint from the freshly bump-allocated `dst`.
+            unsafe {
+                let src = core::slice::from_raw_parts(src_ptr, len);
+                let out =
+                    core::slice::from_raw_parts_mut(dst.as_ptr().cast::<MaybeUninit<u8>>(), len);
+                simd_str::to_ascii_lowercase_into(src, out);
+            }
+            return self
+                .alloc_arena_string_raw(JsString::from_arena(dst, len, chunk_id, true, false));
+        }
+        let lowered = simd_str::to_ascii_lowercase(js_str.as_bytes());
+        // SAFETY: ASCII lowercase preserves valid UTF-8.
+        let out = unsafe { String::from_utf8_unchecked(lowered) };
+        self.alloc_string_with_ascii(out, true)
+    }
+
+    /// Allocates an ASCII-uppercased copy of `sid` directly into [`StringArena`]
+    /// for short strings or an exact-capacity owned buffer for long strings.
+    #[inline]
+    pub(crate) fn alloc_ascii_uppercase(&mut self, sid: StrId) -> StrId {
+        let js_str = self.get_string(sid);
+        debug_assert!(js_str.is_ascii());
+        let len = js_str.len();
+        if len == 0 {
+            return self.well_known.empty;
+        }
+        let src_ptr = js_str.as_bytes().as_ptr();
+        if len <= STRING_ARENA_MAX_LEN {
+            let (dst, chunk_id) = self.string_arena.alloc_bytes(len);
+            // SAFETY: `src_ptr..src_ptr+len` is an existing immutable string in an owned
+            // box or earlier arena region disjoint from the freshly bump-allocated `dst`.
+            unsafe {
+                let src = core::slice::from_raw_parts(src_ptr, len);
+                let out =
+                    core::slice::from_raw_parts_mut(dst.as_ptr().cast::<MaybeUninit<u8>>(), len);
+                simd_str::to_ascii_uppercase_into(src, out);
+            }
+            return self
+                .alloc_arena_string_raw(JsString::from_arena(dst, len, chunk_id, true, false));
+        }
+        let uppered = simd_str::to_ascii_uppercase(js_str.as_bytes());
+        // SAFETY: ASCII uppercase preserves valid UTF-8.
+        let out = unsafe { String::from_utf8_unchecked(uppered) };
+        self.alloc_string_with_ascii(out, true)
     }
 
     /// Splits a heap string by a single-byte ASCII delimiter without cloning the haystack.
@@ -1367,14 +2124,14 @@ impl Heap {
         if limit == 1 {
             let first = {
                 let hay = self.get_string(hay_id);
-                simd_str::find_byte(hay.data.as_bytes(), delim).map(|pos| (pos, hay.is_ascii))
+                simd_str::find_byte(hay.as_bytes(), delim).map(|pos| (pos, hay.is_ascii()))
             };
             return match first {
                 None => vec![JsValue::from_str_id(hay_id)],
                 Some((0, _)) => vec![JsValue::from_str_id(self.well_known.empty)],
                 Some((pos, src_is_ascii)) => {
                     let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
-                    let part = &hay_js_str.data[..pos];
+                    let part = &hay_js_str.as_str()[..pos];
                     let id = if src_is_ascii {
                         self.alloc_str_with_ascii(part, true)
                     } else {
@@ -1388,7 +2145,7 @@ impl Heap {
 
         let (initial_cap, reserve_strings) = {
             let hay = self.get_string(hay_id);
-            let bytes = hay.data.as_bytes();
+            let bytes = hay.as_bytes();
             if limit > 256 {
                 let delim_count = simd_str::count_byte(bytes, delim);
                 if delim_count == 0 {
@@ -1407,8 +2164,8 @@ impl Heap {
         }
 
         let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
-        let src_is_ascii = hay_js_str.is_ascii;
-        let hay = hay_js_str.data.as_str();
+        let src_is_ascii = hay_js_str.is_ascii();
+        let hay = hay_js_str.as_str();
         let mut parts = Vec::with_capacity(initial_cap);
         let mut start = 0usize;
 
@@ -1421,6 +2178,7 @@ impl Heap {
                 batch: &[usize],
                 start: &mut usize,
                 strings: &mut Vec<Option<JsString>>,
+                string_arena: &mut StringArena,
                 parts: &mut Vec<JsValue>,
                 empty_val: JsValue,
             ) {
@@ -1440,6 +2198,11 @@ impl Heap {
                     strings.reserve(non_empty);
                 }
                 let mut part_len = parts.len();
+                let mut cur_ptr = string_arena.cur_ptr;
+                let mut cur_rem = string_arena.cur_rem;
+                let mut cur_chunk_id = string_arena.cur_chunk_id;
+                let mut cur_live_count = string_arena.cur_live_count;
+                let mut cur_live_bytes = string_arena.cur_live_bytes;
                 // SAFETY: `parts` has spare capacity for `n` elements, `strings` has spare
                 // capacity for every non-empty slice in `batch`, every `pos` in `batch` was
                 // yielded in ascending order within `bytes`, and every subslice of an ASCII
@@ -1449,16 +2212,39 @@ impl Heap {
                     let part_ptr = parts.as_mut_ptr();
                     for &pos in batch {
                         let slice = bytes.get_unchecked(cur_start..pos);
-                        let val = if slice.is_empty() {
+                        let slen = slice.len();
+                        let val = if slen == 0 {
                             empty_val
                         } else {
                             let id = StrId(str_len as u32);
-                            let data = String::from_utf8_unchecked(slice.to_vec());
-                            str_ptr.add(str_len).write(Some(JsString {
-                                data,
-                                is_ascii: true,
-                                interned: false,
-                            }));
+                            let js_str = if slen <= STRING_ARENA_MAX_LEN {
+                                let (dst, cid) = if slen <= cur_rem {
+                                    let p = cur_ptr;
+                                    cur_ptr = p.add(slen);
+                                    cur_rem -= slen;
+                                    cur_live_count += 1;
+                                    cur_live_bytes += slen as u32;
+                                    (NonNull::new_unchecked(p), cur_chunk_id)
+                                } else {
+                                    string_arena.cur_ptr = cur_ptr;
+                                    string_arena.cur_rem = cur_rem;
+                                    string_arena.cur_chunk_id = cur_chunk_id;
+                                    string_arena.cur_live_count = cur_live_count;
+                                    string_arena.cur_live_bytes = cur_live_bytes;
+                                    let res = string_arena.alloc_bytes_slow(slen);
+                                    cur_ptr = string_arena.cur_ptr;
+                                    cur_rem = string_arena.cur_rem;
+                                    cur_chunk_id = string_arena.cur_chunk_id;
+                                    cur_live_count = string_arena.cur_live_count;
+                                    cur_live_bytes = string_arena.cur_live_bytes;
+                                    res
+                                };
+                                copy_short_nonoverlapping(slice.as_ptr(), dst.as_ptr(), slen);
+                                JsString::from_arena(dst, slen, cid, true, false)
+                            } else {
+                                JsString::from_owned_bytes(slice, true, false)
+                            };
+                            str_ptr.add(str_len).write(Some(js_str));
                             str_len += 1;
                             JsValue::from_str_id(id)
                         };
@@ -1469,11 +2255,17 @@ impl Heap {
                     strings.set_len(str_len);
                     parts.set_len(part_len);
                 }
+                string_arena.cur_ptr = cur_ptr;
+                string_arena.cur_rem = cur_rem;
+                string_arena.cur_chunk_id = cur_chunk_id;
+                string_arena.cur_live_count = cur_live_count;
+                string_arena.cur_live_bytes = cur_live_bytes;
                 *start = cur_start;
             }
 
             let empty_val = JsValue::from_str_id(self.well_known.empty);
             let strings = &mut self.strings;
+            let string_arena = &mut self.string_arena;
             let start_len = strings.len();
             let bytes = hay.as_bytes();
             let mut batch = [0usize; BATCH_CAP];
@@ -1490,7 +2282,13 @@ impl Heap {
                 remaining -= 1;
                 if batch_len == BATCH_CAP {
                     flush_ascii_split_batch(
-                        bytes, &batch, &mut start, strings, &mut parts, empty_val,
+                        bytes,
+                        &batch,
+                        &mut start,
+                        strings,
+                        string_arena,
+                        &mut parts,
+                        empty_val,
                     );
                     batch_len = 0;
                 }
@@ -1509,6 +2307,7 @@ impl Heap {
                     &batch[..batch_len],
                     &mut start,
                     strings,
+                    string_arena,
                     &mut parts,
                     empty_val,
                 );
@@ -1520,13 +2319,17 @@ impl Heap {
                     empty_val
                 } else {
                     let id = StrId(strings.len() as u32);
-                    // SAFETY: `bytes` is ASCII, so any subslice is valid UTF-8.
-                    let data = unsafe { String::from_utf8_unchecked(tail.to_vec()) };
-                    strings.push(Some(JsString {
-                        data,
-                        is_ascii: true,
-                        interned: false,
-                    }));
+                    let js_str = if tail.len() <= STRING_ARENA_MAX_LEN {
+                        let (dst, cid) = string_arena.alloc_bytes(tail.len());
+                        // SAFETY: `dst` points to `tail.len()` freshly bump-allocated bytes.
+                        unsafe {
+                            copy_short_nonoverlapping(tail.as_ptr(), dst.as_ptr(), tail.len());
+                        }
+                        JsString::from_arena(dst, tail.len(), cid, true, false)
+                    } else {
+                        JsString::from_owned_bytes(tail, true, false)
+                    };
+                    strings.push(Some(js_str));
                     JsValue::from_str_id(id)
                 };
                 parts.push(val);
@@ -1536,6 +2339,11 @@ impl Heap {
             };
 
             let allocated = strings.len() - start_len;
+            self.charge_heap(
+                allocated
+                    .saturating_mul(size_of::<JsString>())
+                    .saturating_add(copied_bytes),
+            );
             self.alloc_since_gc = self
                 .alloc_since_gc
                 .saturating_add(allocated)
@@ -1580,12 +2388,12 @@ impl Heap {
     pub fn split_string_chars(&mut self, hay_id: StrId, limit: usize) -> Vec<JsValue> {
         debug_assert!(limit > 0);
         let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
-        let hay = hay_js_str.data.as_str();
+        let hay = hay_js_str.as_str();
         if hay.is_empty() {
             self.strings[hay_id.index()] = Some(hay_js_str);
             return Vec::new();
         }
-        let parts = if hay_js_str.is_ascii {
+        let parts = if hay_js_str.is_ascii() {
             let count = hay.len().min(limit);
             let mut parts = Vec::with_capacity(count);
             for i in 0..count {
@@ -1612,8 +2420,8 @@ impl Heap {
         debug_assert!(!sep.is_empty());
         debug_assert!(limit > 0);
         let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
-        let src_is_ascii = hay_js_str.is_ascii;
-        let hay = hay_js_str.data.as_str();
+        let src_is_ascii = hay_js_str.is_ascii();
+        let hay = hay_js_str.as_str();
         let parts = hay
             .split(sep)
             .take(limit)
@@ -1632,23 +2440,30 @@ impl Heap {
 
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
     #[inline(always)]
-    pub(crate) fn charge_alloc_bytes(&mut self, byte_len: usize) {
+    pub(crate) fn charge_buffer_growth(&mut self, byte_len: usize) -> JsResult<()> {
+        self.charge_heap(byte_len);
+        self.check_execution()?;
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(byte_len / GC_BYTES_PER_UNIT);
+        Ok(())
     }
 
     /// Charges one allocation plus extra GC pressure proportional to `byte_len`.
     #[inline(always)]
-    fn charge_alloc(&mut self, byte_len: usize) {
+    fn charge_alloc<T>(&mut self, byte_len: usize) {
+        self.charge_heap(size_of::<T>().saturating_add(byte_len));
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(1 + byte_len / GC_BYTES_PER_UNIT);
     }
 
+    /// Registers an arena-backed `JsString` (whose length is always `< GC_BYTES_PER_UNIT`).
     #[inline]
-    fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
-        self.charge_alloc(js_str.data.len());
+    fn alloc_arena_string_raw(&mut self, js_str: JsString) -> StrId {
+        debug_assert!(js_str.len() < GC_BYTES_PER_UNIT);
+        self.charge_heap(size_of::<JsString>().saturating_add(js_str.len()));
+        self.alloc_since_gc = self.alloc_since_gc.saturating_add(1);
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -1657,6 +2472,24 @@ impl Heap {
             self.strings.push(Some(js_str));
             id
         }
+    }
+
+    #[inline]
+    fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
+        self.charge_alloc::<JsString>(js_str.len());
+        if let Some(slot) = self.free_strings.pop() {
+            self.strings[slot as usize] = Some(js_str);
+            StrId(slot)
+        } else {
+            let id = StrId(self.strings.len() as u32);
+            self.strings.push(Some(js_str));
+            id
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn string_arena_active_chunks(&self) -> usize {
+        self.string_arena.active_chunk_count()
     }
 
     #[inline(always)]
@@ -1681,10 +2514,27 @@ impl Heap {
         self.alloc_object_with_proto(Some(self.protos.object_proto))
     }
 
+    /// Allocates an ordinary object that owns a Rust payload until collection.
+    pub fn alloc_host_object<T: 'static>(&mut self, data: Rc<T>) -> ObjId {
+        let object = self.alloc_object();
+        self.get_object_mut(object).rare_mut().host_data = Some(data);
+        object
+    }
+
+    /// Recovers a payload only from an object with the requested Rust type.
+    pub fn host_data<T: 'static>(&self, value: JsValue) -> Option<Rc<T>> {
+        let data = self
+            .get_object(value.as_obj_id()?)
+            .rare()?
+            .host_data
+            .as_ref()?;
+        data.clone().downcast().ok()
+    }
+
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
         let view = FastObjectView {
@@ -1704,10 +2554,146 @@ impl Heap {
         }
     }
 
+    /// Allocates a new fast-shape object with `prototype`, pre-resolved
+    /// `shape_id`, and `values` (`<= 4` slots) written directly into its inline
+    /// slot block.
+    #[inline(always)]
+    pub fn alloc_object_with_shape_inline(
+        &mut self,
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        values: &[JsValue],
+    ) -> ObjId {
+        debug_assert!(values.len() <= INLINE_SLOT_CAP);
+        debug_assert_eq!(self.shapes.get(shape_id).keys.len(), values.len());
+        self.charge_alloc::<JsObject>(0);
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
+        // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
+        }
+        let obj = JsObject::new_inline_with_shape(
+            prototype,
+            block_id,
+            slots_ptr,
+            shape_id,
+            values.len() as u8,
+        );
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            ObjId(slot)
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            id
+        }
+    }
+
+    /// Allocates a new plain fast-shape object with `N` (`1 <= N <= 4`)
+    /// distinct interned string keys and initial property values in one shot.
+    ///
+    /// Caller must guarantee `1 <= N <= INLINE_SLOT_CAP` and that all `keys`
+    /// are distinct interned `StrId`s.
+    #[inline]
+    pub fn alloc_object_inline_lit<const N: usize>(
+        &mut self,
+        keys: [StrId; N],
+        values: [JsValue; N],
+    ) -> ObjId {
+        debug_assert!((1..=INLINE_SLOT_CAP).contains(&N));
+        let shape_id = self.shapes.resolve_literal_shape(keys);
+        self.charge_alloc::<JsObject>(0);
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `slots_ptr` points to a freshly allocated `INLINE_SLOT_CAP`
+        // slot block and `N <= INLINE_SLOT_CAP`.
+        unsafe {
+            for (i, &val) in values.iter().enumerate() {
+                slots_ptr.add(i).write(val);
+            }
+        }
+        let obj = JsObject::new_inline_with_shape(
+            Some(self.protos.object_proto),
+            block_id,
+            slots_ptr,
+            shape_id,
+            N as u8,
+        );
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            ObjId(slot)
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            id
+        }
+    }
+
+    /// Returns `true` when defining own data properties `keys` on a fresh
+    /// fast-shape object inheriting from `prototype` cannot be intercepted by
+    /// any prototype accessor, non-writable data property, or exotic object.
+    pub fn proto_chain_allows_fast_define(&self, prototype: ObjId, keys: &[StrId]) -> bool {
+        let mut cur = Some(prototype);
+        let mut depth = 0usize;
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            if depth >= 64 {
+                return false;
+            }
+            depth += 1;
+            let proto = self.get_object(pid);
+            if proto.has_exotic() {
+                return false;
+            }
+            if keys
+                .iter()
+                .any(|&key| proto.may_intercept_proto_set_of(PropKey::Str(key)))
+            {
+                may_intercept = true;
+            }
+            cur = proto.prototype;
+        }
+        if !may_intercept {
+            return true;
+        }
+        for &key in keys {
+            if let Some((_, attrs, _)) = self.lookup_prop_in_chain(prototype, PropKey::Str(key))
+                && !matches!(attrs.kind, PropKind::Data { writable: true })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes (creating if needed) the shape ID obtained by transitioning
+    /// from the empty root shape through `keys` in order.
+    pub fn resolve_shape_chain(&mut self, keys: &[StrId]) -> Option<u32> {
+        let mut shape_id = ShapeTable::EMPTY_SHAPE_ID;
+        for &key in keys {
+            let (next_shape, _) = self.shapes.transition(shape_id, key)?;
+            shape_id = next_shape;
+        }
+        Some(shape_id)
+    }
     /// Allocates a new object pre-sized for `cap` properties.
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let obj = if cap <= INLINE_SLOT_CAP {
             let (block_id, slots_ptr) = self.slot_pool.alloc_block();
             JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
@@ -1912,7 +2898,7 @@ impl Heap {
     /// Allocates a dense array from a `Vec<JsValue>`.
     #[inline]
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrId {
-        self.charge_alloc(
+        self.charge_alloc::<JsArray>(
             elements
                 .len()
                 .saturating_mul(core::mem::size_of::<JsValue>()),
@@ -1932,6 +2918,24 @@ impl Heap {
             self.fast_arrays.push(view);
             id
         }
+    }
+
+    /// Checks and charges additional dense elements before growing an array.
+    #[inline]
+    pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
+        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        self.check_execution()
+    }
+
+    /// Resizes the backing storage after the caller has checked array attributes.
+    #[inline]
+    pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
+        self.get_array_mut(id)
+            .elements
+            .resize(len, JsValue::UNDEFINED);
+        self.sync_array_view(id);
+        Ok(())
     }
 
     /// Refreshes `fast_arrays[id]` after any operation that may reallocate or
@@ -1965,6 +2969,7 @@ impl Heap {
             data: arr.elements.as_mut_ptr() as *mut u64,
             len,
         };
+        self.charge_heap(size_of::<JsValue>());
         Some(len)
     }
 
@@ -1981,7 +2986,7 @@ impl Heap {
     /// Allocates a JS closure.
     #[inline]
     pub fn alloc_closure(&mut self, closure: JsClosure) -> FuncId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsClosure>(0);
         if let Some(slot) = self.free_closures.pop() {
             self.closures[slot as usize] = Some(closure);
             FuncId(slot)
@@ -2005,32 +3010,30 @@ impl Heap {
     /// Allocates a mutable upvalue cell.
     #[inline]
     pub fn alloc_upvalue(&mut self, value: JsValue) -> UpvalueId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<UpvalueCell>(0);
         let cell = UpvalueCell { value };
         if let Some(slot) = self.free_upvalues.pop() {
-            self.upvalues[slot as usize] = Some(cell);
+            self.upvalues[slot as usize] = cell;
+            self.upvalue_live[slot as usize] = true;
             UpvalueId(slot)
         } else {
             let id = UpvalueId(self.upvalues.len() as u32);
-            self.upvalues.push(Some(cell));
+            self.upvalues.push(cell);
+            self.upvalue_live.push(true);
             id
         }
     }
 
     #[inline(always)]
     pub fn get_upvalue(&self, id: UpvalueId) -> JsValue {
-        self.upvalues[id.index()]
-            .as_ref()
-            .expect("valid UpvalueId")
-            .value
+        debug_assert!(self.upvalue_live[id.index()], "valid UpvalueId");
+        self.upvalues[id.index()].value
     }
 
     #[inline(always)]
     pub fn set_upvalue(&mut self, id: UpvalueId, value: JsValue) {
-        self.upvalues[id.index()]
-            .as_mut()
-            .expect("valid UpvalueId")
-            .value = value;
+        debug_assert!(self.upvalue_live[id.index()], "valid UpvalueId");
+        self.upvalues[id.index()].value = value;
     }
 
     /// Registers a native host function and returns its handle.
@@ -2108,7 +3111,7 @@ impl Heap {
 
     /// Allocates an empty `Map`.
     pub fn alloc_map(&mut self) -> MapId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsMap>(0);
         if let Some(slot) = self.free_maps.pop() {
             self.maps[slot as usize] = Some(JsMap::default());
             MapId(slot)
@@ -2131,7 +3134,7 @@ impl Heap {
 
     /// Allocates an empty `Set`.
     pub fn alloc_set(&mut self) -> SetId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsSet>(0);
         if let Some(slot) = self.free_sets.pop() {
             self.sets[slot as usize] = Some(JsSet::default());
             SetId(slot)
@@ -2154,7 +3157,7 @@ impl Heap {
 
     /// Allocates a JavaScript `Error` object.
     pub fn alloc_error(&mut self, name: StrId, message: StrId) -> ErrId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsErrorObj>(0);
         let err = JsErrorObj {
             name,
             message,
@@ -2181,7 +3184,7 @@ impl Heap {
         self.errors[id.index()].as_mut().expect("valid ErrId")
     }
 
-    /// Allocates a `SuppressedError` object with `.error`, `.suppressed`, `.name`, and `.message`.
+    /// Allocates a `SuppressedError` object with own `error`, `suppressed`, and `message`.
     pub fn alloc_suppressed_error(
         &mut self,
         error: JsValue,
@@ -2189,23 +3192,69 @@ impl Heap {
         message: Option<String>,
     ) -> JsValue {
         let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
-        let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
-        self.get_object_mut(obj).is_error = true;
-        let k_name = self.well_known.name;
-        let k_msg = self.well_known.message;
+        let msg = self.alloc_string(msg);
+        let obj = self.alloc_error_object("SuppressedError", Some(msg));
         let k_err = self.intern("error");
         let k_sup = self.intern("suppressed");
-        let name_val = JsValue::from_str_id(self.intern("SuppressedError"));
-        let msg_val = JsValue::from_str_id(self.alloc_string(msg));
-        self.set_object_prop(obj, k_name, name_val);
-        self.set_object_prop(obj, k_msg, msg_val);
-        self.set_object_prop(obj, k_err, error);
-        self.set_object_prop(obj, k_sup, suppressed);
+        self.define_non_enumerable_prop(obj, k_err, error);
+        self.define_non_enumerable_prop(obj, k_sup, suppressed);
         JsValue::from_obj_id(obj)
+    }
+
+    /// Returns the prototype of errors that the constructor named `name` creates, for example
+    /// `%TypeError.prototype%` for `"TypeError"`. Other names use `%Error.prototype%`.
+    pub fn error_proto_for(&self, name: &str) -> ObjId {
+        NATIVE_ERROR_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .map_or(self.protos.error_proto, |i| {
+                self.protos.native_error_protos[i]
+            })
+    }
+
+    /// Allocates an error object (`[[ErrorData]]`) whose prototype is the one of the
+    /// constructor named `name`, with an own non-enumerable `message` when given.
+    pub fn alloc_error_object(&mut self, name: &str, message: Option<StrId>) -> ObjId {
+        let obj = self.alloc_object_with_proto(Some(self.error_proto_for(name)));
+        self.get_object_mut(obj).is_error = true;
+        if let Some(msg) = message {
+            let k_msg = self.well_known.message;
+            self.define_non_enumerable_prop(obj, k_msg, JsValue::from_str_id(msg));
+        }
+        obj
+    }
+
+    /// Converts a native runtime error into the error object that JavaScript code sees.
+    /// The error has an own non-enumerable `stack` string. It is empty because the engine
+    /// does not capture stack frames.
+    pub fn runtime_error_value(&mut self, kind: &str, message: String) -> JsValue {
+        let msg = self.alloc_string(message);
+        let obj = self.alloc_error_object(kind, Some(msg));
+        let k_stack = self.well_known.stack;
+        let empty = JsValue::from_str_id(self.well_known.empty);
+        self.define_non_enumerable_prop(obj, k_stack, empty);
+        JsValue::from_obj_id(obj)
+    }
+
+    /// Defines an own writable, non-enumerable, configurable data property on an object that
+    /// no other object uses as a prototype, such as a newly allocated instance.
+    pub fn define_non_enumerable_prop(&mut self, obj: ObjId, key: StrId, value: JsValue) {
+        let key = PropKey::Str(key);
+        self.force_set_own_raw_value(obj, key, value);
+        self.get_object_mut(obj).attrs_mut().insert(
+            key,
+            PropAttrs {
+                kind: PropKind::Data { writable: true },
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        self.sync_object_view(obj);
     }
 
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
+        self.charge_heap(size_of::<JsSymbol>());
         let id = SymId(self.symbols.len() as u32);
         self.symbols.push(JsSymbol { description });
         id
@@ -2236,7 +3285,7 @@ impl Heap {
     /// Allocates a heap `BigInt`.
     #[inline]
     pub fn alloc_bigint(&mut self, val: BigInt) -> BigIntId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<BigInt>(0);
         if let Some(slot) = self.free_bigints.pop() {
             self.bigints[slot as usize] = Some(val);
             BigIntId(slot)
@@ -3389,6 +4438,7 @@ impl Heap {
                 attrs.remove(&PropKey::Str(key));
             }
         }
+        self.bump_proto_set_version();
         true
     }
 
@@ -3977,11 +5027,17 @@ impl Heap {
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
+        self.host_roots.retain(|root| {
+            if let Some(value) = root.upgrade() {
+                worklist.push(*value);
+                true
+            } else {
+                false
+            }
+        });
         for &uid in root_upvalues {
-            if marked.upvals.insert(uid.0)
-                && let Some(cell) = &self.upvalues[uid.index()]
-            {
-                worklist.push(cell.value);
+            if marked.upvals.insert(uid.0) && self.upvalue_live[uid.index()] {
+                worklist.push(self.upvalues[uid.index()].value);
             }
         }
         worklist.extend(self.globals.values().copied());
@@ -3989,7 +5045,7 @@ impl Heap {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
                     .as_ref()
-                    .is_some_and(|s| !s.interned)
+                    .is_some_and(|s| !s.is_interned())
             {
                 marked.strs.insert(desc.0);
             }
@@ -4035,6 +5091,9 @@ impl Heap {
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
         for p in self.protos.temporal_protos {
+            worklist.push(JsValue::from_obj_id(p));
+        }
+        for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
         if let Some(oid) = self.object_ctor {
@@ -4173,9 +5232,9 @@ impl Heap {
                                         worklist.extend(g.regs.iter().copied());
                                         for &uv in &g.local_cells {
                                             if marked.upvals.insert(uv.0)
-                                                && let Some(cell) = &self.upvalues[uv.index()]
+                                                && self.upvalue_live[uv.index()]
                                             {
-                                                worklist.push(cell.value);
+                                                worklist.push(self.upvalues[uv.index()].value);
                                             }
                                         }
                                         if let Some(ao) = g.arguments_obj {
@@ -4364,10 +5423,8 @@ impl Heap {
                             worklist.push(JsValue::from_obj_id(me));
                         }
                         for &uid in &cl.upvalues {
-                            if marked.upvals.insert(uid.0)
-                                && let Some(cell) = &self.upvalues[uid.index()]
-                            {
-                                worklist.push(cell.value);
+                            if marked.upvals.insert(uid.0) && self.upvalue_live[uid.index()] {
+                                worklist.push(self.upvalues[uid.index()].value);
                             }
                         }
                     }
@@ -4471,7 +5528,7 @@ impl Heap {
                 });
             }
             for (cb, held) in fired {
-                self.microtasks.push_back(Microtask::Invoke {
+                self.enqueue_microtask(Microtask::Invoke {
                     callee: cb,
                     this_val: JsValue::UNDEFINED,
                     args: vec![held],
@@ -4508,9 +5565,10 @@ impl Heap {
                 freed += 1;
             }
         }
-        for (i, slot) in self.upvalues.iter_mut().enumerate() {
-            if slot.is_some() && !marked.upvals.contains(&(i as u32)) {
-                *slot = None;
+        for (i, live) in self.upvalue_live.iter_mut().enumerate() {
+            if *live && !marked.upvals.contains(&(i as u32)) {
+                *live = false;
+                self.upvalues[i].value = JsValue::UNDEFINED;
                 self.free_upvalues.push(i as u32);
                 freed += 1;
             }
@@ -4536,15 +5594,25 @@ impl Heap {
                 freed += 1;
             }
         }
+        self.string_arena.flush_current();
+        let mut had_arena_frees = false;
         for (i, slot) in self.strings.iter_mut().enumerate() {
             if let Some(s) = slot
-                && !s.interned
+                && !s.is_interned()
                 && !marked.strs.contains(&(i as u32))
             {
+                if s.is_arena() {
+                    self.string_arena
+                        .release_string_flushed(s.chunk_id(), s.len());
+                    had_arena_frees = true;
+                }
                 *slot = None;
                 self.free_strings.push(i as u32);
                 freed += 1;
             }
+        }
+        if had_arena_frees || self.string_arena.has_pending_releases {
+            self.string_arena.reclaim_and_compact(&mut self.strings);
         }
         self.regexp_input_cache.invalidate_dead(&self.strings);
         for (i, slot) in self.bigints.iter_mut().enumerate() {

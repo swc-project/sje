@@ -2,7 +2,7 @@
 //! native object file that was linked into the program.
 
 use sje_compiler::decode_module;
-use sje_runtime::{Heap, JsError, JsResult};
+use sje_runtime::{ExecutionLimits, Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
@@ -19,7 +19,7 @@ pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
 /// the layouts of the shared structures change. Increase `REVISION` for other
 /// changes to the calling convention or to the meaning of a helper.
 pub const AOT_ABI_VERSION: u64 = {
-    const REVISION: &[u8] = b"sje-aot-abi-1";
+    const REVISION: &[u8] = b"sje-aot-abi-2";
 
     let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, REVISION);
     let mut i = 0;
@@ -88,6 +88,28 @@ unsafe impl Sync for LinkedModule {}
 /// to the bytecode, the native function table, and the native code of the same
 /// object file, and that code must be for the current target.
 pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Heap)> {
+    // SAFETY: Both entry points require the same descriptor and target.
+    unsafe { run_linked_module_with_limits(module, ExecutionLimits::default()) }
+}
+
+/// Runs a linked module with the host's execution limits.
+///
+/// A module with a VM entry runs with all configured limits. If the module
+/// has a native entry and any limit is set, this returns a runtime error of
+/// kind `UnsupportedExecutionLimits` before executing the script. The default
+/// limits preserve native execution. Cancellation or termination during
+/// preparation takes precedence. Decoding is outside the VM budgets.
+///
+/// # Safety
+///
+/// The bytecode and native function table must be valid for their declared
+/// lengths throughout the call. They and any native entry must come from
+/// the same module that `sje_aot` compiled for this target. All generated code
+/// must remain valid until the call returns.
+pub unsafe fn run_linked_module_with_limits(
+    module: &LinkedModule,
+    limits: ExecutionLimits,
+) -> JsResult<(JsValue, Heap)> {
     if module.abi_version != AOT_ABI_VERSION {
         return Err(JsError::error(
             "the native code was compiled for a different version of the SJE runtime",
@@ -108,7 +130,7 @@ pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Hea
         ));
     }
     let entry = (!module.entry.is_null()).then_some(module.entry);
-    let mut heap = Heap::new();
+    let mut heap = Heap::with_limits(limits);
     let mut vm = Vm::new(compiled, &mut heap);
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
@@ -129,7 +151,9 @@ unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// the module in the VM when `entry` is `None`.
 ///
 /// After the entry function returns, this function drains the pending
-/// microtasks.
+/// microtasks. VM fallback uses the limits on `heap`. A native entry with
+/// limits returns `UnsupportedExecutionLimits` before any generated code runs.
+/// An existing termination or cancellation takes precedence.
 ///
 /// # Safety
 ///
@@ -146,10 +170,21 @@ pub unsafe fn execute_native(
         return vm.run(heap);
     };
 
-    let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
-    let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
-    let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
-        vm.prepared.ics.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    // Native loops and direct calls can run without entering a runtime helper.
+    // Guard both JIT and linked code here, before the first native instruction.
+    if heap.has_execution_limits() {
+        heap.check_execution()?;
+        return Err(JsError::runtime(
+            "UnsupportedExecutionLimits",
+            "Native code cannot enforce execution limits. Run the module in the VM.",
+        ));
+    }
+
+    vm.init_pure_ctors(heap.well_known.proto_key);
+
+    let consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
+    let str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
+    let ics_ptrs_vec = vm.ic_table_ptrs();
     let fast_arrays_ptr = heap.fast_arrays.as_ptr();
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
@@ -157,6 +192,7 @@ pub unsafe fn execute_native(
     let heap_ptr = heap as *mut Heap;
     let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
     let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
+    let upvalues_ptr = unsafe { (*heap_ptr).upvalues.as_mut_ptr() as *mut u64 };
 
     let mut ctx = AotContext {
         heap: heap_ptr,
@@ -169,6 +205,7 @@ pub unsafe fn execute_native(
         native_roots_head,
         alloc_since_gc_ptr,
         gc_threshold_ptr,
+        upvalues_ptr,
         last_error: None,
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),

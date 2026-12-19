@@ -44,7 +44,6 @@ pub fn install_builtins(heap: &mut Heap) {
     install_map(heap);
     install_set(heap);
     install_date_and_performance(heap);
-    install_errors(heap);
     install_function_methods(heap);
     install_disposable_stacks(heap);
     crate::promise_iter::install_promise_and_iter_builtins(heap);
@@ -418,17 +417,6 @@ fn install_date_and_performance(heap: &mut Heap) {
     heap.set_global("performance", JsValue::from_obj_id(perf_obj));
 }
 
-fn install_errors(heap: &mut Heap) {
-    heap.register_global_fns(&[
-        ("Error", 1, error_ctor),
-        ("TypeError", 1, type_error_ctor),
-        ("ReferenceError", 1, reference_error_ctor),
-        ("RangeError", 1, range_error_ctor),
-        ("SyntaxError", 1, syntax_error_ctor),
-        ("SuppressedError", 3, suppressed_error_ctor),
-    ]);
-}
-
 fn install_function_methods(heap: &mut Heap) {
     let proto = heap.protos.function_proto;
     let call_id = install_method_on_obj(heap, proto, "call", 1, function_call);
@@ -533,22 +521,6 @@ fn builtin_function_ctor(
     invoker.eval_source(heap, &src)
 }
 
-fn suppressed_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let err = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let suppressed = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let msg = args
-        .get(2)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v));
-    Ok(heap.alloc_suppressed_error(err, suppressed, msg))
-}
-
 fn disposable_stack_ctor(
     heap: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -611,6 +583,7 @@ fn disposable_stack_use(
         let k_items = heap.intern("__dispose_items__");
         if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
             let entry = heap.alloc_array(vec![JsValue::ZERO, val, JsValue::UNDEFINED]);
+            heap.charge_array_growth(1)?;
             heap.get_array_mut(aid)
                 .elements
                 .push(JsValue::from_arr_id(entry));
@@ -637,12 +610,13 @@ fn disposable_stack_adopt(
     }
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_dispose = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");
     if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
         let entry = heap.alloc_array(vec![JsValue::ONE, val, on_dispose]);
+        heap.charge_array_growth(1)?;
         heap.get_array_mut(aid)
             .elements
             .push(JsValue::from_arr_id(entry));
@@ -667,12 +641,13 @@ fn disposable_stack_defer(
         ));
     }
     let on_dispose = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");
     if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
         let entry = heap.alloc_array(vec![JsValue::from_i32(2), JsValue::UNDEFINED, on_dispose]);
+        heap.charge_array_growth(1)?;
         heap.get_array_mut(aid)
             .elements
             .push(JsValue::from_arr_id(entry));
@@ -950,6 +925,8 @@ fn install_bigint(heap: &mut Heap) {
     let proto = heap.protos.bigint_proto;
     let to_str = install_method_on_obj(heap, proto, "toString", 0, bigint_to_string);
     let val_of = install_method_on_obj(heap, proto, "valueOf", 0, bigint_value_of);
+    // Not added to `bigint_methods`, so a user override on `BigInt.prototype` stays visible.
+    install_method_on_obj(heap, proto, "toLocaleString", 0, bigint_to_locale_string);
     let k_to_str = heap.intern("toString");
     let k_val_of = heap.intern("valueOf");
     heap.bigint_methods.insert(k_to_str, to_str);
@@ -1216,6 +1193,23 @@ fn bigint_to_string(
         }
     };
     let s = heap.get_bigint(bid).to_str_radix(radix);
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// ECMA-262 21.2.3.2 `BigInt.prototype.toLocaleString()` without ECMA-402: the result
+/// is the same as `toString()` with radix 10.
+fn bigint_to_locale_string(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(bid) = this_val.as_bigint_id() else {
+        return Err(JsError::type_error(
+            "BigInt.prototype.toLocaleString requires a BigInt",
+        ));
+    };
+    let s = heap.get_bigint(bid).to_str_radix(10);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -1931,6 +1925,19 @@ fn string_index_of(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    // Fast path for the common `str.indexOf(needle)` form with two ASCII heap strings.
+    if args.len() == 1
+        && let (Some(hay_id), Some(needle_id)) = (this_val.as_str_id(), args[0].as_str_id())
+    {
+        let hay = heap.get_string(hay_id);
+        let needle = heap.get_string(needle_id);
+        if hay.is_ascii() && needle.is_ascii() {
+            let pos = simd_str::find_bytes(hay.as_bytes(), needle.as_bytes())
+                .map(|p| p as i32)
+                .unwrap_or(-1);
+            return Ok(JsValue::from_i32(pos));
+        }
+    }
     if this_val.is_nullish() {
         return Err(JsError::type_error(
             "String method called on null or undefined",
@@ -1948,9 +1955,9 @@ fn string_index_of(
     if let (Some(hay_id), Some(needle_id)) = (this_val.as_str_id(), needle_arg.as_str_id()) {
         let hay = heap.get_string(hay_id);
         let needle = heap.get_string(needle_id);
-        if hay.is_ascii && needle.is_ascii {
-            let s = hay.data.as_bytes();
-            let n = needle.data.as_bytes();
+        if hay.is_ascii() && needle.is_ascii() {
+            let s = hay.as_bytes();
+            let n = needle.as_bytes();
             if from > s.len() {
                 return Ok(JsValue::from_i32(if n.is_empty() {
                     s.len() as i32
@@ -2061,14 +2068,10 @@ fn string_to_lower_case(
 ) -> JsResult<JsValue> {
     if let Some(sid) = this_val.as_str_id() {
         let js_str = heap.get_string(sid);
-        if js_str.is_ascii {
-            let lowered = simd_str::to_ascii_lowercase(js_str.data.as_bytes());
-            let out = unsafe { String::from_utf8_unchecked(lowered) };
-            return Ok(JsValue::from_str_id(
-                heap.alloc_string_with_ascii(out, true),
-            ));
+        if js_str.is_ascii() {
+            return Ok(JsValue::from_str_id(heap.alloc_ascii_lowercase(sid)));
         }
-        let out = js_str.data.to_lowercase();
+        let out = js_str.as_str().to_lowercase();
         return Ok(JsValue::from_str_id(heap.alloc_string(out)));
     }
     let s = require_string(heap, this_val)?;
@@ -2089,14 +2092,10 @@ fn string_to_upper_case(
 ) -> JsResult<JsValue> {
     if let Some(sid) = this_val.as_str_id() {
         let js_str = heap.get_string(sid);
-        if js_str.is_ascii {
-            let uppered = simd_str::to_ascii_uppercase(js_str.data.as_bytes());
-            let out = unsafe { String::from_utf8_unchecked(uppered) };
-            return Ok(JsValue::from_str_id(
-                heap.alloc_string_with_ascii(out, true),
-            ));
+        if js_str.is_ascii() {
+            return Ok(JsValue::from_str_id(heap.alloc_ascii_uppercase(sid)));
         }
-        let out = js_str.data.to_uppercase();
+        let out = js_str.as_str().to_uppercase();
         return Ok(JsValue::from_str_id(heap.alloc_string(out)));
     }
     let s = require_string(heap, this_val)?;
@@ -2186,7 +2185,7 @@ fn string_split(
         ));
     }
     if let (Some(hay_id), Some(sep_id)) = (this_val.as_str_id(), sep_val.as_str_id()) {
-        let sep_bytes = heap.get_string(sep_id).data.as_bytes();
+        let sep_bytes = heap.get_string(sep_id).as_bytes();
         let parts = if sep_bytes.is_empty() {
             heap.split_string_chars(hay_id, limit)
         } else if sep_bytes.len() == 1 && sep_bytes[0] < 0x80 {
@@ -2200,7 +2199,7 @@ fn string_split(
                 vec![empty, empty]
             }
         } else {
-            let sep = heap.get_string(sep_id).data.clone();
+            let sep = heap.get_string(sep_id).as_str().to_owned();
             heap.split_string_by_str(hay_id, &sep, limit)
         };
         return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
@@ -2240,6 +2239,7 @@ fn string_repeat(
     if count < 0 {
         return Err(JsError::range_error("Invalid count value for repeat()"));
     }
+    heap.check_heap_request(s.len().saturating_mul(count as usize))?;
     let out = s.repeat(count as usize);
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
 }
@@ -2493,6 +2493,7 @@ fn string_pad_start(
     if fill.is_empty() {
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }
+    heap.check_heap_request(target_len)?;
     let need = target_len - cur_len;
     let mut out: String = fill.chars().cycle().take(need).collect();
     out.push_str(&s);
@@ -2524,6 +2525,7 @@ fn string_pad_end(
     if fill.is_empty() {
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }
+    heap.check_heap_request(target_len)?;
     let need = target_len - cur_len;
     s.extend(fill.chars().cycle().take(need));
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
@@ -2552,6 +2554,7 @@ fn builtin_array_ctor(
         if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > u32::MAX as f64 {
             return Err(JsError::range_error("Invalid array length"));
         }
+        heap.check_heap_request((n as usize).saturating_mul(size_of::<JsValue>()))?;
         let elems = vec![JsValue::UNDEFINED; n as usize];
         return Ok(JsValue::from_arr_id(heap.alloc_array(elems)));
     }
@@ -2587,6 +2590,7 @@ fn array_from(
         } else {
             let len_val = heap.get_object_prop(oid, heap.well_known.length);
             let len = heap.to_uint32_val(len_val) as usize;
+            heap.check_heap_request(len.saturating_mul(size_of::<JsValue>()))?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 let v = heap.get_element(src, JsValue::from_i32(i as i32))?;
@@ -2667,6 +2671,7 @@ fn array_push(
         heap.array_set_length_strict(aid, len)?;
         return Ok(JsValue::from_number(len as f64));
     }
+    heap.charge_array_growth(args.len())?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
     let len = elems.len();
@@ -2763,6 +2768,7 @@ fn array_unshift(
         heap.array_set_length_strict(aid, len + arg_count)?;
         return Ok(JsValue::from_number((len + arg_count) as f64));
     }
+    heap.charge_array_growth(args.len())?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
     let len = elems.len();
@@ -2880,6 +2886,7 @@ fn array_splice(
         let removed = res?;
         return Ok(JsValue::from_arr_id(heap.alloc_array(removed)));
     }
+    heap.charge_array_growth(insert.len().saturating_sub(delete_count))?;
     let removed: Vec<JsValue> = heap
         .get_array_mut(aid)
         .elements
@@ -2916,37 +2923,6 @@ fn array_concat(
     heap.temp_roots.truncate(root_len);
     let out = res?;
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
-}
-
-#[inline]
-fn i32_decimal_len(n: i32) -> usize {
-    let (neg, v) = if n < 0 {
-        (1usize, n.unsigned_abs())
-    } else {
-        (0usize, n as u32)
-    };
-    let digits = if v < 10 {
-        1
-    } else if v < 100 {
-        2
-    } else if v < 1_000 {
-        3
-    } else if v < 10_000 {
-        4
-    } else if v < 100_000 {
-        5
-    } else if v < 1_000_000 {
-        6
-    } else if v < 10_000_000 {
-        7
-    } else if v < 100_000_000 {
-        8
-    } else if v < 1_000_000_000 {
-        9
-    } else {
-        10
-    };
-    neg + digits
 }
 
 fn array_join(
@@ -3016,28 +2992,33 @@ fn array_join(
             JoinSep::Comma => (",", true),
             JoinSep::Str(sid) => {
                 let js_str = heap.get_string(sid);
-                (js_str.data.as_str(), js_str.is_ascii)
+                (js_str.as_str(), js_str.is_ascii())
             }
         };
+        let strings = &heap.strings;
         let elems = &heap.get_array(aid).elements;
         if elems.len() >= len {
             let slice = &elems[..len];
             let (mut total_len, mut len_overflow) = sep_str.len().overflowing_mul(len - 1);
-            let mut all_ascii = sep_is_ascii;
+            let mut ascii_flags = if sep_is_ascii {
+                crate::heap::STR_FLAG_ASCII
+            } else {
+                0
+            };
             let mut all_strings = true;
             let mut has_other = false;
             let mut fast_ok = true;
             for &el in slice {
                 if let Some(sid) = el.as_str_id() {
-                    let js_str = heap.get_string(sid);
-                    let (next, ovf) = total_len.overflowing_add(js_str.data.len());
+                    let js_str = strings[sid.index()].as_ref().expect("valid StrId");
+                    let (next, ovf) = total_len.overflowing_add(js_str.len());
                     total_len = next;
                     len_overflow |= ovf;
-                    all_ascii &= js_str.is_ascii;
+                    ascii_flags &= js_str.raw_meta();
                 } else {
                     all_strings = false;
                     if let Some(i) = el.as_i32() {
-                        let (next, ovf) = total_len.overflowing_add(i32_decimal_len(i));
+                        let (next, ovf) = total_len.overflowing_add(sje_value::i32_decimal_len(i));
                         total_len = next;
                         len_overflow |= ovf;
                     } else if el.is_nullish() {
@@ -3061,34 +3042,34 @@ fn array_join(
                 if !has_other && total_len == 0 {
                     return Ok(JsValue::from_str_id(heap.well_known.empty));
                 }
+                let all_ascii = (ascii_flags & crate::heap::STR_FLAG_ASCII) != 0;
 
                 if all_strings {
                     let sep_bytes = sep_str.as_bytes();
-                    let mut buf = Vec::<u8>::with_capacity(total_len);
                     // SAFETY:
-                    // - Pass 1 verified every element in `slice` is a string handle and summed
-                    //   `sep_bytes.len() * (slice.len() - 1) + sum(elem.len()) == total_len`
+                    // - Pass 1 verified every element in `slice` is a valid `StrId` in
+                    //   `strings` and summed `sep_bytes.len() * (slice.len() - 1) + sum(elem.len()) == total_len`
                     //   without overflow, and `heap` has not been mutated since Pass 1.
-                    // - `buf` has capacity at least `total_len`, so writing `total_len` bytes
-                    //   stays in bounds and never overlaps the borrowed heap strings or separator.
-                    // - Every copied slice comes from a valid UTF-8 `&str`, so the resulting
-                    //   `total_len` bytes are valid UTF-8.
-                    let out = unsafe {
-                        let mut dst = buf.as_mut_ptr();
-                        let first = heap
-                            .get_string(slice[0].as_str_id().unwrap_unchecked())
-                            .data
+                    // - `dst` has capacity at least `total_len` and never overlaps `strings`
+                    //   or `sep_bytes`.
+                    // - Every copied slice comes from a valid UTF-8 `&str`.
+                    let write_all_strings = |mut dst: *mut u8| unsafe {
+                        let first = strings
+                            .get_unchecked(slice[0].as_str_id().unwrap_unchecked().index())
+                            .as_ref()
+                            .unwrap_unchecked()
                             .as_bytes();
-                        std::ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
+                        crate::heap::copy_short_nonoverlapping(first.as_ptr(), dst, first.len());
                         dst = dst.add(first.len());
 
                         if sep_bytes.is_empty() {
                             for &el in &slice[1..] {
-                                let s = heap
-                                    .get_string(el.as_str_id().unwrap_unchecked())
-                                    .data
+                                let s = strings
+                                    .get_unchecked(el.as_str_id().unwrap_unchecked().index())
+                                    .as_ref()
+                                    .unwrap_unchecked()
                                     .as_bytes();
-                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                crate::heap::copy_short_nonoverlapping(s.as_ptr(), dst, s.len());
                                 dst = dst.add(s.len());
                             }
                         } else if sep_bytes.len() == 1 {
@@ -3096,31 +3077,60 @@ fn array_join(
                             for &el in &slice[1..] {
                                 *dst = sep_byte;
                                 dst = dst.add(1);
-                                let s = heap
-                                    .get_string(el.as_str_id().unwrap_unchecked())
-                                    .data
+                                let s = strings
+                                    .get_unchecked(el.as_str_id().unwrap_unchecked().index())
+                                    .as_ref()
+                                    .unwrap_unchecked()
                                     .as_bytes();
-                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                crate::heap::copy_short_nonoverlapping(s.as_ptr(), dst, s.len());
                                 dst = dst.add(s.len());
                             }
                         } else {
                             for &el in &slice[1..] {
-                                std::ptr::copy_nonoverlapping(
+                                crate::heap::copy_short_nonoverlapping(
                                     sep_bytes.as_ptr(),
                                     dst,
                                     sep_bytes.len(),
                                 );
                                 dst = dst.add(sep_bytes.len());
-                                let s = heap
-                                    .get_string(el.as_str_id().unwrap_unchecked())
-                                    .data
+                                let s = strings
+                                    .get_unchecked(el.as_str_id().unwrap_unchecked().index())
+                                    .as_ref()
+                                    .unwrap_unchecked()
                                     .as_bytes();
-                                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+                                crate::heap::copy_short_nonoverlapping(s.as_ptr(), dst, s.len());
                                 dst = dst.add(s.len());
                             }
                         }
+                        dst
+                    };
 
-                        debug_assert_eq!(dst.offset_from(buf.as_ptr()) as usize, total_len);
+                    if total_len <= crate::heap::STRING_ARENA_MAX_LEN {
+                        let mut stack_buf = [std::mem::MaybeUninit::<u8>::uninit();
+                            crate::heap::STRING_ARENA_MAX_LEN];
+                        let base_ptr = stack_buf.as_mut_ptr().cast::<u8>();
+                        let end_ptr = write_all_strings(base_ptr);
+                        debug_assert_eq!(
+                            unsafe { end_ptr.offset_from(base_ptr) } as usize,
+                            total_len
+                        );
+                        // SAFETY: `write_all_strings` wrote `total_len` valid UTF-8 bytes into `stack_buf`.
+                        let joined = unsafe {
+                            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                                base_ptr, total_len,
+                            ))
+                        };
+                        return Ok(JsValue::from_str_id(
+                            heap.alloc_str_with_ascii(joined, all_ascii),
+                        ));
+                    }
+
+                    let mut buf = Vec::<u8>::with_capacity(total_len);
+                    let base_ptr = buf.as_mut_ptr();
+                    let end_ptr = write_all_strings(base_ptr);
+                    debug_assert_eq!(unsafe { end_ptr.offset_from(base_ptr) } as usize, total_len);
+                    // SAFETY: `write_all_strings` wrote `total_len` valid UTF-8 bytes into `buf`.
+                    let out = unsafe {
                         buf.set_len(total_len);
                         String::from_utf8_unchecked(buf)
                     };
@@ -3134,7 +3144,7 @@ fn array_join(
                 let mut i32_buf = [0u8; 12];
                 let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
                     if let Some(sid) = el.as_str_id() {
-                        out.push_str(&heap.get_string(sid).data);
+                        out.push_str(heap.get_string(sid).as_str());
                     } else if let Some(i) = el.as_i32() {
                         out.push_str(sje_value::format_i32_buf(i, i32_buf));
                     } else if el.is_nullish() {
@@ -3347,6 +3357,7 @@ fn array_map(
                 this_arg,
                 &[el, JsValue::from_i32(i as i32), this_val],
             )?;
+            heap.charge_array_growth(1)?;
             heap.get_array_mut(out_id).elements.push(mapped);
         }
         Ok(())
@@ -3381,6 +3392,7 @@ fn array_filter(
                 &[el, JsValue::from_i32(i as i32), this_val],
             )?;
             if heap.to_boolean(keep) {
+                heap.charge_array_growth(1)?;
                 heap.get_array_mut(out_id).elements.push(el);
             }
         }
@@ -4166,7 +4178,7 @@ fn parse_property_descriptor(
         };
         let get = if heap.has_property(desc, JsValue::from_str_id(k_get))? {
             let g = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_get))?;
-            if !g.is_undefined() && !g.is_callable() {
+            if !g.is_undefined() && !heap.is_callable_val(g) {
                 return Err(JsError::type_error("Getter must be a function"));
             }
             heap.push_temp_root(g);
@@ -4176,7 +4188,7 @@ fn parse_property_descriptor(
         };
         let set = if heap.has_property(desc, JsValue::from_str_id(k_set))? {
             let s = heap.get_prop_key_invoker(invoker, desc, PropKey::Str(k_set))?;
-            if !s.is_undefined() && !s.is_callable() {
+            if !s.is_undefined() && !heap.is_callable_val(s) {
                 return Err(JsError::type_error("Setter must be a function"));
             }
             heap.push_temp_root(s);
@@ -4636,6 +4648,7 @@ fn object_group_by(
                 let pkey = heap.to_prop_key(key_prim);
                 let existing = heap.get_own_raw_value(result, pkey);
                 if let Some(arr_id) = existing.and_then(JsValue::as_arr_id) {
+                    heap.charge_array_growth(1)?;
                     heap.get_array_mut(arr_id).elements.push(item);
                     heap.sync_array_view(arr_id);
                 } else {
@@ -4833,7 +4846,7 @@ fn object_proto_to_string(
         "[object BigInt]"
     } else if this_val.is_symbol() {
         "[object Symbol]"
-    } else if this_val.is_callable() {
+    } else if heap.is_callable_val(this_val) {
         "[object Function]"
     } else if this_val.is_map() {
         "[object Map]"
@@ -4928,6 +4941,7 @@ fn builtin_map_ctor(
                     map.entries.push(Some((k, v)));
                     map.index.insert(ck, slot);
                     map.len += 1;
+                    heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
                 }
             }
             Ok(())
@@ -4980,6 +4994,7 @@ fn map_set(
         map.entries.push(Some((key, val)));
         map.index.insert(ck, slot);
         map.len += 1;
+        heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
     }
     Ok(this_val)
 }
@@ -5140,6 +5155,7 @@ fn builtin_set_ctor(
                 set.entries.push(Some(item));
                 set.index.insert(ck, slot);
                 set.len += 1;
+                heap.charge_heap(size_of::<Option<JsValue>>());
             }
         }
     }
@@ -5167,6 +5183,7 @@ fn set_add(
         set.entries.push(Some(val));
         set.index.insert(ck, slot);
         set.len += 1;
+        heap.charge_heap(size_of::<Option<JsValue>>());
     }
     Ok(this_val)
 }
@@ -5212,6 +5229,7 @@ fn set_clear(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let set = heap.get_set_mut(sid);
+    set.cleared_slots += set.entries.len();
     set.entries.clear();
     set.index.clear();
     set.len = 0;
@@ -5280,63 +5298,6 @@ fn performance_now(
 ) -> JsResult<JsValue> {
     let ms = heap.start_time.elapsed().as_secs_f64() * 1000.0;
     Ok(JsValue::from_f64(ms))
-}
-
-// --- Errors ---
-
-fn make_error_ctor(heap: &mut Heap, kind: sje_value::StrId, args: &[JsValue]) -> JsValue {
-    let msg = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_js_string(v))
-        .unwrap_or(heap.well_known.empty);
-    JsValue::from_err_id(heap.alloc_error(kind, msg))
-}
-
-fn error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.error, args))
-}
-
-fn type_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.type_error, args))
-}
-
-fn reference_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.reference_error, args))
-}
-
-fn range_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.range_error, args))
-}
-
-fn syntax_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.syntax_error, args))
 }
 
 // --- Function.prototype ---
