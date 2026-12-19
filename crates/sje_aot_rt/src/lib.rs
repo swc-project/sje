@@ -10,8 +10,8 @@ mod linked;
 use std::slice;
 
 use sje_runtime::{
-    FastArrayView, FastObjectView, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult,
-    NativeRootFrame, PropKey, ShapeIc,
+    FastArrayView, FastObjectView, FnNameSlot, Heap, IC_UNINITIALIZED, JsClosure, JsError,
+    JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use sje_vm::Vm;
@@ -1094,12 +1094,10 @@ unsafe extern "C" fn sje_rt_define_accessor(
     is_setter: u32,
 ) {
     unsafe {
-        if let Some(oid) = v(obj).as_obj_id() {
-            let heap = (*ctx).heap();
-            let pkey = heap.to_prop_key(v(key));
-            heap.object_define_accessor(oid, pkey, v(func), is_setter != 0);
-            (*ctx).refresh_views();
-        }
+        let heap = (*ctx).heap();
+        let pkey = heap.to_prop_key(v(key));
+        heap.define_accessor_val(v(obj), pkey, v(func), is_setter != 0);
+        (*ctx).refresh_views();
     }
 }
 
@@ -1120,6 +1118,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             proto_id,
             upvalues: Default::default(),
             name,
+            name_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
             prototype_writable: true,

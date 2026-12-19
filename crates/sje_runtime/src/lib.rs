@@ -23,8 +23,8 @@ pub use exotic::{
     PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use heap::{
-    BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
-    JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
+    BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
+    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
     NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
     UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
@@ -280,6 +280,7 @@ mod tests {
             proto_id: 0,
             upvalues: smallvec::smallvec![getter_uv],
             name: getter_name,
+            name_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
             prototype_writable: true,

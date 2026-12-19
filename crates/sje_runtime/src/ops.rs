@@ -8,7 +8,7 @@ use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32
 
 use crate::{
     error::{JsError, JsResult},
-    heap::{Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
+    heap::{FnNameSlot, Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
     shape::ShapeIc,
 };
 
@@ -1576,7 +1576,8 @@ impl Heap {
                 let proto = self.closure_prototype(fid);
                 return Ok(JsValue::from_obj_id(proto));
             }
-            if key == self.well_known.name {
+            if key == self.well_known.name && self.get_closure(fid).name_slot == FnNameSlot::Builtin
+            {
                 return Ok(JsValue::from_str_id(self.get_closure(fid).name));
             }
             if key == self.well_known.length {
@@ -1605,7 +1606,7 @@ impl Heap {
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
-            if key == self.well_known.name {
+            if key == self.well_known.name && self.native_fn(nid).name_slot == FnNameSlot::Builtin {
                 return Ok(JsValue::from_str_id(self.native_fn(nid).name));
             }
             if key == self.well_known.length {
@@ -1952,6 +1953,11 @@ impl Heap {
                 }
                 return Ok(());
             }
+            if let PropKey::Str(key) = pkey
+                && self.is_builtin_fn_name(target, key)
+            {
+                return Ok(());
+            }
             let extra = match self.get_closure(fid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2000,6 +2006,11 @@ impl Heap {
         }
 
         if let Some(nid) = target.as_native_fn_id() {
+            if let PropKey::Str(key) = pkey
+                && self.is_builtin_fn_name(target, key)
+            {
+                return Ok(());
+            }
             let extra = match self.native_fn(nid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2426,12 +2437,40 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
+            if key_id == self.well_known.name {
+                if self.is_builtin_fn_name(target, key_id) {
+                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+                    return true;
+                }
+                let deleted = self
+                    .get_closure(fid)
+                    .extra_props
+                    .is_none_or(|extra| self.delete_object_prop(extra, key_id));
+                if deleted {
+                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+                }
+                return deleted;
+            }
             if let Some(extra) = self.get_closure(fid).extra_props {
                 return self.delete_object_prop(extra, key_id);
             }
             return true;
         }
         if let Some(nid) = target.as_native_fn_id() {
+            if key_id == self.well_known.name {
+                if self.is_builtin_fn_name(target, key_id) {
+                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+                    return true;
+                }
+                let deleted = self
+                    .native_fn(nid)
+                    .extra_props
+                    .is_none_or(|extra| self.delete_object_prop(extra, key_id));
+                if deleted {
+                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+                }
+                return deleted;
+            }
             if let Some(extra) = self.native_fn(nid).extra_props {
                 return self.delete_object_prop(extra, key_id);
             }

@@ -150,6 +150,8 @@ pub struct NativeFnEntry {
     pub name: StrId,
     pub func: NativeFn,
     pub arity: u16,
+    /// State of the `name` own property.
+    pub name_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
 }
 
@@ -682,12 +684,26 @@ impl JsArray {
     }
 }
 
+/// State of the `name` own property of a closure or native function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnNameSlot {
+    /// `name` is the built-in non-writable string backed by the function's name slot.
+    Builtin,
+    /// `name` was redefined and lives in `extra_props`, but keeps its original
+    /// position (after `length`) in the own property key order.
+    Redefined,
+    /// `name` was deleted; a later definition is an ordinary `extra_props` property.
+    Removed,
+}
+
 /// Heap-allocated JavaScript closure.
 #[derive(Clone, Debug)]
 pub struct JsClosure {
     pub proto_id: u32,
     pub upvalues: SmallVec<[UpvalueId; 4]>,
     pub name: StrId,
+    /// State of the `name` own property.
+    pub name_slot: FnNameSlot,
     pub arity: u16,
     pub prototype: Option<ObjId>,
     pub prototype_writable: bool,
@@ -2045,6 +2061,7 @@ impl Heap {
             name,
             func,
             arity,
+            name_slot: FnNameSlot::Builtin,
             extra_props: None,
         });
         id
@@ -2744,6 +2761,11 @@ impl Heap {
             );
         }
         if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key
+                && self.is_builtin_fn_name(target, s)
+            {
+                self.materialize_builtin_fn_name(target);
+            }
             let extra = match self.get_closure(fid).extra_props {
                 Some(e) => e,
                 None => {

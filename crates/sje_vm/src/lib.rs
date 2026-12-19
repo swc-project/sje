@@ -121,6 +121,46 @@ mod tests {
     }
 
     #[test]
+    fn function_name_property() {
+        let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'name'); [d.value, d.writable, d.enumerable, d.configurable, f.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, "f,false,false,true,true");
+
+        let out = run_js("function f() {}\nf.name = 'x'; f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js(
+            "function f() {}\nconst ok = delete f.name; [ok, f.hasOwnProperty('name'), JSON.stringify(f.name), Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, r#"true,false,"",length|prototype"#);
+
+        let out = run_js(
+            "function f() {}\nObject.defineProperty(f, 'name', { value: 'g' }); [f.name, Object.getOwnPropertyDescriptor(f, 'name').configurable, Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, "g,true,length|name|prototype");
+
+        let out =
+            run_js("class A { static m() {} static name() {} }\nReflect.ownKeys(A).join('|');");
+        assert_eq!(out, "length|name|prototype|m");
+
+        let out = run_js(
+            "class C { static get name() { return 'g'; } static get x() { return 1; } }\n[C.name, C.x].join(',');",
+        );
+        assert_eq!(out, "g,1");
+
+        let out = run_js(
+            "const k = Object.keys; const ok = delete k.name; [ok, k.hasOwnProperty('name'), JSON.stringify(k.name)].join(',');",
+        );
+        assert_eq!(out, r#"true,false,"""#);
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'name'); [JSON.stringify(d.value), d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, r#""",false,false,true"#);
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(
@@ -4127,7 +4167,7 @@ mod tests {
     #[test]
     fn upvalue_fusion_reload_forwarding_and_set_elem() {
         use sje_compiler::{CompiledModule, FunctionProto, Instr, UpvalueDesc};
-        use sje_runtime::{JsClosure, JsInvoker};
+        use sje_runtime::{FnNameSlot, JsClosure, JsInvoker};
         use sje_value::StrId;
 
         use crate::packed::{
@@ -4255,6 +4295,7 @@ mod tests {
                 proto_id: 1,
                 upvalues: smallvec::smallvec![uid],
                 name,
+                name_slot: FnNameSlot::Builtin,
                 arity: 0,
                 prototype: None,
                 prototype_writable: true,
