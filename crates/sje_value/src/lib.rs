@@ -666,6 +666,24 @@ mod tests {
             (0..len).find(|&pos| escape_with_byte_at(len, pos, byte) != expected)
         }
 
+        fn first_byte_value_mismatch(len: usize, pos: usize) -> Option<u8> {
+            (0u8..=u8::MAX).find(|&byte| {
+                let want = byte < 0x20 || byte == b'"' || byte == b'\\';
+                escape_with_byte_at(len, pos, byte) != want
+            })
+        }
+
+        fn escape_hash_with_byte_at(len: usize, hash_pos: usize, pos: usize, byte: u8) -> bool {
+            let mut buf = vec![b' '; len];
+            buf[hash_pos] = b'#';
+            buf[pos] = byte;
+            simd_str::needs_json_escape(&buf)
+        }
+
+        fn first_len_mismatch(max_len: usize, byte: u8, expected: bool) -> Option<usize> {
+            (1..=max_len).find(|&len| escape_with_byte_at(len, len - 1, byte) != expected)
+        }
+
         let res = simd_str::needs_json_escape(b"");
         assert!(!res);
 
@@ -764,5 +782,68 @@ mod tests {
 
         let res = first_escape_mismatch(129, 0xff, false);
         assert_eq!(res, None);
+
+        let res = first_byte_value_mismatch(17, 16);
+        assert_eq!(res, None);
+
+        let res = first_byte_value_mismatch(270, 269);
+        assert_eq!(res, None);
+
+        let res = first_byte_value_mismatch(16_385, 16_383);
+        assert_eq!(res, None);
+
+        let res = first_len_mismatch(270, 0x1f, true);
+        assert_eq!(res, None);
+
+        let res = first_len_mismatch(270, b'"', true);
+        assert_eq!(res, None);
+
+        let res = first_len_mismatch(270, b'\\', true);
+        assert_eq!(res, None);
+
+        let res = first_len_mismatch(270, b'#', false);
+        assert_eq!(res, None);
+
+        let res = escape_boundary(8_192);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(8_193);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(16_384);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = escape_boundary(16_385);
+        assert_eq!(res, [false, false, false, true, true, true]);
+
+        let res = simd_str::needs_json_escape(&vec![b'#'; 16_500]);
+        assert!(!res);
+
+        let res = escape_hash_with_byte_at(16_500, 0, 64, b'\\');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 0, 256, b'\\');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 0, 256, b'"');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 0, 256, 0x00);
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 16_384, 16_448, b'\\');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 16_384, 16_499, b'\\');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 16_384, 16_499, b'"');
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 16_384, 16_499, 0x1f);
+        assert!(res);
+
+        let res = escape_hash_with_byte_at(16_500, 16_384, 16_448, b' ');
+        assert!(!res);
     }
 }
