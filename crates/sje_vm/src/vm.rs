@@ -23,21 +23,21 @@ use smallvec::SmallVec;
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
-    OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE,
-    OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH,
-    OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT, OP_GT_INT_IMM_JUMP_FALSE_BACK,
-    OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK, OP_GT_JUMP_FALSE_FWD, OP_INC,
-    OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD,
-    OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD, OP_JUMP_IF_NOT_NULLISH_BACK,
-    OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK, OP_JUMP_IF_NULLISH_FWD,
-    OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE, OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD,
-    OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE,
-    OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK, OP_LT_INT_IMM_JUMP_FALSE_FWD,
-    OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG,
-    OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM,
-    OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM,
-    OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
-    compute_needs_reg_init, lower_function,
+    OP_CALL_PUSH_1, OP_CALL_SELF, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV,
+    OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL,
+    OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
+    OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
+    OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK,
+    OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
+    OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK,
+    OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE,
+    OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT,
+    OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK,
+    OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL,
+    OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM,
+    OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP,
+    OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB,
+    OP_SUB_INT_IMM, OP_USHR, PackedInstr, compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
@@ -182,7 +182,8 @@ impl PureCtorFastPath {
 
         for &instr in &proto.code {
             match instr {
-                Instr::Nop => {}
+                // Pure constructors run with a new object as `this`.
+                Instr::Nop | Instr::CoerceThis => {}
                 Instr::LoadThis { dst } => {
                     let d = dst as usize;
                     if d >= num_regs {
@@ -402,6 +403,27 @@ impl PreparedFuncMeta {
     }
 }
 
+/// Cached global property lookup entry in [`PreparedModule::global_cache`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalCacheEntry {
+    pub version: u64,
+    pub value: JsValue,
+}
+
+impl GlobalCacheEntry {
+    pub const EMPTY: Self = Self {
+        version: 0,
+        value: JsValue::UNDEFINED,
+    };
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GlobalCacheEntry>() == 16);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, version) == 0);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, value) == 8);
+};
+
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
@@ -419,7 +441,7 @@ pub struct PreparedModule {
     pub(crate) pure_ctors: Vec<PureCtorFastPath>,
     pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) global_cache: Vec<GlobalCacheEntry>,
     pub(crate) template_cache: Vec<JsValue>,
 }
 
@@ -444,7 +466,7 @@ impl PreparedModule {
 
     /// Returns the per-name global lookup cache.
     #[inline]
-    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+    pub fn global_cache(&self) -> &[GlobalCacheEntry] {
         &self.global_cache
     }
 
@@ -525,7 +547,7 @@ impl PreparedModule {
                 )
             })
             .collect();
-        let global_cache = vec![(0, JsValue::UNDEFINED); str_ids.len()];
+        let global_cache = vec![GlobalCacheEntry::EMPTY; str_ids.len()];
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         Self {
             module,
@@ -914,7 +936,7 @@ impl Vm {
 
     /// Returns a fixed-length mutable slice of the global lookup cache.
     #[inline]
-    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+    pub fn global_cache_mut(&mut self) -> &mut [GlobalCacheEntry] {
         &mut self.prepared.global_cache
     }
 
@@ -1387,7 +1409,7 @@ impl Vm {
         self.prepared.str_ids.extend(new_str_ids);
         self.prepared
             .global_cache
-            .resize(self.prepared.str_ids.len(), (0, JsValue::UNDEFINED));
+            .resize(self.prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
         self.prepared.consts.extend(new_consts);
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
@@ -1459,7 +1481,7 @@ impl Vm {
         if is_gen {
             let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            );
+            )?;
             heap.check_execution()?;
             return Ok(JsValue::from_obj_id(generator));
         }
@@ -1508,7 +1530,7 @@ impl Vm {
         if is_gen {
             let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            );
+            )?;
             heap.check_execution()?;
             return Ok(JsValue::from_obj_id(generator));
         }
@@ -1549,7 +1571,7 @@ impl Vm {
         args: &[JsValue],
         is_async: bool,
         is_generator: bool,
-    ) -> ObjId {
+    ) -> JsResult<ObjId> {
         let proto = &self.prepared.module.functions[proto_id as usize];
         let mut regs = vec![JsValue::UNDEFINED; proto.num_regs as usize];
         let arity = proto.arity as usize;
@@ -1606,7 +1628,56 @@ impl Vm {
         } else {
             None
         };
-        heap.alloc_exotic_object(obj_proto, ExoticObject::Generator(Box::new(state)))
+        let gen_obj = heap.alloc_exotic_object(obj_proto, ExoticObject::Generator(Box::new(state)));
+        if is_generator {
+            self.run_generator_prologue(heap, gen_obj, proto_id)?;
+        }
+        Ok(gen_obj)
+    }
+
+    /// Binds the parameters of a new generator and leaves it in the suspended-start state.
+    ///
+    /// The compiler ends the parameter binding of a generator function with its first
+    /// `Yield`. Errors from the binding are thrown to the caller of the generator function.
+    fn run_generator_prologue(
+        &mut self,
+        heap: &mut Heap,
+        gen_obj: ObjId,
+        proto_id: u32,
+    ) -> JsResult<()> {
+        let code = &self.prepared.module.functions[proto_id as usize].code;
+        if matches!(code.first(), Some(Instr::Yield { .. })) {
+            // Nothing to bind: start the body after the marker.
+            if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
+                g.pc = 1;
+            }
+            return Ok(());
+        }
+        let entry_depth = self.frames.len();
+        let root_len = self.temp_roots.len();
+        self.temp_roots.push(gen_obj);
+        let outcome = match self.push_suspended_gen_frame(heap, gen_obj, None) {
+            Ok(_) => self.run_loop_outcome(heap, entry_depth),
+            Err(e) => Err(e),
+        };
+        self.temp_roots.truncate(root_len);
+        match outcome {
+            Ok(FrameOutcome::Yielded(_)) => {
+                if let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) {
+                    g.status = GeneratorStatus::SuspendedStart;
+                }
+                Ok(())
+            }
+            Ok(FrameOutcome::Returned(_) | FrameOutcome::Awaited(_)) => {
+                Self::mark_gen_completed(heap, gen_obj);
+                Ok(())
+            }
+            Err(e) => {
+                self.unwind_frames_to(entry_depth);
+                Self::mark_gen_completed(heap, gen_obj);
+                Err(e)
+            }
+        }
     }
 
     fn start_async_function(
@@ -1618,7 +1689,7 @@ impl Vm {
         args: &[JsValue],
     ) -> JsResult<JsValue> {
         let gen_obj =
-            self.create_generator_object(heap, proto_id, closure_id, this_val, args, true, false);
+            self.create_generator_object(heap, proto_id, closure_id, this_val, args, true, false)?;
         let result_promise = heap.alloc_promise();
         Self::set_gen_pending_promise(heap, gen_obj, Some(result_promise));
         self.drive_async_frame(heap, gen_obj, result_promise, None)?;
@@ -2540,6 +2611,14 @@ impl Vm {
                             regs[instr.a() as usize] =
                                 unsafe { frames.get_unchecked(frame_idx).this_val };
                         }
+                        OP_COERCE_THIS => {
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let this_val = unsafe { frames.get_unchecked(frame_idx).this_val };
+                            if !this_val.is_object_like() {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -2549,8 +2628,8 @@ impl Vm {
                             // `global_cache.len() == str_ids.len()` only grows.
                             let entry =
                                 unsafe { *prepared.global_cache.get_unchecked(instr.d() as usize) };
-                            if entry.0 == heap.globals_version {
-                                regs[instr.a() as usize] = entry.1;
+                            if entry.version == heap.globals_version {
+                                regs[instr.a() as usize] = entry.value;
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -3929,6 +4008,21 @@ impl Vm {
                 self.regs[base + dst as usize] = self.frames[frame_idx].this_val;
                 Ok(None)
             }
+            Instr::CoerceThis => {
+                let this_val = self.frames[frame_idx].this_val;
+                let coerced = heap.coerce_sloppy_this(this_val);
+                if coerced != this_val {
+                    self.frames[frame_idx].this_val = coerced;
+                    // A generator frame is rebuilt from its generator object on each resume.
+                    if let Some(gen_obj) = self.frame_active_gen(frame_idx)
+                        && let Some(ExoticObject::Generator(g)) =
+                            heap.get_object_exotic_mut(gen_obj)
+                    {
+                        g.this_val = coerced;
+                    }
+                }
+                Ok(None)
+            }
             Instr::Move { dst, src } => {
                 self.regs[base + dst as usize] = self.regs[base + src as usize];
                 Ok(None)
@@ -4304,7 +4398,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         self.regs[base + dst as usize] = v;
                         Ok(())
                     }
@@ -4323,7 +4420,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 let val = match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         v
                     }
                     None => JsValue::UNDEFINED,
@@ -4575,7 +4675,7 @@ impl Vm {
                     name: self.prepared.str_ids[child.name_str as usize],
                     name_slot: FnNameSlot::Builtin,
                     length_slot: FnNameSlot::Builtin,
-                    arity: child.arity,
+                    arity: child.length,
                     prototype: None,
                     prototype_writable: true,
                     bound_this,
@@ -4649,7 +4749,8 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
-                let result = self.perform_direct_eval(heap, arg, ctx)?;
+                let this_val = self.frames[frame_idx].this_val;
+                let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -4810,11 +4911,13 @@ impl Vm {
                 Ok(None)
             }
             Instr::SetProto { obj, proto } => {
-                if let (Some(oid), Some(pid)) = (
-                    self.regs[base + obj as usize].as_obj_id(),
-                    self.regs[base + proto as usize].as_obj_id(),
-                ) {
-                    heap.set_object_prototype(oid, Some(pid));
+                let proto = self.regs[base + proto as usize];
+                if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
+                    if let Some(pid) = proto.as_obj_id() {
+                        heap.set_object_prototype(oid, Some(pid));
+                    } else if proto.is_null() {
+                        heap.set_object_prototype(oid, None);
+                    }
                 }
                 Ok(None)
             }
@@ -5760,29 +5863,32 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
 
 impl Vm {
     /// Calls `callee` with `args` from an `Instr::DirectEval` call site whose static context
-    /// is the module string `ctx`: a direct eval when `callee` is `%eval%`, and a plain call
-    /// otherwise.
+    /// is the module string `ctx` and whose `this` value is `this_val`: a direct eval when
+    /// `callee` is `%eval%`, and a plain call otherwise.
     pub fn call_direct_eval(
         &mut self,
         heap: &mut Heap,
         callee: JsValue,
         args: &[JsValue],
         ctx: u32,
+        this_val: JsValue,
     ) -> JsResult<JsValue> {
         if !heap.is_intrinsic_eval(callee) {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx)
+        self.perform_direct_eval(heap, arg, ctx, this_val)
     }
 
     /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
-    /// static context is the module string `ctx`.
+    /// static context is the module string `ctx`. The eval code gets the `this` value
+    /// `this_val` of the call site.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
         arg: JsValue,
         ctx: u32,
+        this_val: JsValue,
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
@@ -5793,8 +5899,7 @@ impl Vm {
         let module = compile_direct_eval_source(&source, "<eval>", &ctx)
             .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
-        let global_this = JsValue::from_obj_id(heap.global_obj);
-        self.call_proto(heap, entry_proto, None, global_this, &[], None)
+        self.call_proto(heap, entry_proto, None, this_val, &[], None)
     }
 }
 

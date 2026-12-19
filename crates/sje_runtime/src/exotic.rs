@@ -118,9 +118,31 @@ pub struct IteratorRecord {
     pub next_method: Option<JsValue>,
 }
 
+/// How `Iterator.zip` and `Iterator.zipKeyed` handle iterators of different lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZipMode {
+    /// Stop when any iterator is done.
+    Shortest,
+    /// Continue until all iterators are done, using padding values for done iterators.
+    Longest,
+    /// Throw a `TypeError` when the iterators are not done at the same time.
+    Strict,
+}
+
 /// State of a lazy ES2025 `Iterator.prototype` helper iterator.
 #[derive(Clone, Debug)]
 pub enum IteratorHelperState {
+    /// `Iterator.zip` and `Iterator.zipKeyed` helper.
+    Zip {
+        /// Underlying iterators. `None` marks an iterator that is no longer open.
+        iters: Vec<Option<IteratorRecord>>,
+        mode: ZipMode,
+        /// Values that `ZipMode::Longest` uses for done iterators.
+        padding: Rc<[JsValue]>,
+        /// Property keys of `Iterator.zipKeyed` results, or `None` for `Iterator.zip`.
+        keys: Option<Rc<[JsValue]>>,
+        status: GeneratorStatus,
+    },
     Map {
         inner: IteratorRecord,
         callback: JsValue,
@@ -141,6 +163,26 @@ pub enum IteratorHelperState {
     Drop {
         inner: IteratorRecord,
         remaining: f64,
+        status: GeneratorStatus,
+    },
+    /// `Iterator.prototype.chunks` helper.
+    Chunks {
+        inner: IteratorRecord,
+        size: u32,
+        /// Whether `inner` is done and the helper yielded its last, partial chunk.
+        exhausted: bool,
+        status: GeneratorStatus,
+    },
+    /// `Iterator.prototype.windows` helper.
+    Windows {
+        inner: IteratorRecord,
+        size: u32,
+        /// Whether the helper yields a last window shorter than `size` (`"allow-partial"`).
+        allow_partial: bool,
+        /// Values of the current window.
+        buffer: VecDeque<JsValue>,
+        /// Whether `inner` is done and the helper yielded its last, partial window.
+        exhausted: bool,
         status: GeneratorStatus,
     },
     FlatMap {
@@ -187,8 +229,29 @@ impl IteratorHelperState {
                 inner.trace(worklist);
                 worklist.push(*callback);
             }
-            Self::Take { inner, .. } | Self::Drop { inner, .. } | Self::Wrap { inner } => {
+            Self::Take { inner, .. }
+            | Self::Drop { inner, .. }
+            | Self::Chunks { inner, .. }
+            | Self::Wrap { inner } => {
                 inner.trace(worklist);
+            }
+            Self::Windows { inner, buffer, .. } => {
+                inner.trace(worklist);
+                worklist.extend(buffer.iter().copied());
+            }
+            Self::Zip {
+                iters,
+                padding,
+                keys,
+                ..
+            } => {
+                for iter in iters.iter().flatten() {
+                    iter.trace(worklist);
+                }
+                worklist.extend_from_slice(padding);
+                if let Some(keys) = keys {
+                    worklist.extend_from_slice(keys);
+                }
             }
             Self::FlatMap {
                 inner,

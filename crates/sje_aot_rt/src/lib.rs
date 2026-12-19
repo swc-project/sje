@@ -15,7 +15,7 @@ use sje_runtime::{
     JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::{NO_PURE_CTOR, Vm, VmIc};
+use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
@@ -139,6 +139,31 @@ const _: () = {
     assert!(core::mem::size_of::<LocalBufState>() == 2 * core::mem::size_of::<usize>());
 };
 
+/// 1-entry MRU cache for pure field-initializer constructors.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PureCtorMruCache {
+    pub gc_epoch: usize,
+    pub proto_set_version: u64,
+    pub fid: u32,
+    pub expected_proto: ObjId,
+    pub final_shape_id: u32,
+    pub field_count: u8,
+    pub all_identity_args: bool,
+}
+
+impl PureCtorMruCache {
+    pub const EMPTY: Self = Self {
+        gc_epoch: 0,
+        proto_set_version: 0,
+        fid: u32::MAX,
+        expected_proto: ObjId(u32::MAX),
+        final_shape_id: 0,
+        field_count: 0,
+        all_identity_args: false,
+    };
+}
+
 /// 1-entry MRU cache for a validated native closure callee (`bound_this.is_none()`,
 /// `module_exports.is_none()`, `upvalues.len() <= 4`).
 ///
@@ -227,6 +252,9 @@ pub struct AotContext {
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
     pub native_stack_bytes: u32,
+    pub global_cache_ptr: *const GlobalCacheEntry,
+    pub globals_version_ptr: *const u64,
+    pub pure_ctor_mru: PureCtorMruCache,
     /// Base pointers to each compiled function's fixed-size [`VmIc`] table.
     /// Stable across `Vm::append_module` for all compiled `proto_id < native_fns_len`.
     pub(crate) vm_ics_ptrs: *const *const VmIc,
@@ -259,6 +287,7 @@ impl AotContext {
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
         self.upvalues_ptr = heap.upvalues.as_mut_ptr() as *mut u64;
+        self.global_cache_ptr = vm.prepared().global_cache().as_ptr();
     }
 
     #[inline(always)]
@@ -355,9 +384,12 @@ define_runtime_symbols!(
     sje_rt_call_known,
     sje_rt_call_spread,
     sje_rt_construct,
+    sje_rt_construct_1,
+    sje_rt_construct_2,
     sje_rt_throw,
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
+    sje_rt_coerce_this,
 );
 
 #[inline(always)]
@@ -783,7 +815,10 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
         let key = vm.prepared().str_ids()[idx];
         match heap.get_global(key) {
             Some(val) => {
-                vm.global_cache_mut()[idx] = (ver, val);
+                vm.global_cache_mut()[idx] = GlobalCacheEntry {
+                    version: ver,
+                    value: val,
+                };
                 val.raw_bits()
             }
             None => {
@@ -800,16 +835,22 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u64 {
     unsafe {
-        let heap = (*ctx).heap();
-        let vm = (*ctx).vm();
         let idx = name_idx as usize;
-        let ver = heap.globals_version;
-        let entry = vm.prepared().global_cache()[idx];
-        if entry.0 == ver {
-            return entry.1.raw_bits();
+        debug_assert!(idx < (&*(*ctx).vm).prepared().global_cache().len());
+        let ver = *(*ctx).globals_version_ptr;
+        let entry = *(*ctx).global_cache_ptr.add(idx);
+        if entry.version == ver {
+            return entry.value.raw_bits();
         }
         sje_rt_get_global_slow(ctx, idx, ver)
     }
+}
+
+/// Returns the `this` value that a non-strict function binds for the call `this` value
+/// `this_val` (ECMA-262 OrdinaryCallBindThis).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> u64 {
+    unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
 }
 
 #[unsafe(no_mangle)]
@@ -1277,8 +1318,13 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
-        if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
-            (*ctx).heap().set_object_prototype(oid, Some(pid));
+        let proto = v(proto);
+        if let Some(oid) = v(obj).as_obj_id() {
+            if let Some(pid) = proto.as_obj_id() {
+                (*ctx).heap().set_object_prototype(oid, Some(pid));
+            } else if proto.is_null() {
+                (*ctx).heap().set_object_prototype(oid, None);
+            }
         }
     }
 }
@@ -1343,7 +1389,7 @@ unsafe extern "C" fn sje_rt_make_closure(
         let vm = (*ctx).vm();
         let child = &vm.prepared().module().functions[proto_id as usize];
         let name = vm.prepared().str_ids()[child.name_str as usize];
-        let arity = child.arity;
+        let arity = child.length;
         let is_arrow = child.is_arrow;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
@@ -1976,7 +2022,7 @@ unsafe extern "C" fn sje_rt_call(
 }
 
 /// Calls `callee` from a possible direct eval call site whose static context is the module
-/// string `eval_ctx`.
+/// string `eval_ctx` and whose `this` value is `this_val`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_direct_eval(
     ctx: *mut AotContext,
@@ -1984,6 +2030,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
     args_ptr: *const u64,
     argc: u32,
     eval_ctx: u32,
+    this_val: u64,
 ) -> u64 {
     unsafe {
         let callee_val = v(callee);
@@ -1993,7 +2040,7 @@ unsafe extern "C" fn sje_rt_direct_eval(
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx);
+        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx, v(this_val));
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -2401,7 +2448,7 @@ unsafe fn try_construct_pure_ctor_fast(
     argc: u32,
 ) -> Option<u64> {
     unsafe {
-        let ctor_idx = {
+        let (ctor_idx, mut proto_opt) = {
             let cl = (&*(*ctx).heap).get_closure(fid);
             if cl.is_arrow
                 || cl.super_ctor.is_some()
@@ -2416,16 +2463,16 @@ unsafe fn try_construct_pure_ctor_fast(
             if idx == NO_PURE_CTOR {
                 return None;
             }
-            idx
+            (idx, cl.prototype)
         };
         // Poll GC before allocating so the new object never needs a native root
         // frame; the caller has already rooted `callee` (`fid`) and `args`.
         if (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold {
             run_gc_safepoint(ctx);
+            proto_opt = (&*(*ctx).heap).get_closure(fid).prototype;
         }
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let proto_opt = heap.get_closure(fid).prototype;
         let fast = vm.pure_ctor_mut(ctor_idx as usize);
         let (proto_obj, final_shape_id) = if let Some(proto_obj) = proto_opt
             && fast.proto_set_version == heap.proto_set_version
@@ -2444,20 +2491,28 @@ unsafe fn try_construct_pure_ctor_fast(
         };
         let args = args_slice(args_ptr, argc);
         let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
+        (*ctx).pure_ctor_mru = PureCtorMruCache {
+            gc_epoch: heap.gc_collections,
+            proto_set_version: heap.proto_set_version,
+            fid: fid.0,
+            expected_proto: proto_obj,
+            final_shape_id,
+            field_count: fast.field_count,
+            all_identity_args: fast.all_identity_args,
+        };
         (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
         Some(JsValue::from_obj_id(inst).raw_bits())
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_construct(
+#[inline(never)]
+unsafe fn sje_rt_construct_miss(
     ctx: *mut AotContext,
-    callee: u64,
+    callee_val: JsValue,
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
     unsafe {
-        let callee_val = v(callee);
         if let Some(fid) = callee_val.as_func_id() {
             if let Some(raw) = try_construct_pure_ctor_fast(ctx, fid, args_ptr, argc) {
                 return raw;
@@ -2488,6 +2543,118 @@ unsafe extern "C" fn sje_rt_construct(
             }
         }
         sje_rt_construct_slow(ctx, callee_val, args_ptr, argc)
+    }
+}
+
+#[inline(never)]
+unsafe fn sje_rt_construct_1_miss(ctx: *mut AotContext, callee: u64, a0: u64) -> u64 {
+    let args = [a0];
+    unsafe { sje_rt_construct_miss(ctx, v(callee), args.as_ptr(), 1) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct_1(ctx: *mut AotContext, callee: u64, a0: u64) -> u64 {
+    unsafe {
+        let callee_val = v(callee);
+        if let Some(fid) = callee_val.as_func_id() {
+            let mru = (*ctx).pure_ctor_mru;
+            let heap = (*ctx).heap();
+            if mru.fid == fid.0
+                && mru.all_identity_args
+                && mru.field_count == 1
+                && !heap.has_execution_limits()
+                && heap.alloc_since_gc < heap.gc_threshold
+                && mru.gc_epoch == heap.gc_collections
+                && mru.proto_set_version == heap.proto_set_version
+                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
+            {
+                let inst = heap.alloc_object_with_shape_inline(
+                    Some(mru.expected_proto),
+                    mru.final_shape_id,
+                    &[v(a0)],
+                );
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                return JsValue::from_obj_id(inst).raw_bits();
+            }
+        }
+        sje_rt_construct_1_miss(ctx, callee, a0)
+    }
+}
+
+#[inline(never)]
+unsafe fn sje_rt_construct_2_miss(ctx: *mut AotContext, callee: u64, a0: u64, a1: u64) -> u64 {
+    let args = [a0, a1];
+    unsafe { sje_rt_construct_miss(ctx, v(callee), args.as_ptr(), 2) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct_2(
+    ctx: *mut AotContext,
+    callee: u64,
+    a0: u64,
+    a1: u64,
+) -> u64 {
+    unsafe {
+        let callee_val = v(callee);
+        if let Some(fid) = callee_val.as_func_id() {
+            let mru = (*ctx).pure_ctor_mru;
+            let heap = (*ctx).heap();
+            if mru.fid == fid.0
+                && mru.all_identity_args
+                && mru.field_count == 2
+                && !heap.has_execution_limits()
+                && heap.alloc_since_gc < heap.gc_threshold
+                && mru.gc_epoch == heap.gc_collections
+                && mru.proto_set_version == heap.proto_set_version
+                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
+            {
+                let inst = heap.alloc_object_with_shape_inline(
+                    Some(mru.expected_proto),
+                    mru.final_shape_id,
+                    &[v(a0), v(a1)],
+                );
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                return JsValue::from_obj_id(inst).raw_bits();
+            }
+        }
+        sje_rt_construct_2_miss(ctx, callee, a0, a1)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct(
+    ctx: *mut AotContext,
+    callee: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    unsafe {
+        let callee_val = v(callee);
+        if let Some(fid) = callee_val.as_func_id() {
+            let mru = (*ctx).pure_ctor_mru;
+            let count = mru.field_count as usize;
+            let heap = (*ctx).heap();
+            if mru.fid == fid.0
+                && mru.all_identity_args
+                && count > 0
+                && (argc as usize) >= count
+                && !heap.has_execution_limits()
+                && heap.alloc_since_gc < heap.gc_threshold
+                && mru.gc_epoch == heap.gc_collections
+                && mru.proto_set_version == heap.proto_set_version
+                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
+            {
+                let args = args_slice(args_ptr, mru.field_count as u32);
+                let inst = heap.alloc_object_with_shape_inline(
+                    Some(mru.expected_proto),
+                    mru.final_shape_id,
+                    args,
+                );
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                return JsValue::from_obj_id(inst).raw_bits();
+            }
+        }
+        sje_rt_construct_miss(ctx, callee_val, args_ptr, argc)
     }
 }
 
