@@ -20,7 +20,7 @@ pub(crate) struct PackedInstr(u64);
 
 const _: () = assert!(std::mem::size_of::<PackedInstr>() == 8);
 
-// Dense contiguous fast opcodes (0..=77) for a compact jump table.
+// Dense contiguous fast opcodes (0..=78) for a compact jump table.
 pub(crate) const OP_NOP: u8 = 0;
 pub(crate) const OP_LOAD_CONST: u8 = 1;
 pub(crate) const OP_LOAD_INT: u8 = 2;
@@ -98,13 +98,14 @@ pub(crate) const OP_SET_PROP: u8 = 68;
 pub(crate) const OP_GET_ELEM: u8 = 69;
 pub(crate) const OP_SET_ELEM: u8 = 70;
 
-pub(crate) const OP_CALL_KNOWN: u8 = 71;
-pub(crate) const OP_CALL: u8 = 72;
-pub(crate) const OP_CALL_PUSH_1: u8 = 73;
-pub(crate) const OP_CALL_METHOD: u8 = 74;
-pub(crate) const OP_CONSTRUCT: u8 = 75;
-pub(crate) const OP_RETURN: u8 = 76;
-pub(crate) const OP_SLOW: u8 = 77;
+pub(crate) const OP_CALL_SELF: u8 = 71;
+pub(crate) const OP_CALL_KNOWN: u8 = 72;
+pub(crate) const OP_CALL: u8 = 73;
+pub(crate) const OP_CALL_PUSH_1: u8 = 74;
+pub(crate) const OP_CALL_METHOD: u8 = 75;
+pub(crate) const OP_CONSTRUCT: u8 = 76;
+pub(crate) const OP_RETURN: u8 = 77;
+pub(crate) const OP_SLOW: u8 = 78;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -186,6 +187,8 @@ fn fit_reg(reg: u16, num_regs: usize) -> Option<u8> {
 /// prepare-time specialization and conservative compare-branch fusion.
 pub(crate) fn lower_function(
     func: &FunctionProto,
+    cur_proto_id: u32,
+    cur_is_simple: bool,
     str_ids: &[StrId],
     consts_len: usize,
     length_key: StrId,
@@ -208,6 +211,7 @@ pub(crate) fn lower_function(
     mark_targets(func, is_target);
 
     let num_regs = func.num_regs as usize;
+    let arity = func.arity as usize;
     let ic_count = func.ic_count as usize;
     let str_len = str_ids.len();
 
@@ -315,7 +319,19 @@ pub(crate) fn lower_function(
         }
 
         let packed = lower_single(
-            code[i], i, len, num_regs, ic_count, consts_len, str_len, str_ids, length_key, push_key,
+            code[i],
+            i,
+            len,
+            num_regs,
+            arity,
+            cur_proto_id,
+            cur_is_simple,
+            ic_count,
+            consts_len,
+            str_len,
+            str_ids,
+            length_key,
+            push_key,
         );
         out.push(packed);
         i += 1;
@@ -331,6 +347,9 @@ fn lower_single(
     pc: usize,
     code_len: usize,
     num_regs: usize,
+    arity: usize,
+    cur_proto_id: u32,
+    cur_is_simple: bool,
     ic_count: usize,
     consts_len: usize,
     str_len: usize,
@@ -547,7 +566,7 @@ fn lower_single(
             Some(a) if count == 0 => PackedInstr::new(OP_NEW_ARRAY, a, 0, 0, 0),
             Some(a)
                 if let Some(b) = fit_reg(start, num_regs)
-                    && (start as usize) + (count as usize) <= num_regs =>
+                    && (start as usize) + (count as usize) <= num_regs.min(256) =>
             {
                 PackedInstr::new(OP_NEW_ARRAY, a, b, 0, count as u32)
             }
@@ -588,16 +607,33 @@ fn lower_single(
             proto_id,
             args_start,
             argc,
-        } => match (fit_reg(dst, num_regs), u8::try_from(argc)) {
-            (Some(a), Ok(0)) => PackedInstr::new(OP_CALL_KNOWN, a, 0, 0, proto_id),
-            (Some(a), Ok(c))
-                if let Some(b) = fit_reg(args_start, num_regs)
-                    && (args_start as usize) + (argc as usize) <= num_regs =>
-            {
-                PackedInstr::new(OP_CALL_KNOWN, a, b, c, proto_id)
+        } => {
+            if proto_id == cur_proto_id && cur_is_simple {
+                let copy_n = (argc as usize).min(arity);
+                if copy_n <= num_regs
+                    && let (Some(a), Ok(c)) = (fit_reg(dst, num_regs), u8::try_from(copy_n))
+                {
+                    if c == 0 {
+                        return PackedInstr::new(OP_CALL_SELF, a, 0, 0, num_regs as u32);
+                    }
+                    if let Some(b) = fit_reg(args_start, num_regs)
+                        && (args_start as usize) + (c as usize) <= num_regs.min(256)
+                    {
+                        return PackedInstr::new(OP_CALL_SELF, a, b, c, num_regs as u32);
+                    }
+                }
             }
-            _ => orig(),
-        },
+            match (fit_reg(dst, num_regs), u8::try_from(argc)) {
+                (Some(a), Ok(0)) => PackedInstr::new(OP_CALL_KNOWN, a, 0, 0, proto_id),
+                (Some(a), Ok(c))
+                    if let Some(b) = fit_reg(args_start, num_regs)
+                        && (args_start as usize) + (argc as usize) <= num_regs =>
+                {
+                    PackedInstr::new(OP_CALL_KNOWN, a, b, c, proto_id)
+                }
+                _ => orig(),
+            }
+        }
         Instr::Call {
             dst,
             callee,

@@ -4059,4 +4059,139 @@ mod tests {
         assert_eq!(out, "400,20");
         assert!(gcs > 0);
     }
+
+    #[test]
+    fn vm_register_window_top_frame_and_call_self() {
+        use crate::packed::{OP_CALL_SELF, OP_ORIG};
+
+        let run_with_ops = |src: &str| -> (String, Vec<u8>, u16) {
+            let module = compile_source(src, "test_reg_win.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let val = vm.run(&mut heap).unwrap();
+            let ops = vm
+                .prepared
+                .packed_code
+                .iter()
+                .flat_map(|c| c.iter().map(|i| i.op()))
+                .collect();
+            let max_regs = vm
+                .prepared
+                .module
+                .functions
+                .iter()
+                .map(|f| f.num_regs)
+                .max()
+                .unwrap_or(0);
+            (heap.value_to_string(val), ops, max_regs)
+        };
+
+        let make_wide_fn = |body: &str| -> String {
+            let mut s = String::from("function wide(n) {\n");
+            for i in 0..270 {
+                s.push_str(&format!("  let v{i} = n + {i};\n"));
+            }
+            s.push_str(body);
+            s.push_str("\n}\n");
+            s
+        };
+
+        let (out, ops, _) = run_with_ops(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(15);",
+        );
+        assert_eq!(out, "610");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let (out, ops, _) = run_with_ops(
+            "function gcd(a, b) { if (b === 0) return a; return gcd(b, a % b); }\ngcd(1071, 462);",
+        );
+        assert_eq!(out, "21");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let (out, ops, _) = run_with_ops(
+            "function sum3(n, a, b) { if (n === 0) return a + b; return sum3(n - 1, a + n, b + 1); }\nsum3(10, 0, 0);",
+        );
+        assert_eq!(out, "65");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let (out, ops, _) = run_with_ops(
+            "function opt(n, extra) { if (n <= 0) return extra === undefined ? 1 : 0; return 1 + opt(n - 1); }\nopt(5, 99);",
+        );
+        assert_eq!(out, "6");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let (out, ops, _) = run_with_ops(
+            "let left = 5;\nfunction zero() { if (left <= 0) return 0; left -= 1; return 1 + zero(1, 2); }\nzero();",
+        );
+        assert_eq!(out, "5");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let (out, ops, _) = run_with_ops(
+            "eval('function fact(n) { if (n <= 1) return 1; return n * fact(n - 1); } fact(10)')",
+        );
+        assert_eq!(out, "3628800");
+        assert!(ops.contains(&OP_CALL_SELF));
+
+        let out = run_js(
+            "function sumDown(n) { if (n <= 0) return 0; return n + sumDown(n - 1); }\nsumDown(2000);",
+        );
+        assert_eq!(out, "2001000");
+
+        let err = eval_source(
+            "function inf(n) { return inf(n + 1); }\ninf(0);",
+            "overflow.js",
+        );
+        assert!(matches!(
+            err,
+            Err(JsError::Runtime {
+                kind: "RangeError",
+                ..
+            })
+        ));
+
+        let out = run_js(
+            "function inf(n) { return inf(n + 1); }\nlet caught = '';\ntry { inf(0); } catch (e) { caught = e.name; }\nfunction ok(n) { if (n <= 0) return 0; return n + ok(n - 1); }\ncaught + ':' + ok(20);",
+        );
+        assert_eq!(out, "RangeError:210");
+
+        let wide_src = format!(
+            "{}wide(10);",
+            make_wide_fn(
+                "  let arr = [v250, v251, v252, v253, v254, v255, v256, v257, v258, v259];\n  let acc = v0 + v269 + arr.length + arr[0] + arr[9];\n  if (n > 0) return acc + wide(n - 1);\n  return acc;"
+            )
+        );
+        let (out, ops, max_regs) = run_with_ops(&wide_src);
+        assert_eq!(out, "8888");
+        assert!(max_regs > 256);
+        assert!(ops.contains(&OP_ORIG));
+
+        let (out, gcs) = run_js_gc(
+            "function build(n) { const node = { n, tag: 'k' + n }; if (n <= 0) return node; const child = build(n - 1); return { n: node.n + child.n, tag: node.tag + ':' + child.tag }; }\nconst res = build(40);\nres.n + ',' + res.tag.startsWith('k40:k39');",
+            4,
+        );
+        assert_eq!(out, "820,true");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc(
+            "let wr;\nfunction makeTemp() { const o = { x: 42 }; wr = new WeakRef(o); return o.x; }\nconst v = makeTemp();\nfor (let i = 0; i < 64; i++) ({ a: i });\nv + ':' + (wr.deref() === undefined);",
+            4,
+        );
+        assert_eq!(out, "42:true");
+        assert!(gcs > 0);
+
+        let out = run_js(
+            "function boom(n) { if (n === 0) throw new Error('deep'); return 1 + boom(n - 1); }\nlet msg = '';\ntry { boom(50); } catch (e) { msg = e.message; }\nfunction after(n) { return n <= 0 ? 0 : n + after(n - 1); }\nmsg + ':' + after(10);",
+        );
+        assert_eq!(out, "deep:55");
+
+        let out = run_js(
+            "class Base {}\nclass BadRet extends Base { constructor() { super(); return 42; } }\nclass NoSuper extends Base { constructor() {} }\nlet a = '';\ntry { new BadRet(); } catch (e) { a = e.name; }\nlet b = '';\ntry { new NoSuper(); } catch (e) { b = e.name; }\na + ',' + b;",
+        );
+        assert_eq!(out, "TypeError,ReferenceError");
+
+        let out = run_js(
+            "function helper(n) { return n <= 0 ? 0 : n + helper(n - 1); }\nfunction* gen(k) { const a = helper(k); yield a; const b = helper(k + 5); yield a + b; }\nconst g = gen(10);\nconst x = g.next().value;\nhelper(30);\nconst y = g.next().value;\nx + ',' + y + ',' + g.next().done;",
+        );
+        assert_eq!(out, "55,175,true");
+    }
 }
