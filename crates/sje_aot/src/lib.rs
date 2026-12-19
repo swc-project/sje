@@ -2700,4 +2700,94 @@ mod tests {
             &escaping.functions[1]
         ));
     }
+
+    fn i32_array_ir(src: &str) -> String {
+        let module = compile_source(src, "i32_array_ir.js").unwrap();
+        codegen::lower_i32_array_ir(&module, 1)
+    }
+
+    #[test]
+    fn i32_array_range_and_bounds_hoisting_parity() {
+        let sieve_ir = i32_array_ir(
+            "function sieve(n) { const flags = []; for (let i = 0; i <= n; i++) flags.push(true); let count = 0; for (let i = 2; i <= n; i++) { if (flags[i]) { count++; for (let j = i * 2; j <= n; j += i) flags[j] = false; } } return count; }",
+        );
+        assert!(!sieve_ir.contains("smul_overflow"));
+        assert!(!sieve_ir.contains("ssub_overflow"));
+        assert_eq!(sieve_ir.matches(" ult ").count(), 1);
+        assert_eq!(sieve_ir.matches("sadd_overflow").count(), 1);
+
+        let two_ir = i32_array_ir(
+            "function two(n) { const a = []; const b = []; for (let i = 0; i < n; i++) { a.push(i * 3); b.push((i & 1) === 0); } let s = 0; for (let i = 0; i < a.length; i++) { if (b[i]) { a[i] = a[i] + 1; s += a[i]; } } return s; }",
+        );
+        assert!(!two_ir.contains(" ult "));
+        assert_eq!(two_ir.matches(" ule ").count(), 1);
+
+        let mutated_bound_ir = i32_array_ir(
+            "function f(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); let s = 0; let lim = n; for (let i = 0; i < lim; i++) { if (i === 1) lim = n + 2; s += a[i]; } return s; }",
+        );
+        assert!(mutated_bound_ir.contains(" ult "));
+
+        let push_in_loop_ir = i32_array_ir(
+            "function f(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); let s = 0; for (let i = 0; i < n; i++) { a.push(i); s += a[i]; } return s; }",
+        );
+        assert!(push_in_loop_ir.contains(" ult "));
+
+        let (vm, aot) = run_both_i32_array(
+            "function sieve(n) { const flags = []; for (let i = 0; i <= n; i++) flags.push(true); let count = 0; for (let i = 2; i <= n; i++) { if (flags[i]) { count++; for (let j = i * 2; j <= n; j += i) flags[j] = false; } } return count; }\n[sieve(-2147483648), sieve(-5), sieve(-1), sieve(0), sieve(1), sieve(2), sieve(100)].join(',');",
+        );
+        assert_eq!(vm, "0,0,0,0,0,1,25");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function oobLoop(n, m) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); let s = 0; for (let i = 0; i < m; i++) s += a[i]; return s; }\n[oobLoop(4, 4), oobLoop(4, 0), oobLoop(4, -3), oobLoop(4, 6)].join(',');",
+        );
+        assert_eq!(vm, "10,0,0,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function oobWriteLoop(n, m) { const a = []; for (let i = 0; i <= n; i++) a.push(0); for (let i = 0; i <= m; i++) a[i] = i; return a.length; }\n[oobWriteLoop(3, 3), oobWriteLoop(3, -1), oobWriteLoop(3, 5)].join(',');",
+        );
+        assert_eq!(vm, "4,4,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function negInit(n) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); let s = 0; for (let i = -2; i < n; i++) s += a[i]; return s; }\n[negInit(0), negInit(3)].join(',');",
+        );
+        assert_eq!(vm, "NaN,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function negStep(n, step) { const a = []; for (let i = 0; i <= n; i++) a.push(i + 1); let s = 0; for (let i = 2; i <= n; i += step) { s += a[i]; if (i < 0) break; } return s; }\n[negStep(4, 1), negStep(4, -2)].join(',');",
+        );
+        assert_eq!(vm, "12,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function nearHalfMax(n) { const a = []; for (let i = 0; i < 4; i++) a.push(i + 1); let s = 0; for (let i = n - 2; i <= n; i++) { const d = i * 2; s = (s + (d | 0)) | 0; } return s + a[0]; }\n[nearHalfMax(1073741823), nearHalfMax(1073741824), nearHalfMax(2147483647)].join(',');",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function stepHalfMax(n, step) { const a = []; for (let i = 0; i < 4; i++) a.push(i + 1); let s = 0; if (step < 0) return 0; for (let i = n; i <= n; i += step) { s = (s + i) | 0; } return s + a[1]; }\n[stepHalfMax(1073741823, 1073741823), stepHalfMax(1073741824, 1073741824), stepHalfMax(2147483647, 1)].join(',');",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function mutateBound(n) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); let s = 0; let lim = n; for (let i = 0; i < lim; i++) { if (i === 1) lim = n + 2; s += a[i]; } return s; }\n[mutateBound(0), mutateBound(1), mutateBound(3)].join(',');",
+        );
+        assert_eq!(vm, "0,1,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function pushLoop(n) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); let s = 0; for (let i = 0; i < n; i++) { a.push(i * 10); s += a[i] + a[n + i]; } return s; }\n[pushLoop(0), pushLoop(4)].join(',');",
+        );
+        assert_eq!(vm, "0,70");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function mutIv(n) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); let s = 0; for (let i = 0; i < n; i++) { i++; s += a[i]; } return s; }\n[mutIv(4), mutIv(3)].join(',');",
+        );
+        assert_eq!(vm, "6,NaN");
+        assert_eq!(vm, aot);
+    }
 }
