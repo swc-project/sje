@@ -45,16 +45,11 @@ pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue 
 pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
     match err {
         JsError::Thrown(v) => v,
-        JsError::Runtime { kind, message } => {
-            let k = heap.intern(kind);
-            let m = heap.alloc_string(message);
-            let id = heap.alloc_error(k, m);
-            JsValue::from_err_id(id)
-        }
+        JsError::Runtime { kind, message } => heap.runtime_error_value(kind, message),
     }
 }
 
-/// Installs `Promise`, `AggregateError`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
+/// Installs `Promise`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
 /// `AsyncGenerator.prototype`, and `[Symbol.iterator]` on built-in prototypes.
 #[cold]
 pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
@@ -210,10 +205,6 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     heap.set_object_prop(promise_proto, k_ctor, JsValue::from_obj_id(promise_ctor));
     heap.set_global("Promise", JsValue::from_obj_id(promise_ctor));
 
-    // --- AggregateError ---
-    let agg_fn = heap.register_native_fn("AggregateError", 2, aggregate_error_ctor);
-    heap.set_global("AggregateError", JsValue::from_native_fn_id(agg_fn));
-
     // --- queueMicrotask ---
     let qm_fn = heap.register_native_fn("queueMicrotask", 1, builtin_queue_microtask);
     heap.set_global("queueMicrotask", JsValue::from_native_fn_id(qm_fn));
@@ -341,7 +332,7 @@ impl Heap {
             match then_res {
                 Ok(then_fn) if self.is_callable_val(then_fn) => {
                     let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
-                    self.microtasks.push_back(Microtask::Invoke {
+                    self.enqueue_microtask(Microtask::Invoke {
                         callee: then_fn,
                         this_val: value,
                         args: vec![res_fn, rej_fn],
@@ -375,7 +366,7 @@ impl Heap {
             std::mem::take(&mut p.reactions)
         };
         for reaction in reactions {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -396,7 +387,7 @@ impl Heap {
             std::mem::take(&mut p.reactions)
         };
         for reaction in reactions {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -418,7 +409,7 @@ impl Heap {
             false
         };
         if !is_pending {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -467,6 +458,11 @@ impl Heap {
         }
     }
 
+    pub(crate) fn enqueue_microtask(&mut self, task: Microtask) {
+        self.charge_heap(size_of::<Microtask>());
+        self.microtasks.push_back(task);
+    }
+
     /// Returns `true` if queued microtasks or pending `Atomics.waitAsync` waiters
     /// require checkpoint processing.
     #[inline]
@@ -476,6 +472,7 @@ impl Heap {
 
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
+        self.check_execution()?;
         self.sweep_expired_atomic_waiters();
         loop {
             let Some(task) = self.microtasks.pop_front() else {
@@ -485,12 +482,14 @@ impl Heap {
                 }
                 continue;
             };
+            self.before_microtask()?;
             let root_mark = self.root_microtask(&task);
             let res = self.run_microtask(invoker, task);
             self.truncate_gc_roots(root_mark);
+            self.check_execution()?;
             res?;
         }
-        Ok(())
+        self.check_execution()
     }
 
     fn root_microtask(&mut self, task: &Microtask) -> usize {
@@ -1734,7 +1733,7 @@ fn iterator_from(
     } else if arg.is_object_like() {
         let sym = heap.well_known_symbols.iterator;
         let method = heap.get_prop_key_invoker(invoker, arg, crate::heap::PropKey::Sym(sym))?;
-        if method.is_callable() {
+        if heap.is_callable_val(method) {
             invoker.invoke(heap, method, arg, &[])?
         } else {
             arg
@@ -1772,7 +1771,7 @@ fn iter_helper_map(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.map callback is not a function",
         ));
@@ -1797,7 +1796,7 @@ fn iter_helper_filter(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.filter predicate is not a function",
         ));
@@ -1880,7 +1879,7 @@ fn iter_helper_flat_map(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.flatMap mapper is not a function",
         ));
@@ -1913,6 +1912,7 @@ fn iter_helper_to_array(
             if done {
                 break;
             }
+            heap.charge_array_growth(1)?;
             heap.get_array_mut(out_id).elements.push(v);
         }
         Ok(())
@@ -1930,7 +1930,7 @@ fn iter_helper_for_each(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("forEach callback is not a function"));
     }
     let mut idx = 0usize;
@@ -1960,7 +1960,7 @@ fn iter_helper_reduce(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("reduce callback is not a function"));
     }
     let mut idx = 0usize;
@@ -2013,7 +2013,7 @@ fn iter_helper_some(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("some predicate is not a function"));
     }
     let mut idx = 0usize;
@@ -2049,7 +2049,7 @@ fn iter_helper_every(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("every predicate is not a function"));
     }
     let mut idx = 0usize;
@@ -2085,7 +2085,7 @@ fn iter_helper_find(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("find predicate is not a function"));
     }
     let mut idx = 0usize;
@@ -2211,7 +2211,7 @@ fn async_generator_throw(
 }
 
 // ============================================================================
-// Native Built-in Callbacks: Promise, AggregateError, queueMicrotask
+// Native Built-in Callbacks: Promise, queueMicrotask
 // ============================================================================
 
 fn promise_resolver_invoke(
@@ -2885,35 +2885,11 @@ fn promise_any_reject_step(
 }
 
 fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue {
-    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
-    heap.get_object_mut(obj).is_error = true;
-    let k_name = heap.well_known.name;
-    let k_msg = heap.well_known.message;
+    let msg = heap.alloc_string(msg.to_owned());
+    let obj = heap.alloc_error_object("AggregateError", Some(msg));
     let k_errors = heap.intern("errors");
-    let name_v = JsValue::from_str_id(heap.intern("AggregateError"));
-    let msg_v = JsValue::from_str_id(heap.alloc_string(msg.to_owned()));
-    heap.set_object_prop(obj, k_name, name_v);
-    heap.set_object_prop(obj, k_msg, msg_v);
-    heap.set_object_prop(obj, k_errors, errors);
+    heap.define_non_enumerable_prop(obj, k_errors, errors);
     JsValue::from_obj_id(obj)
-}
-
-fn aggregate_error_ctor(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let errors_vec =
-        heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let arr = heap.alloc_array(errors_vec);
-    let msg = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_default();
-    Ok(make_aggregate_error(heap, JsValue::from_arr_id(arr), &msg))
 }
 
 fn builtin_queue_microtask(
@@ -2928,7 +2904,7 @@ fn builtin_queue_microtask(
             "queueMicrotask callback is not a function",
         ));
     }
-    heap.microtasks.push_back(Microtask::Invoke {
+    heap.enqueue_microtask(Microtask::Invoke {
         callee: cb,
         this_val: JsValue::UNDEFINED,
         args: Vec::new(),

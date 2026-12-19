@@ -352,7 +352,8 @@ fn create_data_index(
             return Ok(());
         }
         if k == len && k < MAX_ARRAY_LENGTH {
-            elems.push(v);
+            heap.charge_array_growth(1)?;
+            heap.get_array_mut(aid).elements.push(v);
             heap.sync_array_view(aid);
             return Ok(());
         }
@@ -460,6 +461,7 @@ fn array_species_create(
 ) -> JsResult<JsValue> {
     match species_target(heap, inv, orig, len)? {
         SpeciesTarget::Fresh(aid) => {
+            heap.charge_array_growth(len as usize)?;
             heap.get_array_mut(aid)
                 .elements
                 .resize(len as usize, JsValue::UNDEFINED);
@@ -498,8 +500,10 @@ fn species_target(
 
 /// Appends `v` to a `SpeciesTarget::Fresh` array.
 #[inline(always)]
-fn push_fresh(heap: &mut Heap, aid: ArrId, v: JsValue) {
+fn push_fresh(heap: &mut Heap, aid: ArrId, v: JsValue) -> JsResult<()> {
+    heap.charge_array_growth(1)?;
     heap.get_array_mut(aid).elements.push(v);
+    Ok(())
 }
 
 /// Refreshes the array view after `push_fresh` calls.
@@ -648,7 +652,7 @@ pub(crate) fn map(
                         // `ArrayCreate(len)` leaves absent indices as holes.
                         None => JsValue::EMPTY,
                     };
-                    push_fresh(heap, aid, mapped);
+                    push_fresh(heap, aid, mapped)?;
                 }
                 return Ok(finish_fresh(heap, aid));
             }
@@ -689,7 +693,7 @@ pub(crate) fn filter(
             let selected = inv.invoke(heap, cb, this_arg, &[v, index_value(k), o])?;
             if heap.to_boolean(selected) {
                 match target {
-                    SpeciesTarget::Fresh(aid) => push_fresh(heap, aid, v),
+                    SpeciesTarget::Fresh(aid) => push_fresh(heap, aid, v)?,
                     SpeciesTarget::Custom(a) => create_data_index(heap, inv, a, to, v)?,
                 }
                 to += 1;
@@ -1479,7 +1483,7 @@ pub(crate) fn to_reversed(
         let aid = alloc_result(heap, len)?;
         for k in 0..len {
             let v = get_index(heap, inv, o, len - 1 - k)?;
-            push_fresh(heap, aid, v);
+            push_fresh(heap, aid, v)?;
         }
         Ok(finish_fresh(heap, aid))
     })
@@ -1511,7 +1515,7 @@ pub(crate) fn with(
             } else {
                 get_index(heap, inv, o, k)?
             };
-            push_fresh(heap, aid, v);
+            push_fresh(heap, aid, v)?;
         }
         Ok(finish_fresh(heap, aid))
     })
@@ -1545,14 +1549,14 @@ pub(crate) fn to_spliced(
         let aid = alloc_result(heap, new_len)?;
         for k in 0..start {
             let v = get_index(heap, inv, o, k)?;
-            push_fresh(heap, aid, v);
+            push_fresh(heap, aid, v)?;
         }
         for &item in items {
-            push_fresh(heap, aid, item);
+            push_fresh(heap, aid, item)?;
         }
         for k in start + skip..len {
             let v = get_index(heap, inv, o, k)?;
-            push_fresh(heap, aid, v);
+            push_fresh(heap, aid, v)?;
         }
         Ok(finish_fresh(heap, aid))
     })

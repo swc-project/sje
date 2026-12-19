@@ -61,6 +61,8 @@ pub struct Shape {
 #[derive(Debug)]
 pub struct ShapeTable {
     shapes: Vec<Shape>,
+    last_lit_keys: [StrId; 4],
+    last_lit_shape: u32,
 }
 
 impl Default for ShapeTable {
@@ -84,7 +86,41 @@ impl ShapeTable {
                 inline_transitions_len: 0,
                 transitions: FxHashMap::default(),
             }],
+            last_lit_keys: [StrId(u32::MAX); 4],
+            last_lit_shape: 0,
         }
+    }
+
+    /// Resolves (or creates) the hidden-class shape reached from `EMPTY_SHAPE_ID`
+    /// by appending `N` distinct interned keys (`1 <= N <= 4`) in order.
+    #[inline]
+    pub fn resolve_literal_shape<const N: usize>(&mut self, keys: [StrId; N]) -> u32 {
+        debug_assert!((1..=4).contains(&N));
+        let mut padded = [StrId(u32::MAX); 4];
+        for i in 0..N {
+            debug_assert_ne!(keys[i], StrId(u32::MAX));
+            padded[i] = keys[i];
+        }
+        if self.last_lit_keys == padded {
+            return self.last_lit_shape;
+        }
+        self.resolve_literal_shape_slow(&keys, padded)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_literal_shape_slow(&mut self, keys: &[StrId], padded: [StrId; 4]) -> u32 {
+        let mut shape_id = Self::EMPTY_SHAPE_ID;
+        for &key in keys {
+            debug_assert!(self.lookup_slot(shape_id, key).is_none());
+            shape_id = self
+                .transition(shape_id, key)
+                .expect("literal property count fits within MAX_SHAPE_PROPERTIES")
+                .0;
+        }
+        self.last_lit_keys = padded;
+        self.last_lit_shape = shape_id;
+        shape_id
     }
 
     #[inline(always)]

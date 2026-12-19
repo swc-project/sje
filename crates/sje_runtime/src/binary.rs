@@ -11,7 +11,7 @@ use sje_value::{JsValue, ObjId};
 use crate::{
     error::{JsError, JsResult},
     exotic::{ExoticObject, IterKind},
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, PropKey},
 };
 
 /// Backing storage of an `ArrayBuffer` or `SharedArrayBuffer`.
@@ -227,15 +227,15 @@ impl Heap {
         } else {
             self.protos.array_buffer_proto
         };
+        self.check_heap_request(byte_len.saturating_add(size_of::<crate::JsObject>()))?;
+        self.charge_buffer_growth(byte_len)?;
         let state = ArrayBufferState {
             data: vec![0u8; byte_len],
             max_byte_length,
             detached: false,
             shared,
         };
-        let id = self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state)));
-        self.charge_alloc_bytes(byte_len);
-        Ok(id)
+        Ok(self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state))))
     }
 
     /// Allocates a `TypedArray` viewing `buffer`.
@@ -282,6 +282,18 @@ impl Heap {
                 (byte_len <= avail_bytes).then_some(len)
             }
             None => Some(avail_bytes / ta.kind.elem_size()),
+        }
+    }
+
+    /// Returns the byte offset of a `TypedArray` (0 if underlying buffer detached or OOB).
+    pub fn typed_array_byte_offset(&self, ta_oid: ObjId) -> usize {
+        match self.get_object(ta_oid).exotic() {
+            Some(ExoticObject::TypedArray(ta))
+                if self.typed_array_len_checked(ta_oid).is_some() =>
+            {
+                ta.byte_offset
+            }
+            _ => 0,
         }
     }
 
@@ -485,15 +497,16 @@ impl Heap {
                 }
             }
             Some(ExoticObject::TypedArray(ta)) => {
-                let (kind, buf, off) = (ta.kind, ta.buffer, ta.byte_offset);
+                let (kind, buf) = (ta.kind, ta.buffer);
                 match key_str {
                     "buffer" => Some(JsValue::from_obj_id(buf)),
-                    "byteOffset" => Some(JsValue::from_number(off as f64)),
+                    "byteOffset" => Some(JsValue::from_number(
+                        self.typed_array_byte_offset(oid) as f64
+                    )),
                     "length" => Some(JsValue::from_number(self.typed_array_len(oid) as f64)),
                     "byteLength" => Some(JsValue::from_number(
                         (self.typed_array_len(oid) * kind.elem_size()) as f64,
                     )),
-                    "BYTES_PER_ELEMENT" => Some(JsValue::from_i32(kind.elem_size() as i32)),
                     _ => {
                         if let Some(num) = canonical_numeric_index_string(key_str) {
                             let len = self.typed_array_len(oid);
@@ -766,14 +779,74 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ("lastIndexOf", 1, ta_last_index_of),
         ("join", 1, ta_join),
         ("toString", 0, ta_to_string),
+        ("toLocaleString", 0, ta_to_locale_string),
         ("values", 0, ta_values),
         ("keys", 0, ta_keys),
         ("entries", 0, ta_entries),
     ];
-    heap.install_methods(ta_base, ta_methods);
+    install_hidden_methods(heap, ta_base, ta_methods);
     let k_values = heap.intern("values");
     let ta_val_fn = heap.get_object_prop(ta_base, k_values);
-    heap.set_object_symbol_prop(ta_base, sym_iter, ta_val_fn);
+    define_hidden_data(heap, ta_base, PropKey::Sym(sym_iter), ta_val_fn, true, true);
+    let ta_getters: &[(&str, &str, crate::heap::NativeFn)] = &[
+        ("buffer", "get buffer", ta_get_buffer),
+        ("byteLength", "get byteLength", ta_get_byte_length),
+        ("byteOffset", "get byteOffset", ta_get_byte_offset),
+        ("length", "get length", ta_get_length),
+    ];
+    for &(name, fn_name, func) in ta_getters {
+        let key = PropKey::Str(heap.intern(name));
+        define_getter(heap, ta_base, key, fn_name, func);
+    }
+    define_getter(
+        heap,
+        ta_base,
+        PropKey::Sym(sym_tag),
+        "get [Symbol.toStringTag]",
+        ta_get_to_string_tag,
+    );
+
+    // --- %TypedArray% (abstract constructor shared by all 12 TypedArray constructors) ---
+    let ta_abstract_state = heap.alloc_object();
+    let ta_abstract = heap.alloc_exotic_object(
+        Some(heap.protos.function_proto),
+        ExoticObject::BoundNative {
+            func: ta_abstract_ctor,
+            state: ta_abstract_state,
+            is_constructor: true,
+        },
+    );
+    define_function_name_and_length(heap, ta_abstract, "TypedArray", 0);
+    define_hidden_data(
+        heap,
+        ta_abstract,
+        PropKey::Str(proto_key),
+        JsValue::from_obj_id(ta_base),
+        false,
+        false,
+    );
+    install_hidden_methods(
+        heap,
+        ta_abstract,
+        &[("from", 1, ta_static_from), ("of", 0, ta_static_of)],
+    );
+    let sym_species = heap.well_known_symbols.species;
+    define_getter(
+        heap,
+        ta_abstract,
+        PropKey::Sym(sym_species),
+        "get [Symbol.species]",
+        ta_get_species,
+    );
+    let k_ctor = heap.well_known.constructor;
+    define_hidden_data(
+        heap,
+        ta_base,
+        PropKey::Str(k_ctor),
+        JsValue::from_obj_id(ta_abstract),
+        true,
+        true,
+    );
 
     // Install all 12 TypedArray constructors
     let kinds = [
@@ -790,62 +863,54 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         TypedArrayKind::BigInt64,
         TypedArrayKind::BigUint64,
     ];
+    let k_bpe = heap.intern("BYTES_PER_ELEMENT");
+    let k_kind = heap.intern(TA_KIND_KEY);
     for kind in kinds {
         let proto = heap.typed_array_proto(kind);
-        let k_bpe = heap.intern("BYTES_PER_ELEMENT");
         let bpe = JsValue::from_i32(kind.elem_size() as i32);
-        heap.set_object_prop(proto, k_bpe, bpe);
-        let tag_v = JsValue::from_str_id(heap.intern(kind.name()));
-        heap.set_object_symbol_prop(proto, sym_tag, tag_v);
+        define_hidden_data(heap, proto, PropKey::Str(k_bpe), bpe, false, false);
 
         let ctor_state = heap.alloc_object();
-        let k_kind = heap.intern("__ta_kind__");
         heap.set_object_prop(ctor_state, k_kind, JsValue::from_i32(kind as i32));
         let ctor = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
+            Some(ta_abstract),
             ExoticObject::BoundNative {
                 func: ta_ctor_dispatch,
                 state: ctor_state,
                 is_constructor: true,
             },
         );
-        heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
-        heap.set_object_prop(ctor, k_bpe, bpe);
-        let k_ctor = heap.well_known.constructor;
-        heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
-
-        // Static `from` and `of`
-        let from_fn = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
-            ExoticObject::BoundNative {
-                func: ta_static_from,
-                state: ctor_state,
-                is_constructor: false,
-            },
+        define_function_name_and_length(heap, ctor, kind.name(), 3);
+        define_hidden_data(
+            heap,
+            ctor,
+            PropKey::Str(proto_key),
+            JsValue::from_obj_id(proto),
+            false,
+            false,
         );
-        let of_fn = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
-            ExoticObject::BoundNative {
-                func: ta_static_of,
-                state: ctor_state,
-                is_constructor: false,
-            },
+        define_hidden_data(heap, ctor, PropKey::Str(k_bpe), bpe, false, false);
+        define_hidden_data(
+            heap,
+            proto,
+            PropKey::Str(k_ctor),
+            JsValue::from_obj_id(ctor),
+            true,
+            true,
         );
-        let k_from = heap.intern("from");
-        let k_of = heap.intern("of");
-        heap.set_object_prop(ctor, k_from, JsValue::from_obj_id(from_fn));
-        heap.set_object_prop(ctor, k_of, JsValue::from_obj_id(of_fn));
 
         // ES2025 Uint8Array base64/hex methods
         if kind == TypedArrayKind::Uint8 {
-            heap.install_methods(
+            install_hidden_methods(
+                heap,
                 ctor,
                 &[
                     ("fromBase64", 1, u8_from_base64),
                     ("fromHex", 1, u8_from_hex),
                 ],
             );
-            heap.install_methods(
+            install_hidden_methods(
+                heap,
                 proto,
                 &[
                     ("toBase64", 0, u8_to_base64),
@@ -894,6 +959,84 @@ fn install_method(
     func: crate::heap::NativeFn,
 ) {
     heap.install_method(obj, name, arity, func);
+}
+
+/// Internal key on a concrete TypedArray constructor's state object that holds its
+/// [`TypedArrayKind`].
+const TA_KIND_KEY: &str = "__ta_kind__";
+
+/// Defines a non-enumerable built-in data property.
+fn define_hidden_data(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: PropKey,
+    value: JsValue,
+    writable: bool,
+    configurable: bool,
+) {
+    heap.object_define_own_property(
+        obj,
+        key,
+        Some(value),
+        Some(writable),
+        None,
+        None,
+        Some(false),
+        Some(configurable),
+    )
+    .expect("built-in data property definition");
+}
+
+/// Defines a non-enumerable, configurable built-in getter named `fn_name`.
+fn define_getter(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: PropKey,
+    fn_name: &str,
+    func: crate::heap::NativeFn,
+) {
+    let getter = JsValue::from_native_fn_id(heap.register_native_fn(fn_name, 0, func));
+    heap.object_define_own_property(
+        obj,
+        key,
+        None,
+        None,
+        Some(getter),
+        Some(JsValue::UNDEFINED),
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in accessor property definition");
+}
+
+/// Installs native methods as writable, non-enumerable, configurable properties.
+fn install_hidden_methods(
+    heap: &mut Heap,
+    obj: ObjId,
+    methods: &[(&str, u16, crate::heap::NativeFn)],
+) {
+    for &(name, arity, func) in methods {
+        heap.install_method(obj, name, arity, func);
+        let key = PropKey::Str(heap.intern(name));
+        heap.object_define_own_property(obj, key, None, None, None, None, Some(false), None)
+            .expect("built-in method definition");
+    }
+}
+
+/// Defines the `name` and `length` properties of a built-in constructor object.
+fn define_function_name_and_length(heap: &mut Heap, ctor: ObjId, name: &str, length: i32) {
+    let k_len = heap.well_known.length;
+    define_hidden_data(
+        heap,
+        ctor,
+        PropKey::Str(k_len),
+        JsValue::from_i32(length),
+        false,
+        true,
+    );
+    let k_name = heap.well_known.name;
+    let name_v = JsValue::from_str_id(heap.intern(name));
+    define_hidden_data(heap, ctor, PropKey::Str(k_name), name_v, false, true);
 }
 
 fn kind_from_i32(v: i32) -> TypedArrayKind {
@@ -1107,8 +1250,10 @@ fn ab_resize(
         return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
     }
     let old_len = ab.data.len();
-    ab.data.resize(new_len, 0);
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        ab.data.resize(new_len, 0);
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1141,8 +1286,10 @@ fn sab_grow(
         ));
     }
     let old_len = ab.data.len();
-    ab.data.resize(new_len, 0);
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        ab.data.resize(new_len, 0);
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1183,12 +1330,12 @@ fn ab_transfer_impl(
         (std::mem::take(&mut ab.data), new_len, new_max)
     };
     let old_len = old_data.len();
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
     old_data.resize(new_len, 0);
     let dst = heap.alloc_array_buffer(0, new_max, false)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data = old_data;
     }
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
     Ok(JsValue::from_obj_id(dst))
 }
 
@@ -1673,7 +1820,7 @@ fn try_collect_iterable(
     src: JsValue,
 ) -> JsResult<Option<Vec<JsValue>>> {
     let sym_iter = heap.well_known_symbols.iterator;
-    let method = heap.get_prop_key_invoker(invoker, src, crate::heap::PropKey::Sym(sym_iter))?;
+    let method = heap.get_prop_key_invoker(invoker, src, PropKey::Sym(sym_iter))?;
     if method.is_undefined() || method.is_null() {
         return Ok(None);
     }
@@ -1728,7 +1875,7 @@ fn ta_ctor_dispatch(
     let Some(soid) = state_val.as_obj_id() else {
         return Err(JsError::type_error("Invalid TypedArray constructor"));
     };
-    let k_kind = heap.intern("__ta_kind__");
+    let k_kind = heap.intern(TA_KIND_KEY);
     let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
     let elem_sz = kind.elem_size();
 
@@ -1874,17 +2021,95 @@ fn ta_ctor_dispatch(
     )))
 }
 
+/// Throws for `%TypedArray%` itself, which ECMA-262 23.2.1.1 makes abstract.
+fn ta_abstract_ctor(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error(
+        "Abstract class TypedArray not directly constructable",
+    ))
+}
+
+/// Returns the element kind of `val` if it is one of the 12 concrete TypedArray
+/// constructors.
+fn concrete_ta_kind(heap: &mut Heap, val: JsValue) -> Option<TypedArrayKind> {
+    let oid = val.as_obj_id()?;
+    let Some(ExoticObject::BoundNative {
+        state,
+        is_constructor: true,
+        ..
+    }) = heap.get_object(oid).exotic()
+    else {
+        return None;
+    };
+    let state = *state;
+    let k_kind = heap.intern(TA_KIND_KEY);
+    if !heap.has_own_object_prop(state, k_kind) {
+        return None;
+    }
+    heap.get_object_prop(state, k_kind)
+        .as_i32()
+        .map(kind_from_i32)
+}
+
+/// Throws a `TypeError` unless `ctor`, the receiver of `%TypedArray%.from` or
+/// `%TypedArray%.of`, is a constructor.
+fn require_ta_create_ctor(heap: &Heap, ctor: JsValue) -> JsResult<()> {
+    if heap.is_constructor_val(ctor) {
+        Ok(())
+    } else {
+        Err(JsError::type_error(
+            "TypedArray.from and TypedArray.of require a constructor receiver",
+        ))
+    }
+}
+
+/// ECMA-262 23.2.4.2 `TypedArrayCreateFromConstructor(C, « len »)`.
+fn ta_create_from_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    ctor: JsValue,
+    len: usize,
+) -> JsResult<ObjId> {
+    if let Some(kind) = concrete_ta_kind(heap, ctor) {
+        let byte_len = len
+            .checked_mul(kind.elem_size())
+            .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
+        let buf = heap.alloc_array_buffer(byte_len, None, false)?;
+        return Ok(heap.alloc_typed_array(kind, buf, 0, Some(len)));
+    }
+    let created = invoker.construct_value(heap, ctor, &[JsValue::from_number(len as f64)])?;
+    let Some(oid) = created.as_obj_id().filter(|&oid| {
+        matches!(
+            heap.get_object(oid).exotic(),
+            Some(ExoticObject::TypedArray(_))
+        )
+    }) else {
+        return Err(JsError::type_error(
+            "TypedArray constructor did not return a TypedArray",
+        ));
+    };
+    match heap.typed_array_len_checked(oid) {
+        None => Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        )),
+        Some(new_len) if new_len < len => Err(JsError::type_error(
+            "TypedArray constructor returned a too short TypedArray",
+        )),
+        Some(_) => Ok(oid),
+    }
+}
+
 fn ta_static_from(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
+    this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(soid) = state_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid TypedArray.from"));
-    };
-    let k_kind = heap.intern("__ta_kind__");
-    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
+    require_ta_create_ctor(heap, this_val)?;
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
     let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
@@ -1904,8 +2129,7 @@ fn ta_static_from(
         let root_len = heap.temp_roots.len();
         heap.temp_roots.extend_from_slice(&items);
         let res = (|| -> JsResult<ObjId> {
-            let buf = heap.alloc_array_buffer(items.len() * kind.elem_size(), None, false)?;
-            let dst = heap.alloc_typed_array(kind, buf, 0, Some(items.len()));
+            let dst = ta_create_from_ctor(heap, invoker, this_val, items.len())?;
             heap.temp_roots.push(JsValue::from_obj_id(dst));
             for (i, item) in items.into_iter().enumerate() {
                 let mapped = if let Some(cb) = map_fn {
@@ -1921,11 +2145,7 @@ fn ta_static_from(
         return Ok(JsValue::from_obj_id(res?));
     }
     let len = length_of_array_like(heap, invoker, src)?;
-    let byte_len = len
-        .checked_mul(kind.elem_size())
-        .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
-    let buf = heap.alloc_array_buffer(byte_len, None, false)?;
-    let dst = heap.alloc_typed_array(kind, buf, 0, Some(len));
+    let dst = ta_create_from_ctor(heap, invoker, this_val, len)?;
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(JsValue::from_obj_id(dst));
     let res = (|| -> JsResult<()> {
@@ -1948,16 +2168,11 @@ fn ta_static_from(
 fn ta_static_of(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
+    this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(soid) = state_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid TypedArray.of"));
-    };
-    let k_kind = heap.intern("__ta_kind__");
-    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
-    let buf = heap.alloc_array_buffer(args.len() * kind.elem_size(), None, false)?;
-    let dst = heap.alloc_typed_array(kind, buf, 0, Some(args.len()));
+    require_ta_create_ctor(heap, this_val)?;
+    let dst = ta_create_from_ctor(heap, invoker, this_val, args.len())?;
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(JsValue::from_obj_id(dst));
     let res = (|| -> JsResult<()> {
@@ -1969,6 +2184,87 @@ fn ta_static_of(
     heap.temp_roots.truncate(root_len);
     res?;
     Ok(JsValue::from_obj_id(dst))
+}
+
+/// Returns the internal slots of the TypedArray receiver of a `%TypedArray%.prototype`
+/// getter, or a `TypeError` for any other receiver.
+fn ta_getter_receiver(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, TypedArrayState)> {
+    if let Some(oid) = this_val.as_obj_id()
+        && let Some(ExoticObject::TypedArray(ta)) = heap.get_object(oid).exotic()
+    {
+        return Ok((oid, **ta));
+    }
+    Err(JsError::type_error(
+        "TypedArray getter requires a TypedArray receiver",
+    ))
+}
+
+/// ECMA-262 23.2.3.2 `get %TypedArray%.prototype.buffer`.
+fn ta_get_buffer(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ta) = ta_getter_receiver(h, t)?;
+    Ok(JsValue::from_obj_id(ta.buffer))
+}
+
+/// ECMA-262 23.2.3.3 `get %TypedArray%.prototype.byteLength`.
+fn ta_get_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, ta) = ta_getter_receiver(h, t)?;
+    let len = h.typed_array_len(oid);
+    Ok(JsValue::from_number((len * ta.kind.elem_size()) as f64))
+}
+
+/// ECMA-262 23.2.3.4 `get %TypedArray%.prototype.byteOffset`.
+fn ta_get_byte_offset(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _) = ta_getter_receiver(h, t)?;
+    Ok(JsValue::from_number(h.typed_array_byte_offset(oid) as f64))
+}
+
+/// ECMA-262 23.2.3.21 `get %TypedArray%.prototype.length`.
+fn ta_get_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (oid, _) = ta_getter_receiver(h, t)?;
+    Ok(JsValue::from_number(h.typed_array_len(oid) as f64))
+}
+
+/// ECMA-262 23.2.3.38 `get %TypedArray%.prototype[@@toStringTag]`.
+fn ta_get_to_string_tag(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Ok((_, ta)) = ta_getter_receiver(h, t) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    Ok(JsValue::from_str_id(h.intern(ta.kind.name())))
+}
+
+/// ECMA-262 23.2.2.4 `get %TypedArray%[@@species]`.
+fn ta_get_species(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(t)
 }
 
 fn require_ta(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, TypedArrayKind, usize)> {
@@ -2678,6 +2974,35 @@ fn ta_join(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
         parts.push(h.value_to_string(v));
     }
     Ok(JsValue::from_str_id(h.alloc_string(parts.join(&sep))))
+}
+
+/// ECMA-262 23.2.3.31 `%TypedArray%.prototype.toLocaleString()`.
+fn ta_to_locale_string(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, _, len) = require_ta(h, t)?;
+    let k_to_locale = h.intern("toLocaleString");
+    let mut out = String::new();
+    for i in 0..len {
+        if i > 0 {
+            out.push(',');
+        }
+        let v = h.get_element_invoker(inv, t, JsValue::from_number(i as f64))?;
+        if v.is_nullish() {
+            continue;
+        }
+        let method = h.get_property_invoker(inv, v, k_to_locale)?;
+        if !h.is_callable_val(method) {
+            return Err(JsError::type_error("toLocaleString is not a function"));
+        }
+        let res = inv.invoke(h, method, v, &[])?;
+        let sid = h.to_string_checked(inv, res)?;
+        out.push_str(h.get_str(sid));
+    }
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
 }
 
 fn ta_to_string(

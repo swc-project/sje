@@ -23,52 +23,104 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
 #[inline(always)]
 fn is_ascii_simd<S: Simd>(simd: S, bytes: &[u8]) -> bool {
     let lanes = S::u8s::LEN;
+    if bytes.len() < lanes {
+        return bytes.iter().all(|&b| b < 0x80);
+    }
     let quad = lanes * 4;
-    let zero_u8 = S::u8s::splat(simd, 0);
     let zero_i8 = S::i8s::splat(simd, 0);
-    let mut blocks = bytes.chunks_exact(quad * 16);
-    for block in &mut blocks {
-        let mut acc0 = zero_u8;
-        let mut acc1 = zero_u8;
-        let mut acc2 = zero_u8;
-        let mut acc3 = zero_u8;
-        for chunk in block.chunks_exact(quad) {
-            acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
-            acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-            acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-            acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
+
+    if bytes.len() < quad {
+        let mut acc = S::u8s::from_slice(simd, &bytes[..lanes]);
+        let mut chunks = bytes[lanes..].chunks_exact(lanes);
+        for chunk in &mut chunks {
+            acc |= S::u8s::from_slice(simd, chunk);
         }
-        if ((acc0 | acc1) | (acc2 | acc3))
-            .cast_signed()
-            .simd_lt(zero_i8)
-            .any_true()
-        {
-            return false;
+        if !chunks.remainder().is_empty() {
+            acc |= S::u8s::from_slice(simd, &bytes[bytes.len() - lanes..]);
         }
+        return !acc.cast_signed().simd_lt(zero_i8).any_true();
     }
-    let mut acc0 = zero_u8;
-    let mut acc1 = zero_u8;
-    let mut acc2 = zero_u8;
-    let mut acc3 = zero_u8;
-    let mut quad_chunks = blocks.remainder().chunks_exact(quad);
-    for chunk in &mut quad_chunks {
-        acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
-        acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-        acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-        acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..]);
-    }
-    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
-    for chunk in &mut chunks {
-        acc0 |= S::u8s::from_slice(simd, chunk);
-    }
-    if ((acc0 | acc1) | (acc2 | acc3))
+
+    // Check the first `quad` bytes before entering wide blocks so early
+    // non-ASCII inputs exit without scanning a full block.
+    let p0 = S::u8s::from_slice(simd, &bytes[..lanes]);
+    let p1 = S::u8s::from_slice(simd, &bytes[lanes..lanes * 2]);
+    let p2 = S::u8s::from_slice(simd, &bytes[lanes * 2..lanes * 3]);
+    let p3 = S::u8s::from_slice(simd, &bytes[lanes * 3..quad]);
+    if ((p0 | p1) | (p2 | p3))
         .cast_signed()
         .simd_lt(zero_i8)
         .any_true()
     {
         return false;
     }
-    chunks.remainder().iter().all(|&b| b < 0x80)
+
+    let rest = &bytes[quad..];
+    if rest.is_empty() {
+        return true;
+    }
+
+    // Bitwise OR is monotone on bit 7, so `acc0..acc7` never need resetting
+    // between blocks: if a block passes, every lane still has bit 7 cleared.
+    let oct = lanes * 8;
+    let zero_u8 = S::u8s::splat(simd, 0);
+    let mut acc0 = zero_u8;
+    let mut acc1 = zero_u8;
+    let mut acc2 = zero_u8;
+    let mut acc3 = zero_u8;
+    let mut acc4 = zero_u8;
+    let mut acc5 = zero_u8;
+    let mut acc6 = zero_u8;
+    let mut acc7 = zero_u8;
+
+    let mut blocks = rest.chunks_exact(oct * 32);
+    for block in &mut blocks {
+        for chunk in block.chunks_exact(oct) {
+            acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+            acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+            acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+            acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4]);
+            acc4 |= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5]);
+            acc5 |= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6]);
+            acc6 |= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7]);
+            acc7 |= S::u8s::from_slice(simd, &chunk[lanes * 7..]);
+        }
+        let any = ((acc0 | acc1) | (acc2 | acc3)) | ((acc4 | acc5) | (acc6 | acc7));
+        if any.cast_signed().simd_lt(zero_i8).any_true() {
+            return false;
+        }
+    }
+
+    let mut oct_chunks = blocks.remainder().chunks_exact(oct);
+    for chunk in &mut oct_chunks {
+        acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]);
+        acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
+        acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
+        acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4]);
+        acc4 |= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5]);
+        acc5 |= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6]);
+        acc6 |= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7]);
+        acc7 |= S::u8s::from_slice(simd, &chunk[lanes * 7..]);
+    }
+    let rem = oct_chunks.remainder();
+    let rem = if rem.len() >= quad {
+        acc0 |= S::u8s::from_slice(simd, &rem[..lanes]);
+        acc1 |= S::u8s::from_slice(simd, &rem[lanes..lanes * 2]);
+        acc2 |= S::u8s::from_slice(simd, &rem[lanes * 2..lanes * 3]);
+        acc3 |= S::u8s::from_slice(simd, &rem[lanes * 3..quad]);
+        &rem[quad..]
+    } else {
+        rem
+    };
+    let mut chunks = rem.chunks_exact(lanes);
+    for chunk in &mut chunks {
+        acc0 |= S::u8s::from_slice(simd, chunk);
+    }
+    if !chunks.remainder().is_empty() {
+        acc0 |= S::u8s::from_slice(simd, &bytes[bytes.len() - lanes..]);
+    }
+    let any = ((acc0 | acc1) | (acc2 | acc3)) | ((acc4 | acc5) | (acc6 | acc7));
+    !any.cast_signed().simd_lt(zero_i8).any_true()
 }
 
 /// Finds the first index of `needle` in `haystack`.
@@ -244,6 +296,12 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     dispatch!(level(), simd => find_bytes_simd(simd, haystack, needle))
 }
 
+#[cold]
+#[inline(never)]
+fn slice_eq_cold(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
 #[inline(always)]
 fn verify_bits(
     haystack: &[u8],
@@ -258,7 +316,7 @@ fn verify_bits(
         let cand = base + bits.trailing_zeros() as usize;
         if nlen == 2
             || (haystack[cand + check_idx] == check_byte
-                && (nlen == 3 || &haystack[cand..cand + nlen] == needle))
+                && (nlen == 3 || slice_eq_cold(&haystack[cand..cand + nlen], needle)))
         {
             return Some(cand);
         }
@@ -267,26 +325,30 @@ fn verify_bits(
     None
 }
 
-#[inline(always)]
-fn verify_needle_candidates<S: Simd>(
+#[inline(never)]
+fn find_bytes_scalar(
     haystack: &[u8],
     needle: &[u8],
-    base: usize,
-    mask: S::mask8s,
-    check_idx: usize,
-    check_byte: u8,
+    i1: usize,
+    i2: usize,
+    i3: usize,
 ) -> Option<usize> {
-    if !mask.any_true() {
-        return None;
+    let nlen = needle.len();
+    let num_starts = haystack.len() - nlen + 1;
+    let b1 = needle[i1];
+    let b2 = needle[i2];
+    let check_byte = needle[i3];
+    for pos in 0..num_starts {
+        if haystack[pos + i1] == b1
+            && haystack[pos + i2] == b2
+            && (nlen == 2
+                || (haystack[pos + i3] == check_byte
+                    && (nlen == 3 || &haystack[pos..pos + nlen] == needle)))
+        {
+            return Some(pos);
+        }
     }
-    verify_bits(
-        haystack,
-        needle,
-        base,
-        mask.to_bitmask(),
-        check_idx,
-        check_byte,
-    )
+    None
 }
 
 #[inline(always)]
@@ -300,17 +362,7 @@ fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<u
     let check_byte = needle[i3];
 
     if num_starts < lanes {
-        for pos in 0..num_starts {
-            if haystack[pos + i1] == b1
-                && haystack[pos + i2] == b2
-                && (nlen == 2
-                    || (haystack[pos + i3] == check_byte
-                        && (nlen == 3 || &haystack[pos..pos + nlen] == needle)))
-            {
-                return Some(pos);
-            }
-        }
-        return None;
+        return find_bytes_scalar(haystack, needle, i1, i2, i3);
     }
 
     let v1 = S::u8s::splat(simd, b1);
@@ -319,49 +371,175 @@ fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<u
     let s1 = &haystack[i1..i1 + num_starts];
     let s2 = &haystack[i2..i2 + num_starts];
 
-    let quad = lanes * 4;
+    // Cap the main unrolled chunk at 256 bytes (`oct` for 16/32B SIMD, `quad`
+    // for 64B SIMD) so false-positive verification never triggers on oversized
+    // chunks, while keeping every mask live to avoid SIMD re-loads.
     let mut pos = 0;
-    let mut q1 = s1.chunks_exact(quad);
-    let mut q2 = s2.chunks_exact(quad);
-    for (c1, c2) in (&mut q1).zip(&mut q2) {
-        let m0 = S::u8s::from_slice(simd, &c1[..lanes]).simd_eq(v1)
-            & S::u8s::from_slice(simd, &c2[..lanes]).simd_eq(v2);
-        let m1 = S::u8s::from_slice(simd, &c1[lanes..lanes * 2]).simd_eq(v1)
-            & S::u8s::from_slice(simd, &c2[lanes..lanes * 2]).simd_eq(v2);
-        let m2 = S::u8s::from_slice(simd, &c1[lanes * 2..lanes * 3]).simd_eq(v1)
-            & S::u8s::from_slice(simd, &c2[lanes * 2..lanes * 3]).simd_eq(v2);
-        let m3 = S::u8s::from_slice(simd, &c1[lanes * 3..]).simd_eq(v1)
-            & S::u8s::from_slice(simd, &c2[lanes * 3..]).simd_eq(v2);
-        if ((m0 | m1) | (m2 | m3)).any_true() {
-            if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos, m0, i3, check_byte)
-            {
-                return Some(found);
+    let (rem1, rem2) = if lanes == 16 || lanes == 32 {
+        let oct = lanes * 8;
+        let quad = lanes * 4;
+        let mut o1 = s1.chunks_exact(oct);
+        let mut o2 = s2.chunks_exact(oct);
+        for (c1, c2) in (&mut o1).zip(&mut o2) {
+            let m0 = S::u8s::from_slice(simd, &c1[..lanes]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[..lanes]).simd_eq(v2);
+            let m1 = S::u8s::from_slice(simd, &c1[lanes..lanes * 2]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes..lanes * 2]).simd_eq(v2);
+            let m2 = S::u8s::from_slice(simd, &c1[lanes * 2..lanes * 3]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 2..lanes * 3]).simd_eq(v2);
+            let m3 = S::u8s::from_slice(simd, &c1[lanes * 3..lanes * 4]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 3..lanes * 4]).simd_eq(v2);
+            let m4 = S::u8s::from_slice(simd, &c1[lanes * 4..lanes * 5]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 4..lanes * 5]).simd_eq(v2);
+            let m5 = S::u8s::from_slice(simd, &c1[lanes * 5..lanes * 6]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 5..lanes * 6]).simd_eq(v2);
+            let m6 = S::u8s::from_slice(simd, &c1[lanes * 6..lanes * 7]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 6..lanes * 7]).simd_eq(v2);
+            let m7 = S::u8s::from_slice(simd, &c1[lanes * 7..]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 7..]).simd_eq(v2);
+            let lo = (m0 | m1) | (m2 | m3);
+            let hi = (m4 | m5) | (m6 | m7);
+            if (lo | hi).any_true() {
+                if lo.any_true() {
+                    if lanes == 16 {
+                        let w0 = m0.to_bitmask()
+                            | (m1.to_bitmask() << lanes)
+                            | (m2.to_bitmask() << (lanes * 2))
+                            | (m3.to_bitmask() << (lanes * 3));
+                        if let Some(found) = verify_bits(haystack, needle, pos, w0, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                    } else {
+                        let w0 = m0.to_bitmask() | (m1.to_bitmask() << lanes);
+                        if w0 != 0
+                            && let Some(found) =
+                                verify_bits(haystack, needle, pos, w0, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                        let w1 = m2.to_bitmask() | (m3.to_bitmask() << lanes);
+                        if w1 != 0
+                            && let Some(found) =
+                                verify_bits(haystack, needle, pos + lanes * 2, w1, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                if hi.any_true() {
+                    if lanes == 16 {
+                        let w1 = m4.to_bitmask()
+                            | (m5.to_bitmask() << lanes)
+                            | (m6.to_bitmask() << (lanes * 2))
+                            | (m7.to_bitmask() << (lanes * 3));
+                        if let Some(found) =
+                            verify_bits(haystack, needle, pos + quad, w1, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                    } else {
+                        let w2 = m4.to_bitmask() | (m5.to_bitmask() << lanes);
+                        if w2 != 0
+                            && let Some(found) =
+                                verify_bits(haystack, needle, pos + quad, w2, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                        let w3 = m6.to_bitmask() | (m7.to_bitmask() << lanes);
+                        if w3 != 0
+                            && let Some(found) =
+                                verify_bits(haystack, needle, pos + lanes * 6, w3, i3, check_byte)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
             }
-            if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos + lanes, m1, i3, check_byte)
-            {
-                return Some(found);
-            }
-            if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 2, m2, i3, check_byte)
-            {
-                return Some(found);
-            }
-            if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 3, m3, i3, check_byte)
-            {
-                return Some(found);
-            }
+            pos += oct;
         }
-        pos += quad;
-    }
+        let mut r1 = o1.remainder();
+        let mut r2 = o2.remainder();
+        if r1.len() >= quad {
+            let m0 = S::u8s::from_slice(simd, &r1[..lanes]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &r2[..lanes]).simd_eq(v2);
+            let m1 = S::u8s::from_slice(simd, &r1[lanes..lanes * 2]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &r2[lanes..lanes * 2]).simd_eq(v2);
+            let m2 = S::u8s::from_slice(simd, &r1[lanes * 2..lanes * 3]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &r2[lanes * 2..lanes * 3]).simd_eq(v2);
+            let m3 = S::u8s::from_slice(simd, &r1[lanes * 3..quad]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &r2[lanes * 3..quad]).simd_eq(v2);
+            if ((m0 | m1) | (m2 | m3)).any_true() {
+                if lanes == 16 {
+                    let w0 = m0.to_bitmask()
+                        | (m1.to_bitmask() << lanes)
+                        | (m2.to_bitmask() << (lanes * 2))
+                        | (m3.to_bitmask() << (lanes * 3));
+                    if let Some(found) = verify_bits(haystack, needle, pos, w0, i3, check_byte) {
+                        return Some(found);
+                    }
+                } else {
+                    let w0 = m0.to_bitmask() | (m1.to_bitmask() << lanes);
+                    if w0 != 0
+                        && let Some(found) = verify_bits(haystack, needle, pos, w0, i3, check_byte)
+                    {
+                        return Some(found);
+                    }
+                    let w1 = m2.to_bitmask() | (m3.to_bitmask() << lanes);
+                    if w1 != 0
+                        && let Some(found) =
+                            verify_bits(haystack, needle, pos + lanes * 2, w1, i3, check_byte)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            pos += quad;
+            r1 = &r1[quad..];
+            r2 = &r2[quad..];
+        }
+        (r1, r2)
+    } else if lanes == 64 {
+        let quad = lanes * 4;
+        let mut q1 = s1.chunks_exact(quad);
+        let mut q2 = s2.chunks_exact(quad);
+        for (c1, c2) in (&mut q1).zip(&mut q2) {
+            let m0 = S::u8s::from_slice(simd, &c1[..lanes]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[..lanes]).simd_eq(v2);
+            let m1 = S::u8s::from_slice(simd, &c1[lanes..lanes * 2]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes..lanes * 2]).simd_eq(v2);
+            let m2 = S::u8s::from_slice(simd, &c1[lanes * 2..lanes * 3]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 2..lanes * 3]).simd_eq(v2);
+            let m3 = S::u8s::from_slice(simd, &c1[lanes * 3..]).simd_eq(v1)
+                & S::u8s::from_slice(simd, &c2[lanes * 3..]).simd_eq(v2);
+            if ((m0 | m1) | (m2 | m3)).any_true() {
+                for (lane_off, bits) in [
+                    (0, m0.to_bitmask()),
+                    (lanes, m1.to_bitmask()),
+                    (lanes * 2, m2.to_bitmask()),
+                    (lanes * 3, m3.to_bitmask()),
+                ] {
+                    if bits != 0
+                        && let Some(found) =
+                            verify_bits(haystack, needle, pos + lane_off, bits, i3, check_byte)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            pos += quad;
+        }
+        (q1.remainder(), q2.remainder())
+    } else {
+        (s1, s2)
+    };
 
-    let mut ch1 = q1.remainder().chunks_exact(lanes);
-    let mut ch2 = q2.remainder().chunks_exact(lanes);
+    let mut ch1 = rem1.chunks_exact(lanes);
+    let mut ch2 = rem2.chunks_exact(lanes);
     for (c1, c2) in (&mut ch1).zip(&mut ch2) {
         let m = S::u8s::from_slice(simd, c1).simd_eq(v1) & S::u8s::from_slice(simd, c2).simd_eq(v2);
-        if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m, i3, check_byte)
+        if m.any_true()
+            && let Some(found) = verify_bits(haystack, needle, pos, m.to_bitmask(), i3, check_byte)
         {
             return Some(found);
         }
@@ -375,7 +553,9 @@ fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<u
         if m.any_true() {
             let skip = pos - last_pos;
             let bits = m.to_bitmask() >> skip;
-            if let Some(found) = verify_bits(haystack, needle, pos, bits, i3, check_byte) {
+            if bits != 0
+                && let Some(found) = verify_bits(haystack, needle, pos, bits, i3, check_byte)
+            {
                 return Some(found);
             }
         }
@@ -503,6 +683,21 @@ unsafe fn write_vec_uninit<S: Simd>(v: S::u8s, dst: *mut MaybeUninit<u8>) {
     }
 }
 
+/// Converts ASCII uppercase bytes (`A..=Z`) to lowercase into `out`.
+///
+/// Panics if `input.len() != out.len()`.
+#[inline]
+pub fn to_ascii_lowercase_into(input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
+    if input.len() < 16 {
+        for (&b, dst) in input.iter().zip(out.iter_mut()) {
+            dst.write(b.to_ascii_lowercase());
+        }
+        return;
+    }
+    dispatch!(level(), simd => to_ascii_lowercase_simd(simd, input, out));
+}
+
 /// Converts ASCII uppercase bytes (`A..=Z`) to lowercase in bulk.
 pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
     if input.len() < 16 {
@@ -595,6 +790,21 @@ fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [MaybeUnini
             dst_ptr = dst_ptr.add(1);
         }
     }
+}
+
+/// Converts ASCII lowercase bytes (`a..=z`) to uppercase into `out`.
+///
+/// Panics if `input.len() != out.len()`.
+#[inline]
+pub fn to_ascii_uppercase_into(input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
+    if input.len() < 16 {
+        for (&b, dst) in input.iter().zip(out.iter_mut()) {
+            dst.write(b.to_ascii_uppercase());
+        }
+        return;
+    }
+    dispatch!(level(), simd => to_ascii_uppercase_simd(simd, input, out));
 }
 
 /// Converts ASCII lowercase bytes (`a..=z`) to uppercase in bulk.
