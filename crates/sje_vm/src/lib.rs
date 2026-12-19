@@ -4387,6 +4387,24 @@ mod tests {
         let out = run_js("function f() { 'use strict'; return this; }\ntypeof f();");
         assert_eq!(out, "undefined");
 
+        let out = run_js(
+            "function f() { return this; }\nconst n = f.call(1);\n[typeof n, n instanceof Number, n + 1].join();",
+        );
+        assert_eq!(out, "object,true,2");
+
+        let out = run_js(
+            "function f() { return this; }\nconst s = f.call('ab');\n[typeof s, s.length, s[1]].join();",
+        );
+        assert_eq!(out, "object,2,b");
+
+        let out = run_js(
+            "function f() { return typeof this; }\n[f.call(true), f.call(Symbol()), f.call(1n)].join();",
+        );
+        assert_eq!(out, "object,object,object");
+
+        let out = run_js("function f() { 'use strict'; return this; }\ntypeof f.call(1);");
+        assert_eq!(out, "number");
+
         let out = run_js("Function('\"use strict\"; return this')() === undefined;");
         assert_eq!(out, "true");
 

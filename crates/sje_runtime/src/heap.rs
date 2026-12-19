@@ -3318,17 +3318,22 @@ impl Heap {
     }
 
     /// Returns the `this` value that ECMA-262 OrdinaryCallBindThis binds for a call of a
-    /// non-strict function with `this_val`: `undefined` and `null` become the global object.
+    /// non-strict function with `this_val`: `undefined` and `null` become the global object,
+    /// and other primitive values become new wrapper objects (ToObject).
     ///
-    /// Other primitive values stay unchanged: the runtime has no primitive wrapper objects
-    /// for ToObject yet. Native code (`sje_rt_coerce_this`) does not root the result, so a
-    /// result that is a new object must get a GC root there.
+    /// The caller must root a new wrapper object: native code keeps it in the
+    /// function's root frame (`sje_rt_coerce_this`).
     #[inline]
-    pub fn coerce_sloppy_this(&self, this_val: JsValue) -> JsValue {
+    pub fn coerce_sloppy_this(&mut self, this_val: JsValue) -> JsValue {
         if this_val.is_nullish() {
-            JsValue::from_obj_id(self.global_obj)
-        } else {
-            this_val
+            return JsValue::from_obj_id(self.global_obj);
+        }
+        if this_val.is_object_like() {
+            return this_val;
+        }
+        match self.primitive_wrapper_proto(this_val) {
+            Some(proto) => JsValue::from_obj_id(self.alloc_primitive_wrapper(this_val, proto)),
+            None => this_val,
         }
     }
 
