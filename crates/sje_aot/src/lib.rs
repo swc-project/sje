@@ -748,9 +748,11 @@ mod tests {
         assert!(!proto_needs_root_frame(src, "Point"));
         assert!(proto_needs_root_frame(src, "add"));
 
-        let rec_src = "function makeRec(id, name, score) { return { id, name, score }; }\nfunction makeDict(a) { return { get x() { return 1; }, x: a }; }";
-        assert!(!proto_needs_root_frame(rec_src, "makeRec"));
-        assert!(!proto_needs_root_frame(rec_src, "makeDict"));
+        let need = proto_needs_root_frame("function f(a,b,c){return{a,b,c}}", "f");
+        assert!(!need);
+
+        let need = proto_needs_root_frame("function f(a){return{get x(){return 1},x:a}}", "f");
+        assert!(!need);
 
         // Leaf constructor with elided RootFrame under eager GC, including a prototype setter that triggers GC.
         let (out, mut heap) = run_aot_with_eager_gc(
@@ -778,11 +780,19 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 
-        // DefineOwnProp on accessor-replaced and dictionary-mode objects under eager GC.
+        // DefineOwnProp on an accessor-replaced object literal under eager GC.
         let (out, mut heap) = run_aot_with_eager_gc(
-            "function gcNow() { return [arguments.length, {}]; }\nfunction build() { const acc = { get x() { return 1; }, x: (gcNow(), 40), y: 2 }; const dict = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: 15, p16: 16, p17: 17, p18: 18, p19: 19, p20: 20, p21: 21, p22: 22, p23: 23, p24: 24, p25: 25, p26: 26, p27: 27, p28: 28, p29: 29, p30: 30, p31: 31, p32: 32 }; return acc.x + acc.y + dict.p32; }\nbuild();",
+            "function gcNow() { return [arguments.length, {}]; }\nfunction build() { const acc = { get x() { return 1; }, x: (gcNow(), 40), y: 2 }; return acc.x + acc.y; }\nbuild();",
         );
-        assert_eq!(out, "74");
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // DefineOwnProp on a dictionary-mode object literal under eager GC.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcNow() { return [arguments.length, {}]; }\nfunction build() { const dict = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: 15, p16: 16, p17: 17, p18: 18, p19: 19, p20: 20, p21: 21, p22: 22, p23: 23, p24: 24, p25: 25, p26: 26, p27: 27, p28: 28, p29: 29, p30: 30, p31: 31, p32: (gcNow(), 32) }; return dict.p32; }\nbuild();",
+        );
+        assert_eq!(out, "32");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 
