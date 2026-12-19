@@ -5,6 +5,8 @@
 //! native object file can link against this crate. The crate does not depend
 //! on Cranelift.
 
+mod linked;
+
 use std::slice;
 
 use sje_runtime::{
@@ -13,6 +15,10 @@ use sje_runtime::{
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use sje_vm::Vm;
+
+pub use crate::linked::{
+    AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
+};
 
 /// Maximum fixed parameter count for direct-register native ABI.
 pub const MAX_DIRECT_ARITY: u16 = 4;

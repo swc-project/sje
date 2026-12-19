@@ -1,45 +1,195 @@
 //! Cranelift native code generation for SJE.
 //!
 //! [`emit_object_bytes`] compiles a module ahead of time to a native object
-//! file. With the `jit` feature, `AotEngine` also compiles a module to machine
+//! file that runs when it is linked with `sje_aot_rt`. With the `jit` feature, `AotEngine` also compiles a module to machine
 //! code in memory at run time.
 
 pub mod codegen;
-#[cfg(feature = "jit")]
 mod dispatch_budget;
 #[cfg(feature = "jit")]
 mod jit;
 mod liveness;
 
+use cranelift_codegen::ir::Endianness;
+use cranelift_module::{DataDescription, FuncId as ClFuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use sje_compiler::CompiledModule;
+use sje_aot_rt::{AOT_ABI_VERSION, LINKED_MODULE_SYMBOL};
+use sje_compiler::{CompiledModule, encode_module};
 
-use crate::codegen::{build_host_isa, compile_to_cranelift};
 #[cfg(feature = "jit")]
 pub use crate::jit::{AotEngine, eval_aot_source};
+use crate::{
+    codegen::{build_host_isa, compile_to_cranelift},
+    dispatch_budget::plan_native_fns,
+};
 
-/// Emits a native platform object file (`.o` / `.obj`) containing Cranelift-compiled
-/// machine code for all eligible functions in `module`.
+/// Emits a native platform object file (`.o` / `.obj`) for `module`.
+///
+/// The object file contains machine code for all eligible functions, the
+/// `.sjec` bytecode of the module for the functions that run in the VM, and a
+/// [`LinkedModule`](sje_aot_rt::LinkedModule) descriptor named
+/// [`LINKED_MODULE_SYMBOL`]. A program that links the object file with
+/// `sje_aot_rt` runs the module with
+/// [`run_linked_module`](sje_aot_rt::run_linked_module).
 pub fn emit_object_bytes(module: &CompiledModule, name: &str) -> Result<Vec<u8>, String> {
     let isa = build_host_isa(true)?;
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
-    compile_to_cranelift(module, &mut obj_module)?;
+    let fn_ids = compile_to_cranelift(module, &mut obj_module)?;
+    define_linked_module(&mut obj_module, module, &fn_ids)?;
     let product = obj_module.finish();
     product.emit().map_err(|e| e.to_string())
 }
 
+/// Defines the bytecode, the native function table, and the
+/// [`LINKED_MODULE_SYMBOL`] descriptor in `obj`.
+///
+/// The layouts match `#[repr(C)]` `NativeFnEntry` and `LinkedModule` for the
+/// pointer width and the byte order of the target.
+fn define_linked_module(
+    obj: &mut ObjectModule,
+    module: &CompiledModule,
+    fn_ids: &[Option<ClFuncId>],
+) -> Result<(), String> {
+    let ptr = obj.isa().pointer_bytes() as usize;
+    let big_endian = obj.isa().endianness() == Endianness::Big;
+    let put_u16 = |buf: &mut [u8], off: usize, v: u16| {
+        let bytes = if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        buf[off..off + 2].copy_from_slice(&bytes);
+    };
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        let bytes = if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        buf[off..off + 4].copy_from_slice(&bytes);
+    };
+    let put_u64 = |buf: &mut [u8], off: usize, v: u64| {
+        let bytes = if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        buf[off..off + 8].copy_from_slice(&bytes);
+    };
+    let put_usize = |buf: &mut [u8], off: usize, v: usize| {
+        if ptr == 8 {
+            put_u64(buf, off, v as u64);
+        } else {
+            put_u32(buf, off, v as u32);
+        }
+    };
+    let map_err = |e: cranelift_module::ModuleError| e.to_string();
+
+    let bytecode = encode_module(module);
+    let bytecode_len = bytecode.len();
+    let bytecode_id = obj.declare_anonymous_data(false, false).map_err(map_err)?;
+    let mut data = DataDescription::new();
+    data.define(bytecode.into_boxed_slice());
+    data.set_align(8);
+    obj.define_data(bytecode_id, &data).map_err(map_err)?;
+
+    // `NativeFnEntry { ptr, arity: u16, stack_bytes: u32 }`.
+    let entry_size = ptr + 8;
+    let plans = plan_native_fns(module, fn_ids);
+    let mut table = vec![0u8; entry_size * plans.len()];
+    for (i, plan) in plans.iter().enumerate() {
+        put_u16(&mut table, i * entry_size + ptr, plan.arity);
+        if let Some((_, stack_bytes)) = plan.direct {
+            put_u32(&mut table, i * entry_size + ptr + 4, stack_bytes);
+        }
+    }
+    let table_id = obj.declare_anonymous_data(false, false).map_err(map_err)?;
+    let mut data = DataDescription::new();
+    data.define(table.into_boxed_slice());
+    data.set_align(8);
+    for (i, plan) in plans.iter().enumerate() {
+        if let Some((fid, _)) = plan.direct {
+            let func = obj.declare_func_in_data(fid, &mut data);
+            data.write_function_addr((i * entry_size) as u32, func);
+        }
+    }
+    obj.define_data(table_id, &data).map_err(map_err)?;
+
+    // `LinkedModule { abi_version: u64, bytecode_ptr, bytecode_len,
+    // native_fns_ptr, native_fns_len, entry }`.
+    let mut desc = vec![0u8; 8 + 5 * ptr];
+    put_u64(&mut desc, 0, AOT_ABI_VERSION);
+    put_usize(&mut desc, 8 + ptr, bytecode_len);
+    put_usize(&mut desc, 8 + 3 * ptr, plans.len());
+    let desc_id = obj
+        .declare_data(LINKED_MODULE_SYMBOL, Linkage::Export, false, false)
+        .map_err(map_err)?;
+    let mut data = DataDescription::new();
+    data.define(desc.into_boxed_slice());
+    data.set_align(8);
+    let bytecode_gv = obj.declare_data_in_data(bytecode_id, &mut data);
+    data.write_data_addr(8, bytecode_gv, 0);
+    let table_gv = obj.declare_data_in_data(table_id, &mut data);
+    data.write_data_addr((8 + 2 * ptr) as u32, table_gv, 0);
+    if let Some(entry) = fn_ids.first().copied().flatten() {
+        let func = obj.declare_func_in_data(entry, &mut data);
+        data.write_function_addr((8 + 4 * ptr) as u32, func);
+    }
+    obj.define_data(desc_id, &data).map_err(map_err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod object_tests {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    use sje_compiler::compile_source;
+
+    use super::*;
+
+    fn emit(src: &str) -> Vec<u8> {
+        emit_object_bytes(&compile_source(src, "obj.js").unwrap(), "obj").unwrap()
+    }
+
+    /// Returns the ABI version and the number of relocations of the linked
+    /// module descriptor in `bytes`.
+    fn linked_module(bytes: &[u8]) -> (u64, usize) {
+        let file = object::File::parse(bytes).unwrap();
+        let sym = file
+            .symbols()
+            .find(|s| s.name().unwrap().trim_start_matches('_') == LINKED_MODULE_SYMBOL)
+            .unwrap();
+        assert!(sym.is_global() && !sym.is_undefined());
+        let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
+        let start = sym.address() - section.address();
+        let len = 8 + 5 * u64::from(file.architecture().address_size().unwrap().bytes());
+        let data = section.data().unwrap();
+        let version = u64::from_le_bytes(data[start as usize..][..8].try_into().unwrap());
+        let relocs = section
+            .relocations()
+            .filter(|(offset, _)| (start..start + len).contains(offset))
+            .count();
+        (version, relocs)
+    }
+
+    #[test]
+    fn object_file_linked_module() {
+        let (version, relocs) =
+            linked_module(&emit("function add(a, b) { return a + b; }\nadd(1, 2);"));
+        assert_eq!(version, AOT_ABI_VERSION);
+        assert_eq!(relocs, 3);
+    }
+}
+
 #[cfg(all(test, feature = "jit"))]
 mod tests {
-    use cranelift_object::{ObjectBuilder, ObjectModule};
-    use sje_compiler::{CompiledModule, compile_source};
+    use sje_compiler::compile_source;
     use sje_runtime::{Heap, JsError, JsResult};
     use sje_value::JsValue;
     use sje_vm::Vm;
 
     use super::*;
-    use crate::codegen::{build_host_isa, compile_to_cranelift};
 
     fn run_both_with(
         src: &str,

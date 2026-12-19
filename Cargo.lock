@@ -1039,6 +1039,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "object",
  "sje_aot_rt",
  "sje_compiler",
  "sje_runtime",
@@ -1050,6 +1051,7 @@ dependencies = [
 name = "sje_aot_rt"
 version = "0.0.0"
 dependencies = [
+ "sje_compiler",
  "sje_runtime",
  "sje_value",
  "sje_vm",

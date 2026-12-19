@@ -25,3 +25,6 @@ sje_compiler       = { workspace = true }
 sje_runtime        = { workspace = true }
 sje_value          = { workspace = true }
 sje_vm             = { workspace = true }
+
+[dev-dependencies]
+object = { workspace = true }
