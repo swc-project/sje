@@ -388,6 +388,23 @@ mod tests {
     }
 
     #[test]
+    fn primitive_conversion() -> Result<()> {
+        let mut cx = context();
+        cx.register("read", || 42)?;
+
+        let value = cx.eval("+({ valueOf: read })")?;
+        assert_eq!(cx.read::<f64>(&value)?, 42.0);
+
+        let value = cx.eval("String({ toString: read })")?;
+        assert_eq!(cx.read::<String>(&value)?, "42");
+
+        cx.register("hint", |hint: String| hint)?;
+        let value = cx.eval("String({ [Symbol.toPrimitive]: hint })")?;
+        assert_eq!(cx.read::<String>(&value)?, "string");
+        Ok(())
+    }
+
+    #[test]
     fn accessors() -> Result<()> {
         use std::{cell::Cell, rc::Rc};
 

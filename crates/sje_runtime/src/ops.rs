@@ -90,7 +90,7 @@ impl Heap {
         let sym = self.well_known_symbols.to_primitive;
         let exotic_fn = self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))?;
         if !exotic_fn.is_nullish() {
-            if !exotic_fn.is_callable() {
+            if !self.is_callable_val(exotic_fn) {
                 return Err(JsError::type_error("@@toPrimitive is not a function"));
             }
             let hint_str = JsValue::from_str_id(self.intern(hint.as_str()));
@@ -111,7 +111,7 @@ impl Heap {
         };
         for key in order {
             let method = self.get_prop_key_invoker(invoker, val, PropKey::Str(key))?;
-            if method.is_callable() {
+            if self.is_callable_val(method) {
                 let res = invoker.invoke(self, method, val, &[])?;
                 if !res.is_object_like() {
                     return Ok(res);
