@@ -195,6 +195,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
         | Instr::LoadFalse { dst }
         | Instr::LoadThis { dst }
         | Instr::GetGlobal { dst, .. }
+        | Instr::GetUpval { dst, .. }
         | Instr::NewObject { dst, .. }
         | Instr::MakeClosure { dst, .. } => InstrDef::Reg(dst),
         Instr::Move { dst, src }
@@ -211,7 +212,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, src);
             InstrDef::Reg(dst)
         }
-        Instr::SetGlobal { src, .. } => {
+        Instr::SetGlobal { src, .. } | Instr::SetUpval { src, .. } => {
             slice_insert(uses, src);
             InstrDef::None
         }
@@ -607,14 +608,24 @@ impl LivenessScratch {
             return (None, &self.live_out);
         }
 
-        // Start with registers read by the instruction or live after it.
+        // Start with registers live after the instruction (excluding the
+        // register overwritten by the instruction itself) plus registers read
+        // by the instruction, except `Add`/`AddIntImm` whose cold slow path
+        // roots its own object operands.
         // Keep `self.live_out` intact when `need_live_out` is true by working in `self.call_roots`.
         self.call_roots.words.clear();
         self.call_roots
             .words
             .extend_from_slice(&self.live_out.words);
         self.call_roots.stride = stride;
-        slice_union_with(&mut self.call_roots.words, &self.uses.words);
+        for (pc, &instr) in code.iter().enumerate() {
+            if let InstrDef::Reg(r) = self.defs[pc] {
+                slice_set(self.call_roots.row_mut(pc), r, false);
+            }
+            if !matches!(instr, Instr::Add { .. } | Instr::AddIntImm { .. }) {
+                slice_union_with(self.call_roots.row_mut(pc), self.uses.row(pc));
+            }
+        }
 
         // Exclude registers known to hold a number, boolean, `undefined`, or `null`.
         // Registers other than the parameters start as `undefined`.
@@ -765,7 +776,14 @@ mod tests {
             words: live_out.words.clone(),
             stride,
         };
-        slice_union_with(&mut call_roots.words, &uses.words);
+        for (pc, &instr) in code.iter().enumerate() {
+            if let InstrDef::Reg(r) = defs[pc] {
+                slice_set(call_roots.row_mut(pc), r, false);
+            }
+            if !matches!(instr, Instr::Add { .. } | Instr::AddIntImm { .. }) {
+                slice_union_with(call_roots.row_mut(pc), uses.row(pc));
+            }
+        }
 
         let mut entry = vec![0u64; stride];
         for r in proto.arity..proto.num_regs {
@@ -899,6 +917,10 @@ mod tests {
 
         assert_source_liveness_parity(
             "function zeroArityLoop() { let x = { v: 0 }; for (let i = 0; i < 3; i++) { x = { v: x.v + 1 }; } return x.v; }\nzeroArityLoop();",
+        );
+
+        assert_source_liveness_parity(
+            "function counter() { let count = 0; return function next() { count += 1; return count; }; }\ncounter()();",
         );
 
         let proto = pc0_loop_proto();
