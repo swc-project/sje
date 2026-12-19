@@ -298,7 +298,8 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, val);
             InstrDef::None
         }
-        Instr::DefineAccessor { obj, key, func, .. } => {
+        Instr::DefineAccessor { obj, key, func, .. }
+        | Instr::DefineMethod { obj, key, func, .. } => {
             slice_insert(uses, obj);
             slice_insert(uses, key);
             slice_insert(uses, func);

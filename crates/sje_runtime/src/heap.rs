@@ -3667,8 +3667,8 @@ impl Heap {
         }
     }
 
-    /// Defines or updates a getter or setter accessor on `obj_id` (used for
-    /// object literal `{ get k() {}, set k(v) {} }` and class accessors).
+    /// Defines or updates an enumerable getter or setter accessor on `obj_id` (used
+    /// for object literal `{ get k() {}, set k(v) {} }`).
     pub fn object_define_accessor(
         &mut self,
         obj_id: ObjId,
