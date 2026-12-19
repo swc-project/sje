@@ -3458,4 +3458,63 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
+
+    #[test]
+    fn noopt_ion_strength_reduction_and_profile_selection() {
+        let (vm, aot) = run_both_native(
+            "function r(x) { return [x % 1, x % 2, x % -2, x % 4, x % -4, x % 3, x % -3, x % 7, x % -7, x % 97, x % -97, x % 2147483647, x % -2147483647, x % -2147483648].map((v) => Object.is(v, -0) ? '-0' : String(v)).join(','); }\n[0, 1, -1, 2, -2, 3, -3, 4, -4, 96, 97, -97, -98, 2147483647, -2147483647, -2147483648].map(r).join('|');",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mulConsts(x) { return ((x * 0) + (x * 1) + (x * -1) + (x * 2) + (x * 3) + (x * 4) + (x * 5) + (x * 8) + (x * 9) + (x * 16) + (x * 97)) | 0; }\n[0, 1, -1, 7, -13, 100000, -100000, 2147483647, -2147483648].map(mulConsts).join(',');",
+        );
+        assert_eq!(vm, aot);
+
+        let mod_loop_free = compile_source("function add(a, b) { return a + b; }", "t.js").unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_loop_free,
+            &mod_loop_free.functions[1]
+        ));
+
+        let mod_call_loop = compile_source(
+            "function walk(n, f) { let s = 0; for (let i = 0; i < n; i++) s = f(s); return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_call_loop,
+            &mod_call_loop.functions[1]
+        ));
+
+        let mod_records = compile_source(
+            "function records(n) { const list = []; for (let i = 0; i < n; i++) list.push({ s: i % 97 }); let t = 0; for (let i = 0; i < list.length; i++) t += list[i].s; return t; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_records,
+            &mod_records.functions[1]
+        ));
+
+        let mod_tight_loop = compile_source(
+            "function sumArr(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(!codegen::should_use_noopt_ion(
+            &mod_tight_loop,
+            &mod_tight_loop.functions[1]
+        ));
+
+        let mod_mixed_float = compile_source(
+            "function mixed(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); let s = 0.5; for (let i = 0; i < n; i++) s = s * 1.25 + 0.5; return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(!codegen::should_use_noopt_ion(
+            &mod_mixed_float,
+            &mod_mixed_float.functions[1]
+        ));
+    }
 }

@@ -515,6 +515,53 @@ pub(crate) fn has_backward_jump(proto: &FunctionProto) -> bool {
         .any(|(pc, &instr)| is_backward_jump(pc, instr))
 }
 
+/// Returns `true` if `instr` unconditionally invokes a JS call or runtime
+/// allocation helper on its fast path.
+#[inline]
+fn is_loop_call_instr(instr: Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Call { .. }
+            | Instr::CallKnown { .. }
+            | Instr::CallMethod { .. }
+            | Instr::CallSpread { .. }
+            | Instr::Construct { .. }
+            | Instr::NewObject { .. }
+            | Instr::NewArray { .. }
+            | Instr::ArrayPush { .. }
+            | Instr::ArraySpread { .. }
+            | Instr::ObjectSpread { .. }
+            | Instr::MakeClosure { .. }
+    )
+}
+
+/// Returns `true` if `proto` (when lowered by [`lower_function`]) should use
+/// [`CompileProfile::NoOptIon`] rather than full e-graph optimization:
+/// - Loop-free non-entry functions (constructors, methods, closures, helpers).
+/// - Looping functions where every loop contains a fast-path call or allocation.
+/// - Non-float looping functions with at least one call/allocation loop.
+pub(crate) fn should_use_noopt_ion(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
+    let mut has_loop = false;
+    let mut any_call_loop = false;
+    let mut all_call_loops = true;
+    for (pc, &instr) in proto.code.iter().enumerate() {
+        if let Some(target) = instr_jump_target(instr)
+            && (target as usize) <= pc
+        {
+            has_loop = true;
+            if proto.code[target as usize..=pc]
+                .iter()
+                .any(|&inner| is_loop_call_instr(inner))
+            {
+                any_call_loop = true;
+            } else {
+                all_call_loops = false;
+            }
+        }
+    }
+    !has_loop || all_call_loops || (any_call_loop && !proto_uses_floats(compiled, proto))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PureF64RegTy {
     Invalid,
@@ -2739,7 +2786,7 @@ fn compile_to_cranelift_inner(
             continue;
         };
         guard.fb_ctx_clean = false;
-        let use_fast_compile = {
+        let profile = {
             let scratch = guard.get_mut();
             cl_module.clear_context(&mut scratch.ctx);
             scratch
@@ -2777,7 +2824,8 @@ fn compile_to_cranelift_inner(
                 .returns
                 .push(AbiParam::new(types::I64));
 
-            let one_shot_entry = proto_id == 0 && !has_backward_jump(proto);
+            let has_loop = has_backward_jump(proto);
+            let one_shot_entry = proto_id == 0 && !has_loop;
             if let Some(cl_ifid) = i32_fn_ids[proto_id]
                 && has_loop_or_self_call(proto_id as u32, proto)
             {
@@ -2791,7 +2839,7 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else if let Some((cl_ffid, _)) = f64_twins[proto_id] {
                 lower_pure_f64_wrapper(
                     proto_id as u32,
@@ -2803,7 +2851,7 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else if let Some((cl_afid, _)) =
                 i32_array_twins.get(proto_id).and_then(Option::as_ref)
             {
@@ -2817,7 +2865,7 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else {
                 lower_function(
                     compiled,
@@ -2831,24 +2879,43 @@ fn compile_to_cranelift_inner(
                     scratch,
                     ptr_ty,
                 )?;
-                one_shot_entry
+                if one_shot_entry {
+                    CompileProfile::Fast
+                } else if should_use_noopt_ion(compiled, proto) {
+                    CompileProfile::NoOptIon
+                } else {
+                    CompileProfile::Speed
+                }
             }
         };
         guard.fb_ctx_clean = true;
 
-        if use_fast_compile {
-            define_function_with_profile(
-                cl_module,
-                cl_fid,
-                guard.get_mut(),
-                &mut fast_isa,
-                CompileProfile::Fast,
-            )
-            .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
-        } else {
-            cl_module
-                .define_function(cl_fid, &mut guard.get_mut().ctx)
+        match profile {
+            CompileProfile::Fast => {
+                define_function_with_profile(
+                    cl_module,
+                    cl_fid,
+                    guard.get_mut(),
+                    &mut fast_isa,
+                    CompileProfile::Fast,
+                )
                 .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
+            CompileProfile::NoOptIon => {
+                define_function_with_profile(
+                    cl_module,
+                    cl_fid,
+                    guard.get_mut(),
+                    &mut noopt_ion_isa,
+                    CompileProfile::NoOptIon,
+                )
+                .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
+            CompileProfile::Speed => {
+                cl_module
+                    .define_function(cl_fid, &mut guard.get_mut().ctx)
+                    .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
         }
     }
 
@@ -7392,10 +7459,15 @@ fn emit_get_prop_ic_inline(
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
+    const VIEW_SIZE: usize = core::mem::size_of::<FastObjectView>();
     let obj_idx32 = b.ins().ireduce(types::I32, obj);
     let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let obj_off = if VIEW_SIZE.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(VIEW_SIZE.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, VIEW_SIZE as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
@@ -7486,10 +7558,15 @@ fn emit_set_prop_ic_inline(
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
+    const VIEW_SIZE: usize = core::mem::size_of::<FastObjectView>();
     let obj_idx32 = b.ins().ireduce(types::I32, obj);
     let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let obj_off = if VIEW_SIZE.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(VIEW_SIZE.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, VIEW_SIZE as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
@@ -8230,6 +8307,83 @@ fn emit_float_neg(
     b.block_params(merge_blk)[0]
 }
 
+/// Computes Hacker's Delight Chapter 10 signed 32-bit division magic multiplier
+/// `(mul_by, shift_by)` for non-power-of-two `d` (`d != 0, 1, -1`).
+fn magic_s32(d: i32) -> (i32, u32) {
+    debug_assert!(d != 0 && d != 1 && d != -1);
+    let two31: u32 = 0x8000_0000;
+    let mut p: u32 = 31;
+    let ad: u32 = d.unsigned_abs();
+    let t: u32 = two31 + ((d as u32) >> 31);
+    let anc: u32 = (t - 1).wrapping_sub(t % ad);
+    let mut q1: u32 = two31 / anc;
+    let mut r1: u32 = two31 - q1 * anc;
+    let mut q2: u32 = two31 / ad;
+    let mut r2: u32 = two31 - q2 * ad;
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mul_by = if d < 0 {
+        (q2 + 1).wrapping_neg() as i32
+    } else {
+        (q2 + 1) as i32
+    };
+    (mul_by, p - 32)
+}
+
+/// Strength-reduces signed 32-bit remainder `x % d` for a known safe constant
+/// `d` (`d != 0 && d != -1`) so `NoOptIon` emits division-free code.
+fn emit_srem_const_i32(b: &mut FunctionBuilder<'_>, x: Value, d: i32) -> Value {
+    debug_assert!(d != 0 && d != -1);
+    if d == 1 {
+        return b.ins().iconst(types::I32, 0);
+    }
+    if d.unsigned_abs().is_power_of_two() {
+        let k = d.trailing_zeros();
+        let t1 = if k > 1 {
+            b.ins().sshr_imm_s(x, i64::from(k - 1))
+        } else {
+            x
+        };
+        let t2 = b.ins().ushr_imm_s(t1, i64::from(32 - k));
+        let t3 = b.ins().iadd(x, t2);
+        let mask = (-1i32).wrapping_shl(k);
+        let t4 = b.ins().band_imm_s(t3, i64::from(mask));
+        return b.ins().isub(x, t4);
+    }
+    let (mul_by, shift_by) = magic_s32(d);
+    let m = b.ins().iconst(types::I32, i64::from(mul_by));
+    let mut q = b.ins().smulhi(x, m);
+    if d > 0 && mul_by < 0 {
+        q = b.ins().iadd(q, x);
+    } else if d < 0 && mul_by > 0 {
+        q = b.ins().isub(q, x);
+    }
+    if shift_by > 0 {
+        q = b.ins().sshr_imm_s(q, i64::from(shift_by));
+    }
+    let sign_fix = b.ins().ushr_imm_s(q, 31);
+    let quot = b.ins().iadd(q, sign_fix);
+    let prod = b.ins().imul_imm_s(quot, i64::from(d));
+    b.ins().isub(x, prod)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_int_rem(
     b: &mut FunctionBuilder<'_>,
@@ -8242,12 +8396,13 @@ fn emit_int_rem(
     slow_fn: FuncRef,
     exc_block: Block,
 ) -> Value {
-    let safe_const_divisor = ck.const_i32().is_some_and(|v| v != 0 && v != -1);
+    let safe_const_divisor = ck.const_i32().filter(|&v| v != 0 && v != -1);
 
-    if safe_const_divisor && ak.is_i32() {
+    if let Some(divisor) = safe_const_divisor
+        && ak.is_i32()
+    {
         let ai = b.ins().ireduce(types::I32, a);
-        let ci = b.ins().ireduce(types::I32, c);
-        let rem = b.ins().srem(ai, ci);
+        let rem = emit_srem_const_i32(b, ai, divisor);
         let rem_zero = b.ins().icmp_imm_s(IntCC::Equal, rem, 0);
         let a_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ai, 0);
         let neg_zero = b.ins().band(rem_zero, a_neg);
@@ -8264,7 +8419,7 @@ fn emit_int_rem(
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
-    if safe_const_divisor {
+    if safe_const_divisor.is_some() {
         let a_int = emit_is_i32(b, a);
         b.ins().brif(a_int, div_blk, &[], slow_blk, &[]);
     } else {
@@ -8296,8 +8451,12 @@ fn emit_int_rem(
 
     b.switch_to_block(div_blk);
     let ai = b.ins().ireduce(types::I32, a);
-    let ci = b.ins().ireduce(types::I32, c);
-    let rem = b.ins().srem(ai, ci);
+    let rem = if let Some(divisor) = safe_const_divisor {
+        emit_srem_const_i32(b, ai, divisor)
+    } else {
+        let ci = b.ins().ireduce(types::I32, c);
+        b.ins().srem(ai, ci)
+    };
     let rem_zero = b.ins().icmp_imm_s(IntCC::Equal, rem, 0);
     let a_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ai, 0);
     let neg_zero = b.ins().band(rem_zero, a_neg);
