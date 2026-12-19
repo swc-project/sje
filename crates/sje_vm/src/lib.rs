@@ -1588,6 +1588,139 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_builtins() {
+        let out = run_js("escape('a b+@*_-./\\u00e4\\u0100')");
+        assert_eq!(out, "a%20b+@*_-./%E4%u0100");
+
+        let out = run_js("escape('\\u{10401}')");
+        assert_eq!(out, "%uD801%uDC01");
+
+        let out = run_js("unescape('%41%u0042%zz%u+123%4') === 'AB%zz%u+123%4'");
+        assert_eq!(out, "true");
+
+        let out = run_js("unescape('%uD801%uDC01') === '\\u{10401}'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'abcdef'.substr(-3, 2)");
+        assert_eq!(out, "de");
+
+        let out = run_js("'abc'.substr(NaN, Infinity)");
+        assert_eq!(out, "abc");
+
+        let out = run_js("'\\u{1D306}x'.substr(2)");
+        assert_eq!(out, "x");
+
+        let out = run_js_err_name("String.prototype.substr.call(undefined)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("'x'.anchor('a\"b')");
+        assert_eq!(out, "<a name=\"a&quot;b\">x</a>");
+
+        let out = run_js("'x'.fontsize(3)");
+        assert_eq!(out, "<font size=\"3\">x</font>");
+
+        let out = run_js("'x'.bold()");
+        assert_eq!(out, "<b>x</b>");
+
+        let out = run_js_err_name("String.prototype.big.call(null)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("String.prototype.trimLeft === String.prototype.trimStart");
+        assert_eq!(out, "true");
+
+        let out = run_js("String.prototype.trimRight === String.prototype.trimEnd");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getOwnPropertyDescriptor(String.prototype, 'anchor').enumerable");
+        assert_eq!(out, "false");
+
+        let out = run_js("new Date(2000, 0, 1).getYear()");
+        assert_eq!(out, "100");
+
+        let out =
+            run_js("const d = new Date(2000, 0, 1);\n[d.setYear(99), d.getFullYear()].join(',');");
+        assert_eq!(out, "915148800000,1999");
+
+        let out = run_js("const d = new Date(NaN);\nd.setYear(2000);\nd.getFullYear();");
+        assert_eq!(out, "2000");
+
+        let out = run_js("Date.prototype.toGMTString === Date.prototype.toUTCString");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const re = /a/g;\nre.lastIndex = 3;\n[re.compile('b+', 'i') === re, re.source, re.flags, re.lastIndex].join(',');",
+        );
+        assert_eq!(out, "true,b+,i,0");
+
+        let out = run_js("const re = /a/g;\nre.compile('b+', 'i');\nre.test('xBB');");
+        assert_eq!(out, "true");
+
+        let out = run_js("const re = /x/;\nre.compile(/y/m);\nre.source + re.flags;");
+        assert_eq!(out, "ym");
+
+        let out = run_js_err_name("/x/.compile(/y/, 'g');");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("RegExp.prototype.compile.call({});");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn annex_b_object_prototype_accessors() {
+        let out = run_js(
+            "const p = { a: 1 };\nconst o = {};\no.__proto__ = p;\n[Object.getPrototypeOf(o) === p, o.a, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "true,1,false");
+
+        let out = run_js("(1).__proto__ === Number.prototype");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = {};\no.__proto__ = 1;\nObject.getPrototypeOf(o) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("const a = {};\nconst b = Object.create(a);\na.__proto__ = b;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.prototype.__proto__ = {};");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.setPrototypeOf(Object.prototype, {});");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');\n[d.get.name, d.set.name, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "get __proto__,set __proto__,false,true");
+
+        let out =
+            run_js("const keys = [];\nfor (const k in { a: 1 }) keys.push(k);\nkeys.join(',');");
+        assert_eq!(out, "a");
+
+        let out = run_js(
+            "const o = {};\no.__defineGetter__('x', () => 42);\nconst d = Object.getOwnPropertyDescriptor(o, 'x');\n[o.x, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "42,true,true");
+
+        let out = run_js(
+            "let v;\nconst o = {};\no.__defineSetter__('x', (n) => { v = n; });\no.x = 5;\nv;",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js_err_name("({}).__defineGetter__('x', 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const g = () => 1;\nconst o = Object.create(Object.defineProperty({}, 'x', { get: g }));\no.__lookupGetter__('x') === g;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("({ x: 1 }).__lookupGetter__('x')");
+        assert_eq!(out, "undefined");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",

@@ -53,6 +53,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::weak::install_weak_builtins(heap);
     crate::binary::install_binary_builtins(heap);
     crate::builtins_ext::install_extended_builtins(heap);
+    crate::annex_b::install_annex_b_builtins(heap);
 }
 
 #[inline(always)]
@@ -4687,7 +4688,7 @@ fn object_is(
     Ok(JsValue::from_bool(heap.same_value(a, b)))
 }
 
-fn object_get_prototype_of(
+pub(crate) fn object_get_prototype_of(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
@@ -4744,22 +4745,25 @@ fn object_set_prototype_of(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            if !heap.proxy_set_prototype_of(invoker, oid, proto)? {
-                return Err(JsError::type_error(
-                    "'setPrototypeOf' on proxy: trap returned falsish",
-                ));
-            }
-            return Ok(target);
-        }
-        if !heap.get_object(oid).is_extensible() {
-            return Err(JsError::type_error(
-                "Cannot set prototype of non-extensible object",
-            ));
-        }
-        heap.set_object_prototype(oid, proto.as_obj_id());
+    let proto = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.setPrototypeOf called on null or undefined",
+        ));
+    }
+    if !proto.is_null() && !proto.is_object_like() {
+        return Err(JsError::type_error(
+            "Object prototype may only be an Object or null",
+        ));
+    }
+    if let Some(oid) = target.as_obj_id()
+        && !heap.set_prototype_of_val(invoker, target, proto)?
+    {
+        return Err(JsError::type_error(if heap.is_proxy_obj(oid) {
+            "'setPrototypeOf' on proxy: trap returned falsish"
+        } else {
+            "Cannot set the prototype of this object"
+        }));
     }
     Ok(target)
 }
