@@ -44,7 +44,9 @@ A binary built with `--features jit` also accepts `--engine=jit`, which compiles
 
 ## Limitations
 
-SJE focuses on the ECMAScript language specification. Host Web APIs (`fetch`, DOM, timers), Node.js built-in modules, and `Intl` localization are not implemented yet.
+SJE is an engine, not a Node.js-compatible runtime. The program that embeds SJE defines the host environment. SJE does not try to provide Node.js built-in modules, npm compatibility, or a full set of host Web APIs (`fetch`, DOM). The `sje` command provides only `console` and `queueMicrotask`; timers are not implemented yet.
+
+SJE focuses on the ECMAScript language specification. `Intl` localization is not implemented yet.
 
 ## Testing
 
