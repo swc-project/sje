@@ -6,14 +6,15 @@ use std::{
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, Instr,
-    METHOD_KIND_GET, METHOD_KIND_SET, compile_module_source, compile_source,
+    CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
+    FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_SET, compile_direct_eval_source,
+    compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, MethodKind,
-    NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
-    from_usize_len,
+    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsObject, JsResult,
+    MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc,
+    UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
@@ -50,6 +51,20 @@ pub enum VmIc {
     Uninit,
     /// Monomorphic own data property read/write cache on a fast-shape object.
     OwnSlot { shape_id: u32, slot: u32 },
+    /// Monomorphic own data property read cache on one slot-backed object with property
+    /// attributes, such as a built-in namespace object like `Math`. The entry is bound to
+    /// the receiver `oid`, because a shape encodes property keys but not attributes: two
+    /// objects with the same shape can have a data property and an accessor at the same
+    /// slot. The entry is valid only while [`Heap::proto_set_version`] equals
+    /// `attrs_version`, because a change to the attributes (for example, data to
+    /// accessor) keeps the shape.
+    OwnAttrsRead {
+        gc_epoch: usize,
+        oid: ObjId,
+        shape_id: u32,
+        slot: u32,
+        attrs_version: u64,
+    },
     /// 1-hop prototype-chain data property read cache.
     ProtoRead {
         gc_epoch: usize,
@@ -4558,6 +4573,7 @@ impl Vm {
                     upvalues,
                     name: self.prepared.str_ids[child.name_str as usize],
                     name_slot: FnNameSlot::Builtin,
+                    length_slot: FnNameSlot::Builtin,
                     arity: child.arity,
                     prototype: None,
                     prototype_writable: true,
@@ -4606,6 +4622,36 @@ impl Vm {
         instr: Instr,
     ) -> JsResult<Option<FrameOutcome>> {
         match instr {
+            Instr::DirectEval {
+                dst,
+                callee,
+                args_start,
+                argc,
+                ctx,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                if !heap.is_intrinsic_eval(callee_val) {
+                    return self
+                        .dispatch_call_from_regs(
+                            heap,
+                            callee_val,
+                            JsValue::UNDEFINED,
+                            base + args_start as usize,
+                            argc as usize,
+                            base + dst as usize,
+                            None,
+                        )
+                        .map(|()| None);
+                }
+                let arg = if argc == 0 {
+                    JsValue::UNDEFINED
+                } else {
+                    self.regs[base + args_start as usize]
+                };
+                let result = self.perform_direct_eval(heap, arg, ctx)?;
+                self.regs[base + dst as usize] = result;
+                Ok(None)
+            }
             Instr::ReboxLocalCell { slot } => {
                 let cells = &mut self.ensure_top_frame_rare(frame_idx).local_cells;
                 let old_uid = cells[slot as usize];
@@ -4690,6 +4736,31 @@ impl Vm {
                 } else {
                     Ok(None)
                 }
+            }
+            Instr::ObjectRest { dst, src, excluded } => {
+                let src_val = self.regs[base + src as usize];
+                let excluded_keys: Vec<sje_runtime::PropKey> =
+                    match self.regs[base + excluded as usize].as_arr_id() {
+                        Some(aid) => heap
+                            .get_array(aid)
+                            .elements
+                            .clone()
+                            .into_iter()
+                            .filter_map(|k| {
+                                if let Some(sym) = k.as_sym_id() {
+                                    Some(sje_runtime::PropKey::Sym(sym))
+                                } else {
+                                    k.as_str_id()
+                                        .map(|s| sje_runtime::PropKey::Str(heap.intern_str_id(s)))
+                                }
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                let oid = heap.alloc_object_with_capacity(0);
+                self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+                heap.copy_data_properties_excluding(self, oid, src_val, &excluded_keys)
+                    .map(|()| None)
             }
             Instr::DefineDataProp { obj, key, val } => {
                 let target = self.regs[base + obj as usize];
@@ -5670,6 +5741,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
         Instr::ThrowTypeError { msg } => *msg += str_off,
+        Instr::DirectEval { ctx, .. } => *ctx += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;
         }
@@ -5684,6 +5756,46 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
             *src_name += str_off;
         }
         _ => {}
+    }
+}
+
+impl Vm {
+    /// Calls `callee` with `args` from an `Instr::DirectEval` call site whose static context
+    /// is the module string `ctx`: a direct eval when `callee` is `%eval%`, and a plain call
+    /// otherwise.
+    pub fn call_direct_eval(
+        &mut self,
+        heap: &mut Heap,
+        callee: JsValue,
+        args: &[JsValue],
+        ctx: u32,
+    ) -> JsResult<JsValue> {
+        if !heap.is_intrinsic_eval(callee) {
+            return self.invoke(heap, callee, JsValue::UNDEFINED, args);
+        }
+        let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        self.perform_direct_eval(heap, arg, ctx)
+    }
+
+    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
+    /// static context is the module string `ctx`.
+    fn perform_direct_eval(
+        &mut self,
+        heap: &mut Heap,
+        arg: JsValue,
+        ctx: u32,
+    ) -> JsResult<JsValue> {
+        let Some(sid) = arg.as_str_id() else {
+            return Ok(arg);
+        };
+        let source = heap.get_str(sid).to_owned();
+        let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
+        heap.check_execution()?;
+        let module = compile_direct_eval_source(&source, "<eval>", &ctx)
+            .map_err(|e| JsError::syntax_error(e.message))?;
+        let entry_proto = self.append_module(module, heap);
+        let global_this = JsValue::from_obj_id(heap.global_obj);
+        self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }
 }
 
@@ -6136,6 +6248,26 @@ impl VmIc {
                     None
                 }
             }
+            Self::OwnAttrsRead {
+                gc_epoch,
+                oid: cached_oid,
+                shape_id,
+                slot,
+                attrs_version,
+            } => {
+                if oid != cached_oid
+                    || gc_epoch != heap.gc_collections
+                    || attrs_version != heap.proto_set_version
+                {
+                    return None;
+                }
+                let obj = heap.get_object(oid);
+                if obj.shape_id == shape_id && obj.is_slot_backed() {
+                    Some(obj.get_slot(slot as usize))
+                } else {
+                    None
+                }
+            }
             Self::ProtoRead { .. } => self.get_proto_prop_fast(heap, oid),
             Self::Uninit | Self::TransitionStore { .. } => None,
         }
@@ -6180,19 +6312,29 @@ impl VmIc {
             return;
         }
         let obj = heap.get_object(oid);
-        if !obj.is_fast_shape() || heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
+        if !obj.is_fast_shape() {
+            if obj.is_slot_backed()
+                && !Self::is_accessor_attr(obj, key_id)
+                && let Some(slot) = heap.shapes.lookup_slot(obj.shape_id, key_id)
+            {
+                *self = Self::OwnAttrsRead {
+                    gc_epoch: heap.gc_collections,
+                    oid,
+                    shape_id: obj.shape_id,
+                    slot,
+                    attrs_version: heap.proto_set_version,
+                };
+            }
+            return;
+        }
+        if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
             return;
         }
         if let Some(proto_oid) = obj.prototype {
             let proto = heap.get_object(proto_oid);
             let attrs_version = if proto.is_fast_shape() {
                 Some(0)
-            } else if proto.is_slot_backed()
-                && !proto
-                    .attrs()
-                    .and_then(|m| m.get(&PropKey::Str(key_id)))
-                    .is_some_and(|a| matches!(a.kind, PropKind::Accessor { .. }))
-            {
+            } else if proto.is_slot_backed() && !Self::is_accessor_attr(proto, key_id) {
                 Some(heap.proto_set_version)
             } else {
                 None
@@ -6212,6 +6354,13 @@ impl VmIc {
         }
     }
 
+    /// Returns whether the own property `key_id` of `obj` is an accessor property.
+    fn is_accessor_attr(obj: &JsObject, key_id: StrId) -> bool {
+        obj.attrs()
+            .and_then(|m| m.get(&PropKey::Str(key_id)))
+            .is_some_and(|a| matches!(a.kind, PropKind::Accessor { .. }))
+    }
+
     /// Writes a cached own-slot property or applies a cached fast-shape transition store.
     #[inline(always)]
     pub fn set_prop_fast(&self, heap: &mut Heap, oid: ObjId, value: JsValue) -> bool {
@@ -6220,7 +6369,7 @@ impl VmIc {
                 heap.set_fast_shape_slot(oid, shape_id, slot as usize, value)
             }
             Self::TransitionStore { .. } => self.set_transition_prop_fast(heap, oid, value),
-            Self::Uninit | Self::ProtoRead { .. } => false,
+            Self::Uninit | Self::OwnAttrsRead { .. } | Self::ProtoRead { .. } => false,
         }
     }
 

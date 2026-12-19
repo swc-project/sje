@@ -13,8 +13,8 @@ use cranelift_codegen::{
     Context,
     control::ControlPlane,
     ir::{
-        AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, Signature,
-        StackSlot, StackSlotData, StackSlotKind, Value,
+        AbiParam, Block, BlockArg, Endianness, FuncRef, Function, InstBuilder, MachMemFlags,
+        Signature, StackSlot, StackSlotData, StackSlotKind, Value,
         condcodes::{FloatCC, IntCC},
         types,
     },
@@ -29,7 +29,7 @@ use sje_runtime::{
 };
 use sje_value::{
     ARRAY_TAG, BIGINT_TAG, CANONICAL_NAN_BITS, ERROR_TAG, FUNCTION_TAG, INT_TAG, JsValue, MAP_TAG,
-    NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
+    NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK, TAG_SHIFT,
 };
 
 use sje_aot_rt::{ARRAY_PUSH_MISS_SENTINEL, AotContext, EXCEPTION_SENTINEL, LocalBufState};
@@ -45,8 +45,13 @@ pub use sje_aot_rt::MAX_DIRECT_ARITY;
 /// and any negative `i64` signals deoptimization.
 const I32_DEOPT_SENTINEL: i64 = -1;
 
+/// Arithmetic-shifted `INT_TAG` (`(INT_TAG as i64) >> TAG_SHIFT == -15`),
+/// allowing single-instruction tag checks without 64-bit immediates.
+const INT_TAG_SHIFTED: i64 = (INT_TAG as i64) >> TAG_SHIFT;
+
 // Compile-time layout assertions guaranteeing Cranelift's hardcoded struct offsets.
 const _: () = {
+    assert!(TAG_MASK == !((1u64 << TAG_SHIFT) - 1));
     assert!(core::mem::size_of::<ShapeIc>() == 8);
     assert!(core::mem::offset_of!(ShapeIc, shape_id) == 0);
     assert!(core::mem::offset_of!(ShapeIc, slot) == 4);
@@ -58,6 +63,7 @@ const _: () = {
     assert!(core::mem::offset_of!(FastObjectView, slots) == 0);
     assert!(core::mem::offset_of!(FastObjectView, shape_id) == core::mem::size_of::<usize>());
     assert!(core::mem::offset_of!(FastObjectView, flags) == core::mem::size_of::<usize>() + 4);
+    assert!(core::mem::size_of::<FastObjectView>() == core::mem::size_of::<usize>() + 8);
     assert!(core::mem::offset_of!(AotContext, consts_ptr) == 2 * core::mem::size_of::<usize>());
     assert!(
         core::mem::offset_of!(AotContext, fast_arrays_ptr) == 4 * core::mem::size_of::<usize>()
@@ -122,6 +128,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::DeleteElem { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
+            | Instr::DirectEval { .. }
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
@@ -432,6 +439,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
+            | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
@@ -1608,6 +1616,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::DeleteElem { dst, .. }
         | Instr::CallKnown { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallSpread { dst, .. }
         | Instr::Construct { dst, .. } => set(state, dst, KnownVal::Any),
@@ -2089,9 +2098,10 @@ enum Helper {
     Construct,
     Throw,
     GcSafepoint,
+    DirectEval,
 }
 
-const HELPER_COUNT: usize = 61;
+const HELPER_COUNT: usize = 62;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2324,6 +2334,11 @@ impl HelperTable {
             ),
             Helper::Throw => ("sje_rt_throw", &[ptr_ty, i64t], Some(i64t)),
             Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
+            Helper::DirectEval => (
+                "sje_rt_direct_eval",
+                &[ptr_ty, i64t, ptr_ty, i32t, i32t],
+                Some(i64t),
+            ),
         };
 
         module.clear_signature(&mut self.sig);
@@ -5731,6 +5746,7 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
     for &instr in &proto.code {
         match instr {
             Instr::Call { argc, .. }
+            | Instr::DirectEval { argc, .. }
             | Instr::CallKnown { argc, .. }
             | Instr::Construct { argc, .. } => max_args = max_args.max(u32::from(argc)),
             Instr::CallMethod { argc, .. } if argc > 1 => {
@@ -5817,6 +5833,7 @@ fn lower_function(
     ptr_ty: types::Type,
 ) -> Result<(), String> {
     let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
+    let little_endian = cl_module.isa().endianness() == Endianness::Little;
     let i32_twin_ref = i32_twin.map(|id| cl_module.declare_func_in_func(id, b.func));
 
     let mut refs = FuncRefs::new(helpers, fn_ids, cl_module, &mut scratch.direct_refs);
@@ -5845,8 +5862,7 @@ fn lower_function(
             pc_blocks[t].get_or_insert_with(|| b.create_block());
         }
     }
-    let exc_block = b.create_block();
-    b.set_cold_block(exc_block);
+    let mut exc_block: Option<Block> = None;
     let uses_floats = proto_uses_floats(compiled, proto);
     // When `one_shot_entry` is true, the top-level script has no loops and
     // executes once. Emit direct helper calls to keep codegen and object size lean.
@@ -6366,7 +6382,7 @@ fn lower_function(
                 let name_v = b.ins().iconst(types::I32, name as i64);
                 let call = b.ins().call(h, &[ctx_val, name_v]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::SetGlobal { name, src } => {
@@ -6382,7 +6398,7 @@ fn lower_function(
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if lk.is_string() || rk.is_string() {
                     if lk.is_non_object_prim() && rk.is_non_object_prim() {
                         let call = b.ins().call(h, &[ctx_val, a, c]);
@@ -6397,7 +6413,7 @@ fn lower_function(
                         }
                         let call = b.ins().call(h, &[ctx_val, a, c]);
                         let r = b.inst_results(call)[0];
-                        emit_exc_check(&mut b, r, exc_block);
+                        emit_exc_check(&mut b, r, &mut exc_block);
                         r
                     }
                 } else if uses_floats {
@@ -6411,7 +6427,7 @@ fn lower_function(
                         rk,
                         FloatArithOp::Add,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 } else {
                     emit_int_arith_binop(
@@ -6424,7 +6440,7 @@ fn lower_function(
                         rk,
                         IntArithOp::Add,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6437,7 +6453,7 @@ fn lower_function(
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, &mut exc_block)
                 } else if lk.is_string() {
                     let boxed_imm = b
                         .ins()
@@ -6446,11 +6462,27 @@ fn lower_function(
                     b.inst_results(call)[0]
                 } else if uses_floats {
                     emit_float_arith_imm(
-                        &mut b, &roots, ctx_val, a, lk, imm as i32, true, h, exc_block,
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        a,
+                        lk,
+                        imm as i32,
+                        true,
+                        h,
+                        &mut exc_block,
                     )
                 } else {
                     emit_int_arith_imm(
-                        &mut b, &roots, ctx_val, a, lk, imm as i32, true, h, exc_block,
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        a,
+                        lk,
+                        imm as i32,
+                        true,
+                        h,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6462,7 +6494,7 @@ fn lower_function(
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
@@ -6474,7 +6506,7 @@ fn lower_function(
                         rk,
                         FloatArithOp::Sub,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 } else {
                     emit_int_arith_binop(
@@ -6487,7 +6519,7 @@ fn lower_function(
                         rk,
                         IntArithOp::Sub,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6500,14 +6532,30 @@ fn lower_function(
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, &mut exc_block)
                 } else if uses_floats {
                     emit_float_arith_imm(
-                        &mut b, &roots, ctx_val, a, lk, imm as i32, false, h, exc_block,
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        a,
+                        lk,
+                        imm as i32,
+                        false,
+                        h,
+                        &mut exc_block,
                     )
                 } else {
                     emit_int_arith_imm(
-                        &mut b, &roots, ctx_val, a, lk, imm as i32, false, h, exc_block,
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        a,
+                        lk,
+                        imm as i32,
+                        false,
+                        h,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6519,7 +6567,7 @@ fn lower_function(
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if uses_floats {
                     emit_float_arith_binop(
                         &mut b,
@@ -6531,7 +6579,7 @@ fn lower_function(
                         rk,
                         FloatArithOp::Mul,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 } else {
                     emit_int_arith_binop(
@@ -6544,7 +6592,7 @@ fn lower_function(
                         rk,
                         IntArithOp::Mul,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6556,7 +6604,7 @@ fn lower_function(
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_float_arith_binop(
                         &mut b,
@@ -6568,7 +6616,7 @@ fn lower_function(
                         rk,
                         FloatArithOp::Div,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6578,7 +6626,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_int_rem(
                         &mut b,
@@ -6589,7 +6637,7 @@ fn lower_function(
                         known.get(lhs),
                         known.get(rhs),
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6601,19 +6649,19 @@ fn lower_function(
                 roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Neg { dst, src } => {
                 let h = refs.helper(b.func, Helper::Neg)?;
                 let a = b.use_var(vars[src as usize]);
                 let res = if uses_floats {
-                    emit_float_neg(&mut b, &roots, ctx_val, a, h, exc_block)
+                    emit_float_neg(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     roots.spill_if_object(&mut b, &[a]);
                     let call = b.ins().call(h, &[ctx_val, a]);
                     let r = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, r, exc_block);
+                    emit_exc_check(&mut b, r, &mut exc_block);
                     r
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6622,9 +6670,9 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::BitNot)?;
                 let a = b.use_var(vars[src as usize]);
                 let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
-                    emit_bitnot_fast(&mut b, &roots, ctx_val, a, h, exc_block)
+                    emit_bitnot_fast(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 };
                 b.def_var(vars[dst as usize], res);
             }
@@ -6633,7 +6681,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
                         &mut b,
@@ -6644,7 +6692,7 @@ fn lower_function(
                         BitOp::And,
                         uses_floats,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6654,7 +6702,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
                         &mut b,
@@ -6665,7 +6713,7 @@ fn lower_function(
                         BitOp::Or,
                         uses_floats,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6675,7 +6723,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
                         &mut b,
@@ -6686,7 +6734,7 @@ fn lower_function(
                         BitOp::Xor,
                         uses_floats,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6696,7 +6744,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
                         &mut b,
@@ -6707,7 +6755,7 @@ fn lower_function(
                         BitOp::Shl,
                         uses_floats,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6717,7 +6765,7 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else {
                     emit_bit_binop(
                         &mut b,
@@ -6728,7 +6776,7 @@ fn lower_function(
                         BitOp::Shr,
                         uses_floats,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -6740,14 +6788,14 @@ fn lower_function(
                 roots.spill_if_object(&mut b, &[a, c]);
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Inc { reg } => {
                 let h = refs.helper(b.func, Helper::Inc)?;
                 let a = b.use_var(vars[reg as usize]);
                 let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     emit_int_inc_dec(
                         &mut b,
@@ -6757,7 +6805,7 @@ fn lower_function(
                         known.get(reg),
                         true,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[reg as usize], res);
@@ -6766,7 +6814,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Dec)?;
                 let a = b.use_var(vars[reg as usize]);
                 let res = if cold_fallback {
-                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, exc_block)
+                    emit_cold_unop(&mut b, &roots, ctx_val, a, h, &mut exc_block)
                 } else {
                     emit_int_inc_dec(
                         &mut b,
@@ -6776,7 +6824,7 @@ fn lower_function(
                         known.get(reg),
                         false,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[reg as usize], res);
@@ -6787,7 +6835,7 @@ fn lower_function(
                 roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::ToString { dst, src } => {
@@ -6796,7 +6844,7 @@ fn lower_function(
                 roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Not { dst, src } => {
@@ -6995,7 +7043,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::InstanceOf { dst, lhs, rhs } => {
@@ -7005,7 +7053,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Jump { target } => {
@@ -7277,7 +7325,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, a, s]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::ObjectSpread { obj, src } => {
                 let h = refs.helper(b.func, Helper::ObjectSpread)?;
@@ -7285,13 +7333,15 @@ fn lower_function(
                 let s = b.use_var(vars[src as usize]);
                 let call = b.ins().call(h, &[ctx_val, o, s]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::GetProp { dst, obj, key, ic } => {
                 let h = refs.helper(b.func, Helper::GetProp)?;
                 let o = b.use_var(vars[obj as usize]);
+                let obj_k = known.get(obj);
                 let res = if !cold_fallback
                     && has_loop
+                    && !obj_k.is_non_object_prim()
                     && compiled.strings.get(key as usize).map(String::as_str) == Some("length")
                 {
                     emit_get_length_inline(
@@ -7299,22 +7349,23 @@ fn lower_function(
                         &roots,
                         ctx_val,
                         o,
+                        obj_k,
                         key,
                         proto_id,
                         ic,
                         fast_arrays_offset,
                         ptr_ty,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
-                } else if cold_fallback || known.get(obj).is_non_object_tag() {
+                } else if cold_fallback || obj_k.is_non_object_tag() {
                     let k = b.ins().iconst(types::I32, key as i64);
                     let p = b.ins().iconst(types::I32, proto_id as i64);
                     let ic_v = b.ins().iconst(types::I32, ic as i64);
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, p, ic_v]);
                     let r = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, r, exc_block);
+                    emit_exc_check(&mut b, r, &mut exc_block);
                     r
                 } else {
                     emit_get_prop_ic_inline(
@@ -7328,8 +7379,9 @@ fn lower_function(
                         fn_ics_ptr.unwrap(),
                         fast_objects_offset,
                         ptr_ty,
+                        little_endian,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -7345,7 +7397,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, v, p, ic_v]);
                     let r = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, r, exc_block);
+                    emit_exc_check(&mut b, r, &mut exc_block);
                 } else {
                     emit_set_prop_ic_inline(
                         &mut b,
@@ -7359,8 +7411,9 @@ fn lower_function(
                         fn_ics_ptr.unwrap(),
                         fast_objects_offset,
                         ptr_ty,
+                        little_endian,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     );
                 }
             }
@@ -7369,7 +7422,7 @@ fn lower_function(
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
                 let res = if cold_fallback {
-                    emit_cold_binop(&mut b, &roots, ctx_val, o, k, h, exc_block)
+                    emit_cold_binop(&mut b, &roots, ctx_val, o, k, h, &mut exc_block)
                 } else {
                     emit_get_elem_inline(
                         &mut b,
@@ -7382,7 +7435,7 @@ fn lower_function(
                         fast_arrays_offset,
                         ptr_ty,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     )
                 };
                 b.def_var(vars[dst as usize], res);
@@ -7396,7 +7449,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, v]);
                     let r = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, r, exc_block);
+                    emit_exc_check(&mut b, r, &mut exc_block);
                 } else {
                     emit_set_elem_inline(
                         &mut b,
@@ -7410,7 +7463,7 @@ fn lower_function(
                         fast_arrays_offset,
                         ptr_ty,
                         h,
-                        exc_block,
+                        &mut exc_block,
                     );
                 }
             }
@@ -7436,7 +7489,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, v]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, exc_block);
+                    emit_exc_check(&mut b, res, &mut exc_block);
                 }
             }
             Instr::DefineDataProp { obj, key, val } => {
@@ -7447,7 +7500,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, o, k, v]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::DeleteElem { dst, obj, key } => {
                 let h = refs.helper(b.func, Helper::DeleteElem)?;
@@ -7488,7 +7541,7 @@ fn lower_function(
                 roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::SetFunctionName { func, key, prefix } => {
@@ -7537,7 +7590,7 @@ fn lower_function(
                         .ins()
                         .call(callee_ref, &call_args[..2 + target_arity as usize]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, exc_block);
+                    emit_exc_check(&mut b, res, &mut exc_block);
                     b.def_var(vars[dst as usize], res);
                 } else {
                     let h = refs.helper(b.func, Helper::CallKnown)?;
@@ -7547,7 +7600,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, pid, ptr, cnt]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, exc_block);
+                    emit_exc_check(&mut b, res, &mut exc_block);
                     b.def_var(vars[dst as usize], res);
                 }
             }
@@ -7564,7 +7617,25 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::DirectEval {
+                dst,
+                callee,
+                args_start,
+                argc,
+                ctx: eval_ctx,
+            } => {
+                let h = refs.helper(b.func, Helper::DirectEval)?;
+                let c = b.use_var(vars[callee as usize]);
+                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                let cnt = b.ins().iconst(types::I32, argc as i64);
+                let eval_ctx = b.ins().iconst(types::I32, i64::from(eval_ctx));
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::CallMethod {
@@ -7595,7 +7666,7 @@ fn lower_function(
                             ic,
                             push_fn,
                             call_method_1,
-                            exc_block,
+                            &mut exc_block,
                         )
                     } else {
                         let k = b.ins().iconst(types::I32, key as i64);
@@ -7605,7 +7676,7 @@ fn lower_function(
                         roots.spill(&mut b);
                         let call = b.ins().call(call_method_1, &[ctx_val, o, k, a0, packed_ic]);
                         let res = b.inst_results(call)[0];
-                        emit_exc_check(&mut b, res, exc_block);
+                        emit_exc_check(&mut b, res, &mut exc_block);
                         res
                     };
                     b.def_var(vars[dst as usize], res);
@@ -7620,7 +7691,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, exc_block);
+                    emit_exc_check(&mut b, res, &mut exc_block);
                     b.def_var(vars[dst as usize], res);
                 }
             }
@@ -7637,7 +7708,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, t, a]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Construct {
@@ -7653,7 +7724,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Return { val } => {
@@ -7741,6 +7812,7 @@ fn lower_function(
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
+            | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
@@ -7790,10 +7862,12 @@ fn lower_function(
         b.ins().return_(&[u]);
     }
 
-    b.switch_to_block(exc_block);
-    roots.unlink(&mut b, ctx_val);
-    let exc_val = b.ins().iconst(types::I64, EXCEPTION_SENTINEL as i64);
-    b.ins().return_(&[exc_val]);
+    if let Some(exc_block) = exc_block {
+        b.switch_to_block(exc_block);
+        roots.unlink(&mut b, ctx_val);
+        let exc_val = b.ins().iconst(types::I64, EXCEPTION_SENTINEL as i64);
+        b.ins().return_(&[exc_val]);
+    }
 
     b.seal_all_blocks();
     b.finalize(cl_module.target_config());
@@ -7847,8 +7921,9 @@ fn emit_get_prop_ic_inline(
     fn_ics_ptr: Value,
     fast_objects_offset: i32,
     ptr_ty: types::Type,
+    little_endian: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let check_shape_blk = b.create_block();
     let hit_blk = b.create_block();
@@ -7857,36 +7932,56 @@ fn emit_get_prop_ic_inline(
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
-    let obj_tag = b.ins().band_imm_s(obj, TAG_MASK as i64);
-    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, OBJECT_TAG as i64);
+    let obj_idx64 = b.ins().bxor_imm_s(obj, OBJECT_TAG as i64);
+    let obj_hi = b.ins().ushr_imm_s(obj_idx64, 32);
+    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_hi, 0);
     b.ins().brif(is_obj, check_shape_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
-    let obj_idx32 = b.ins().ireduce(types::I32, obj);
-    let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let view_size = u64::from(ptr_ty.bytes()) + 8;
+    let obj_idx = if ptr_ty == types::I64 {
+        obj_idx64
+    } else {
+        b.ins().ireduce(ptr_ty, obj_idx64)
+    };
+    let obj_off = if view_size.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(view_size.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, view_size as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
     let view_ptr = b.ins().iadd(objs_base, obj_off);
 
-    let ic_shape = b.ins().load(
-        types::I32,
-        MachMemFlags::trusted(),
-        fn_ics_ptr,
-        (ic as i32) * 8,
-    );
-    let hit = if cfg!(target_endian = "little") {
-        // `FastObjectView` lays out `shape_id: u32` then `flags: u32` at `ptr_bytes`.
-        // One 64-bit load + compare verifies `shape_id == ic_shape && flags == 0` in 1 op.
-        let shape_and_flags =
-            b.ins()
-                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    let (hit, ic_packed) = if little_endian {
+        // `ShapeIc` lays out `shape_id: u32` (low) then `slot: u32` (high).
+        // `FastObjectView` lays out `shape_id: u32` (low) then `flags: u32` (high) at `ptr_bytes`.
+        let ic_val = b.ins().load(
+            types::I64,
+            MachMemFlags::new().with_notrap(),
+            fn_ics_ptr,
+            (ic as i32) * 8,
+        );
+        let shape_and_flags = b.ins().load(
+            types::I64,
+            MachMemFlags::new().with_notrap(),
+            view_ptr,
+            ptr_bytes,
+        );
+        let ic_shape = b.ins().ireduce(types::I32, ic_val);
         let expected = b.ins().uextend(types::I64, ic_shape);
-        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
+        let hit = b.ins().icmp(IntCC::Equal, shape_and_flags, expected);
+        (hit, Some(ic_val))
     } else {
+        let ic_shape = b.ins().load(
+            types::I32,
+            MachMemFlags::trusted(),
+            fn_ics_ptr,
+            (ic as i32) * 8,
+        );
         let obj_shape = b
             .ins()
             .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
@@ -7895,19 +7990,28 @@ fn emit_get_prop_ic_inline(
             .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
         let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
         let not_dict = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-        b.ins().band(shape_eq, not_dict)
+        (b.ins().band(shape_eq, not_dict), None)
     };
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
     let slots_ptr = b.ins().load(ptr_ty, MachMemFlags::trusted(), view_ptr, 0);
-    let ic_slot = b.ins().load(
-        types::I32,
-        MachMemFlags::trusted(),
-        fn_ics_ptr,
-        (ic as i32) * 8 + 4,
-    );
-    let slot_ext = b.ins().uextend(ptr_ty, ic_slot);
+    let slot_ext = if let Some(ic_val) = ic_packed {
+        let slot64 = b.ins().ushr_imm_s(ic_val, 32);
+        if ptr_ty == types::I64 {
+            slot64
+        } else {
+            b.ins().ireduce(ptr_ty, slot64)
+        }
+    } else {
+        let ic_slot = b.ins().load(
+            types::I32,
+            MachMemFlags::trusted(),
+            fn_ics_ptr,
+            (ic as i32) * 8 + 4,
+        );
+        b.ins().uextend(ptr_ty, ic_slot)
+    };
     let slot_off = b.ins().ishl_imm_s(slot_ext, 3);
     let slot_addr = b.ins().iadd(slots_ptr, slot_off);
     let val = b
@@ -7942,8 +8046,9 @@ fn emit_set_prop_ic_inline(
     fn_ics_ptr: Value,
     fast_objects_offset: i32,
     ptr_ty: types::Type,
+    little_endian: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) {
     let check_shape_blk = b.create_block();
     let hit_blk = b.create_block();
@@ -7951,34 +8056,54 @@ fn emit_set_prop_ic_inline(
     b.set_cold_block(slow_blk);
     let merge_blk = b.create_block();
 
-    let obj_tag = b.ins().band_imm_s(obj, TAG_MASK as i64);
-    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, OBJECT_TAG as i64);
+    let obj_idx64 = b.ins().bxor_imm_s(obj, OBJECT_TAG as i64);
+    let obj_hi = b.ins().ushr_imm_s(obj_idx64, 32);
+    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_hi, 0);
     b.ins().brif(is_obj, check_shape_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
-    let obj_idx32 = b.ins().ireduce(types::I32, obj);
-    let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let view_size = u64::from(ptr_ty.bytes()) + 8;
+    let obj_idx = if ptr_ty == types::I64 {
+        obj_idx64
+    } else {
+        b.ins().ireduce(ptr_ty, obj_idx64)
+    };
+    let obj_off = if view_size.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(view_size.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, view_size as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
     let view_ptr = b.ins().iadd(objs_base, obj_off);
 
-    let ic_shape = b.ins().load(
-        types::I32,
-        MachMemFlags::trusted(),
-        fn_ics_ptr,
-        (ic as i32) * 8,
-    );
-    let hit = if cfg!(target_endian = "little") {
-        let shape_and_flags =
-            b.ins()
-                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    let (hit, ic_packed) = if little_endian {
+        let ic_val = b.ins().load(
+            types::I64,
+            MachMemFlags::new().with_notrap(),
+            fn_ics_ptr,
+            (ic as i32) * 8,
+        );
+        let shape_and_flags = b.ins().load(
+            types::I64,
+            MachMemFlags::new().with_notrap(),
+            view_ptr,
+            ptr_bytes,
+        );
+        let ic_shape = b.ins().ireduce(types::I32, ic_val);
         let expected = b.ins().uextend(types::I64, ic_shape);
-        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
+        let hit = b.ins().icmp(IntCC::Equal, shape_and_flags, expected);
+        (hit, Some(ic_val))
     } else {
+        let ic_shape = b.ins().load(
+            types::I32,
+            MachMemFlags::trusted(),
+            fn_ics_ptr,
+            (ic as i32) * 8,
+        );
         let obj_shape = b
             .ins()
             .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
@@ -7987,19 +8112,28 @@ fn emit_set_prop_ic_inline(
             .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
         let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
         let mutable_shape = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-        b.ins().band(shape_eq, mutable_shape)
+        (b.ins().band(shape_eq, mutable_shape), None)
     };
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
     let slots_ptr = b.ins().load(ptr_ty, MachMemFlags::trusted(), view_ptr, 0);
-    let ic_slot = b.ins().load(
-        types::I32,
-        MachMemFlags::trusted(),
-        fn_ics_ptr,
-        (ic as i32) * 8 + 4,
-    );
-    let slot_ext = b.ins().uextend(ptr_ty, ic_slot);
+    let slot_ext = if let Some(ic_val) = ic_packed {
+        let slot64 = b.ins().ushr_imm_s(ic_val, 32);
+        if ptr_ty == types::I64 {
+            slot64
+        } else {
+            b.ins().ireduce(ptr_ty, slot64)
+        }
+    } else {
+        let ic_slot = b.ins().load(
+            types::I32,
+            MachMemFlags::trusted(),
+            fn_ics_ptr,
+            (ic as i32) * 8 + 4,
+        );
+        b.ins().uextend(ptr_ty, ic_slot)
+    };
     let slot_off = b.ins().ishl_imm_s(slot_ext, 3);
     let slot_addr = b.ins().iadd(slots_ptr, slot_off);
     b.ins().store(MachMemFlags::trusted(), val, slot_addr, 0);
@@ -8025,27 +8159,29 @@ fn emit_get_length_inline(
     roots: &RootFrame<'_>,
     ctx: Value,
     obj: Value,
+    obj_k: KnownVal,
     key: u32,
     proto_id: u32,
     ic: u32,
     fast_arrays_offset: i32,
     ptr_ty: types::Type,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
-    let arr_blk = b.create_block();
-    let arr_hit_blk = b.create_block();
     let slow_blk = b.create_block();
     b.set_cold_block(slow_blk);
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
     let arr_idx64 = b.ins().bxor_imm_s(obj, ARRAY_TAG as i64);
-    let arr_hi = b.ins().ushr_imm_s(arr_idx64, 32);
-    let is_arr = b.ins().icmp_imm_s(IntCC::Equal, arr_hi, 0);
-    b.ins().brif(is_arr, arr_blk, &[], slow_blk, &[]);
+    if !obj_k.is_array() {
+        let arr_blk = b.create_block();
+        let arr_hi = b.ins().ushr_imm_s(arr_idx64, 32);
+        let is_arr = b.ins().icmp_imm_s(IntCC::Equal, arr_hi, 0);
+        b.ins().brif(is_arr, arr_blk, &[], slow_blk, &[]);
+        b.switch_to_block(arr_blk);
+    }
 
-    b.switch_to_block(arr_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
     let view_shift = core::mem::size_of::<FastArrayView>().trailing_zeros() as i64;
     let arr_idx = if ptr_ty == types::I64 {
@@ -8072,11 +8208,9 @@ fn emit_get_length_inline(
         .ins()
         .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len64, i64::from(i32::MAX));
     let valid_view = b.ins().band(valid_ptr, fits_i32);
-    b.ins().brif(valid_view, arr_hit_blk, &[], slow_blk, &[]);
-
-    b.switch_to_block(arr_hit_blk);
     let boxed_len = b.ins().bor_imm_s(len64, INT_TAG as i64);
-    b.ins().jump(merge_blk, &[boxed_len.into()]);
+    b.ins()
+        .brif(valid_view, merge_blk, &[boxed_len.into()], slow_blk, &[]);
 
     b.switch_to_block(slow_blk);
     let k = b.ins().iconst(types::I32, key as i64);
@@ -8106,7 +8240,7 @@ fn emit_array_push_one_inline(
     ic: u32,
     push_fn: FuncRef,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let slow_blk = b.create_block();
     b.set_cold_block(slow_blk);
@@ -8157,7 +8291,7 @@ fn emit_get_elem_inline(
     fast_arrays_offset: i32,
     ptr_ty: types::Type,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let hit_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -8239,7 +8373,7 @@ fn emit_set_elem_inline(
     fast_arrays_offset: i32,
     ptr_ty: types::Type,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) {
     let hit_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -8363,17 +8497,18 @@ fn next_fall_block(
 
 #[inline]
 fn emit_is_i32(b: &mut FunctionBuilder<'_>, val: Value) -> Value {
-    let tag = b.ins().band_imm_s(val, TAG_MASK as i64);
-    b.ins().icmp_imm_s(IntCC::Equal, tag, INT_TAG as i64)
+    let tag = b.ins().sshr_imm_s(val, i64::from(TAG_SHIFT));
+    b.ins().icmp_imm_s(IntCC::Equal, tag, INT_TAG_SHIFTED)
 }
 
 #[inline]
 fn emit_both_i32(b: &mut FunctionBuilder<'_>, a: Value, c: Value) -> Value {
-    let ta = b.ins().band_imm_s(a, TAG_MASK as i64);
-    let tc = b.ins().band_imm_s(c, TAG_MASK as i64);
-    let a_ok = b.ins().icmp_imm_s(IntCC::Equal, ta, INT_TAG as i64);
-    let c_ok = b.ins().icmp_imm_s(IntCC::Equal, tc, INT_TAG as i64);
-    b.ins().band(a_ok, c_ok)
+    let ta = b.ins().sshr_imm_s(a, i64::from(TAG_SHIFT));
+    let tc = b.ins().sshr_imm_s(c, i64::from(TAG_SHIFT));
+    let da = b.ins().iadd_imm_s(ta, -INT_TAG_SHIFTED);
+    let dc = b.ins().iadd_imm_s(tc, -INT_TAG_SHIFTED);
+    let combined = b.ins().bor(da, dc);
+    b.ins().icmp_imm_s(IntCC::Equal, combined, 0)
 }
 
 #[inline]
@@ -8442,12 +8577,22 @@ fn bool_to_jsval(b: &mut FunctionBuilder<'_>, cond: Value) -> Value {
 }
 
 #[inline]
-fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: Block) {
+fn ensure_exc_block(b: &mut FunctionBuilder<'_>, exc_block: &mut Option<Block>) -> Block {
+    *exc_block.get_or_insert_with(|| {
+        let blk = b.create_block();
+        b.set_cold_block(blk);
+        blk
+    })
+}
+
+#[inline]
+fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: &mut Option<Block>) {
+    let exc_blk = ensure_exc_block(b, exc_block);
     let is_exc = b
         .ins()
         .icmp_imm_s(IntCC::Equal, val, EXCEPTION_SENTINEL as i64);
     let ok_block = b.create_block();
-    b.ins().brif(is_exc, exc_block, &[], ok_block, &[]);
+    b.ins().brif(is_exc, exc_blk, &[], ok_block, &[]);
     b.switch_to_block(ok_block);
 }
 
@@ -8455,14 +8600,15 @@ fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: Block) {
 fn emit_exc_check_or_jump(
     b: &mut FunctionBuilder<'_>,
     val: Value,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
     next_block: Block,
     next_args: &[BlockArg],
 ) {
+    let exc_blk = ensure_exc_block(b, exc_block);
     let is_exc = b
         .ins()
         .icmp_imm_s(IntCC::Equal, val, EXCEPTION_SENTINEL as i64);
-    b.ins().brif(is_exc, exc_block, &[], next_block, next_args);
+    b.ins().brif(is_exc, exc_blk, &[], next_block, next_args);
 }
 
 #[inline]
@@ -8473,7 +8619,7 @@ fn emit_cold_binop(
     a: Value,
     c: Value,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
@@ -8489,7 +8635,7 @@ fn emit_cold_unop(
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
@@ -8549,7 +8695,7 @@ fn emit_float_arith_binop(
     ck: KnownVal,
     op: FloatArithOp,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     if ak.is_number() && ck.is_number() {
         let af = emit_number_to_f64(b, a);
@@ -8616,7 +8762,7 @@ fn emit_float_arith_imm(
     imm: i32,
     is_add: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     if ak.is_number() {
         let af = emit_number_to_f64(b, a);
@@ -8674,7 +8820,7 @@ fn emit_float_neg(
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();
@@ -8711,7 +8857,7 @@ fn emit_int_rem(
     ak: KnownVal,
     ck: KnownVal,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let safe_const_divisor = ck.const_i32().is_some_and(|v| v != 0 && v != -1);
 
@@ -8806,7 +8952,7 @@ fn emit_int_arith_binop(
     ck: KnownVal,
     op: IntArithOp,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let both_i32 = ak.is_i32() && ck.is_i32();
     let merge_blk = b.create_block();
@@ -8848,28 +8994,13 @@ fn emit_int_arith_binop(
             (prod, overflow)
         }
     };
-    let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
-
-    b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
-    b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow (or `-0.0` in Mul) without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, ci);
-    let rf = match op {
-        IntArithOp::Add => b.ins().fadd(af, cf),
-        IntArithOp::Sub => b.ins().fsub(af, cf),
-        IntArithOp::Mul => b.ins().fmul(af, cf),
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     if let Some(slow_blk) = slow_blk {
+        // Reuse the runtime slow path on overflow (or `-0.0` in Mul) instead of
+        // duplicating f64 fallback blocks.
+        b.ins().brif(ovf, slow_blk, &[], merge_blk, &[boxed.into()]);
+
         b.switch_to_block(slow_blk);
         if !(ak.is_non_object_prim() && ck.is_non_object_prim()) {
             if matches!(op, IntArithOp::Add) {
@@ -8885,6 +9016,22 @@ fn emit_int_arith_binop(
         } else {
             emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
         }
+    } else {
+        let ovf_blk = b.create_block();
+        b.set_cold_block(ovf_blk);
+        b.ins().brif(ovf, ovf_blk, &[], merge_blk, &[boxed.into()]);
+
+        // Inline f64 promotion on i32 overflow (or `-0.0` in Mul) without a C call.
+        b.switch_to_block(ovf_blk);
+        let af = b.ins().fcvt_from_sint(types::F64, ai);
+        let cf = b.ins().fcvt_from_sint(types::F64, ci);
+        let rf = match op {
+            IntArithOp::Add => b.ins().fadd(af, cf),
+            IntArithOp::Sub => b.ins().fsub(af, cf),
+            IntArithOp::Mul => b.ins().fmul(af, cf),
+        };
+        let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
+        b.ins().jump(merge_blk, &[f_bits.into()]);
     }
 
     b.switch_to_block(merge_blk);
@@ -8901,7 +9048,7 @@ fn emit_int_arith_imm(
     imm: i32,
     is_add: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
@@ -8924,28 +9071,12 @@ fn emit_int_arith_imm(
     } else {
         b.ins().ssub_overflow(ai, imm_v)
     };
-    let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
-
-    b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
-    b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, imm_v);
-    let rf = if is_add {
-        b.ins().fadd(af, cf)
-    } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     if let Some(slow_blk) = slow_blk {
+        // Reuse the runtime slow path on overflow instead of duplicating f64 fallback blocks.
+        b.ins().brif(ovf, slow_blk, &[], merge_blk, &[boxed.into()]);
+
         b.switch_to_block(slow_blk);
         let boxed_imm = b
             .ins()
@@ -8964,6 +9095,22 @@ fn emit_int_arith_imm(
         } else {
             emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
         }
+    } else {
+        let ovf_blk = b.create_block();
+        b.set_cold_block(ovf_blk);
+        b.ins().brif(ovf, ovf_blk, &[], merge_blk, &[boxed.into()]);
+
+        // Inline f64 promotion on i32 overflow without a C call.
+        b.switch_to_block(ovf_blk);
+        let af = b.ins().fcvt_from_sint(types::F64, ai);
+        let cf = b.ins().fcvt_from_sint(types::F64, imm_v);
+        let rf = if is_add {
+            b.ins().fadd(af, cf)
+        } else {
+            b.ins().fsub(af, cf)
+        };
+        let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
+        b.ins().jump(merge_blk, &[f_bits.into()]);
     }
 
     b.switch_to_block(merge_blk);
@@ -8979,22 +9126,37 @@ fn emit_int_inc_dec(
     ak: KnownVal,
     is_inc: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
-    let merge_blk = b.create_block();
-    b.append_block_param(merge_blk, types::I64);
-    let slow_blk = if ak.is_i32() {
-        None
+    let ovf_val = if is_inc {
+        JsValue::from_f64(f64::from(i32::MAX) + 1.0)
     } else {
-        let fast_blk = b.create_block();
-        let slow = b.create_block();
-        b.set_cold_block(slow);
-        let is_int = emit_is_i32(b, a);
-        b.ins().brif(is_int, fast_blk, &[], slow, &[]);
-        b.switch_to_block(fast_blk);
-        Some(slow)
+        JsValue::from_f64(f64::from(i32::MIN) - 1.0)
     };
 
+    if ak.is_i32() {
+        let ai = b.ins().ireduce(types::I32, a);
+        let one = b.ins().iconst(types::I32, 1);
+        let (res_i32, ovf) = if is_inc {
+            b.ins().sadd_overflow(ai, one)
+        } else {
+            b.ins().ssub_overflow(ai, one)
+        };
+        let boxed = emit_box_i32(b, res_i32);
+        let ovf_bits = b.ins().iconst(types::I64, ovf_val.raw_bits() as i64);
+        return b.ins().select(ovf, ovf_bits, boxed);
+    }
+
+    let fast_blk = b.create_block();
+    let slow_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+
+    let is_int = emit_is_i32(b, a);
+    b.ins().brif(is_int, fast_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(fast_blk);
     let ai = b.ins().ireduce(types::I32, a);
     let one = b.ins().iconst(types::I32, 1);
     let (res_i32, ovf) = if is_inc {
@@ -9002,39 +9164,21 @@ fn emit_int_inc_dec(
     } else {
         b.ins().ssub_overflow(ai, one)
     };
-    let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
-
-    b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
-    b.ins().jump(merge_blk, &[boxed.into()]);
+    let ovf_bits = b.ins().iconst(types::I64, ovf_val.raw_bits() as i64);
+    let fast_res = b.ins().select(ovf, ovf_bits, boxed);
+    b.ins().jump(merge_blk, &[fast_res.into()]);
 
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, one);
-    let rf = if is_inc {
-        b.ins().fadd(af, cf)
+    b.switch_to_block(slow_blk);
+    if !ak.is_non_object_prim() {
+        roots.spill(b);
+    }
+    let call = b.ins().call(slow_fn, &[ctx, a]);
+    let slow_res = b.inst_results(call)[0];
+    if ak.is_number() {
+        b.ins().jump(merge_blk, &[slow_res.into()]);
     } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
-
-    if let Some(slow_blk) = slow_blk {
-        b.switch_to_block(slow_blk);
-        if !ak.is_non_object_prim() {
-            roots.spill(b);
-        }
-        let call = b.ins().call(slow_fn, &[ctx, a]);
-        let slow_res = b.inst_results(call)[0];
-        if ak.is_number() {
-            b.ins().jump(merge_blk, &[slow_res.into()]);
-        } else {
-            emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
-        }
+        emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
     }
 
     b.switch_to_block(merge_blk);
@@ -9060,7 +9204,7 @@ fn emit_bit_binop(
     op: BitOp,
     uses_floats: bool,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let emit_f64_fast = matches!(op, BitOp::Or) || uses_floats;
     let fast_blk = b.create_block();
@@ -9155,7 +9299,7 @@ fn emit_bitnot_fast(
     ctx: Value,
     a: Value,
     slow_fn: FuncRef,
-    exc_block: Block,
+    exc_block: &mut Option<Block>,
 ) -> Value {
     let fast_blk = b.create_block();
     let slow_blk = b.create_block();

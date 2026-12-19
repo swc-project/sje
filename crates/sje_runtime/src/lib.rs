@@ -286,6 +286,7 @@ mod tests {
             upvalues: smallvec::smallvec![getter_uv],
             name: getter_name,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
             prototype_writable: true,

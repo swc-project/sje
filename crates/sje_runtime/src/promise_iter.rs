@@ -12,6 +12,11 @@ use crate::{
     heap::{Heap, IteratorKindNextFns, JsInvoker, NativeFn, PropKey, PropKind},
 };
 
+/// Adds one key and value entry to a collection for
+/// [`Heap::add_entries_from_iterable`].
+pub type AddEntry<'a> =
+    dyn FnMut(&mut Heap, &mut dyn JsInvoker, JsValue, JsValue) -> JsResult<()> + 'a;
+
 pub use crate::exotic::IteratorRecord;
 
 /// Creates an `{ value, done }` IteratorResult object.
@@ -61,6 +66,18 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
         sym_async_iter,
         JsValue::from_native_fn_id(async_self_fn),
     );
+
+    // %AsyncFromSyncIteratorPrototype% (inherits from AsyncIterator.prototype)
+    let afs_proto = heap.protos.async_from_sync_iterator_proto;
+    install_method(heap, afs_proto, "next", 1, async_from_sync_iterator_next);
+    install_method(
+        heap,
+        afs_proto,
+        "return",
+        1,
+        async_from_sync_iterator_return,
+    );
+    install_method(heap, afs_proto, "throw", 1, async_from_sync_iterator_throw);
 
     // Generator.prototype (inherits from Iterator.prototype)
     let gen_proto = heap.protos.generator_proto;
@@ -695,7 +712,9 @@ impl Heap {
                 }
                 return Ok(iter);
             }
-            // Fall back to sync iterator when @@asyncIterator is absent.
+            // Fall back to a sync iterator wrapped by `CreateAsyncFromSyncIterator`.
+            let sync_iter = self.get_iterator(invoker, iterable, false)?;
+            return self.create_async_from_sync_iterator(invoker, sync_iter);
         }
 
         // Fast paths for built-in iterables when neither instance nor prototype
@@ -754,6 +773,30 @@ impl Heap {
             return Err(JsError::type_error("Iterator result is not an object"));
         }
         Ok(iter)
+    }
+
+    /// Wraps `sync_iter` per ECMA-262 `CreateAsyncFromSyncIterator`, reading its
+    /// `next` method once.
+    fn create_async_from_sync_iterator(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        sync_iter: JsValue,
+    ) -> JsResult<JsValue> {
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(sync_iter);
+        let k_next = self.intern("next");
+        let next_res = self.get_property_invoker(invoker, sync_iter, k_next);
+        self.truncate_temp_roots(root_mark);
+        let next_method = next_res?;
+        let proto = self.protos.async_from_sync_iterator_proto;
+        let oid = self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::AsyncFromSyncIterator {
+                iterator: sync_iter,
+                next_method,
+            },
+        );
+        Ok(JsValue::from_obj_id(oid))
     }
 
     #[inline]
@@ -1086,6 +1129,58 @@ impl Heap {
         }
         let _ = self.iterator_close(invoker, iter);
         self.truncate_temp_roots(root_mark);
+    }
+
+    /// Reads the key and value of each entry of `iterable` and passes them to `add`,
+    /// one entry at a time, per ECMA-262 `AddEntriesFromIterable`.
+    ///
+    /// Closes the iterator when an entry is not an object, reading an entry
+    /// throws, or `add` throws.
+    pub fn add_entries_from_iterable(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        let record = self.get_iterator_record(invoker, iterable, false)?;
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(record.iterator);
+        if let Some(next) = record.next_method {
+            self.push_temp_root(next);
+        }
+        let res = loop {
+            let item = match self.iterator_record_step(invoker, record) {
+                Ok((_, true)) => break Ok(()),
+                Ok((item, false)) => item,
+                Err(e) => break Err(e),
+            };
+            let entry_mark = self.temp_roots_mark();
+            self.push_temp_root(item);
+            let added = self.add_entry(invoker, item, add);
+            self.truncate_temp_roots(entry_mark);
+            if let Err(e) = added {
+                self.iterator_close_on_error(invoker, record.iterator, &e);
+                break Err(e);
+            }
+        };
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    fn add_entry(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        item: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        if !item.is_object_like() {
+            return Err(JsError::type_error("Iterator value is not an entry object"));
+        }
+        let k = self.get_element_invoker(invoker, item, JsValue::from_i32(0))?;
+        self.push_temp_root(k);
+        let v = self.get_element_invoker(invoker, item, JsValue::from_i32(1))?;
+        self.push_temp_root(v);
+        add(self, invoker, k, v)
     }
 
     /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
@@ -2674,6 +2769,264 @@ fn generator_throw(
     };
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     invoker.resume_generator(heap, oid, arg, GeneratorResumeKind::Throw)
+}
+
+/// Returns the sync iterator and its cached `next` method of an
+/// `AsyncFromSyncIterator` receiver.
+fn async_from_sync_record(heap: &Heap, this_val: JsValue) -> Option<(JsValue, JsValue)> {
+    match heap.get_object(this_val.as_obj_id()?).exotic() {
+        Some(ExoticObject::AsyncFromSyncIterator {
+            iterator,
+            next_method,
+        }) => Some((*iterator, *next_method)),
+        _ => None,
+    }
+}
+
+/// Runs one `%AsyncFromSyncIteratorPrototype%` method body, rejecting the returned
+/// promise with any abrupt completion per `IfAbruptRejectPromise`.
+fn async_from_sync_method(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    body: impl FnOnce(&mut Heap, &mut dyn JsInvoker, JsValue, ObjId) -> JsResult<()>,
+) -> JsResult<JsValue> {
+    let promise = heap.alloc_promise();
+    let Some((sync_iter, _)) = async_from_sync_record(heap, this_val) else {
+        let err = error_to_js_value(heap, JsError::type_error("not an async-from-sync iterator"));
+        heap.reject_promise(promise, err);
+        return Ok(JsValue::from_obj_id(promise));
+    };
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(JsValue::from_obj_id(promise));
+    heap.push_temp_root(this_val);
+    let res = body(heap, invoker, sync_iter, promise);
+    heap.truncate_temp_roots(root_mark);
+    if let Err(e) = res {
+        heap.check_execution()?;
+        let ev = error_to_js_value(heap, e);
+        heap.reject_promise(promise, ev);
+    }
+    Ok(JsValue::from_obj_id(promise))
+}
+
+fn async_from_sync_iterator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    async_from_sync_method(
+        heap,
+        invoker,
+        this_val,
+        |heap, invoker, sync_iter, promise| {
+            let (_, next_method) =
+                async_from_sync_record(heap, this_val).expect("receiver was checked");
+            if !heap.is_callable_val(next_method) {
+                return Err(JsError::type_error("Iterator next is not a function"));
+            }
+            let call_args = args.get(..1).unwrap_or(&[]);
+            let result = invoker.invoke(heap, next_method, sync_iter, call_args)?;
+            if !result.is_object_like() {
+                return Err(JsError::type_error("Iterator result is not an object"));
+            }
+            async_from_sync_continuation(heap, invoker, result, promise, sync_iter, true)
+        },
+    )
+}
+
+fn async_from_sync_iterator_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    async_from_sync_method(
+        heap,
+        invoker,
+        this_val,
+        |heap, invoker, sync_iter, promise| {
+            let k_return = heap.intern("return");
+            let method = heap.get_property_invoker(invoker, sync_iter, k_return)?;
+            if method.is_undefined() || method.is_null() {
+                let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let result = make_iter_result(heap, value, true);
+                heap.fulfill_promise_direct(promise, result);
+                return Ok(());
+            }
+            if !heap.is_callable_val(method) {
+                return Err(JsError::type_error("Iterator return is not a function"));
+            }
+            let call_args = args.get(..1).unwrap_or(&[]);
+            let result = invoker.invoke(heap, method, sync_iter, call_args)?;
+            if !result.is_object_like() {
+                return Err(JsError::type_error("Iterator result is not an object"));
+            }
+            async_from_sync_continuation(heap, invoker, result, promise, sync_iter, false)
+        },
+    )
+}
+
+fn async_from_sync_iterator_throw(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    async_from_sync_method(
+        heap,
+        invoker,
+        this_val,
+        |heap, invoker, sync_iter, promise| {
+            let k_throw = heap.intern("throw");
+            let method = heap.get_property_invoker(invoker, sync_iter, k_throw)?;
+            if method.is_undefined() || method.is_null() {
+                // The delegating code cannot forward the throw, so close the sync iterator
+                // and report the protocol violation.
+                sync_iterator_close_normal(heap, invoker, sync_iter)?;
+                return Err(JsError::type_error(
+                    "The iterator does not provide a 'throw' method",
+                ));
+            }
+            if !heap.is_callable_val(method) {
+                return Err(JsError::type_error("Iterator throw is not a function"));
+            }
+            let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let result = invoker.invoke(heap, method, sync_iter, &[value])?;
+            if !result.is_object_like() {
+                return Err(JsError::type_error("Iterator result is not an object"));
+            }
+            async_from_sync_continuation(heap, invoker, result, promise, sync_iter, true)
+        },
+    )
+}
+
+/// `IteratorClose(iteratorRecord, NormalCompletion)`: calls `return` and requires
+/// its result to be an object.
+fn sync_iterator_close_normal(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    iter: JsValue,
+) -> JsResult<()> {
+    let k_return = heap.intern("return");
+    let method = heap.get_property_invoker(invoker, iter, k_return)?;
+    if method.is_undefined() || method.is_null() {
+        return Ok(());
+    }
+    if !heap.is_callable_val(method) {
+        return Err(JsError::type_error("Iterator return is not a function"));
+    }
+    let result = invoker.invoke(heap, method, iter, &[])?;
+    if !result.is_object_like() {
+        return Err(JsError::type_error("Iterator result is not an object"));
+    }
+    Ok(())
+}
+
+/// `AsyncFromSyncIteratorContinuation`: settles `promise` with the sync `result`
+/// after awaiting its value, closing the sync iterator when that value rejects.
+fn async_from_sync_continuation(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    result: JsValue,
+    promise: ObjId,
+    sync_iter: JsValue,
+    close_on_rejection: bool,
+) -> JsResult<()> {
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(result);
+    let res = (|| -> JsResult<()> {
+        let k_done = heap.intern("done");
+        let done_val = heap.get_property_invoker(invoker, result, k_done)?;
+        let done = heap.to_boolean(done_val);
+        let k_value = heap.intern("value");
+        let value = heap.get_property_invoker(invoker, result, k_value)?;
+        heap.push_temp_root(value);
+        let wrapper = match heap.promise_resolve_value(invoker, value) {
+            Ok(p) => p,
+            Err(e) => {
+                if !done && close_on_rejection {
+                    heap.iterator_close_on_error(invoker, sync_iter, &e);
+                }
+                return Err(e);
+            }
+        };
+        heap.push_temp_root(JsValue::from_obj_id(wrapper));
+        let unwrap_state = heap.alloc_object();
+        let k_state_done = heap.intern("__done__");
+        heap.set_object_prop(unwrap_state, k_state_done, JsValue::from_bool(done));
+        let on_fulfilled = heap.alloc_exotic_object(
+            Some(heap.protos.function_proto),
+            ExoticObject::BoundNative {
+                func: async_from_sync_unwrap,
+                state: unwrap_state,
+                is_constructor: false,
+            },
+        );
+        heap.push_temp_root(JsValue::from_obj_id(on_fulfilled));
+        let on_rejected = if done || !close_on_rejection {
+            None
+        } else {
+            let close_state = heap.alloc_object();
+            let k_iter = heap.intern("__iter__");
+            heap.set_object_prop(close_state, k_iter, sync_iter);
+            let f = heap.alloc_exotic_object(
+                Some(heap.protos.function_proto),
+                ExoticObject::BoundNative {
+                    func: async_from_sync_close_on_rejection,
+                    state: close_state,
+                    is_constructor: false,
+                },
+            );
+            Some(JsValue::from_obj_id(f))
+        };
+        heap.attach_promise_reaction(
+            wrapper,
+            PromiseReaction::Then {
+                on_fulfilled: Some(JsValue::from_obj_id(on_fulfilled)),
+                on_rejected,
+                target_promise: promise,
+            },
+        );
+        Ok(())
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res
+}
+
+/// Fulfillment step of `AsyncFromSyncIteratorContinuation`: builds the iterator result
+/// for the awaited value.
+fn async_from_sync_unwrap(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let k_done = heap.intern("__done__");
+    let done = this_val
+        .as_obj_id()
+        .is_some_and(|oid| heap.get_object_prop(oid, k_done).as_bool() == Some(true));
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(make_iter_result(heap, value, done))
+}
+
+/// Rejection step of `AsyncFromSyncIteratorContinuation`: closes the sync iterator and
+/// rethrows the rejection reason.
+fn async_from_sync_close_on_rejection(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let reason = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let err = JsError::Thrown(reason);
+    if let Some(oid) = this_val.as_obj_id() {
+        let k_iter = heap.intern("__iter__");
+        let iter = heap.get_object_prop(oid, k_iter);
+        heap.iterator_close_on_error(invoker, iter, &err);
+    }
+    Err(err)
 }
 
 fn async_generator_next(

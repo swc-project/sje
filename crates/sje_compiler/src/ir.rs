@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=117`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=119`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -349,6 +349,14 @@ pub enum Instr {
         obj: u16,
         src: u16,
     } = 57,
+    /// Creates the rest object of an object destructuring pattern in `dst`: a new ordinary
+    /// object with ECMA-262 `CopyDataProperties(dst, src, excluded)`, where `excluded` holds
+    /// an array of the property keys that the pattern already read.
+    ObjectRest {
+        dst: u16,
+        src: u16,
+        excluded: u16,
+    } = 118,
     GetProp {
         dst: u16,
         obj: u16,
@@ -532,6 +540,18 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
     } = 97,
+    /// Call of `callee` that is a direct eval (ECMA-262 PerformEval with `direct = true`)
+    /// when `callee` is the realm's `%eval%` intrinsic, and a plain call otherwise.
+    ///
+    /// `ctx` is an index into `CompiledModule::strings` holding the static context of the
+    /// call site, encoded by [`DirectEvalContext::encode`].
+    DirectEval {
+        dst: u16,
+        callee: u16,
+        args_start: u16,
+        argc: u16,
+        ctx: u32,
+    } = 119,
     CallMethod {
         dst: u16,
         obj: u16,
@@ -679,4 +699,59 @@ pub struct CompiledModule {
     pub template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     /// Static ES module dependencies in source order (empty for scripts).
     pub module_deps: Vec<ModuleDep>,
+}
+
+/// Static context of a direct eval call site (ECMA-262 PerformEval with `direct = true`).
+///
+/// The compiler records it for each `eval(...)` call, and the runtime applies it when the
+/// callee is `%eval%`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectEvalContext {
+    /// Whether the code that contains the call is strict mode code. The eval code is then
+    /// strict mode code too.
+    pub strict: bool,
+    /// Whether the call is in a class field initializer, outside any nested non-arrow function.
+    /// The eval code then must not reference `arguments`.
+    pub in_class_field_initializer: bool,
+    /// Names bound in the environments between the lexical environment and the variable
+    /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
+    /// code must not declare any of these names with `var` or a function declaration.
+    pub lexical_names: Vec<String>,
+}
+
+impl DirectEvalContext {
+    const STRICT: u8 = 1;
+    const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
+
+    /// Encodes the context as a string for `Instr::DirectEval::ctx`.
+    pub fn encode(&self) -> String {
+        let mut flags = 0;
+        if self.strict {
+            flags |= Self::STRICT;
+        }
+        if self.in_class_field_initializer {
+            flags |= Self::IN_CLASS_FIELD_INITIALIZER;
+        }
+        let mut out = String::from(char::from(b'0' + flags));
+        for name in &self.lexical_names {
+            // An identifier never contains a space.
+            out.push(' ');
+            out.push_str(name);
+        }
+        out
+    }
+
+    /// Decodes a context encoded by [`Self::encode`].
+    pub fn decode(encoded: &str) -> Self {
+        let mut parts = encoded.split(' ');
+        let flags = parts
+            .next()
+            .and_then(|f| f.bytes().next())
+            .map_or(0, |b| b.wrapping_sub(b'0'));
+        Self {
+            strict: flags & Self::STRICT != 0,
+            in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
+            lexical_names: parts.map(str::to_owned).collect(),
+        }
+    }
 }
