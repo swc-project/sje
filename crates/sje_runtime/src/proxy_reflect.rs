@@ -9,6 +9,17 @@ use crate::{
     heap::{FnNameSlot, Heap, JsInvoker, PropAttrs, PropKey, PropKind},
 };
 
+/// The kind of a class element that [`Heap::define_method_property`] defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodKind {
+    /// A method, defined as a data property.
+    Method,
+    /// A getter.
+    Getter,
+    /// A setter.
+    Setter,
+}
+
 /// Internal slots of an ECMAScript `Proxy` exotic object.
 #[derive(Clone, Debug)]
 pub struct ProxyState {
@@ -17,6 +28,18 @@ pub struct ProxyState {
     pub revoked: bool,
     pub is_callable: bool,
     pub is_constructor: bool,
+}
+
+/// A property descriptor whose fields are present only when the descriptor
+/// object that it was read from has them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropertyDescriptor {
+    pub value: Option<JsValue>,
+    pub writable: Option<bool>,
+    pub get: Option<JsValue>,
+    pub set: Option<JsValue>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
 }
 
 pub(crate) fn parse_canonical_array_index(s: &str) -> Option<usize> {
@@ -447,7 +470,7 @@ impl Heap {
                         configurable: false,
                     });
                 }
-                if s == self.well_known.length || self.is_builtin_fn_name(target, s) {
+                if self.is_builtin_fn_prop(target, s) {
                     return Some(PropAttrs {
                         kind: PropKind::Data { writable: false },
                         enumerable: false,
@@ -462,7 +485,7 @@ impl Heap {
         }
         if let Some(nid) = target.as_native_fn_id() {
             if let PropKey::Str(s) = key
-                && (s == self.well_known.length || self.is_builtin_fn_name(target, s))
+                && self.is_builtin_fn_prop(target, s)
             {
                 return Some(PropAttrs {
                     kind: PropKind::Data { writable: false },
@@ -508,60 +531,115 @@ impl Heap {
         key == self.well_known.prototype && !self.get_closure(fid).is_arrow
     }
 
-    /// Returns whether `key` names the built-in `name` own property of the closure or
-    /// native function `target`, which is still backed by the function's name slot.
-    pub(crate) fn is_builtin_fn_name(&self, target: JsValue, key: StrId) -> bool {
-        if key != self.well_known.name {
-            return false;
-        }
+    /// Returns the state of the `length` or `name` own property `key` of the closure or
+    /// native function `target`, or `None` when `key` is neither or `target` is not
+    /// such a function.
+    pub(crate) fn fn_prop_slot(&self, target: JsValue, key: StrId) -> Option<FnNameSlot> {
+        let is_length = if key == self.well_known.length {
+            true
+        } else if key == self.well_known.name {
+            false
+        } else {
+            return None;
+        };
         if let Some(fid) = target.as_func_id() {
-            return self.get_closure(fid).name_slot == FnNameSlot::Builtin;
+            let closure = self.get_closure(fid);
+            return Some(if is_length {
+                closure.length_slot
+            } else {
+                closure.name_slot
+            });
         }
-        if let Some(nid) = target.as_native_fn_id() {
-            return self.native_fn(nid).name_slot == FnNameSlot::Builtin;
-        }
-        false
+        let entry = self.native_fn(target.as_native_fn_id()?);
+        Some(if is_length {
+            entry.length_slot
+        } else {
+            entry.name_slot
+        })
     }
 
-    /// Moves the built-in `name` of the closure or native function `target` into its
-    /// `extra_props` as an ordinary non-writable, non-enumerable, configurable data
-    /// property, so that it can be redefined like any other own property.
-    pub(crate) fn materialize_builtin_fn_name(&mut self, target: JsValue) {
-        let key = self.well_known.name;
-        if !self.is_builtin_fn_name(target, key) {
+    /// Sets the state of the `length` or `name` own property `key` of the closure or
+    /// native function `target`.
+    pub(crate) fn set_fn_prop_slot(&mut self, target: JsValue, key: StrId, slot: FnNameSlot) {
+        let is_length = key == self.well_known.length;
+        if let Some(fid) = target.as_func_id() {
+            let closure = self.get_closure_mut(fid);
+            if is_length {
+                closure.length_slot = slot;
+            } else {
+                closure.name_slot = slot;
+            }
+        } else if let Some(nid) = target.as_native_fn_id() {
+            let entry = self.native_fn_mut(nid);
+            if is_length {
+                entry.length_slot = slot;
+            } else {
+                entry.name_slot = slot;
+            }
+        }
+    }
+
+    /// Returns whether `key` names the built-in `length` or `name` own property of the
+    /// closure or native function `target`, which is still backed by the function's
+    /// `arity` or `name` slot.
+    pub(crate) fn is_builtin_fn_prop(&self, target: JsValue, key: StrId) -> bool {
+        self.fn_prop_slot(target, key) == Some(FnNameSlot::Builtin)
+    }
+
+    /// Returns the value of the built-in `length` or `name` own property `key` of the
+    /// closure or native function `target`.
+    pub(crate) fn builtin_fn_prop_value(&self, target: JsValue, key: StrId) -> JsValue {
+        let (arity, name) = if let Some(fid) = target.as_func_id() {
+            let closure = self.get_closure(fid);
+            (closure.arity, closure.name)
+        } else if let Some(nid) = target.as_native_fn_id() {
+            let entry = self.native_fn(nid);
+            (entry.arity, entry.name)
+        } else {
+            return JsValue::UNDEFINED;
+        };
+        if key == self.well_known.length {
+            JsValue::from_i32(i32::from(arity))
+        } else {
+            JsValue::from_str_id(name)
+        }
+    }
+
+    /// Moves the built-in `length` or `name` property `key` of the closure or native
+    /// function `target` into its `extra_props` as an ordinary non-writable,
+    /// non-enumerable, configurable data property, so that it can be redefined like any
+    /// other own property.
+    pub(crate) fn materialize_builtin_fn_prop(&mut self, target: JsValue, key: StrId) {
+        if !self.is_builtin_fn_prop(target, key) {
             return;
         }
-        let (name, extra) = if let Some(fid) = target.as_func_id() {
-            let extra = match self.get_closure(fid).extra_props {
+        let value = self.builtin_fn_prop_value(target, key);
+        let extra = if let Some(fid) = target.as_func_id() {
+            match self.get_closure(fid).extra_props {
                 Some(id) => id,
                 None => {
                     let id = self.alloc_object();
                     self.get_closure_mut(fid).extra_props = Some(id);
                     id
                 }
-            };
-            let closure = self.get_closure_mut(fid);
-            closure.name_slot = FnNameSlot::Redefined;
-            (closure.name, extra)
+            }
         } else if let Some(nid) = target.as_native_fn_id() {
-            let extra = match self.native_fn(nid).extra_props {
+            match self.native_fn(nid).extra_props {
                 Some(id) => id,
                 None => {
                     let id = self.alloc_object();
                     self.native_fn_mut(nid).extra_props = Some(id);
                     id
                 }
-            };
-            let entry = self.native_fn_mut(nid);
-            entry.name_slot = FnNameSlot::Redefined;
-            (entry.name, extra)
+            }
         } else {
             return;
         };
+        self.set_fn_prop_slot(target, key, FnNameSlot::Redefined);
         let _ = self.object_define_own_property(
             extra,
             PropKey::Str(key),
-            Some(JsValue::from_str_id(name)),
+            Some(value),
             Some(false),
             None,
             None,
@@ -587,9 +665,9 @@ impl Heap {
             return;
         };
         if let PropKey::Str(s) = key
-            && self.is_builtin_fn_name(target, s)
+            && self.is_builtin_fn_prop(target, s)
         {
-            self.materialize_builtin_fn_name(target);
+            self.materialize_builtin_fn_prop(target, s);
         }
         let extra = match self.get_closure(fid).extra_props {
             Some(id) => id,
@@ -599,9 +677,64 @@ impl Heap {
                 id
             }
         };
-        // Only a class body defines accessors on a function, and class members are
-        // not enumerable.
+        // An accessor on a function is defined like a class member, which is not
+        // enumerable. Class bodies use `define_method_property` instead.
         self.object_define_accessor_with_enumerable(extra, key, func, is_setter, false);
+    }
+
+    /// Defines the class element `func` on `target`, the prototype object or the
+    /// constructor of a class.
+    ///
+    /// This is ECMA-262 `DefineMethodProperty` for a method and the accessor cases of
+    /// `MethodDefinitionEvaluation` for a getter or a setter: the property is not
+    /// enumerable and is configurable, and a method is also writable. A getter keeps
+    /// an existing setter of the same accessor property, and a setter keeps an
+    /// existing getter. Throws a `TypeError` when the property cannot be defined,
+    /// for example for a computed static key `"prototype"`.
+    pub fn define_method_property(
+        &mut self,
+        target: JsValue,
+        key: PropKey,
+        func: JsValue,
+        kind: MethodKind,
+    ) -> JsResult<()> {
+        let oid = if let Some(oid) = target.as_obj_id() {
+            oid
+        } else if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if self.is_builtin_closure_prototype(fid, s) {
+                    return Err(JsError::type_error("Cannot redefine property: prototype"));
+                }
+                if self.is_builtin_fn_name(target, s) {
+                    self.materialize_builtin_fn_name(target);
+                }
+            }
+            match self.get_closure(fid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            }
+        } else {
+            return Err(JsError::type_error("Cannot define property on non-object"));
+        };
+        let (value, writable, get, set) = match kind {
+            MethodKind::Method => (Some(func), Some(true), None, None),
+            MethodKind::Getter => (None, None, Some(func), None),
+            MethodKind::Setter => (None, None, None, Some(func)),
+        };
+        self.object_define_own_property(
+            oid,
+            key,
+            value,
+            writable,
+            get,
+            set,
+            Some(false),
+            Some(true),
+        )
     }
 
     /// Performs ECMA-262 `SetFunctionName(target, key, prefix)` for a closure named by the
@@ -832,7 +965,7 @@ impl Heap {
                         return Ok(false);
                     }
                     if idx >= self.get_array(aid).elements.len()
-                        && !self.get_array(aid).length_writable
+                        && (!self.get_array(aid).length_writable || !self.get_array(aid).extensible)
                     {
                         return Ok(false);
                     }
@@ -884,7 +1017,7 @@ impl Heap {
                     }
                     return Ok(true);
                 }
-                if s == self.well_known.length || self.is_builtin_fn_name(receiver, s) {
+                if self.is_builtin_fn_prop(receiver, s) {
                     return Ok(false);
                 }
             }
@@ -900,7 +1033,7 @@ impl Heap {
         }
         if receiver.is_native_fn()
             && let PropKey::Str(s) = key
-            && (s == self.well_known.length || self.is_builtin_fn_name(receiver, s))
+            && self.is_builtin_fn_prop(receiver, s)
         {
             return Ok(false);
         }
@@ -1104,23 +1237,20 @@ impl Heap {
                 .and_then(|fid| self.get_closure(fid).extra_props)
                 .or_else(|| self.aux_extra_props(target));
             // A function's integer-index keys come first, in ascending order, then its
-            // `length`, `name`, and `prototype` in creation order; a redefined `name`
-            // keeps its position.
-            let name_slot = if let Some(fid) = target.as_func_id() {
-                Some(self.get_closure(fid).name_slot)
-            } else {
-                target
-                    .as_native_fn_id()
-                    .map(|nid| self.native_fn(nid).name_slot)
-            };
+            // `length`, `name`, and `prototype` in creation order; a redefined `length`
+            // or `name` keeps its position.
+            let length_key = self.well_known.length;
             let name_key = self.well_known.name;
-            let name_first = match name_slot {
+            let name_slot = self.fn_prop_slot(target, name_key);
+            let builtin_first = |slot: Option<FnNameSlot>, key: StrId| match slot {
                 Some(FnNameSlot::Builtin) => true,
                 Some(FnNameSlot::Redefined) => {
-                    extra.is_some_and(|extra| self.has_own_object_prop(extra, name_key))
+                    extra.is_some_and(|extra| self.has_own_object_prop(extra, key))
                 }
                 _ => false,
             };
+            let length_first = builtin_first(self.fn_prop_slot(target, length_key), length_key);
+            let name_first = builtin_first(name_slot, name_key);
             let extra_keys = match extra {
                 Some(extra) => self.object_own_all_keys_mut(extra),
                 None => Vec::new(),
@@ -1135,7 +1265,9 @@ impl Heap {
             }
             let index_count = keys.len();
             if name_slot.is_some() {
-                keys.push(PropKey::Str(self.well_known.length));
+                if length_first {
+                    keys.push(PropKey::Str(length_key));
+                }
                 if name_first {
                     keys.push(PropKey::Str(name_key));
                 }
@@ -1475,23 +1607,11 @@ impl Heap {
                         false,
                     )));
                 }
-                if self.is_builtin_fn_name(target, s) {
-                    let name = self.get_closure(fid).name;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_str_id(name),
-                        false,
-                        false,
-                        true,
-                    )));
-                }
-                if s == self.well_known.length {
-                    let arity = self.get_closure(fid).arity;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_i32(arity as i32),
-                        false,
-                        false,
-                        true,
-                    )));
+                if self.is_builtin_fn_prop(target, s) {
+                    let value = self.builtin_fn_prop_value(target, s);
+                    return Ok(JsValue::from_obj_id(
+                        self.alloc_data_descriptor_obj(value, false, false, true),
+                    ));
                 }
             }
             if let Some(extra) = self.get_closure(fid).extra_props {
@@ -1504,25 +1624,13 @@ impl Heap {
             return Ok(JsValue::UNDEFINED);
         }
         if let Some(nid) = target.as_native_fn_id() {
-            if let PropKey::Str(s) = key {
-                if self.is_builtin_fn_name(target, s) {
-                    let name = self.native_fn(nid).name;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_str_id(name),
-                        false,
-                        false,
-                        true,
-                    )));
-                }
-                if s == self.well_known.length {
-                    let arity = self.native_fn(nid).arity;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_i32(arity as i32),
-                        false,
-                        false,
-                        true,
-                    )));
-                }
+            if let PropKey::Str(s) = key
+                && self.is_builtin_fn_prop(target, s)
+            {
+                let value = self.builtin_fn_prop_value(target, s);
+                return Ok(JsValue::from_obj_id(
+                    self.alloc_data_descriptor_obj(value, false, false, true),
+                ));
             }
             if let Some(extra) = self.native_fn(nid).extra_props {
                 return self.get_own_property_descriptor_val(
@@ -1647,6 +1755,27 @@ impl Heap {
         desc
     }
 
+    /// Creates a descriptor object with the present fields of `desc` per ECMA-262
+    /// `FromPropertyDescriptor`.
+    fn alloc_descriptor_obj(&mut self, desc: PropertyDescriptor) -> ObjId {
+        let obj = self.alloc_object_with_capacity(4);
+        let values = [
+            ("value", desc.value),
+            ("writable", desc.writable.map(JsValue::from_bool)),
+            ("get", desc.get),
+            ("set", desc.set),
+            ("enumerable", desc.enumerable.map(JsValue::from_bool)),
+            ("configurable", desc.configurable.map(JsValue::from_bool)),
+        ];
+        for (name, v) in values {
+            if let Some(v) = v {
+                let k = self.intern(name);
+                self.set_object_prop(obj, k, v);
+            }
+        }
+        obj
+    }
+
     /// Evaluates `HasOwnProperty(target, key)` per ECMA-262 7.3.12, dispatching
     /// `[[GetOwnProperty]]` through `Proxy` traps when `target` is a `Proxy`.
     pub fn has_own_property_invoker(
@@ -1688,10 +1817,7 @@ impl Heap {
             return Ok(self.has_own_object_prop(oid, key));
         }
         if let Some(fid) = target.as_func_id() {
-            if key == self.well_known.length
-                || self.is_builtin_closure_prototype(fid, key)
-                || self.is_builtin_fn_name(target, key)
-            {
+            if self.is_builtin_closure_prototype(fid, key) || self.is_builtin_fn_prop(target, key) {
                 return Ok(true);
             }
             return Ok(self
@@ -1700,7 +1826,7 @@ impl Heap {
                 .is_some_and(|extra| self.has_own_object_prop(extra, key)));
         }
         if let Some(nid) = target.as_native_fn_id() {
-            if key == self.well_known.length || self.is_builtin_fn_name(target, key) {
+            if self.is_builtin_fn_prop(target, key) {
                 return Ok(true);
             }
             return Ok(self
@@ -1720,7 +1846,11 @@ impl Heap {
         Ok(false)
     }
 
-    /// Helper: defines an own property from a JS descriptor object (returning bool success).
+    /// Defines an own property from a JS descriptor object (returning bool success).
+    ///
+    /// A `Proxy` target receives `desc_val` as is. Any other target reads it with
+    /// [`Self::to_property_descriptor`] and defines it with
+    /// [`Self::define_own_property_with_descriptor`].
     pub fn define_property_from_desc(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -1736,6 +1866,19 @@ impl Heap {
         {
             return self.proxy_define_property(invoker, oid, key, desc_val);
         }
+        let desc = self.to_property_descriptor(invoker, desc_val)?;
+        self.define_own_property_with_descriptor(invoker, target, key, desc)
+    }
+
+    /// Reads a property descriptor from the object `desc_val` per ECMA-262
+    /// `ToPropertyDescriptor`, in the order the specification gives.
+    ///
+    /// The returned values are not rooted; root them before the next allocation.
+    pub fn to_property_descriptor(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        desc_val: JsValue,
+    ) -> JsResult<PropertyDescriptor> {
         if !desc_val.is_object_like() {
             return Err(JsError::type_error(
                 "Property description must be an object",
@@ -1743,7 +1886,7 @@ impl Heap {
         }
         let root_mark = self.temp_roots_mark();
         self.push_temp_root(desc_val);
-        let res = (|| -> JsResult<bool> {
+        let res = (|| -> JsResult<PropertyDescriptor> {
             let read_opt = |heap: &mut Heap,
                             inv: &mut dyn JsInvoker,
                             name: &str|
@@ -1757,6 +1900,8 @@ impl Heap {
                     Ok(None)
                 }
             };
+            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
+            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
             let value = read_opt(self, invoker, "value")?;
             let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
             let get = read_opt(self, invoker, "get")?;
@@ -1767,15 +1912,59 @@ impl Heap {
             if set.is_some_and(|s| !s.is_undefined() && !self.is_callable_val(s)) {
                 return Err(JsError::type_error("Setter must be a function"));
             }
-            let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
-            let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
-            let is_accessor = get.is_some() || set.is_some();
-            let is_data = value.is_some() || writable.is_some();
-            if is_accessor && is_data {
+            if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
                 return Err(JsError::type_error(
                     "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
                 ));
             }
+            Ok(PropertyDescriptor {
+                value,
+                writable,
+                get,
+                set,
+                enumerable,
+                configurable,
+            })
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Defines an own property of any object `target` from `desc`, dispatching
+    /// through the `defineProperty` trap when `target` is a `Proxy`.
+    ///
+    /// Returns `Ok(false)` when `target` rejects the definition.
+    pub fn define_own_property_with_descriptor(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+        desc: PropertyDescriptor,
+    ) -> JsResult<bool> {
+        if !target.is_object_like() {
+            return Err(JsError::type_error("Target must be an object"));
+        }
+        let PropertyDescriptor {
+            value,
+            writable,
+            get,
+            set,
+            enumerable,
+            configurable,
+        } = desc;
+        let root_mark = self.temp_roots_mark();
+        for v in [value, get, set].into_iter().flatten() {
+            self.push_temp_root(v);
+        }
+        let res = (|| -> JsResult<bool> {
+            if let Some(oid) = target.as_obj_id()
+                && self.is_proxy_obj(oid)
+            {
+                let desc_obj = JsValue::from_obj_id(self.alloc_descriptor_obj(desc));
+                self.push_temp_root(desc_obj);
+                return self.proxy_define_property(invoker, oid, key, desc_obj);
+            }
+            let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
                 return self.object_define_own_property_invoker(
                     invoker,
@@ -1828,7 +2017,7 @@ impl Heap {
                             return Ok(false);
                         }
                         let exists = idx < arr.elements.len();
-                        if !exists && !arr.length_writable {
+                        if !exists && (!arr.length_writable || !arr.extensible) {
                             return Ok(false);
                         }
                         let has_extra_desc = self
@@ -1859,10 +2048,14 @@ impl Heap {
                             None => {
                                 let id = self.alloc_object();
                                 self.get_array_mut(aid).extra_props = Some(id);
-                                self.sync_array_view(aid);
                                 id
                             }
                         };
+                        // Another path may have created `extra_props` without
+                        // dropping the dense view. Compiled indexed reads trust
+                        // that view, so drop it before an element gets a
+                        // descriptor of its own.
+                        self.sync_array_view(aid);
                         if !has_extra_desc && exists {
                             let cur_val = self.get_array(aid).elements[idx];
                             self.force_set_own_raw_value(extra, key, cur_val);
@@ -1903,6 +2096,7 @@ impl Heap {
                     None => {
                         let id = self.alloc_object();
                         self.get_array_mut(aid).extra_props = Some(id);
+                        self.sync_array_view(aid);
                         id
                     }
                 };
@@ -1947,11 +2141,8 @@ impl Heap {
                         }
                         return Ok(true);
                     }
-                    if s == self.well_known.length {
-                        return Ok(false);
-                    }
-                    if self.is_builtin_fn_name(target, s) {
-                        self.materialize_builtin_fn_name(target);
+                    if self.is_builtin_fn_prop(target, s) {
+                        self.materialize_builtin_fn_prop(target, s);
                     }
                 }
                 let extra = match self.get_closure(fid).extra_props {
@@ -1977,13 +2168,9 @@ impl Heap {
             }
             if target.is_native_fn()
                 && let PropKey::Str(s) = key
+                && self.is_builtin_fn_prop(target, s)
             {
-                if s == self.well_known.length {
-                    return Ok(false);
-                }
-                if self.is_builtin_fn_name(target, s) {
-                    self.materialize_builtin_fn_name(target);
-                }
+                self.materialize_builtin_fn_prop(target, s);
             }
             if let Some(extra) = self.ensure_aux_extra_props(target) {
                 if let Some(eid) = target.as_err_id() {
@@ -2479,6 +2666,8 @@ fn reflect_is_extensible(
         } else {
             heap.get_object(oid).is_extensible()
         }
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.get_array(aid).extensible
     } else {
         true
     };
@@ -2501,6 +2690,9 @@ fn reflect_prevent_extensions(
             true
         }
     } else {
+        if let Some(aid) = target.as_arr_id() {
+            heap.array_prevent_extensions(aid);
+        }
         true
     };
     Ok(JsValue::from_bool(ok))

@@ -151,20 +151,18 @@ fn weak_map_ctor(
         && !src.is_undefined()
         && !src.is_null()
     {
-        let pairs = heap.collect_iterable(invoker, src)?;
-        for pair in pairs {
-            if !pair.is_object_like() {
-                return Err(JsError::type_error("Iterator value is not an entry object"));
-            }
-            let k = heap.get_element_invoker(invoker, pair, JsValue::from_i32(0))?;
-            let v = heap.get_element_invoker(invoker, pair, JsValue::from_i32(1))?;
+        let root_mark = heap.push_gc_root(JsValue::from_obj_id(oid));
+        let res = heap.add_entries_from_iterable(invoker, src, &mut |heap, _, k, v| {
             if !heap.can_be_held_weakly(k) {
                 return Err(JsError::type_error("Invalid value used as weak map key"));
             }
             if let Some(ExoticObject::WeakMap(wm)) = heap.get_object_mut(oid).exotic_mut() {
                 wm.entries.insert(k.raw_bits(), v);
             }
-        }
+            Ok(())
+        });
+        heap.truncate_gc_roots(root_mark);
+        res?;
     }
     Ok(JsValue::from_obj_id(oid))
 }

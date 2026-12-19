@@ -9,16 +9,15 @@ use crate::{
         ExoticObject, GeneratorResumeKind, GeneratorStatus, IterKind, IteratorHelperState,
         Microtask, PromiseReaction, PromiseState, PromiseStatus,
     },
-    heap::{Heap, JsInvoker, PropKey, PropKind},
+    heap::{Heap, IteratorKindNextFns, JsInvoker, NativeFn, PropKey, PropKind},
 };
 
-/// ECMAScript iterator record retaining an iterator object and its cached `next` method.
-#[derive(Clone, Copy, Debug)]
-pub struct IteratorRecord {
-    pub iterator: JsValue,
-    /// Cached `iterator.next` method for non-fast-path iterators (`None` for built-in exotic iterators).
-    pub next_method: Option<JsValue>,
-}
+/// Adds one key and value entry to a collection for
+/// [`Heap::add_entries_from_iterable`].
+pub type AddEntry<'a> =
+    dyn FnMut(&mut Heap, &mut dyn JsInvoker, JsValue, JsValue) -> JsResult<()> + 'a;
+
+pub use crate::exotic::IteratorRecord;
 
 /// Creates an `{ value, done }` IteratorResult object.
 fn to_length_f64(n: f64) -> u64 {
@@ -53,45 +52,10 @@ pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
 /// `AsyncGenerator.prototype`, and `[Symbol.iterator]` on built-in prototypes.
 #[cold]
 pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
-    // --- Iterator.prototype & AsyncIterator.prototype ---
-    let iter_proto = heap.protos.iterator_proto;
+    // --- Iterator, Iterator.prototype & the built-in iterator prototypes ---
+    install_iterator_builtins(heap);
     let sym_iter = heap.well_known_symbols.iterator;
-    let self_fn = heap.register_native_fn("[Symbol.iterator]", 0, return_this);
-    heap.set_object_symbol_prop(iter_proto, sym_iter, JsValue::from_native_fn_id(self_fn));
-
-    heap.install_methods(
-        iter_proto,
-        &[
-            ("map", 1, iter_helper_map),
-            ("filter", 1, iter_helper_filter),
-            ("take", 1, iter_helper_take),
-            ("drop", 1, iter_helper_drop),
-            ("flatMap", 1, iter_helper_flat_map),
-            ("reduce", 1, iter_helper_reduce),
-            ("toArray", 0, iter_helper_to_array),
-            ("forEach", 1, iter_helper_for_each),
-            ("some", 1, iter_helper_some),
-            ("every", 1, iter_helper_every),
-            ("find", 1, iter_helper_find),
-        ],
-    );
-    let next_key = heap.intern("next");
-    let builtin_next_id = heap.register_native_fn("next", 0, builtin_iter_next);
-    heap.set_object_prop(
-        iter_proto,
-        next_key,
-        JsValue::from_native_fn_id(builtin_next_id),
-    );
-    heap.builtin_iter_fns.next_key = Some(next_key);
-    heap.builtin_iter_fns.builtin_iter_next = Some(builtin_next_id);
-    install_method(heap, iter_proto, "return", 1, builtin_iter_return);
-
-    // Iterator global object with Iterator.from
-    let iter_ctor = heap.alloc_object();
     let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(iter_ctor, proto_key, JsValue::from_obj_id(iter_proto));
-    install_method(heap, iter_ctor, "from", 1, iterator_from);
-    heap.set_global("Iterator", JsValue::from_obj_id(iter_ctor));
 
     // AsyncIterator.prototype
     let async_iter_proto = heap.protos.async_iterator_proto;
@@ -108,6 +72,9 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     install_method(heap, gen_proto, "next", 1, generator_next);
     install_method(heap, gen_proto, "return", 1, generator_return);
     install_method(heap, gen_proto, "throw", 1, generator_throw);
+    let gen_tag = JsValue::from_str_id(heap.intern("Generator"));
+    let tag_key = PropKey::Sym(heap.well_known_symbols.to_string_tag);
+    define_builtin_data(heap, gen_proto, tag_key, gen_tag, false, true);
 
     // AsyncGenerator.prototype (inherits from AsyncIterator.prototype)
     let agen_proto = heap.protos.async_generator_proto;
@@ -651,7 +618,7 @@ impl Heap {
 
     /// Allocates an array/array-like iterator.
     pub fn alloc_array_iterator(&mut self, target: JsValue, kind: IterKind) -> ObjId {
-        let proto = self.protos.iterator_proto;
+        let proto = self.protos.iterator_kind_protos.array;
         self.alloc_exotic_object(
             Some(proto),
             ExoticObject::ArrayIterator {
@@ -662,9 +629,22 @@ impl Heap {
         )
     }
 
+    /// Allocates a RegExp String Iterator over the already collected `matches` array.
+    pub fn alloc_regexp_string_iterator(&mut self, matches: JsValue) -> ObjId {
+        let proto = self.protos.iterator_kind_protos.regexp_string;
+        self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::ArrayIterator {
+                target: matches,
+                index: 0,
+                kind: IterKind::Values,
+            },
+        )
+    }
+
     /// Allocates a Unicode code-point string iterator.
     pub fn alloc_string_iterator(&mut self, target: StrId) -> ObjId {
-        let proto = self.protos.iterator_proto;
+        let proto = self.protos.iterator_kind_protos.string;
         self.alloc_exotic_object(
             Some(proto),
             ExoticObject::StringIterator {
@@ -676,7 +656,7 @@ impl Heap {
 
     /// Allocates a Map iterator.
     pub fn alloc_map_iterator(&mut self, target: MapId, kind: IterKind) -> ObjId {
-        let proto = self.protos.iterator_proto;
+        let proto = self.protos.iterator_kind_protos.map;
         self.alloc_exotic_object(
             Some(proto),
             ExoticObject::MapIterator {
@@ -689,7 +669,7 @@ impl Heap {
 
     /// Allocates a Set iterator.
     pub fn alloc_set_iterator(&mut self, target: SetId, kind: IterKind) -> ObjId {
-        let proto = self.protos.iterator_proto;
+        let proto = self.protos.iterator_kind_protos.set;
         self.alloc_exotic_object(
             Some(proto),
             ExoticObject::SetIterator {
@@ -835,19 +815,41 @@ impl Heap {
             .is_none_or(|attrs| matches!(attrs.kind, PropKind::Data { .. }))
     }
 
+    /// Returns the prototype that a built-in iterator object `oid` gets at creation and
+    /// the original `next` method of that prototype.
+    fn builtin_iter_kind(&self, oid: ObjId) -> Option<(ObjId, Option<NativeFnId>)> {
+        let protos = self.protos.iterator_kind_protos;
+        let fns = self.builtin_iter_fns.next_fns;
+        let obj = self.get_object(oid);
+        Some(match obj.exotic()? {
+            ExoticObject::ArrayIterator { .. } if obj.prototype == Some(protos.regexp_string) => {
+                (protos.regexp_string, fns.regexp_string)
+            }
+            ExoticObject::ArrayIterator { .. } => (protos.array, fns.array),
+            ExoticObject::StringIterator { .. } => (protos.string, fns.string),
+            ExoticObject::MapIterator { .. } => (protos.map, fns.map),
+            ExoticObject::SetIterator { .. } => (protos.set, fns.set),
+            ExoticObject::IteratorHelper(h) if matches!(**h, IteratorHelperState::Wrap { .. }) => {
+                (protos.wrap, fns.wrap)
+            }
+            ExoticObject::IteratorHelper(_) => (protos.helper, fns.helper),
+            _ => return None,
+        })
+    }
+
+    /// Returns `true` when `oid` is a built-in iterator whose `next` lookup resolves to the
+    /// original built-in method, so that it can be stepped without a property lookup.
     #[inline]
     fn can_fast_step_builtin_iter(&self, oid: ObjId) -> bool {
         let Some(next_key) = self.builtin_iter_fns.next_key else {
             return false;
         };
-        let obj = self.get_object(oid);
-        obj.prototype == Some(self.protos.iterator_proto)
+        let Some((proto, next_fn)) = self.builtin_iter_kind(oid) else {
+            return false;
+        };
+        self.get_object(oid).prototype == Some(proto)
             && !self.has_own_object_prop(oid, next_key)
-            && self.is_builtin_proto_str_fn(
-                self.protos.iterator_proto,
-                Some(next_key),
-                self.builtin_iter_fns.builtin_iter_next,
-            )
+            && self.is_builtin_proto_str_fn(proto, Some(next_key), next_fn)
     }
 
     fn get_symbol_method(
@@ -860,19 +862,8 @@ impl Heap {
     }
 
     fn is_fast_builtin_iterator(&self, iter: JsValue) -> bool {
-        iter.as_obj_id().is_some_and(|oid| {
-            self.can_fast_step_builtin_iter(oid)
-                && matches!(
-                    self.get_object(oid).exotic(),
-                    Some(
-                        ExoticObject::ArrayIterator { .. }
-                            | ExoticObject::StringIterator { .. }
-                            | ExoticObject::MapIterator { .. }
-                            | ExoticObject::SetIterator { .. }
-                            | ExoticObject::IteratorHelper(_)
-                    )
-                )
-        })
+        iter.as_obj_id()
+            .is_some_and(|oid| self.can_fast_step_builtin_iter(oid))
     }
 
     fn step_fast_builtin_iterator(
@@ -904,6 +895,15 @@ impl Heap {
         is_async: bool,
     ) -> JsResult<IteratorRecord> {
         let iterator = self.get_iterator(invoker, iterable, is_async)?;
+        self.get_iterator_direct(invoker, iterator)
+    }
+
+    /// ECMA-262 `GetIteratorDirect(obj)`: reads `obj.next` once and caches it.
+    pub fn get_iterator_direct(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterator: JsValue,
+    ) -> JsResult<IteratorRecord> {
         let next_method = if self.is_fast_builtin_iterator(iterator) {
             None
         } else {
@@ -935,6 +935,31 @@ impl Heap {
             return step;
         }
         self.iterator_step(invoker, record.iterator)
+    }
+
+    /// ECMA-262 `IteratorStep(record)`: steps once and returns only `done`, without reading
+    /// the `value` of the result.
+    pub fn iterator_record_step_done(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        record: IteratorRecord,
+    ) -> JsResult<bool> {
+        let Some(next_fn) = record.next_method else {
+            return Ok(self.iterator_record_step(invoker, record)?.1);
+        };
+        if !self.is_callable_val(next_fn) {
+            return Err(JsError::type_error("Iterator next is not a function"));
+        }
+        let result = invoker.invoke(self, next_fn, record.iterator, &[])?;
+        if !result.is_object_like() {
+            return Err(JsError::type_error("Iterator result is not an object"));
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(result);
+        let k_done = self.intern("done");
+        let done = self.get_property_invoker(invoker, result, k_done);
+        self.truncate_temp_roots(root_mark);
+        Ok(self.to_boolean(done?))
     }
 
     fn iterator_step_with_next(
@@ -1026,6 +1051,33 @@ impl Heap {
         Ok(())
     }
 
+    /// ECMA-262 `IteratorClose(iter, NormalCompletion)`: like [`Heap::iterator_close`], but
+    /// also throws a `TypeError` when `return()` returns a non-object.
+    pub fn iterator_close_normal(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iter: JsValue,
+    ) -> JsResult<()> {
+        if !iter.is_object_like() {
+            return Ok(());
+        }
+        let k_ret = self.intern("return");
+        let ret_fn = self.get_property_invoker(invoker, iter, k_ret)?;
+        if ret_fn.is_nullish() {
+            return Ok(());
+        }
+        if !self.is_callable_val(ret_fn) {
+            return Err(JsError::type_error("Iterator return is not a function"));
+        }
+        let result = invoker.invoke(self, ret_fn, iter, &[])?;
+        if !result.is_object_like() {
+            return Err(JsError::type_error(
+                "Iterator return result is not an object",
+            ));
+        }
+        Ok(())
+    }
+
     /// Closes `iter` after an abrupt completion while keeping any thrown value rooted across GC.
     pub fn iterator_close_on_error(
         &mut self,
@@ -1039,6 +1091,58 @@ impl Heap {
         }
         let _ = self.iterator_close(invoker, iter);
         self.truncate_temp_roots(root_mark);
+    }
+
+    /// Reads the key and value of each entry of `iterable` and passes them to `add`,
+    /// one entry at a time, per ECMA-262 `AddEntriesFromIterable`.
+    ///
+    /// Closes the iterator when an entry is not an object, reading an entry
+    /// throws, or `add` throws.
+    pub fn add_entries_from_iterable(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        let record = self.get_iterator_record(invoker, iterable, false)?;
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(record.iterator);
+        if let Some(next) = record.next_method {
+            self.push_temp_root(next);
+        }
+        let res = loop {
+            let item = match self.iterator_record_step(invoker, record) {
+                Ok((_, true)) => break Ok(()),
+                Ok((item, false)) => item,
+                Err(e) => break Err(e),
+            };
+            let entry_mark = self.temp_roots_mark();
+            self.push_temp_root(item);
+            let added = self.add_entry(invoker, item, add);
+            self.truncate_temp_roots(entry_mark);
+            if let Err(e) = added {
+                self.iterator_close_on_error(invoker, record.iterator, &e);
+                break Err(e);
+            }
+        };
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    fn add_entry(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        item: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        if !item.is_object_like() {
+            return Err(JsError::type_error("Iterator value is not an entry object"));
+        }
+        let k = self.get_element_invoker(invoker, item, JsValue::from_i32(0))?;
+        self.push_temp_root(k);
+        let v = self.get_element_invoker(invoker, item, JsValue::from_i32(1))?;
+        self.push_temp_root(v);
+        add(self, invoker, k, v)
     }
 
     /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
@@ -1057,9 +1161,9 @@ impl Heap {
                 self.builtin_iter_fns.arr_values,
             )
             && self.is_builtin_proto_str_fn(
-                self.protos.iterator_proto,
+                self.protos.iterator_kind_protos.array,
                 self.builtin_iter_fns.next_key,
-                self.builtin_iter_fns.builtin_iter_next,
+                self.builtin_iter_fns.next_fns.array,
             )
         {
             return Ok(self.get_array(aid).elements.clone());
@@ -1297,20 +1401,20 @@ impl Heap {
         else {
             return Ok((JsValue::UNDEFINED, true));
         };
-        // Iterator.from wrappers forward next without a generator frame.
-        if let IteratorHelperState::Wrap { inner, done } = helper.as_ref() {
-            if *done {
-                return Ok((JsValue::UNDEFINED, true));
-            }
-            let inner = *inner;
-            let result = self.iterator_step_inner(invoker, inner, preserve_done_value)?;
-            if result.1
-                && let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                && let IteratorHelperState::Wrap { done, .. } = h.as_mut()
-            {
-                *done = true;
-            }
-            return Ok(result);
+        // Iterator.from wrappers forward next to the cached next method of the source.
+        if let IteratorHelperState::Wrap { inner } = **helper {
+            return match inner.next_method {
+                Some(next) => {
+                    self.iterator_step_with_next(invoker, inner.iterator, next, preserve_done_value)
+                }
+                None => {
+                    let Some(inner_oid) = inner.iterator.as_obj_id() else {
+                        return Ok((JsValue::UNDEFINED, true));
+                    };
+                    self.step_fast_builtin_iterator(invoker, inner_oid, preserve_done_value)
+                        .unwrap_or(Ok((JsValue::UNDEFINED, true)))
+                }
+            };
         }
         if !helper.resume(GeneratorResumeKind::Next)? {
             return Ok((JsValue::UNDEFINED, true));
@@ -1327,55 +1431,116 @@ impl Heap {
         result
     }
 
+    /// Returns the state of the iterator helper `oid` for in-place updates.
+    fn helper_state_mut(&mut self, oid: ObjId) -> Option<&mut IteratorHelperState> {
+        match self.get_object_mut(oid).exotic_mut() {
+            Some(ExoticObject::IteratorHelper(h)) => Some(h.as_mut()),
+            _ => None,
+        }
+    }
+
+    /// Calls a helper callback with `(value, counter)`, closing `inner` when it throws.
+    fn call_helper_callback(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        inner: IteratorRecord,
+        callback: JsValue,
+        value: JsValue,
+        counter: usize,
+    ) -> JsResult<JsValue> {
+        let mark = self.push_gc_root(value);
+        let result = invoker.invoke(
+            self,
+            callback,
+            JsValue::UNDEFINED,
+            &[value, JsValue::from_number(counter as f64)],
+        );
+        self.truncate_gc_roots(mark);
+        result.inspect_err(|err| self.iterator_close_on_error(invoker, inner.iterator, err))
+    }
+
     fn run_iterator_helper(
         &mut self,
         invoker: &mut dyn JsInvoker,
         oid: ObjId,
         state: IteratorHelperState,
     ) -> JsResult<(JsValue, bool)> {
-        let (inner, callback, counter, filter) = match state {
+        match state {
             IteratorHelperState::Wrap { .. } => unreachable!(),
             IteratorHelperState::Map {
                 inner,
                 callback,
                 counter,
                 ..
-            } => (inner, callback, counter, false),
+            } => {
+                let (value, done) = self.iterator_record_step(invoker, inner)?;
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                let mapped = self.call_helper_callback(invoker, inner, callback, value, counter)?;
+                if let Some(IteratorHelperState::Map { counter: c, .. }) =
+                    self.helper_state_mut(oid)
+                {
+                    *c = counter + 1;
+                }
+                Ok((mapped, false))
+            }
             IteratorHelperState::Filter {
                 inner,
                 callback,
-                counter,
+                mut counter,
                 ..
-            } => (inner, callback, counter, true),
+            } => loop {
+                let (value, done) = self.iterator_record_step(invoker, inner)?;
+                if done {
+                    return Ok((JsValue::UNDEFINED, true));
+                }
+                let selected =
+                    self.call_helper_callback(invoker, inner, callback, value, counter)?;
+                counter += 1;
+                if let Some(IteratorHelperState::Filter { counter: c, .. }) =
+                    self.helper_state_mut(oid)
+                {
+                    *c = counter;
+                }
+                if self.to_boolean(selected) {
+                    return Ok((value, false));
+                }
+            },
             IteratorHelperState::Take {
                 inner, remaining, ..
             } => {
-                if remaining == 0 {
-                    self.iterator_close(invoker, inner)?;
+                if remaining == 0.0 {
+                    self.iterator_close_normal(invoker, inner.iterator)?;
                     return Ok((JsValue::UNDEFINED, true));
                 }
-                let result = self.iterator_step(invoker, inner)?;
-                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Take { remaining, .. } = h.as_mut()
+                if remaining != f64::INFINITY
+                    && let Some(IteratorHelperState::Take { remaining: r, .. }) =
+                        self.helper_state_mut(oid)
                 {
-                    *remaining -= 1;
+                    *r = remaining - 1.0;
                 }
-                return Ok(result);
+                self.iterator_record_step(invoker, inner)
             }
             IteratorHelperState::Drop {
-                inner, remaining, ..
+                inner,
+                mut remaining,
+                ..
             } => {
-                for _ in 0..remaining {
-                    if self.iterator_step(invoker, inner)?.1 {
+                while remaining > 0.0 {
+                    if remaining != f64::INFINITY {
+                        remaining -= 1.0;
+                        if let Some(IteratorHelperState::Drop { remaining: r, .. }) =
+                            self.helper_state_mut(oid)
+                        {
+                            *r = remaining;
+                        }
+                    }
+                    if self.iterator_record_step_done(invoker, inner)? {
                         return Ok((JsValue::UNDEFINED, true));
                     }
                 }
-                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Drop { remaining, .. } = h.as_mut()
-                {
-                    *remaining = 0;
-                }
-                return self.iterator_step(invoker, inner);
+                self.iterator_record_step(invoker, inner)
             }
             IteratorHelperState::FlatMap {
                 inner,
@@ -1385,70 +1550,77 @@ impl Heap {
                 ..
             } => loop {
                 if let Some(ci) = current_inner {
-                    let result = self
-                        .iterator_step(invoker, ci)
-                        .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
-                    if !result.1 {
-                        return Ok(result);
+                    let (value, done) =
+                        self.iterator_record_step(invoker, ci).inspect_err(|err| {
+                            self.iterator_close_on_error(invoker, inner.iterator, err)
+                        })?;
+                    if !done {
+                        return Ok((value, false));
+                    }
+                    if let Some(IteratorHelperState::FlatMap {
+                        current_inner: slot,
+                        ..
+                    }) = self.helper_state_mut(oid)
+                    {
+                        *slot = None;
                     }
                 }
-                let (value, done) = self.iterator_step(invoker, inner)?;
+                let (value, done) = self.iterator_record_step(invoker, inner)?;
                 if done {
                     return Ok((JsValue::UNDEFINED, true));
                 }
-                let mapped = invoker
-                    .invoke(
-                        self,
-                        callback,
-                        JsValue::UNDEFINED,
-                        &[value, JsValue::from_number(counter as f64)],
-                    )
-                    .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+                let mapped = self.call_helper_callback(invoker, inner, callback, value, counter)?;
+                let mark = self.push_gc_root(mapped);
                 let next = self
-                    .get_iterator(invoker, mapped, false)
-                    .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+                    .get_iterator_flattenable(invoker, mapped, false)
+                    .inspect_err(|err| self.iterator_close_on_error(invoker, inner.iterator, err));
+                self.truncate_gc_roots(mark);
+                let next = next?;
                 counter += 1;
                 current_inner = Some(next);
                 // Keep the inner iterator reachable while its next method runs.
-                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::FlatMap {
-                        counter: c,
-                        current_inner: slot,
-                        ..
-                    } = h.as_mut()
+                if let Some(IteratorHelperState::FlatMap {
+                    counter: c,
+                    current_inner: slot,
+                    ..
+                }) = self.helper_state_mut(oid)
                 {
                     *c = counter;
                     *slot = current_inner;
                 }
             },
-        };
-        let mut counter = counter;
-        loop {
-            let (value, done) = self.iterator_step(invoker, inner)?;
-            if done {
-                return Ok((JsValue::UNDEFINED, true));
-            }
-            let mark = self.push_gc_root(value);
-            let result = invoker.invoke(
-                self,
-                callback,
-                JsValue::UNDEFINED,
-                &[value, JsValue::from_number(counter as f64)],
-            );
-            self.truncate_gc_roots(mark);
-            let mapped =
-                result.inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
-            counter += 1;
-            if !filter || self.to_boolean(mapped) {
-                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Map { counter: c, .. }
-                    | IteratorHelperState::Filter { counter: c, .. } = h.as_mut()
-                {
-                    *c = counter;
-                }
-                return Ok((if filter { value } else { mapped }, false));
-            }
         }
+    }
+
+    /// ECMA-262 `GetIteratorFlattenable(obj, primitiveHandling)`.
+    ///
+    /// When `iterate_strings` is `true`, string primitives are iterated; all other
+    /// primitives are rejected.
+    pub fn get_iterator_flattenable(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        obj: JsValue,
+        iterate_strings: bool,
+    ) -> JsResult<IteratorRecord> {
+        if !obj.is_object_like() && !(iterate_strings && obj.is_string()) {
+            return Err(JsError::type_error("Iterator source is not an object"));
+        }
+        let sym = self.well_known_symbols.iterator;
+        let method = self.get_symbol_method(invoker, obj, sym)?;
+        let iterator = if method.is_nullish() {
+            obj
+        } else if !self.is_callable_val(method) {
+            return Err(JsError::type_error("Symbol.iterator is not a function"));
+        } else {
+            invoker.invoke(self, method, obj, &[])?
+        };
+        if !iterator.is_object_like() {
+            return Err(JsError::type_error("Iterator is not an object"));
+        }
+        let mark = self.push_gc_root(iterator);
+        let record = self.get_iterator_direct(invoker, iterator);
+        self.truncate_gc_roots(mark);
+        record
     }
 }
 
@@ -1619,53 +1791,453 @@ fn set_entries_iter(
     ))
 }
 
-fn builtin_iter_next(
+// ----------------------------------------------------------------------------
+// Iterator constructor, Iterator.prototype, and the built-in iterator prototypes
+// ----------------------------------------------------------------------------
+
+/// Defines a data property with the given attributes on a built-in object.
+fn define_builtin_data(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: PropKey,
+    value: JsValue,
+    writable: bool,
+    configurable: bool,
+) {
+    heap.object_define_own_property(
+        obj,
+        key,
+        Some(value),
+        Some(writable),
+        None,
+        None,
+        Some(false),
+        Some(configurable),
+    )
+    .expect("built-in property can be defined");
+}
+
+/// Defines a writable, non-enumerable, configurable built-in method.
+fn define_builtin_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    name: &str,
+    arity: u16,
+    func: NativeFn,
+) -> NativeFnId {
+    let id = heap.install_method(obj, name, arity, func);
+    let key = PropKey::Str(heap.intern(name));
+    define_builtin_data(heap, obj, key, JsValue::from_native_fn_id(id), true, true);
+    id
+}
+
+/// Defines a writable, non-enumerable, configurable built-in method with a symbol key.
+fn define_builtin_symbol_method(
+    heap: &mut Heap,
+    obj: ObjId,
+    sym: SymId,
+    name: &str,
+    arity: u16,
+    func: NativeFn,
+) {
+    let id = heap.register_native_fn(name, arity, func);
+    define_builtin_data(
+        heap,
+        obj,
+        PropKey::Sym(sym),
+        JsValue::from_native_fn_id(id),
+        true,
+        true,
+    );
+}
+
+/// Defines a non-enumerable, configurable accessor with native `get` and `set` functions.
+fn define_builtin_accessor(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: PropKey,
+    name: &str,
+    get: NativeFn,
+    set: NativeFn,
+) {
+    let getter = heap.register_native_fn(&format!("get {name}"), 0, get);
+    let setter = heap.register_native_fn(&format!("set {name}"), 1, set);
+    heap.object_define_own_property(
+        obj,
+        key,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(getter)),
+        Some(JsValue::from_native_fn_id(setter)),
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in accessor can be defined");
+}
+
+/// Installs `Iterator`, `Iterator.prototype`, and the prototypes of the built-in
+/// iterators (`%ArrayIteratorPrototype%`, `%IteratorHelperPrototype%`, and so on).
+#[cold]
+fn install_iterator_builtins(heap: &mut Heap) {
+    let iter_proto = heap.protos.iterator_proto;
+    let sym_iter = heap.well_known_symbols.iterator;
+    let sym_dispose = heap.well_known_symbols.dispose;
+    let sym_tag = heap.well_known_symbols.to_string_tag;
+    define_builtin_symbol_method(
+        heap,
+        iter_proto,
+        sym_iter,
+        "[Symbol.iterator]",
+        0,
+        return_this,
+    );
+    define_builtin_symbol_method(
+        heap,
+        iter_proto,
+        sym_dispose,
+        "[Symbol.dispose]",
+        0,
+        iterator_proto_dispose,
+    );
+    let methods: &[(&str, u16, NativeFn)] = &[
+        ("map", 1, iter_helper_map),
+        ("filter", 1, iter_helper_filter),
+        ("take", 1, iter_helper_take),
+        ("drop", 1, iter_helper_drop),
+        ("flatMap", 1, iter_helper_flat_map),
+        ("reduce", 1, iter_helper_reduce),
+        ("toArray", 0, iter_helper_to_array),
+        ("forEach", 1, iter_helper_for_each),
+        ("some", 1, iter_helper_some),
+        ("every", 1, iter_helper_every),
+        ("find", 1, iter_helper_find),
+    ];
+    for &(name, arity, func) in methods {
+        define_builtin_method(heap, iter_proto, name, arity, func);
+    }
+    let k_ctor = PropKey::Str(heap.well_known.constructor);
+    define_builtin_accessor(
+        heap,
+        iter_proto,
+        k_ctor,
+        "constructor",
+        iterator_proto_get_constructor,
+        iterator_proto_set_constructor,
+    );
+    define_builtin_accessor(
+        heap,
+        iter_proto,
+        PropKey::Sym(sym_tag),
+        "[Symbol.toStringTag]",
+        iterator_proto_get_to_string_tag,
+        iterator_proto_set_to_string_tag,
+    );
+
+    let kinds = heap.protos.iterator_kind_protos;
+    let next_fns = IteratorKindNextFns {
+        array: Some(define_builtin_method(
+            heap,
+            kinds.array,
+            "next",
+            0,
+            array_iterator_next,
+        )),
+        string: Some(define_builtin_method(
+            heap,
+            kinds.string,
+            "next",
+            0,
+            string_iterator_next,
+        )),
+        map: Some(define_builtin_method(
+            heap,
+            kinds.map,
+            "next",
+            0,
+            map_iterator_next,
+        )),
+        set: Some(define_builtin_method(
+            heap,
+            kinds.set,
+            "next",
+            0,
+            set_iterator_next,
+        )),
+        regexp_string: Some(define_builtin_method(
+            heap,
+            kinds.regexp_string,
+            "next",
+            0,
+            regexp_string_iterator_next,
+        )),
+        helper: Some(define_builtin_method(
+            heap,
+            kinds.helper,
+            "next",
+            0,
+            iterator_helper_next,
+        )),
+        wrap: Some(define_builtin_method(
+            heap,
+            kinds.wrap,
+            "next",
+            0,
+            wrap_iterator_next,
+        )),
+    };
+    heap.builtin_iter_fns.next_fns = next_fns;
+    heap.builtin_iter_fns.next_key = Some(heap.intern("next"));
+    define_builtin_method(heap, kinds.helper, "return", 0, iterator_helper_return);
+    define_builtin_method(heap, kinds.wrap, "return", 0, wrap_iterator_return);
+    for (proto, tag) in [
+        (kinds.array, "Array Iterator"),
+        (kinds.string, "String Iterator"),
+        (kinds.map, "Map Iterator"),
+        (kinds.set, "Set Iterator"),
+        (kinds.regexp_string, "RegExp String Iterator"),
+        (kinds.helper, "Iterator Helper"),
+    ] {
+        let tag = JsValue::from_str_id(heap.intern(tag));
+        define_builtin_data(heap, proto, PropKey::Sym(sym_tag), tag, false, true);
+    }
+
+    // The abstract `Iterator` constructor.
+    let state = heap.alloc_object();
+    let function_proto = heap.protos.function_proto;
+    let ctor = heap.alloc_exotic_object(
+        Some(function_proto),
+        ExoticObject::BoundNative {
+            func: iterator_ctor,
+            state,
+            is_constructor: true,
+        },
+    );
+    let k_length = PropKey::Str(heap.well_known.length);
+    define_builtin_data(heap, ctor, k_length, JsValue::from_i32(0), false, true);
+    let k_name = PropKey::Str(heap.well_known.name);
+    let name = JsValue::from_str_id(heap.intern("Iterator"));
+    define_builtin_data(heap, ctor, k_name, name, false, true);
+    let k_proto = PropKey::Str(heap.well_known.prototype);
+    let proto_val = JsValue::from_obj_id(iter_proto);
+    define_builtin_data(heap, ctor, k_proto, proto_val, false, false);
+    define_builtin_method(heap, ctor, "from", 1, iterator_from);
+    heap.iterator_ctor = Some(ctor);
+
+    let ctor_val = JsValue::from_obj_id(ctor);
+    heap.set_global("Iterator", ctor_val);
+    let global = heap.global_obj;
+    let k_global = PropKey::Str(heap.intern("Iterator"));
+    define_builtin_data(heap, global, k_global, ctor_val, true, true);
+}
+
+/// Behavior of `Iterator` when called or constructed directly (ECMA-262 27.1.3.1).
+/// The VM constructs subclass instances without calling this function.
+fn iterator_ctor(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error(
+        "Iterator is abstract and cannot be called or constructed directly",
+    ))
+}
+
+fn iterator_proto_get_constructor(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(heap
+        .iterator_ctor
+        .map_or(JsValue::UNDEFINED, JsValue::from_obj_id))
+}
+
+fn iterator_proto_get_to_string_tag(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(JsValue::from_str_id(heap.intern("Iterator")))
+}
+
+/// ECMA-262 `SetterThatIgnoresPrototypeProperties(this, %Iterator.prototype%, key, value)`.
+fn set_ignoring_iterator_proto(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
-    _: &[JsValue],
+    key: PropKey,
+    value: JsValue,
 ) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error("Receiver is not an object"));
+    }
+    if this_val == JsValue::from_obj_id(heap.protos.iterator_proto) {
         return Err(JsError::type_error(
-            "Iterator.prototype.next called on non-object",
+            "Cannot assign to a read-only property of Iterator.prototype",
         ));
-    };
-    let (val, done) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayIterator { .. }) => heap.step_array_iterator(invoker, oid)?,
-        Some(ExoticObject::StringIterator { .. }) => heap.step_string_iterator(oid),
-        Some(ExoticObject::MapIterator { .. }) => heap.step_map_iterator(oid),
-        Some(ExoticObject::SetIterator { .. }) => heap.step_set_iterator(oid),
-        Some(ExoticObject::IteratorHelper(_)) => heap.step_iterator_helper(invoker, oid, true)?,
-        _ => return Err(JsError::type_error("Incompatible iterator receiver")),
-    };
-    Ok(make_iter_result(heap, val, done))
+    }
+    let desc = heap.get_own_property_descriptor_val(invoker, this_val, key)?;
+    if desc.is_undefined() {
+        heap.create_data_property(invoker, this_val, key, value)?;
+    } else {
+        heap.set_prop_key_invoker(invoker, this_val, key, value)?;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
-fn builtin_iter_return(
+fn iterator_proto_set_constructor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(oid) = this_val.as_obj_id() else {
-        return Ok(make_iter_result(heap, val, true));
-    };
-    let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() else {
-        return Ok(make_iter_result(heap, val, true));
-    };
-    if let IteratorHelperState::Wrap { inner, .. } = helper.as_ref() {
-        // A wrapper looks up the source's return method on every call, even after exhaustion.
-        let inner = *inner;
-        let key = heap.intern("return");
-        let method = heap.get_property_invoker(invoker, inner, key)?;
-        if method.is_nullish() {
-            return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
+    let key = PropKey::Str(heap.well_known.constructor);
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    set_ignoring_iterator_proto(heap, invoker, this_val, key, value)
+}
+
+fn iterator_proto_set_to_string_tag(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let key = PropKey::Sym(heap.well_known_symbols.to_string_tag);
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    set_ignoring_iterator_proto(heap, invoker, this_val, key, value)
+}
+
+/// `Iterator.prototype[Symbol.dispose]()`: calls `this.return()` when it exists.
+fn iterator_proto_dispose(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let k_ret = heap.intern("return");
+    let method = heap.get_property_invoker(invoker, this_val, k_ret)?;
+    if !method.is_nullish() {
+        if !heap.is_callable_val(method) {
+            return Err(JsError::type_error("Iterator return is not a function"));
         }
-        return invoker.invoke(heap, method, inner, &[]);
+        invoker.invoke(heap, method, this_val, &[])?;
     }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Returns `this_val` as an object when it carries an exotic payload accepted by `accepts`.
+fn require_iterator_kind(
+    heap: &Heap,
+    this_val: JsValue,
+    accepts: fn(&ExoticObject) -> bool,
+    kind: &str,
+) -> JsResult<ObjId> {
+    this_val
+        .as_obj_id()
+        .filter(|&oid| heap.get_object(oid).exotic().is_some_and(accepts))
+        .ok_or_else(|| {
+            JsError::type_error(format!(
+                "next method called on incompatible receiver; expected {kind}"
+            ))
+        })
+}
+
+fn array_iterator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::ArrayIterator { .. });
+    let oid = require_iterator_kind(heap, this_val, accepts, "Array Iterator")?;
+    let (val, done) = heap.step_array_iterator(invoker, oid)?;
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn regexp_string_iterator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::ArrayIterator { .. });
+    let oid = require_iterator_kind(heap, this_val, accepts, "RegExp String Iterator")?;
+    let (val, done) = heap.step_array_iterator(invoker, oid)?;
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn string_iterator_next(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::StringIterator { .. });
+    let oid = require_iterator_kind(heap, this_val, accepts, "String Iterator")?;
+    let (val, done) = heap.step_string_iterator(oid);
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn map_iterator_next(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::MapIterator { .. });
+    let oid = require_iterator_kind(heap, this_val, accepts, "Map Iterator")?;
+    let (val, done) = heap.step_map_iterator(oid);
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn set_iterator_next(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::SetIterator { .. });
+    let oid = require_iterator_kind(heap, this_val, accepts, "Set Iterator")?;
+    let (val, done) = heap.step_set_iterator(oid);
+    Ok(make_iter_result(heap, val, done))
+}
+
+fn is_helper(e: &ExoticObject) -> bool {
+    matches!(e, ExoticObject::IteratorHelper(h) if !matches!(**h, IteratorHelperState::Wrap { .. }))
+}
+
+fn is_wrap(e: &ExoticObject) -> bool {
+    matches!(e, ExoticObject::IteratorHelper(h) if matches!(**h, IteratorHelperState::Wrap { .. }))
+}
+
+/// `%IteratorHelperPrototype%.next()`.
+fn iterator_helper_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_iterator_kind(heap, this_val, is_helper, "Iterator Helper")?;
+    let (val, done) = heap.step_iterator_helper(invoker, oid, true)?;
+    Ok(make_iter_result(heap, val, done))
+}
+
+/// `%IteratorHelperPrototype%.return()`.
+fn iterator_helper_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_iterator_kind(heap, this_val, is_helper, "Iterator Helper")?;
+    let Some(helper) = heap.helper_state_mut(oid) else {
+        unreachable!("receiver was checked to be an iterator helper");
+    };
     if helper.resume(GeneratorResumeKind::Return)? {
-        let (inner, current) = match **helper {
+        let (inner, current) = match *helper {
             IteratorHelperState::Map { inner, .. }
             | IteratorHelperState::Filter { inner, .. }
             | IteratorHelperState::Take { inner, .. }
@@ -1678,14 +2250,14 @@ fn builtin_iter_return(
             IteratorHelperState::Wrap { .. } => unreachable!(),
         };
         let result = if let Some(current) = current
-            && let Err(err) = heap.iterator_close(invoker, current)
+            && let Err(err) = heap.iterator_close_normal(invoker, current.iterator)
         {
-            heap.iterator_close_on_error(invoker, inner, &err);
+            heap.iterator_close_on_error(invoker, inner.iterator, &err);
             Err(err)
         } else {
-            heap.iterator_close(invoker, inner)
+            heap.iterator_close_normal(invoker, inner.iterator)
         };
-        if let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() {
+        if let Some(helper) = heap.helper_state_mut(oid) {
             helper.complete();
         }
         result?;
@@ -1693,6 +2265,49 @@ fn builtin_iter_return(
     Ok(make_iter_result(heap, JsValue::UNDEFINED, true))
 }
 
+/// `%WrapForValidIteratorPrototype%.next()`: returns the result of the wrapped `next`.
+fn wrap_iterator_next(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_iterator_kind(heap, this_val, is_wrap, "wrapped iterator")?;
+    let Some(IteratorHelperState::Wrap { inner }) = heap.helper_state_mut(oid).cloned() else {
+        unreachable!("receiver was checked to be a wrapped iterator");
+    };
+    match inner.next_method {
+        Some(next) => invoker.invoke(heap, next, inner.iterator, &[]),
+        None => {
+            let (val, done) = heap.iterator_record_step(invoker, inner)?;
+            Ok(make_iter_result(heap, val, done))
+        }
+    }
+}
+
+/// `%WrapForValidIteratorPrototype%.return()`: forwards to the wrapped `return`.
+fn wrap_iterator_return(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_iterator_kind(heap, this_val, is_wrap, "wrapped iterator")?;
+    let Some(IteratorHelperState::Wrap { inner }) = heap.helper_state_mut(oid).cloned() else {
+        unreachable!("receiver was checked to be a wrapped iterator");
+    };
+    let key = heap.intern("return");
+    let method = heap.get_property_invoker(invoker, inner.iterator, key)?;
+    if method.is_nullish() {
+        return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
+    }
+    if !heap.is_callable_val(method) {
+        return Err(JsError::type_error("Iterator return is not a function"));
+    }
+    invoker.invoke(heap, method, inner.iterator, &[])
+}
+
+/// `Iterator.from(O)`.
 fn iterator_from(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -1700,90 +2315,158 @@ fn iterator_from(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let iter = if arg.is_string() || arg.is_array() || arg.is_map() || arg.is_set() {
-        heap.get_iterator(invoker, arg, false)?
-    } else if arg.is_object_like() {
-        let sym = heap.well_known_symbols.iterator;
-        let method = heap.get_prop_key_invoker(invoker, arg, crate::heap::PropKey::Sym(sym))?;
-        if heap.is_callable_val(method) {
-            invoker.invoke(heap, method, arg, &[])?
-        } else {
-            arg
-        }
-    } else {
-        return Err(JsError::type_error(
-            "Iterator.from requires an object or string",
-        ));
-    };
-    // If already inherits from Iterator.prototype, return directly.
-    if let Some(oid) = iter.as_obj_id() {
-        let mut cur = heap.get_object(oid).prototype;
-        while let Some(p) = cur {
-            if p == heap.protos.iterator_proto {
-                return Ok(iter);
-            }
-            cur = heap.get_object(p).prototype;
-        }
+    let record = heap.get_iterator_flattenable(invoker, arg, true)?;
+    let mark = heap.push_gc_root(record.iterator);
+    if let Some(next) = record.next_method {
+        heap.push_gc_root(next);
     }
-    let proto = heap.protos.iterator_proto;
+    let has_instance = heap.inherits_from_iterator_proto(invoker, record.iterator);
+    heap.truncate_gc_roots(mark);
+    if has_instance? {
+        return Ok(record.iterator);
+    }
+    let proto = heap.protos.iterator_kind_protos.wrap;
     let wrapped = heap.alloc_exotic_object(
         Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Wrap {
-            inner: iter,
-            done: false,
-        })),
+        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Wrap { inner: record })),
     );
     Ok(JsValue::from_obj_id(wrapped))
 }
 
+impl Heap {
+    /// Returns whether `%Iterator.prototype%` is on the prototype chain of `value`
+    /// (`OrdinaryHasInstance(%Iterator%, value)`).
+    fn inherits_from_iterator_proto(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        value: JsValue,
+    ) -> JsResult<bool> {
+        let target = JsValue::from_obj_id(self.protos.iterator_proto);
+        let mut cur = value;
+        loop {
+            cur = self.get_prototype_of_val(invoker, cur)?;
+            if cur.is_null() || cur.is_undefined() {
+                return Ok(false);
+            }
+            if cur == target {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Checks that the receiver of an `Iterator.prototype` method is an object.
+fn require_iterator_this(this_val: JsValue, method: &str) -> JsResult<()> {
+    if this_val.is_object_like() {
+        Ok(())
+    } else {
+        Err(JsError::type_error(format!(
+            "Iterator.prototype.{method} called on non-object"
+        )))
+    }
+}
+
+/// Closes `iter` for an argument validation failure and returns `err`
+/// (`IfAbruptCloseIterator` with a record whose `next` is not read yet).
+fn close_for_invalid_argument<T>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    iter: JsValue,
+    err: JsError,
+) -> JsResult<T> {
+    heap.iterator_close_on_error(invoker, iter, &err);
+    Err(err)
+}
+
+/// Validates the receiver and callback of a callback-taking `Iterator.prototype` method
+/// and returns the receiver's iterator record.
+fn iterator_with_callback(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    method: &str,
+) -> JsResult<(IteratorRecord, JsValue)> {
+    require_iterator_this(this_val, method)?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(cb) {
+        let err = JsError::type_error(format!(
+            "Iterator.prototype.{method} callback is not a function"
+        ));
+        return close_for_invalid_argument(heap, invoker, this_val, err);
+    }
+    Ok((heap.get_iterator_direct(invoker, this_val)?, cb))
+}
+
+/// Validates the `limit` argument of `take` and `drop` and returns the receiver's record.
+fn iterator_with_limit(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    method: &str,
+) -> JsResult<(IteratorRecord, f64)> {
+    require_iterator_this(this_val, method)?;
+    let limit = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let n = match heap.to_number_checked(invoker, limit) {
+        Ok(n) => n,
+        Err(err) => return close_for_invalid_argument(heap, invoker, this_val, err),
+    };
+    if n.is_nan() {
+        let err = JsError::range_error(format!("Iterator.prototype.{method} limit is NaN"));
+        return close_for_invalid_argument(heap, invoker, this_val, err);
+    }
+    let n = n.trunc();
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if n < 0.0 || (n > MAX_SAFE_INTEGER && n != f64::INFINITY) {
+        let err = JsError::range_error(format!(
+            "Iterator.prototype.{method} limit must be between 0 and 2^53 - 1, or Infinity"
+        ));
+        return close_for_invalid_argument(heap, invoker, this_val, err);
+    }
+    Ok((heap.get_iterator_direct(invoker, this_val)?, n + 0.0))
+}
+
+fn alloc_iterator_helper(heap: &mut Heap, state: IteratorHelperState) -> JsValue {
+    let proto = heap.protos.iterator_kind_protos.helper;
+    let id = heap.alloc_exotic_object(Some(proto), ExoticObject::IteratorHelper(Box::new(state)));
+    JsValue::from_obj_id(id)
+}
+
 fn iter_helper_map(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error(
-            "Iterator.prototype.map callback is not a function",
-        ));
-    }
-    let proto = heap.protos.iterator_proto;
-    let id = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Map {
-            inner: this_val,
-            callback: cb,
+    let (inner, callback) = iterator_with_callback(heap, invoker, this_val, args, "map")?;
+    Ok(alloc_iterator_helper(
+        heap,
+        IteratorHelperState::Map {
+            inner,
+            callback,
             counter: 0,
             status: GeneratorStatus::SuspendedStart,
-        })),
-    );
-    Ok(JsValue::from_obj_id(id))
+        },
+    ))
 }
 
 fn iter_helper_filter(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error(
-            "Iterator.prototype.filter predicate is not a function",
-        ));
-    }
-    let proto = heap.protos.iterator_proto;
-    let id = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Filter {
-            inner: this_val,
-            callback: cb,
+    let (inner, callback) = iterator_with_callback(heap, invoker, this_val, args, "filter")?;
+    Ok(alloc_iterator_helper(
+        heap,
+        IteratorHelperState::Filter {
+            inner,
+            callback,
             counter: 0,
             status: GeneratorStatus::SuspendedStart,
-        })),
-    );
-    Ok(JsValue::from_obj_id(id))
+        },
+    ))
 }
 
 fn iter_helper_take(
@@ -1792,27 +2475,15 @@ fn iter_helper_take(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if n.is_nan() || n < 0.0 {
-        return Err(JsError::range_error(
-            "Iterator.prototype.take limit must be >= 0",
-        ));
-    }
-    let remaining = if n.is_infinite() {
-        usize::MAX
-    } else {
-        n.trunc() as usize
-    };
-    let proto = heap.protos.iterator_proto;
-    let id = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Take {
-            inner: this_val,
+    let (inner, remaining) = iterator_with_limit(heap, invoker, this_val, args, "take")?;
+    Ok(alloc_iterator_helper(
+        heap,
+        IteratorHelperState::Take {
+            inner,
             remaining,
             status: GeneratorStatus::SuspendedStart,
-        })),
-    );
-    Ok(JsValue::from_obj_id(id))
+        },
+    ))
 }
 
 fn iter_helper_drop(
@@ -1821,53 +2492,43 @@ fn iter_helper_drop(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    if n.is_nan() || n < 0.0 {
-        return Err(JsError::range_error(
-            "Iterator.prototype.drop limit must be >= 0",
-        ));
-    }
-    let remaining = if n.is_infinite() {
-        usize::MAX
-    } else {
-        n.trunc() as usize
-    };
-    let proto = heap.protos.iterator_proto;
-    let id = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Drop {
-            inner: this_val,
+    let (inner, remaining) = iterator_with_limit(heap, invoker, this_val, args, "drop")?;
+    Ok(alloc_iterator_helper(
+        heap,
+        IteratorHelperState::Drop {
+            inner,
             remaining,
             status: GeneratorStatus::SuspendedStart,
-        })),
-    );
-    Ok(JsValue::from_obj_id(id))
+        },
+    ))
 }
 
 fn iter_helper_flat_map(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error(
-            "Iterator.prototype.flatMap mapper is not a function",
-        ));
-    }
-    let proto = heap.protos.iterator_proto;
-    let id = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::IteratorHelper(Box::new(IteratorHelperState::FlatMap {
-            inner: this_val,
-            callback: cb,
+    let (inner, callback) = iterator_with_callback(heap, invoker, this_val, args, "flatMap")?;
+    Ok(alloc_iterator_helper(
+        heap,
+        IteratorHelperState::FlatMap {
+            inner,
+            callback,
             counter: 0,
             current_inner: None,
             status: GeneratorStatus::SuspendedStart,
-        })),
-    );
-    Ok(JsValue::from_obj_id(id))
+        },
+    ))
+}
+
+/// Roots the cached `next` method of `record` and returns the previous root mark.
+fn root_record(heap: &mut Heap, record: IteratorRecord) -> usize {
+    let mark = heap.push_gc_root(record.iterator);
+    if let Some(next) = record.next_method {
+        heap.push_gc_root(next);
+    }
+    mark
 }
 
 fn iter_helper_to_array(
@@ -1876,11 +2537,14 @@ fn iter_helper_to_array(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    require_iterator_this(this_val, "toArray")?;
+    let record = heap.get_iterator_direct(invoker, this_val)?;
     let out_id = heap.alloc_array(Vec::new());
-    let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
+    let root_mark = root_record(heap, record);
+    heap.push_gc_root(JsValue::from_arr_id(out_id));
     let res = (|| -> JsResult<()> {
         loop {
-            let (v, done) = heap.iterator_step(invoker, this_val)?;
+            let (v, done) = heap.iterator_record_step(invoker, record)?;
             if done {
                 break;
             }
@@ -1895,87 +2559,47 @@ fn iter_helper_to_array(
     Ok(JsValue::from_arr_id(out_id))
 }
 
+/// Runs `step` for each value of `record` with its index, closing the iterator when the
+/// callback throws. `step` returns `Some(result)` to stop early after closing the iterator.
+fn for_each_iterator_value(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    record: IteratorRecord,
+    callback: JsValue,
+    mut step: impl FnMut(&mut Heap, JsValue, JsValue) -> Option<JsValue>,
+) -> JsResult<Option<JsValue>> {
+    let root_mark = root_record(heap, record);
+    let res = (|| -> JsResult<Option<JsValue>> {
+        let mut idx = 0usize;
+        loop {
+            let (v, done) = heap.iterator_record_step(invoker, record)?;
+            if done {
+                return Ok(None);
+            }
+            let result = heap.call_helper_callback(invoker, record, callback, v, idx)?;
+            if let Some(out) = step(heap, v, result) {
+                let mark = heap.push_gc_root(out);
+                let closed = heap.iterator_close_normal(invoker, record.iterator);
+                heap.truncate_gc_roots(mark);
+                closed?;
+                return Ok(Some(out));
+            }
+            idx += 1;
+        }
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res
+}
+
 fn iter_helper_for_each(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error("forEach callback is not a function"));
-    }
-    let mut idx = 0usize;
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            break;
-        }
-        if let Err(e) = invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[v, JsValue::from_number(idx as f64)],
-        ) {
-            let _ = heap.iterator_close(invoker, this_val);
-            return Err(e);
-        }
-        idx += 1;
-    }
+    let (record, cb) = iterator_with_callback(heap, invoker, this_val, args, "forEach")?;
+    for_each_iterator_value(heap, invoker, record, cb, |_, _, _| None)?;
     Ok(JsValue::UNDEFINED)
-}
-
-fn iter_helper_reduce(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error("reduce callback is not a function"));
-    }
-    let mut idx = 0usize;
-    let mut acc = if args.len() >= 2 {
-        args[1]
-    } else {
-        let (first, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            return Err(JsError::type_error(
-                "Reduce of empty iterator with no initial value",
-            ));
-        }
-        idx = 1;
-        first
-    };
-    let acc_slot = heap.push_gc_root(acc);
-    let res = (|| -> JsResult<JsValue> {
-        loop {
-            let (v, done) = heap.iterator_step(invoker, this_val)?;
-            if done {
-                break;
-            }
-            match invoker.invoke(
-                heap,
-                cb,
-                JsValue::UNDEFINED,
-                &[acc, v, JsValue::from_number(idx as f64)],
-            ) {
-                Ok(next) => {
-                    acc = next;
-                    heap.temp_roots[acc_slot] = acc;
-                }
-                Err(e) => {
-                    let _ = heap.iterator_close(invoker, this_val);
-                    return Err(e);
-                }
-            }
-            idx += 1;
-        }
-        Ok(acc)
-    })();
-    heap.truncate_gc_roots(acc_slot);
-    res
 }
 
 fn iter_helper_some(
@@ -1984,34 +2608,11 @@ fn iter_helper_some(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error("some predicate is not a function"));
-    }
-    let mut idx = 0usize;
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            return Ok(JsValue::FALSE);
-        }
-        match invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[v, JsValue::from_number(idx as f64)],
-        ) {
-            Ok(res) if heap.to_boolean(res) => {
-                heap.iterator_close(invoker, this_val)?;
-                return Ok(JsValue::TRUE);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
-                return Err(e);
-            }
-        }
-        idx += 1;
-    }
+    let (record, cb) = iterator_with_callback(heap, invoker, this_val, args, "some")?;
+    let found = for_each_iterator_value(heap, invoker, record, cb, |h, _, r| {
+        h.to_boolean(r).then_some(JsValue::TRUE)
+    })?;
+    Ok(found.unwrap_or(JsValue::FALSE))
 }
 
 fn iter_helper_every(
@@ -2020,34 +2621,11 @@ fn iter_helper_every(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error("every predicate is not a function"));
-    }
-    let mut idx = 0usize;
-    loop {
-        let (v, done) = heap.iterator_step(invoker, this_val)?;
-        if done {
-            return Ok(JsValue::TRUE);
-        }
-        match invoker.invoke(
-            heap,
-            cb,
-            JsValue::UNDEFINED,
-            &[v, JsValue::from_number(idx as f64)],
-        ) {
-            Ok(res) if !heap.to_boolean(res) => {
-                heap.iterator_close(invoker, this_val)?;
-                return Ok(JsValue::FALSE);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                let _ = heap.iterator_close(invoker, this_val);
-                return Err(e);
-            }
-        }
-        idx += 1;
-    }
+    let (record, cb) = iterator_with_callback(heap, invoker, this_val, args, "every")?;
+    let found = for_each_iterator_value(heap, invoker, record, cb, |h, _, r| {
+        (!h.to_boolean(r)).then_some(JsValue::FALSE)
+    })?;
+    Ok(found.unwrap_or(JsValue::TRUE))
 }
 
 fn iter_helper_find(
@@ -2056,40 +2634,58 @@ fn iter_helper_find(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(cb) {
-        return Err(JsError::type_error("find predicate is not a function"));
-    }
-    let mut idx = 0usize;
-    let val_slot = heap.push_gc_root(JsValue::UNDEFINED);
-    let found = (|| -> JsResult<JsValue> {
-        loop {
-            let (v, done) = heap.iterator_step(invoker, this_val)?;
+    let (record, cb) = iterator_with_callback(heap, invoker, this_val, args, "find")?;
+    let found = for_each_iterator_value(heap, invoker, record, cb, |h, v, r| {
+        h.to_boolean(r).then_some(v)
+    })?;
+    Ok(found.unwrap_or(JsValue::UNDEFINED))
+}
+
+fn iter_helper_reduce(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let (record, cb) = iterator_with_callback(heap, invoker, this_val, args, "reduce")?;
+    let root_mark = root_record(heap, record);
+    let res = (|| -> JsResult<JsValue> {
+        let mut idx = 0usize;
+        let mut acc = if args.len() >= 2 {
+            args[1]
+        } else {
+            let (first, done) = heap.iterator_record_step(invoker, record)?;
             if done {
-                return Ok(JsValue::UNDEFINED);
+                return Err(JsError::type_error(
+                    "Reduce of empty iterator with no initial value",
+                ));
             }
-            heap.temp_roots[val_slot] = v;
-            match invoker.invoke(
-                heap,
-                cb,
-                JsValue::UNDEFINED,
-                &[v, JsValue::from_number(idx as f64)],
-            ) {
-                Ok(res) if heap.to_boolean(res) => {
-                    heap.iterator_close(invoker, this_val)?;
-                    return Ok(v);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = heap.iterator_close(invoker, this_val);
-                    return Err(e);
-                }
+            idx = 1;
+            first
+        };
+        let acc_slot = heap.push_gc_root(acc);
+        loop {
+            let (v, done) = heap.iterator_record_step(invoker, record)?;
+            if done {
+                return Ok(acc);
             }
+            let mark = heap.push_gc_root(v);
+            let next = invoker
+                .invoke(
+                    heap,
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[acc, v, JsValue::from_number(idx as f64)],
+                )
+                .inspect_err(|err| heap.iterator_close_on_error(invoker, record.iterator, err));
+            heap.truncate_gc_roots(mark);
+            acc = next?;
+            heap.temp_roots[acc_slot] = acc;
             idx += 1;
         }
     })();
-    heap.truncate_gc_roots(val_slot);
-    found
+    heap.truncate_gc_roots(root_mark);
+    res
 }
 
 fn generator_next(

@@ -23,8 +23,8 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 pub use error::{JsError, JsResult};
 pub use exotic::{
     AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, Microtask, ModuleNamespaceState,
-    PromiseReaction, PromiseState, PromiseStatus,
+    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
+    ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
@@ -34,7 +34,7 @@ pub use heap::{
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use ops::{PrimitiveHint, from_usize_len};
-pub use proxy_reflect::ProxyState;
+pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};
 pub use weak::{
@@ -286,6 +286,7 @@ mod tests {
             upvalues: smallvec::smallvec![getter_uv],
             name: getter_name,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
             prototype_writable: true,

@@ -12,7 +12,8 @@ use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks
 use crate::{
     ir::{
         CompiledModule, ConstValue, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
-        FN_NAME_PREFIX_SET, FunctionProto, Instr, ModuleDep, ReturnHandler, UpvalueDesc,
+        FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_METHOD,
+        METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -5612,56 +5613,39 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         md: MethodDefinition<B>,
         precomputed_key: Option<u16>,
     ) -> Result<(), CompileError> {
-        let kind = md.kind(self.ast);
-        if kind == MethodDefinitionKind::Get || kind == MethodDefinitionKind::Set {
-            let key_reg = if let Some(kreg) = precomputed_key {
-                kreg
-            } else {
-                let key_reg = self.cur_mut().alloc_reg();
-                if md.computed(self.ast) {
-                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-                } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-                    let sid = self.intern_cow(mname);
-                    let cid = self.add_const(ConstValue::Str(sid));
-                    self.cur_mut().emit(Instr::LoadConst {
-                        dst: key_reg,
-                        idx: cid,
-                    });
-                } else {
-                    self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-                }
-                key_reg
-            };
-            self.cur_mut().emit(Instr::DefineAccessor {
-                obj: target_obj,
-                key: key_reg,
-                func: fn_reg,
-                is_setter: kind == MethodDefinitionKind::Set,
-            });
-            return Ok(());
-        }
-        if let Some(key_reg) = precomputed_key {
-            self.cur_mut().emit(Instr::DefineDataProp {
-                obj: target_obj,
-                key: key_reg,
-                val: fn_reg,
-            });
-        } else if md.computed(self.ast) {
+        let key_reg = if let Some(kreg) = precomputed_key {
+            kreg
+        } else {
             let key_reg = self.cur_mut().alloc_reg();
-            self.compile_property_key_expr(md.key(self.ast), key_reg)?;
-            self.cur_mut().emit(Instr::DefineDataProp {
-                obj: target_obj,
-                key: key_reg,
-                val: fn_reg,
-            });
-        } else if let Some(mname) = self.static_property_key_name(md.key(self.ast)) {
-            let key_id = self.intern_cow(mname);
-            self.cur_mut().emit(Instr::DefineOwnProp {
-                obj: target_obj,
-                key: key_id,
-                val: fn_reg,
-            });
-        }
+            if !md.computed(self.ast)
+                && let Some(mname) = self.static_property_key_name(md.key(self.ast))
+            {
+                let sid = self.intern_cow(mname);
+                let cid = self.add_const(ConstValue::Str(sid));
+                self.cur_mut().emit(Instr::LoadConst {
+                    dst: key_reg,
+                    idx: cid,
+                });
+            } else {
+                self.compile_property_key_expr(md.key(self.ast), key_reg)?;
+                self.cur_mut().emit(Instr::ToPropKey {
+                    dst: key_reg,
+                    src: key_reg,
+                });
+            }
+            key_reg
+        };
+        let kind = match md.kind(self.ast) {
+            MethodDefinitionKind::Get => METHOD_KIND_GET,
+            MethodDefinitionKind::Set => METHOD_KIND_SET,
+            _ => METHOD_KIND_METHOD,
+        };
+        self.cur_mut().emit(Instr::DefineMethod {
+            obj: target_obj,
+            key: key_reg,
+            func: fn_reg,
+            kind,
+        });
         Ok(())
     }
 

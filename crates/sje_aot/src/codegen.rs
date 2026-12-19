@@ -417,6 +417,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }
+            | Instr::DefineMethod { .. }
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
@@ -1855,7 +1856,8 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
             obj == reg || key == reg || val == reg
         }
 
-        Instr::DefineAccessor { obj, key, func, .. } => obj == reg || key == reg || func == reg,
+        Instr::DefineAccessor { obj, key, func, .. }
+        | Instr::DefineMethod { obj, key, func, .. } => obj == reg || key == reg || func == reg,
 
         Instr::NewArray { dst, start, count } => {
             dst == reg || (reg >= start && reg < start.saturating_add(count))
@@ -7253,6 +7255,7 @@ fn lower_function(
             | Instr::SetHomeObject { .. }
             | Instr::SetSuperCtor { .. }
             | Instr::SetFieldInit { .. }
+            | Instr::DefineMethod { .. }
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }

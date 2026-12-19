@@ -19,10 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{
-        ExoticObject, GeneratorResumeKind, IteratorHelperState, Microtask, PromiseReaction,
-        PromiseStatus,
-    },
+    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -159,7 +156,12 @@ pub struct NativeFnEntry {
     pub arity: u16,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
+    /// Whether the function has a `[[Construct]]` internal method. Built-in methods
+    /// and other non-constructor functions do not.
+    pub is_constructor: bool,
 }
 
 impl std::fmt::Debug for NativeFnEntry {
@@ -1163,6 +1165,12 @@ impl JsObject {
     }
 }
 
+/// The largest length that the dense storage of one array can hold.
+///
+/// Arrays store every index up to their length, so a length near `u32::MAX`
+/// would fill many gigabytes. V8 limits its dense element storage similarly.
+pub const MAX_DENSE_ARRAY_LENGTH: usize = 1 << 27;
+
 /// Heap-allocated dense JavaScript array.
 #[derive(Clone, Debug)]
 pub struct JsArray {
@@ -1170,6 +1178,9 @@ pub struct JsArray {
     pub extra_props: Option<ObjId>,
     pub length_writable: bool,
     pub frozen: bool,
+    /// Whether new elements can be added. A non-extensible array always has
+    /// non-extensible `extra_props`, which rejects new non-index properties.
+    pub extensible: bool,
 }
 
 impl JsArray {
@@ -1180,19 +1191,22 @@ impl JsArray {
             extra_props: None,
             length_writable: true,
             frozen: false,
+            extensible: true,
         }
     }
 }
 
-/// State of the `name` own property of a closure or native function.
+/// State of the `length` or `name` own property of a closure or native function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnNameSlot {
-    /// `name` is the built-in non-writable string backed by the function's name slot.
+    /// The property is the built-in non-writable value backed by the function's
+    /// `arity` or `name` slot.
     Builtin,
-    /// `name` was redefined and lives in `extra_props`, but keeps its original
-    /// position (after `length`) in the own property key order.
+    /// The property was redefined and lives in `extra_props`, but keeps its original
+    /// position (`length`, then `name`) in the own property key order.
     Redefined,
-    /// `name` was deleted; a later definition is an ordinary `extra_props` property.
+    /// The property was deleted; a later definition is an ordinary `extra_props`
+    /// property.
     Removed,
 }
 
@@ -1204,6 +1218,8 @@ pub struct JsClosure {
     pub name: StrId,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub arity: u16,
     pub prototype: Option<ObjId>,
     pub prototype_writable: bool,
@@ -1340,6 +1356,8 @@ pub struct BuiltinPrototypes {
     pub set_proto: ObjId,
     pub error_proto: ObjId,
     pub iterator_proto: ObjId,
+    /// Prototypes of the built-in iterator kinds, each inheriting from `iterator_proto`.
+    pub iterator_kind_protos: IteratorKindProtos,
     pub async_iterator_proto: ObjId,
     pub generator_proto: ObjId,
     pub async_generator_proto: ObjId,
@@ -1420,6 +1438,48 @@ pub struct NativeRootFrame {
     pub len: usize,
 }
 
+/// Prototypes of the built-in iterator kinds (`%ArrayIteratorPrototype%` and so on).
+#[derive(Clone, Copy, Debug)]
+pub struct IteratorKindProtos {
+    pub array: ObjId,
+    pub string: ObjId,
+    pub map: ObjId,
+    pub set: ObjId,
+    pub regexp_string: ObjId,
+    /// `%IteratorHelperPrototype%`.
+    pub helper: ObjId,
+    /// `%WrapForValidIteratorPrototype%`.
+    pub wrap: ObjId,
+}
+
+impl IteratorKindProtos {
+    /// Returns all prototypes, for GC rooting.
+    pub fn all(&self) -> [ObjId; 7] {
+        [
+            self.array,
+            self.string,
+            self.map,
+            self.set,
+            self.regexp_string,
+            self.helper,
+            self.wrap,
+        ]
+    }
+}
+
+/// Original `next` methods of the built-in iterator prototypes, in the order of
+/// [`IteratorKindProtos`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IteratorKindNextFns {
+    pub array: Option<NativeFnId>,
+    pub string: Option<NativeFnId>,
+    pub map: Option<NativeFnId>,
+    pub set: Option<NativeFnId>,
+    pub regexp_string: Option<NativeFnId>,
+    pub helper: Option<NativeFnId>,
+    pub wrap: Option<NativeFnId>,
+}
+
 /// Original built-in iterator method IDs used to guard fast-path iteration.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinIterFns {
@@ -1427,7 +1487,7 @@ pub struct BuiltinIterFns {
     pub str_iter: Option<NativeFnId>,
     pub map_entries: Option<NativeFnId>,
     pub set_values: Option<NativeFnId>,
-    pub builtin_iter_next: Option<NativeFnId>,
+    pub next_fns: IteratorKindNextFns,
     pub next_key: Option<StrId>,
 }
 
@@ -1497,6 +1557,8 @@ pub struct Heap {
     pub well_known: WellKnownStrings,
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
+    /// The abstract `Iterator` constructor, which only subclasses can construct.
+    pub iterator_ctor: Option<ObjId>,
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
@@ -1647,6 +1709,15 @@ impl Heap {
         let native_error_protos =
             [(); NATIVE_ERROR_NAMES.len()].map(|()| alloc_proto(Some(error_proto)));
         let iterator_proto = alloc_proto(Some(object_proto));
+        let iterator_kind_protos = IteratorKindProtos {
+            array: alloc_proto(Some(iterator_proto)),
+            string: alloc_proto(Some(iterator_proto)),
+            map: alloc_proto(Some(iterator_proto)),
+            set: alloc_proto(Some(iterator_proto)),
+            regexp_string: alloc_proto(Some(iterator_proto)),
+            helper: alloc_proto(Some(iterator_proto)),
+            wrap: alloc_proto(Some(iterator_proto)),
+        };
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
         let async_generator_proto = alloc_proto(Some(async_iterator_proto));
@@ -1753,6 +1824,7 @@ impl Heap {
                 set_proto,
                 error_proto,
                 iterator_proto,
+                iterator_kind_protos,
                 async_iterator_proto,
                 generator_proto,
                 async_generator_proto,
@@ -1772,6 +1844,7 @@ impl Heap {
                 native_error_protos,
             },
             object_ctor: None,
+            iterator_ctor: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
             array_ctor: None,
@@ -2955,8 +3028,15 @@ impl Heap {
     }
 
     /// Resizes the backing storage after the caller has checked array attributes.
+    ///
+    /// Throws a `RangeError` when `len` exceeds [`MAX_DENSE_ARRAY_LENGTH`].
     #[inline]
     pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        if len > MAX_DENSE_ARRAY_LENGTH {
+            return Err(crate::error::JsError::range_error(
+                "Cannot allocate array storage",
+            ));
+        }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
         self.get_array_mut(id)
             .elements
@@ -3081,7 +3161,9 @@ impl Heap {
             func,
             arity,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             extra_props: None,
+            is_constructor: false,
         });
         id
     }
@@ -3111,12 +3193,18 @@ impl Heap {
 
     /// Registers a native function onto the global object.
     #[inline(never)]
-    pub(crate) fn register_global_fn(&mut self, name: &str, arity: u16, func: NativeFn) {
+    pub(crate) fn register_global_fn(
+        &mut self,
+        name: &str,
+        arity: u16,
+        func: NativeFn,
+    ) -> NativeFnId {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
         let val = JsValue::from_native_fn_id(id);
         self.set_global_by_id(key, val);
         self.set_object_prop(self.global_obj, key, val);
+        id
     }
 
     /// Registers a slice of native functions onto the global object.
@@ -3667,8 +3755,8 @@ impl Heap {
         }
     }
 
-    /// Defines or updates a getter or setter accessor on `obj_id` (used for
-    /// object literal `{ get k() {}, set k(v) {} }` and class accessors).
+    /// Defines or updates an enumerable getter or setter accessor on `obj_id` (used
+    /// for object literal `{ get k() {}, set k(v) {} }`).
     pub fn object_define_accessor(
         &mut self,
         obj_id: ObjId,
@@ -3840,9 +3928,9 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key
-                && self.is_builtin_fn_name(target, s)
+                && self.is_builtin_fn_prop(target, s)
             {
-                self.materialize_builtin_fn_name(target);
+                self.materialize_builtin_fn_prop(target, s);
             }
             let extra = match self.get_closure(fid).extra_props {
                 Some(e) => e,
@@ -3864,7 +3952,13 @@ impl Heap {
                 && let Some(idx) =
                     crate::proxy_reflect::parse_canonical_array_index(self.get_str(s))
             {
-                let elems = &mut self.get_array_mut(aid).elements;
+                let arr = self.get_array_mut(aid);
+                if idx >= arr.elements.len() && !arr.extensible {
+                    return Err(crate::error::JsError::type_error(
+                        "Cannot add property, object is not extensible",
+                    ));
+                }
+                let elems = &mut arr.elements;
                 if idx >= elems.len() {
                     elems.resize(idx + 1, JsValue::UNDEFINED);
                 }
@@ -4225,9 +4319,25 @@ impl Heap {
         let arr = self.get_array_mut(arr_id);
         arr.frozen = true;
         arr.length_writable = false;
+        arr.extensible = false;
         if let Some(extra) = self.get_array(arr_id).extra_props {
             self.object_freeze(extra);
         }
+        self.sync_array_view(arr_id);
+    }
+
+    /// Makes `arr_id` non-extensible (`Object.preventExtensions` on an array).
+    pub fn array_prevent_extensions(&mut self, arr_id: ArrId) {
+        let extra = match self.get_array(arr_id).extra_props {
+            Some(extra) => extra,
+            None => {
+                let extra = self.alloc_object();
+                self.get_array_mut(arr_id).extra_props = Some(extra);
+                extra
+            }
+        };
+        self.object_prevent_extensions(extra);
+        self.get_array_mut(arr_id).extensible = false;
         self.sync_array_view(arr_id);
     }
 
@@ -4969,8 +5079,8 @@ impl Heap {
         if let Some(fid) = val.as_func_id() {
             return !self.get_closure(fid).is_arrow;
         }
-        if val.is_native_fn() {
-            return true;
+        if let Some(nid) = val.as_native_fn_id() {
+            return self.native_fn(nid).is_constructor;
         }
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {
@@ -5116,6 +5226,9 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.error_proto));
         worklist.push(JsValue::from_obj_id(self.protos.iterator_proto));
+        for p in self.protos.iterator_kind_protos.all() {
+            worklist.push(JsValue::from_obj_id(p));
+        }
         worklist.push(JsValue::from_obj_id(self.protos.async_iterator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
@@ -5147,7 +5260,7 @@ impl Heap {
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
-        if let Some(oid) = self.object_ctor {
+        for oid in [self.object_ctor, self.iterator_ctor].into_iter().flatten() {
             worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.array_ctor {
@@ -5352,34 +5465,9 @@ impl Heap {
                                     ExoticObject::SetIterator { target, .. } => {
                                         worklist.push(JsValue::from_set_id(*target));
                                     }
-                                    ExoticObject::IteratorHelper(h) => match h.as_ref() {
-                                        IteratorHelperState::Map {
-                                            inner, callback, ..
-                                        }
-                                        | IteratorHelperState::Filter {
-                                            inner, callback, ..
-                                        } => {
-                                            worklist.push(*inner);
-                                            worklist.push(*callback);
-                                        }
-                                        IteratorHelperState::Take { inner, .. }
-                                        | IteratorHelperState::Drop { inner, .. }
-                                        | IteratorHelperState::Wrap { inner, .. } => {
-                                            worklist.push(*inner);
-                                        }
-                                        IteratorHelperState::FlatMap {
-                                            inner,
-                                            callback,
-                                            current_inner,
-                                            ..
-                                        } => {
-                                            worklist.push(*inner);
-                                            worklist.push(*callback);
-                                            if let Some(ci) = current_inner {
-                                                worklist.push(*ci);
-                                            }
-                                        }
-                                    },
+                                    ExoticObject::IteratorHelper(h) => {
+                                        h.trace(&mut worklist);
+                                    }
                                     ExoticObject::PromiseResolver {
                                         promise_id,
                                         already_resolved,
