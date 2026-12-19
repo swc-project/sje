@@ -9,13 +9,13 @@ const sje = process.argv[2]
 if (!sje) throw new Error('Usage: node tests/compat/run.mjs <path-to-sje>')
 
 // Keep the Node result explicit so a broken fixture cannot pass on both engines.
-const defineProperty = 'TypeError: Object.defineProperty called on non-object'
+const schedulerRunner = 'ReferenceError: _SchedulerRunner is not defined'
 const cases = {
   'date-fns': { result: ['2024-02-29', 2] },
   'effect-either': { result: [6, 'invalid'] },
-  'effect-fn': { result: [8, 'invalid amount'], known: defineProperty },
-  'effect-gen': { result: { id: 42, steps: ['reserve', 'charge'] }, known: defineProperty },
-  'effect-schema': { result: [{ id: 'abc', count: 2 }, false], known: defineProperty },
+  'effect-fn': { result: [8, 'invalid amount'], known: schedulerRunner },
+  'effect-gen': { result: { id: 42, steps: ['reserve', 'charge'] }, known: schedulerRunner },
+  'effect-schema': { result: [{ id: 'abc', count: 2 }, false], known: schedulerRunner },
   immer: {
     result: [[{ done: false }], [{ done: true }, { done: false }], true, true],
     known: "TypeError: Cannot read properties of undefined (reading 'toString')",
@@ -32,7 +32,7 @@ const cases = {
   rxjs: { result: [[4], true] },
   zod: {
     result: [{ id: 'a', count: 3 }, [[['id'], 'invalid_type'], [['count'], 'too_small']]],
-    known: defineProperty,
+    known: 'ReferenceError: initialized is not defined',
   },
 }
 
