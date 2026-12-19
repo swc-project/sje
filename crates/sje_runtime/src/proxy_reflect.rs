@@ -1061,8 +1061,9 @@ impl Heap {
                 .as_func_id()
                 .and_then(|fid| self.get_closure(fid).extra_props)
                 .or_else(|| self.aux_extra_props(target));
-            // A function's `length`, `name`, and `prototype` come first, in creation order;
-            // a redefined `name` keeps its position.
+            // A function's integer-index keys come first, in ascending order, then its
+            // `length`, `name`, and `prototype` in creation order; a redefined `name`
+            // keeps its position.
             let name_slot = if let Some(fid) = target.as_func_id() {
                 Some(self.get_closure(fid).name_slot)
             } else {
@@ -1078,6 +1079,19 @@ impl Heap {
                 }
                 _ => false,
             };
+            let extra_keys = match extra {
+                Some(extra) => self.object_own_all_keys_mut(extra),
+                None => Vec::new(),
+            };
+            if name_slot.is_some() {
+                let mut indices: Vec<(usize, StrId)> = extra_keys
+                    .iter()
+                    .filter_map(|&s| parse_canonical_array_index(self.get_str(s)).map(|i| (i, s)))
+                    .collect();
+                indices.sort_unstable_by_key(|&(i, _)| i);
+                keys.extend(indices.into_iter().map(|(_, s)| PropKey::Str(s)));
+            }
+            let index_count = keys.len();
             if name_slot.is_some() {
                 keys.push(PropKey::Str(self.well_known.length));
                 if name_first {
@@ -1093,10 +1107,13 @@ impl Heap {
             let Some(extra) = extra else {
                 return Ok(keys);
             };
-            for s in self.object_own_all_keys_mut(extra) {
+            for s in extra_keys {
                 // `extra_props` can also hold a built-in key, for example the field of
                 // `class C { static length = 7; }`; list each key once.
-                if keys[..builtin_count].contains(&PropKey::Str(s)) {
+                if keys[index_count..builtin_count].contains(&PropKey::Str(s))
+                    || (name_slot.is_some()
+                        && parse_canonical_array_index(self.get_str(s)).is_some())
+                {
                     continue;
                 }
                 keys.push(PropKey::Str(s));

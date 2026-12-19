@@ -375,6 +375,17 @@ mod tests {
         assert_eq!(out, "length|name|prototype,length|name|prototype");
 
         let out = run_js(
+            "function f() {}\nf.z = 1; f[10] = 2; f[0] = 3;\n[Reflect.ownKeys(f).join('|'), Object.getOwnPropertyNames(f).join('|')].join(',');",
+        );
+        assert_eq!(
+            out,
+            "0|10|length|name|prototype|z,0|10|length|name|prototype|z"
+        );
+
+        let out = run_js("const k = Object.keys; k[1] = 1; Reflect.ownKeys(k).join('|');");
+        assert_eq!(out, "1|length|name");
+
+        let out = run_js(
             "class C { static get name() { return 'g'; } static get x() { return 1; } }\n[C.name, C.x].join(',');",
         );
         assert_eq!(out, "g,1");
