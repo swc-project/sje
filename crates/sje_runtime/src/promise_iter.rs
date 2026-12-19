@@ -45,16 +45,11 @@ pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue 
 pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
     match err {
         JsError::Thrown(v) => v,
-        JsError::Runtime { kind, message } => {
-            let k = heap.intern(kind);
-            let m = heap.alloc_string(message);
-            let id = heap.alloc_error(k, m);
-            JsValue::from_err_id(id)
-        }
+        JsError::Runtime { kind, message } => heap.runtime_error_value(kind, message),
     }
 }
 
-/// Installs `Promise`, `AggregateError`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
+/// Installs `Promise`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
 /// `AsyncGenerator.prototype`, and `[Symbol.iterator]` on built-in prototypes.
 #[cold]
 pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
@@ -209,10 +204,6 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     let k_ctor = heap.well_known.constructor;
     heap.set_object_prop(promise_proto, k_ctor, JsValue::from_obj_id(promise_ctor));
     heap.set_global("Promise", JsValue::from_obj_id(promise_ctor));
-
-    // --- AggregateError ---
-    let agg_fn = heap.register_native_fn("AggregateError", 2, aggregate_error_ctor);
-    heap.set_global("AggregateError", JsValue::from_native_fn_id(agg_fn));
 
     // --- queueMicrotask ---
     let qm_fn = heap.register_native_fn("queueMicrotask", 1, builtin_queue_microtask);
@@ -2201,7 +2192,7 @@ fn async_generator_throw(
 }
 
 // ============================================================================
-// Native Built-in Callbacks: Promise, AggregateError, queueMicrotask
+// Native Built-in Callbacks: Promise, queueMicrotask
 // ============================================================================
 
 fn promise_resolver_invoke(
@@ -2875,35 +2866,11 @@ fn promise_any_reject_step(
 }
 
 fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue {
-    let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
-    heap.get_object_mut(obj).is_error = true;
-    let k_name = heap.well_known.name;
-    let k_msg = heap.well_known.message;
+    let msg = heap.alloc_string(msg.to_owned());
+    let obj = heap.alloc_error_object("AggregateError", Some(msg));
     let k_errors = heap.intern("errors");
-    let name_v = JsValue::from_str_id(heap.intern("AggregateError"));
-    let msg_v = JsValue::from_str_id(heap.alloc_string(msg.to_owned()));
-    heap.set_object_prop(obj, k_name, name_v);
-    heap.set_object_prop(obj, k_msg, msg_v);
-    heap.set_object_prop(obj, k_errors, errors);
+    heap.define_non_enumerable_prop(obj, k_errors, errors);
     JsValue::from_obj_id(obj)
-}
-
-fn aggregate_error_ctor(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let errors_vec =
-        heap.collect_iterable(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let arr = heap.alloc_array(errors_vec);
-    let msg = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_default();
-    Ok(make_aggregate_error(heap, JsValue::from_arr_id(arr), &msg))
 }
 
 fn builtin_queue_microtask(
