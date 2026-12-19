@@ -286,6 +286,63 @@ mod tests {
             None
         }
 
+        fn first_boundary_len_mismatch(needle: &[u8]) -> Option<(usize, usize, Option<usize>)> {
+            let lens = [
+                63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512,
+                513, 520,
+            ];
+            for hlen in lens {
+                if needle.len() > hlen {
+                    continue;
+                }
+                let empty_buf = vec![b'a'; hlen];
+                if simd_str::find_bytes(&empty_buf, needle).is_some() {
+                    return Some((hlen, usize::MAX, simd_str::find_bytes(&empty_buf, needle)));
+                }
+                let max_pos = hlen - needle.len();
+                for pos in [
+                    0,
+                    63.min(max_pos),
+                    64.min(max_pos),
+                    127.min(max_pos),
+                    128.min(max_pos),
+                    255.min(max_pos),
+                    256.min(max_pos),
+                    511.min(max_pos),
+                    max_pos,
+                ] {
+                    let mut buf = vec![b'a'; hlen];
+                    buf[pos..pos + needle.len()].copy_from_slice(needle);
+                    let got = simd_str::find_bytes(&buf, needle);
+                    if got != Some(pos) {
+                        return Some((hlen, pos, got));
+                    }
+                }
+            }
+            None
+        }
+
+        fn first_token_haystack_mismatch(
+            token_count: usize,
+            query_count: usize,
+            step: usize,
+        ) -> Option<(usize, Option<usize>, Option<usize>)> {
+            let haystack = (0..token_count)
+                .map(|i| format!("token-{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .into_bytes();
+            for i in 0..query_count {
+                let needle = format!("token-{}", i * step).into_bytes();
+                let expected = haystack.windows(needle.len()).position(|w| w == needle);
+                let got = simd_str::find_bytes(&haystack, &needle);
+                if got != expected {
+                    return Some((i, got, expected));
+                }
+            }
+            None
+        }
+
         let res = simd_str::find_byte(b"", b'x');
         assert_eq!(res, None);
 
@@ -422,6 +479,104 @@ mod tests {
         assert_eq!(res, Some(65_530));
 
         let res = find_bytes_in(65_537, &[(65_530, b"endmark")], b"absent!");
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"xy", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"xyz", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"wxyz", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"needle-123", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"zzzz", 540);
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"xy");
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"xyz");
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"token-1393");
+        assert_eq!(res, None);
+
+        let res = find_bytes_in(
+            300,
+            &[(0, b"n___t"), (6, b"n12xt"), (12, b"n12xt")],
+            b"n12xt",
+        );
+        assert_eq!(res, Some(6));
+
+        let res = find_bytes_in(
+            300,
+            &[
+                (10, b"tokXX-1393"),
+                (48, b"token-1392"),
+                (60, b"token-1393"),
+                (90, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(60));
+
+        let res = find_bytes_in(
+            300,
+            &[
+                (10, b"tokXX-1393"),
+                (70, b"tokYY-1393"),
+                (115, b"token-1393"),
+                (125, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(115));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (127, b"token-1392"),
+                (250, b"tokXX-1393"),
+                (255, b"token-1393"),
+                (511, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(255));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (250, b"tokXX-1393"),
+                (500, b"tokXX-1393"),
+                (512, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(512));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (250, b"tokXX-1393"),
+                (500, b"tokXX-1393"),
+                (511, b"tokYY-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, None);
+
+        let res = first_token_haystack_mismatch(1_500, 200, 7);
+        assert_eq!(res, None);
+
+        let res = first_token_haystack_mismatch(200, 220, 1);
         assert_eq!(res, None);
     }
 
