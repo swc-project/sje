@@ -160,6 +160,9 @@ pub struct NativeFnEntry {
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
+    /// Whether the function has a `[[Construct]]` internal method. Built-in methods
+    /// and other non-constructor functions do not.
+    pub is_constructor: bool,
 }
 
 impl std::fmt::Debug for NativeFnEntry {
@@ -3082,6 +3085,7 @@ impl Heap {
             arity,
             name_slot: FnNameSlot::Builtin,
             extra_props: None,
+            is_constructor: false,
         });
         id
     }
@@ -3111,12 +3115,18 @@ impl Heap {
 
     /// Registers a native function onto the global object.
     #[inline(never)]
-    pub(crate) fn register_global_fn(&mut self, name: &str, arity: u16, func: NativeFn) {
+    pub(crate) fn register_global_fn(
+        &mut self,
+        name: &str,
+        arity: u16,
+        func: NativeFn,
+    ) -> NativeFnId {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
         let val = JsValue::from_native_fn_id(id);
         self.set_global_by_id(key, val);
         self.set_object_prop(self.global_obj, key, val);
+        id
     }
 
     /// Registers a slice of native functions onto the global object.
@@ -4969,8 +4979,8 @@ impl Heap {
         if let Some(fid) = val.as_func_id() {
             return !self.get_closure(fid).is_arrow;
         }
-        if val.is_native_fn() {
-            return true;
+        if let Some(nid) = val.as_native_fn_id() {
+            return self.native_fn(nid).is_constructor;
         }
         if let Some(oid) = val.as_obj_id() {
             match self.get_object(oid).exotic() {

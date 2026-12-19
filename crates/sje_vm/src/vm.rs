@@ -16,7 +16,7 @@ use sje_runtime::{
     from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
-use sje_value::{FuncId, JsValue, ObjId, StrId};
+use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
 use smallvec::SmallVec;
 
 use crate::packed::{
@@ -4216,6 +4216,11 @@ impl Vm {
         args_start: u16,
         argc: u16,
     ) -> JsResult<()> {
+        if let Some(nid) = callee_val.as_native_fn_id()
+            && !heap.native_fn(nid).is_constructor
+        {
+            return Err(not_a_constructor(heap, nid));
+        }
         if let Some(oid) = callee_val.as_obj_id()
             && matches!(
                 heap.get_object(oid).exotic(),
@@ -6054,6 +6059,10 @@ impl JsInvoker for Vm {
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
             func(heap, self, JsValue::UNDEFINED, args)?
+        } else if let Some(nid) = target.as_native_fn_id()
+            && !heap.native_fn(nid).is_constructor
+        {
+            return Err(not_a_constructor(heap, nid));
         } else {
             self.invoke(heap, target, JsValue::UNDEFINED, args)?
         };
@@ -6072,6 +6081,13 @@ impl JsInvoker for Vm {
         }
         Ok(inst)
     }
+}
+
+/// Returns the `TypeError` for `new` on the non-constructor native function `nid`.
+#[cold]
+fn not_a_constructor(heap: &Heap, nid: NativeFnId) -> JsError {
+    let name = heap.get_str(heap.native_fn(nid).name);
+    JsError::type_error(format!("{name} is not a constructor"))
 }
 
 impl VmIc {
