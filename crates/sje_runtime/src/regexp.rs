@@ -9,7 +9,7 @@ use sje_value::{JsValue, ObjId, StrId, simd_str};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, PropKey},
+    heap::{Heap, JsInvoker, NativeCallSlots, PropKey},
 };
 
 /// Parsed RegExp flags bitmask.
@@ -2925,11 +2925,8 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     }
 
     let ctor = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
-    let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.init_builtin_function(ctor, NativeCallSlots::constructor(ctor_fn), Some(proto));
     install_method(heap, ctor, "escape", 1, regexp_escape);
     let species_key = PropKey::Sym(heap.well_known_symbols.species);
     define_getter(
@@ -2939,8 +2936,6 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
         "get [Symbol.species]",
         regexp_get_species,
     );
-    let k_ctor = heap.well_known.constructor;
-    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
     heap.set_global("RegExp", JsValue::from_obj_id(ctor));
 }
 

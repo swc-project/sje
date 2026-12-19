@@ -6,7 +6,7 @@ use sje_value::{ArrId, FuncId, JsValue, ObjId, StrId, format_js_number};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{FnNameSlot, Heap, JsInvoker, PropAttrs, PropKey, PropKind},
+    heap::{FnNameSlot, Heap, JsInvoker, NativeCallSlots, PropAttrs, PropKey, PropKind},
 };
 
 /// The kind of a class element that [`Heap::define_method_property`] defines.
@@ -2327,9 +2327,8 @@ impl Heap {
 pub fn install_proxy_and_reflect(heap: &mut Heap) {
     // --- Proxy ---
     let proxy_ctor = heap.alloc_object();
-    let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("Proxy", 2, proxy_ctor_fn);
-    heap.set_object_prop(proxy_ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.init_builtin_function(proxy_ctor, NativeCallSlots::constructor(ctor_fn), None);
     install_method(heap, proxy_ctor, "revocable", 2, proxy_revocable);
     heap.set_global("Proxy", JsValue::from_obj_id(proxy_ctor));
 
