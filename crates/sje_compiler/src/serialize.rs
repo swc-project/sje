@@ -1,8 +1,10 @@
 //! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
 
 use std::{
+    hint::cold_path,
     marker::PhantomData,
     mem::{ManuallyDrop, MaybeUninit},
+    num::NonZeroUsize,
     ptr,
 };
 
@@ -29,6 +31,7 @@ const BUF_SLACK_BYTES: usize = 16;
 const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
+const FAST_TAIL_MARGIN: usize = 11;
 const FUNC_HEADER_BYTES: usize = 19;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
@@ -661,60 +664,6 @@ unsafe fn write_function_proto(
     }
 }
 
-#[inline(never)]
-fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, DecodeErr> {
-    if cur.rest.len() < code_len {
-        return Err(DecodeErr::Eof);
-    }
-    if code_len == 0 {
-        return Ok(Vec::new());
-    }
-    const { assert!(!std::mem::needs_drop::<Instr>()) };
-    let mut code = Vec::<Instr>::with_capacity(code_len);
-    let start = cur.rest.as_ptr();
-    let mut p = start;
-    // SAFETY: `cur.rest.len()` bytes starting at `start` are within one allocation.
-    let end = unsafe { start.add(cur.rest.len()) };
-    let mut dst = code.as_mut_ptr();
-    // SAFETY: `code` has capacity >= `code_len`.
-    let dst_end = unsafe { dst.add(code_len) };
-
-    if cur.rest.len() >= MAX_INSTR_BYTES {
-        // SAFETY: `cur.rest.len() >= MAX_INSTR_BYTES`, so `end.sub(MAX_INSTR_BYTES) >= start`.
-        let fast_end = unsafe { end.sub(MAX_INSTR_BYTES) };
-        while dst < dst_end && p <= fast_end {
-            // SAFETY: `p <= end - MAX_INSTR_BYTES` guarantees `MAX_INSTR_BYTES` readable bytes,
-            // and `dst < dst_end` points into `code`'s spare capacity.
-            let buf = unsafe { &*p.cast::<[u8; MAX_INSTR_BYTES]>() };
-            let len = unsafe { decode_instr_into(buf, dst) };
-            if len == 0 {
-                return Err(DecodeErr::UnknownOpcode(buf[0]));
-            }
-            // SAFETY: `p <= end - MAX_INSTR_BYTES` and `len <= MAX_INSTR_BYTES`, so `p.add(len) <= end`.
-            p = unsafe { p.add(len) };
-            // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
-            dst = unsafe { dst.add(1) };
-        }
-    }
-
-    // SAFETY: `p` is within `start..=end`.
-    let consumed = unsafe { p.offset_from(start) as usize };
-    // SAFETY: `consumed <= cur.rest.len()`.
-    cur.rest = unsafe { cur.rest.get_unchecked(consumed..) };
-
-    if dst < dst_end {
-        // SAFETY: `dst..dst_end` lies within `code`'s allocated spare capacity.
-        unsafe {
-            decode_instr_tail_loop(&mut cur.rest, dst, dst_end)?;
-        }
-    }
-    // SAFETY: All `code_len` elements were initialized above and `Instr: Copy`.
-    unsafe {
-        code.set_len(code_len);
-    }
-    Ok(code)
-}
-
 type FunctionTablesAndCodeLen = (
     Vec<(u16, u16)>,
     Vec<UpvalueDesc>,
@@ -837,6 +786,53 @@ macro_rules! dispatch_op_shape {
     };
 }
 
+/// Dispatches an `.sjec` wire opcode (`u8`) to a little-endian decode shape handler.
+///
+/// Merges shapes with identical little-endian wire-to-memory copies and constant lengths
+/// (`u32` + `u16x2` -> 5 bytes, `u16x3` + `u32_u16` -> 7 bytes, `u16x2_u32` + `u16x4` -> 9 bytes),
+/// reducing the dense jump table from 15 to 12 targets while preserving compile-time constant
+/// lengths in every arm.
+#[cfg(target_endian = "little")]
+macro_rules! dispatch_le_decode_shape {
+    (
+        $op:expr,
+        empty => $empty:expr,
+        u16 => $u16:expr,
+        payload4 => $payload4:expr,
+        payload6 => $payload6:expr,
+        u16_u32 => $u16_u32:expr,
+        payload8 => $payload8:expr,
+        u16_u32_u16 => $u16_u32_u16:expr,
+        u16_u32_u16x2 => $u16_u32_u16x2:expr,
+        get_prop => $get_prop:expr,
+        set_prop => $set_prop:expr,
+        call_method => $call_method:expr,
+        rare => $rare:expr,
+        invalid => $invalid:expr $(,)?
+    ) => {{
+        #[allow(clippy::manual_range_patterns)]
+        match $op {
+            73 | 92 | 120 => $empty,
+            2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
+            | 113 => $u16,
+            7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 => $payload4,
+            9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
+            | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
+            | 111 | 115 | 116 | 118 => $payload6,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
+            110 => $u16_u32_u16,
+            68 | 94 => $u16_u32_u16x2,
+            58 => $get_prop,
+            59 => $set_prop,
+            67 => $call_method,
+            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            _ => $invalid,
+        }
+    }};
+}
+
 const fn shape_of_op(op: u8) -> InstrShape {
     dispatch_op_shape!(
         op,
@@ -903,6 +899,10 @@ const ENCODE_META: [u8; 256] = {
 const _: () = {
     assert!(std::mem::size_of::<Instr>() == 20);
     assert!(std::mem::align_of::<Instr>() == 4);
+    assert!(std::mem::size_of::<MaybeUninit<Instr>>() == 20);
+    assert!(std::mem::align_of::<MaybeUninit<Instr>>() == 4);
+    assert!(FAST_TAIL_MARGIN == 11);
+    assert!(FAST_TAIL_MARGIN <= MAX_INSTR_BYTES);
     assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
@@ -938,6 +938,40 @@ const _: () = {
                 let len = (expected & ENCODE_LEN_MASK) as usize;
                 assert!(len >= 1 && len <= MAX_INSTR_BYTES);
             }
+
+            let le_shape: u8 = dispatch_le_decode_shape!(
+                op as u8,
+                empty => 1,
+                u16 => 2,
+                payload4 => 3,
+                payload6 => 4,
+                u16_u32 => 5,
+                payload8 => 6,
+                u16_u32_u16 => 7,
+                u16_u32_u16x2 => 8,
+                get_prop => 9,
+                set_prop => 10,
+                call_method => 11,
+                rare => 12,
+                invalid => 0,
+            );
+            let expected_le_shape: u8 = match shape_of_op(op as u8) {
+                InstrShape::Invalid => 0,
+                InstrShape::Empty => 1,
+                InstrShape::U16 => 2,
+                InstrShape::U32 | InstrShape::U16x2 => 3,
+                InstrShape::U16x3 | InstrShape::U32U16 => 4,
+                InstrShape::U16U32 => 5,
+                InstrShape::U16x2U32 | InstrShape::U16x4 => 6,
+                InstrShape::U16U32U16 => 7,
+                InstrShape::U16U32U16x2 => 8,
+                InstrShape::GetProp => 9,
+                InstrShape::SetProp => 10,
+                InstrShape::CallMethod => 11,
+                InstrShape::Rare => 12,
+            };
+            assert!(le_shape == expected_le_shape);
+
             op += 1;
         }
     }
@@ -2115,20 +2149,30 @@ fn read_u32_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-#[cfg(target_endian = "little")]
 #[inline(always)]
-fn read_u64_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u64 {
-    debug_assert!(off + 8 <= MAX_INSTR_BYTES);
-    // SAFETY: Caller passes `off` with `off + 8 <= MAX_INSTR_BYTES`.
-    unsafe { buf.as_ptr().add(off).cast::<u64>().read_unaligned() }
+unsafe fn read_u16_ptr(p: *const u8, off: usize) -> u16 {
+    // SAFETY: Caller guarantees `off + 2` readable bytes starting at `p`.
+    u16::from_le(unsafe { p.add(off).cast::<u16>().read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u32_ptr(p: *const u8, off: usize) -> u32 {
+    // SAFETY: Caller guarantees `off + 4` readable bytes starting at `p`.
+    u32::from_le(unsafe { p.add(off).cast::<u32>().read_unaligned() })
 }
 
 #[cfg(target_endian = "little")]
 #[inline(always)]
-fn read_u128_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u128 {
-    debug_assert!(off + 16 <= MAX_INSTR_BYTES);
-    // SAFETY: Caller passes `off` with `off + 16 <= MAX_INSTR_BYTES`.
-    unsafe { buf.as_ptr().add(off).cast::<u128>().read_unaligned() }
+unsafe fn read_u64_ptr(p: *const u8, off: usize) -> u64 {
+    // SAFETY: Caller guarantees `off + 8` readable bytes starting at `p`.
+    unsafe { p.add(off).cast::<u64>().read_unaligned() }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn read_u128_ptr(p: *const u8, off: usize) -> u128 {
+    // SAFETY: Caller guarantees `off + 16` readable bytes starting at `p`.
+    unsafe { p.add(off).cast::<u128>().read_unaligned() }
 }
 
 #[inline(always)]
@@ -2181,7 +2225,17 @@ unsafe fn write_instr_u128(out: *mut u8, off: usize, v: u128) {
 
 #[cold]
 #[inline(never)]
-unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
+unsafe fn decode_rare_instr_into(
+    op: u8,
+    buf: &[u8; MAX_INSTR_BYTES],
+    dst: *mut Instr,
+) -> NonZeroUsize {
+    macro_rules! nz {
+        ($n:expr) => {
+            const { NonZeroUsize::new($n).unwrap() }
+        };
+    }
+
     let (instr, len) = match op {
         74 => (
             Instr::DefineAccessor {
@@ -2190,7 +2244,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 func: read_u16_at(buf, 5),
                 is_setter: buf[7] != 0,
             },
-            8,
+            nz!(8),
         ),
         87 => (
             Instr::DefinePrivate {
@@ -2200,7 +2254,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 val: read_u16_at(buf, 9),
                 kind: buf[11],
             },
-            12,
+            nz!(12),
         ),
         88 => (
             Instr::GetPrivate {
@@ -2209,7 +2263,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 brand: read_u16_at(buf, 5),
                 slot_id: read_u32_at(buf, 7),
             },
-            11,
+            nz!(11),
         ),
         89 => (
             Instr::SetPrivate {
@@ -2218,7 +2272,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 slot_id: read_u32_at(buf, 5),
                 val: read_u16_at(buf, 9),
             },
-            11,
+            nz!(11),
         ),
         90 => (
             Instr::HasPrivate {
@@ -2227,7 +2281,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 brand: read_u16_at(buf, 5),
                 slot_id: read_u32_at(buf, 7),
             },
-            11,
+            nz!(11),
         ),
         93 => (
             Instr::GetWithVar {
@@ -2236,14 +2290,14 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 limit: read_u16_at(buf, 7),
                 has_lexical: buf[9] != 0,
             },
-            10,
+            nz!(10),
         ),
         95 => (
             Instr::Dispose {
                 reg: read_u16_at(buf, 1),
                 is_async: buf[3] != 0,
             },
-            4,
+            nz!(4),
         ),
         97 => (
             Instr::CallWithThis {
@@ -2253,7 +2307,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 args_start: read_u16_at(buf, 7),
                 argc: read_u16_at(buf, 9),
             },
-            11,
+            nz!(11),
         ),
         119 => (
             Instr::DirectEval {
@@ -2263,7 +2317,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 argc: read_u16_at(buf, 7),
                 ctx: read_u32_at(buf, 9),
             },
-            13,
+            nz!(13),
         ),
         98 => (
             Instr::GetIterator {
@@ -2271,7 +2325,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 src: read_u16_at(buf, 3),
                 is_async: buf[5] != 0,
             },
-            6,
+            nz!(6),
         ),
         103 => (
             Instr::NewRegExp {
@@ -2279,7 +2333,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 pattern: read_u32_at(buf, 3),
                 flags: read_u32_at(buf, 7),
             },
-            11,
+            nz!(11),
         ),
         104 => (
             Instr::ImportModule {
@@ -2287,7 +2341,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 spec: read_u32_at(buf, 3),
                 is_json: buf[7] != 0,
             },
-            8,
+            nz!(8),
         ),
         109 => (
             Instr::ReexportBinding {
@@ -2295,7 +2349,7 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
                 ns: read_u16_at(buf, 5),
                 src_name: read_u32_at(buf, 7),
             },
-            11,
+            nz!(11),
         ),
         _ => unreachable!("non-rare opcode dispatched to decode_rare_instr_into"),
     };
@@ -2306,254 +2360,254 @@ unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut 
     len
 }
 
-/// Decodes one instruction from `buf` directly into `dst`, returning the encoded byte length
-/// (`1..=MAX_INSTR_BYTES`) or `0` if `buf[0]` is an unknown opcode.
+/// Decodes one instruction at `p` into `dst` and evaluates to its wire length (`1..=17`).
 ///
 /// Switching directly on `op` with explicit integer literals (no `..=` ranges) gives LLVM a
-/// single dense jump table pointing directly to 15 compact shape blocks while keeping each arm's
-/// byte length a compile-time constant so the CPU can speculate input pointer advancement.
+/// single dense jump table pointing directly to 12 compact shape blocks on little-endian targets
+/// while keeping each arm's byte length a compile-time constant so the CPU can speculate input
+/// pointer advancement.
 ///
-/// # Safety
-/// `dst` must be valid for writes.
-#[inline(always)]
-unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
-    let op = buf[0];
-    let out = dst.cast::<u8>();
-    // SAFETY: Caller guarantees `dst` is valid for writes and compile-time assertions verify
-    // every opcode's tag and RFC-2195 payload offsets. On little-endian targets, multi-field
-    // shapes whose wire layout matches the in-memory `Instr` layout copy 4/8/16 bytes directly
-    // into `out[4..]` (trailing bytes land only in verified enum padding within `size_of::<Instr>()
-    // == 20`), while keeping the single dense jump table and compile-time byte lengths.
-    #[cfg(target_endian = "little")]
-    unsafe {
-        dispatch_op_shape!(
+/// The eight `<= 11`-byte shapes read at most `FAST_TAIL_MARGIN` (`11`) bytes starting at `p`.
+/// The four wider shapes (`get_prop`, `set_prop`, `call_method`, `rare`) execute `$check_wide`
+/// before reading beyond byte 11, and unknown opcodes execute `$on_invalid` directly so the hot
+/// decode loop needs no per-instruction `len == 0` branch.
+#[cfg(target_endian = "little")]
+macro_rules! decode_instr_step {
+    (
+        $p:expr,
+        $dst:expr,
+        check_wide => $check_wide:expr,
+        on_invalid => |$invalid_op:ident| $on_invalid:expr $(,)?
+    ) => {{
+        let p: *const u8 = $p;
+        let dst: *mut Instr = $dst;
+        let op = *p;
+        let out = dst.cast::<u8>();
+        dispatch_le_decode_shape!(
             op,
             empty => {
                 write_instr_tag(out, op);
-                1
+                1usize
             },
             u16 => {
-                let a = read_u16_at(buf, 1);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, a as u32);
-                3
+                let a = read_u16_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                3usize
             },
-            u32 => {
-                let a = read_u32_at(buf, 1);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, a);
-                5
+            payload4 => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                5usize
             },
-            u16x2 => {
-                let ab = read_u32_at(buf, 1);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, ab);
-                5
-            },
-            u16x3 => {
-                let payload = read_u64_at(buf, 1);
+            payload6 => {
+                let payload = read_u64_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u64(out, 4, payload);
-                7
+                7usize
             },
             u16_u32 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u32_at(buf, 3);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, a as u32);
-                write_instr_u32(out, 8, b);
-                7
+                let ab = read_u64_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, (ab >> 16) as u32);
+                7usize
             },
-            u32_u16 => {
-                let payload = read_u64_at(buf, 1);
+            payload8 => {
+                let payload = read_u64_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u64(out, 4, payload);
-                7
-            },
-            u16x2_u32 => {
-                let payload = read_u64_at(buf, 1);
-                write_instr_tag(out, op);
-                write_instr_u64(out, 4, payload);
-                9
-            },
-            u16x4 => {
-                let payload = read_u64_at(buf, 1);
-                write_instr_tag(out, op);
-                write_instr_u64(out, 4, payload);
-                9
+                9usize
             },
             u16_u32_u16 => {
-                let a = read_u16_at(buf, 1);
-                let bc = read_u64_at(buf, 3);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, a as u32);
-                write_instr_u64(out, 8, bc);
-                9
+                let abc = read_u64_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | (abc << 32));
+                write_instr_u64(out, 8, abc >> 16);
+                9usize
             },
             u16_u32_u16x2 => {
-                let a = read_u16_at(buf, 1);
-                let bcd = read_u64_at(buf, 3);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, a as u32);
+                let a = read_u16_ptr(p, 1);
+                let bcd = read_u64_ptr(p, 3);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
                 write_instr_u64(out, 8, bcd);
-                11
+                11usize
             },
             get_prop => {
-                let payload = read_u128_at(buf, 1);
+                $check_wide;
+                let payload = read_u128_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u128(out, 4, payload);
-                13
+                13usize
             },
             set_prop => {
-                let obj = read_u16_at(buf, 1);
-                let kv = read_u64_at(buf, 3);
-                let ic = read_u32_at(buf, 9);
-                write_instr_tag(out, op);
-                write_instr_u32(out, 4, obj as u32);
-                write_instr_u64(out, 8, kv);
+                $check_wide;
+                let okv = read_u64_ptr(p, 1);
+                let ic = read_u32_ptr(p, 9);
+                write_instr_u64(out, 0, (op as u64) | (okv << 32));
+                write_instr_u64(out, 8, okv >> 16);
                 write_instr_u32(out, 16, ic);
-                13
+                13usize
             },
             call_method => {
-                let payload = read_u128_at(buf, 1);
+                $check_wide;
+                let payload = read_u128_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u128(out, 4, payload);
-                17
+                17usize
             },
-            rare => decode_rare_instr_into(op, buf, dst),
-            invalid => 0,
+            rare => {
+                $check_wide;
+                let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
+                decode_rare_instr_into(op, buf, dst).get()
+            },
+            invalid => {
+                let $invalid_op = op;
+                $on_invalid
+            },
         )
-    }
+    }};
+}
 
-    #[cfg(not(target_endian = "little"))]
-    unsafe {
+#[cfg(not(target_endian = "little"))]
+macro_rules! decode_instr_step {
+    (
+        $p:expr,
+        $dst:expr,
+        check_wide => $check_wide:expr,
+        on_invalid => |$invalid_op:ident| $on_invalid:expr $(,)?
+    ) => {{
+        let p: *const u8 = $p;
+        let dst: *mut Instr = $dst;
+        let op = *p;
+        let out = dst.cast::<u8>();
         dispatch_op_shape!(
             op,
             empty => {
                 write_instr_tag(out, op);
-                1
+                1usize
             },
             u16 => {
-                let a = read_u16_at(buf, 1);
+                let a = read_u16_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
-                3
+                3usize
             },
             u32 => {
-                let a = read_u32_at(buf, 1);
+                let a = read_u32_ptr(p, 1);
                 write_instr_tag(out, op);
                 write_instr_u32(out, 4, a);
-                5
+                5usize
             },
             u16x2 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
-                5
+                5usize
             },
             u16x3 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
-                let c = read_u16_at(buf, 5);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
                 write_instr_u16(out, 8, c);
-                7
+                7usize
             },
             u16_u32 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u32_at(buf, 3);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u32(out, 8, b);
-                7
+                7usize
             },
             u32_u16 => {
-                let a = read_u32_at(buf, 1);
-                let b = read_u16_at(buf, 5);
+                let a = read_u32_ptr(p, 1);
+                let b = read_u16_ptr(p, 5);
                 write_instr_tag(out, op);
                 write_instr_u32(out, 4, a);
                 write_instr_u16(out, 8, b);
-                7
+                7usize
             },
             u16x2_u32 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
-                let c = read_u32_at(buf, 5);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
                 write_instr_u32(out, 8, c);
-                9
+                9usize
             },
             u16x4 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
-                let c = read_u16_at(buf, 5);
-                let d = read_u16_at(buf, 7);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                let d = read_u16_ptr(p, 7);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
                 write_instr_u16(out, 8, c);
                 write_instr_u16(out, 10, d);
-                9
+                9usize
             },
             u16_u32_u16 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u32_at(buf, 3);
-                let c = read_u16_at(buf, 7);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u32(out, 8, b);
                 write_instr_u16(out, 12, c);
-                9
+                9usize
             },
             u16_u32_u16x2 => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u32_at(buf, 3);
-                let c = read_u16_at(buf, 7);
-                let d = read_u16_at(buf, 9);
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                let d = read_u16_ptr(p, 9);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u32(out, 8, b);
                 write_instr_u16(out, 12, c);
                 write_instr_u16(out, 14, d);
-                11
+                11usize
             },
             get_prop => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
-                let c = read_u32_at(buf, 5);
-                let d = read_u32_at(buf, 9);
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                let d = read_u32_ptr(p, 9);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
                 write_instr_u32(out, 8, c);
                 write_instr_u32(out, 12, d);
-                13
+                13usize
             },
             set_prop => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u32_at(buf, 3);
-                let c = read_u16_at(buf, 7);
-                let d = read_u32_at(buf, 9);
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                let d = read_u32_ptr(p, 9);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u32(out, 8, b);
                 write_instr_u16(out, 12, c);
                 write_instr_u32(out, 16, d);
-                13
+                13usize
             },
             call_method => {
-                let a = read_u16_at(buf, 1);
-                let b = read_u16_at(buf, 3);
-                let c = read_u32_at(buf, 5);
-                let d = read_u16_at(buf, 9);
-                let e = read_u16_at(buf, 11);
-                let f = read_u32_at(buf, 13);
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                let d = read_u16_ptr(p, 9);
+                let e = read_u16_ptr(p, 11);
+                let f = read_u32_ptr(p, 13);
                 write_instr_tag(out, op);
                 write_instr_u16(out, 4, a);
                 write_instr_u16(out, 6, b);
@@ -2561,18 +2615,117 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
                 write_instr_u16(out, 12, d);
                 write_instr_u16(out, 14, e);
                 write_instr_u32(out, 16, f);
-                17
+                17usize
             },
-            rare => decode_rare_instr_into(op, buf, dst),
-            invalid => 0,
+            rare => {
+                $check_wide;
+                let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
+                decode_rare_instr_into(op, buf, dst).get()
+            },
+            invalid => {
+                let $invalid_op = op;
+                $on_invalid
+            },
         )
+    }};
+}
+
+/// Decodes one instruction from `buf` directly into `dst`, returning its non-zero encoded byte
+/// length (`1..=MAX_INSTR_BYTES`) or `None` if `buf[0]` is an unknown opcode.
+///
+/// # Safety
+/// `dst` must be valid for writes.
+#[inline(always)]
+unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> Option<NonZeroUsize> {
+    // SAFETY: `buf` provides `MAX_INSTR_BYTES` readable bytes, `dst` is valid for writes,
+    // compile-time assertions verify every opcode's tag and RFC-2195 payload offsets, and every
+    // valid arm produces a non-zero length in `1..=MAX_INSTR_BYTES`.
+    unsafe {
+        let len = decode_instr_step!(
+            buf.as_ptr(),
+            dst,
+            check_wide => {},
+            on_invalid => |_op| return None,
+        );
+        Some(NonZeroUsize::new_unchecked(len))
     }
+}
+
+#[inline(never)]
+fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, DecodeErr> {
+    if cur.rest.len() < code_len {
+        return Err(DecodeErr::Eof);
+    }
+    if code_len == 0 {
+        return Ok(Vec::new());
+    }
+    const { assert!(!std::mem::needs_drop::<Instr>()) };
+    let mut code = Vec::<Instr>::with_capacity(code_len);
+    let start = cur.rest.as_ptr();
+    let mut p = start;
+    // SAFETY: `cur.rest.len()` bytes starting at `start` are within one allocation.
+    let end = unsafe { start.add(cur.rest.len()) };
+    let mut dst = code.as_mut_ptr();
+    // SAFETY: `code` has capacity >= `code_len`.
+    let dst_end = unsafe { dst.add(code_len) };
+
+    if cur.rest.len() >= FAST_TAIL_MARGIN {
+        // SAFETY: `cur.rest.len() >= FAST_TAIL_MARGIN`, so `end.sub(FAST_TAIL_MARGIN) >= start`.
+        let fast_end = unsafe { end.sub(FAST_TAIL_MARGIN) };
+        while dst < dst_end && p <= fast_end {
+            // SAFETY: `p <= end - FAST_TAIL_MARGIN` guarantees `FAST_TAIL_MARGIN` (`11`) readable
+            // bytes for all `<= 11`-byte shapes, the four `> 11`-byte shapes check
+            // `(end as usize - p as usize) < MAX_INSTR_BYTES` before reading beyond 11 bytes,
+            // and `dst < dst_end` points into `code`'s spare capacity.
+            let len = unsafe {
+                decode_instr_step!(
+                    p,
+                    dst,
+                    check_wide => {
+                        if (end as usize - p as usize) < MAX_INSTR_BYTES {
+                            cold_path();
+                            break;
+                        }
+                    },
+                    on_invalid => |op| {
+                        cold_path();
+                        return Err(DecodeErr::UnknownOpcode(op));
+                    },
+                )
+            };
+            // SAFETY: `len <= FAST_TAIL_MARGIN` for normal shapes (`p <= end - FAST_TAIL_MARGIN`)
+            // and `len <= MAX_INSTR_BYTES` for wide shapes (which checked
+            // `end - p >= MAX_INSTR_BYTES`), so `p.add(len) <= end`.
+            p = unsafe { p.add(len) };
+            // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
+            dst = unsafe { dst.add(1) };
+        }
+    }
+
+    // SAFETY: `p` is within `start..=end`.
+    let consumed = unsafe { p.offset_from(start) as usize };
+    // SAFETY: `consumed <= cur.rest.len()`.
+    cur.rest = unsafe { cur.rest.get_unchecked(consumed..) };
+
+    if dst < dst_end {
+        // SAFETY: `dst..dst_end` lies within `code`'s allocated spare capacity, and exiting the
+        // fast loop guarantees `cur.rest.len() < MAX_INSTR_BYTES`.
+        unsafe {
+            decode_instr_tail_loop(&mut cur.rest, dst, dst_end)?;
+        }
+    }
+    // SAFETY: All `code_len` elements were initialized above and `Instr: Copy`.
+    unsafe {
+        code.set_len(code_len);
+    }
+    Ok(code)
 }
 
 /// Decodes the remaining tail instructions (`rest.len() < MAX_INSTR_BYTES`) into `dst..dst_end`.
 ///
 /// # Safety
 /// `dst..dst_end` must be valid for writes and `dst <= dst_end`.
+#[cold]
 #[inline(never)]
 unsafe fn decode_instr_tail_loop(
     rest: &mut &[u8],
@@ -2622,11 +2775,10 @@ unsafe fn decode_instr_tail_loop(
         // SAFETY: `off < rem <= MAX_INSTR_BYTES - 1`, so `off + MAX_INSTR_BYTES <= TAIL_BUF_LEN`.
         let buf = unsafe { &*tmp.as_ptr().add(off).cast::<[u8; MAX_INSTR_BYTES]>() };
         // SAFETY: Caller guarantees `dst..dst_end` is valid for writes.
-        let len = unsafe { decode_instr_into(buf, dst) };
-        if len == 0 {
+        let Some(len) = (unsafe { decode_instr_into(buf, dst) }) else {
             return Err(DecodeErr::UnknownOpcode(buf[0]));
-        }
-        off += len;
+        };
+        off += len.get();
         if off > rem {
             return Err(DecodeErr::Eof);
         }
@@ -2646,11 +2798,10 @@ fn decode_instr_tail(cur: &mut Reader<'_>) -> Result<Instr, DecodeErr> {
     unsafe {
         if cur.rest.len() >= MAX_INSTR_BYTES {
             let buf = &*cur.rest.as_ptr().cast::<[u8; MAX_INSTR_BYTES]>();
-            let len = decode_instr_into(buf, dst);
-            if len == 0 {
+            let Some(len) = decode_instr_into(buf, dst) else {
                 return Err(DecodeErr::UnknownOpcode(buf[0]));
-            }
-            cur.rest = cur.rest.get_unchecked(len..);
+            };
+            cur.rest = cur.rest.get_unchecked(len.get()..);
         } else {
             decode_instr_tail_loop(&mut cur.rest, dst, dst.add(1))?;
         }
@@ -5718,5 +5869,290 @@ mod tests {
             ])));
             assert_module_roundtrip(&module_with_function(empty_tables_function(vec![sample])));
         }
+    }
+
+    #[test]
+    fn decode_code_tail_boundaries() {
+        const PREFIX: Instr = Instr::LoadInt {
+            dst: 7,
+            imm: -123_456,
+        };
+        const TAIL_RET: Instr = Instr::Return { val: 42 };
+
+        fn assert_instr_boundaries(sample: Instr) {
+            let prefix_bytes = encode_single_instr(PREFIX);
+            let encoded = encode_single_instr(sample);
+            for rem in 0..=20 {
+                // Standalone instruction with exact remaining byte count `rem`.
+                let mut buf = Vec::with_capacity(rem);
+                if rem < encoded.len() {
+                    buf.extend_from_slice(&encoded[..rem]);
+                    let mut cur = Reader { rest: &buf };
+                    assert_eq!(decode_code(&mut cur, 1), Err(DecodeErr::Eof));
+                } else {
+                    buf.extend_from_slice(&encoded);
+                    buf.resize(rem, 0xff);
+                    let mut cur = Reader { rest: &buf };
+                    assert_eq!(decode_code(&mut cur, 1), Ok(vec![sample]));
+                    assert_eq!(cur.rest.len(), rem - encoded.len());
+                }
+
+                // Prefix + sample so the fast loop advances into `sample` with `rem` bytes left.
+                let mut prefixed = Vec::with_capacity(prefix_bytes.len() + rem);
+                prefixed.extend_from_slice(&prefix_bytes);
+                if rem < encoded.len() {
+                    prefixed.extend_from_slice(&encoded[..rem]);
+                    let mut cur = Reader { rest: &prefixed };
+                    assert_eq!(decode_code(&mut cur, 2), Err(DecodeErr::Eof));
+                } else {
+                    prefixed.extend_from_slice(&encoded);
+                    prefixed.resize(prefix_bytes.len() + rem, 0xff);
+                    let mut cur = Reader { rest: &prefixed };
+                    assert_eq!(decode_code(&mut cur, 2), Ok(vec![PREFIX, sample]));
+                    assert_eq!(cur.rest.len(), rem - encoded.len());
+                }
+            }
+        }
+
+        fn assert_wide_then_ret_boundaries(wide: Instr) {
+            let prefix_bytes = encode_single_instr(PREFIX);
+            let mut pair = encode_single_instr(wide);
+            pair.extend_from_slice(&encode_single_instr(TAIL_RET));
+            for rem in 0..=20 {
+                let mut buf = Vec::with_capacity(prefix_bytes.len() + rem);
+                buf.extend_from_slice(&prefix_bytes);
+                if rem < pair.len() {
+                    buf.extend_from_slice(&pair[..rem]);
+                    let mut cur = Reader { rest: &buf };
+                    assert_eq!(decode_code(&mut cur, 3), Err(DecodeErr::Eof));
+                } else {
+                    buf.extend_from_slice(&pair);
+                    buf.resize(prefix_bytes.len() + rem, 0xaa);
+                    let mut cur = Reader { rest: &buf };
+                    assert_eq!(decode_code(&mut cur, 3), Ok(vec![PREFIX, wide, TAIL_RET]));
+                    assert_eq!(cur.rest.len(), rem - pair.len());
+                }
+            }
+        }
+
+        fn assert_unknown_opcode_boundaries(bad_op: u8) {
+            let prefix_bytes = encode_single_instr(PREFIX);
+            for rem in 1..=20 {
+                let mut buf = vec![0xffu8; rem];
+                buf[0] = bad_op;
+                let mut cur = Reader { rest: &buf };
+                assert_eq!(
+                    decode_code(&mut cur, 1),
+                    Err(DecodeErr::UnknownOpcode(bad_op))
+                );
+
+                let mut prefixed = prefix_bytes.clone();
+                prefixed.extend_from_slice(&buf);
+                let mut cur = Reader { rest: &prefixed };
+                assert_eq!(
+                    decode_code(&mut cur, 2),
+                    Err(DecodeErr::UnknownOpcode(bad_op))
+                );
+            }
+        }
+
+        // empty (1)
+        assert_instr_boundaries(Instr::Nop);
+
+        assert_instr_boundaries(Instr::PopWith);
+
+        // u16 (3)
+        assert_instr_boundaries(Instr::Return { val: 0x1234 });
+
+        // u32 (5) & u16x2 (5)
+        assert_instr_boundaries(Instr::Jump {
+            target: 0x1234_5678,
+        });
+
+        assert_instr_boundaries(Instr::Move {
+            dst: 0x1234,
+            src: 0x5678,
+        });
+
+        // u16x3 (7) & u32_u16 (7)
+        assert_instr_boundaries(Instr::Add {
+            dst: 0x1234,
+            lhs: 0x5678,
+            rhs: 0x9abc,
+        });
+
+        assert_instr_boundaries(Instr::SetGlobal {
+            name: 0x1234_5678,
+            src: 0x9abc,
+        });
+
+        // u16_u32 (7)
+        assert_instr_boundaries(Instr::LoadConst {
+            dst: 0x1234,
+            idx: 0x5678_9abc,
+        });
+
+        // u16x2_u32 (9) & u16x4 (9)
+        assert_instr_boundaries(Instr::LtJumpFalse {
+            lhs: 0x1234,
+            rhs: 0x5678,
+            target: 0x9abc_def0,
+        });
+
+        assert_instr_boundaries(Instr::Call {
+            dst: 0x1234,
+            callee: 0x5678,
+            args_start: 0x9abc,
+            argc: 0xdef0,
+        });
+
+        // u16_u32_u16 (9)
+        assert_instr_boundaries(Instr::DefineOwnProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+        });
+
+        // u16_u32_u16x2 (11)
+        assert_instr_boundaries(Instr::CallKnown {
+            dst: 0x1234,
+            proto_id: 0x5678_9abc,
+            args_start: 0xdef0,
+            argc: 0x1357,
+        });
+
+        // >11-byte shapes: get_prop (13), set_prop (13), call_method (17)
+        assert_instr_boundaries(Instr::GetProp {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            ic: 0x1357_9bdf,
+        });
+
+        assert_instr_boundaries(Instr::SetProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+            ic: 0x1357_9bdf,
+        });
+
+        assert_instr_boundaries(Instr::CallMethod {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            args_start: 0x1357,
+            argc: 0x9bdf,
+            ic: 0x2468_ace0,
+        });
+
+        // rare shapes across wire lengths 4, 6, 8, 10, 11, 12, 13
+        assert_instr_boundaries(Instr::Dispose {
+            reg: 0x1234,
+            is_async: true,
+        });
+
+        assert_instr_boundaries(Instr::GetIterator {
+            dst: 0x1234,
+            src: 0x5678,
+            is_async: true,
+        });
+
+        assert_instr_boundaries(Instr::DefineAccessor {
+            obj: 0x1234,
+            key: 0x5678,
+            func: 0x9abc,
+            is_setter: true,
+        });
+
+        assert_instr_boundaries(Instr::GetWithVar {
+            dst: 0x1234,
+            name: 0x5678_9abc,
+            limit: 0xdef0,
+            has_lexical: true,
+        });
+
+        assert_instr_boundaries(Instr::NewRegExp {
+            dst: 0x1234,
+            pattern: 0x5678_9abc,
+            flags: 0xdef0_1357,
+        });
+
+        assert_instr_boundaries(Instr::DefinePrivate {
+            obj: 0x1234,
+            brand: 0x5678,
+            slot_id: 0x9abc_def0,
+            val: 0x1357,
+            kind: 2,
+        });
+
+        assert_instr_boundaries(Instr::DirectEval {
+            dst: 0x1234,
+            callee: 0x5678,
+            args_start: 0x9abc,
+            argc: 0xdef0,
+            ctx: 0x1357_9bdf,
+        });
+
+        // Wide/rare instruction breaking out of fast loop at `rem` in `11..=16` followed by
+        // another instruction decoded in `decode_instr_tail_loop`.
+        assert_wide_then_ret_boundaries(Instr::GetProp {
+            dst: 1,
+            obj: 2,
+            key: 3,
+            ic: 4,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::SetProp {
+            obj: 1,
+            key: 2,
+            val: 3,
+            ic: 4,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::Dispose {
+            reg: 9,
+            is_async: false,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DefineAccessor {
+            obj: 1,
+            key: 2,
+            func: 3,
+            is_setter: true,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::NewRegExp {
+            dst: 1,
+            pattern: 2,
+            flags: 3,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DefinePrivate {
+            obj: 1,
+            brand: 2,
+            slot_id: 3,
+            val: 4,
+            kind: 1,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DirectEval {
+            dst: 1,
+            callee: 2,
+            args_start: 3,
+            argc: 4,
+            ctx: 5,
+        });
+
+        // Unknown opcodes across every remaining length `0..=20` (fast path and tail path).
+        let mut empty_cur = Reader { rest: &[] };
+        assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
+
+        assert_unknown_opcode_boundaries(121);
+
+        assert_unknown_opcode_boundaries(122);
+
+        assert_unknown_opcode_boundaries(200);
+
+        assert_unknown_opcode_boundaries(255);
     }
 }

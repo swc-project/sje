@@ -2334,7 +2334,7 @@ mod tests {
         assert!(fib_ir.contains("iconst.i64 -1"));
         assert!(!fib_ir.contains("-0x8000_0000_0000_0000"));
         assert!(fib_ir.contains("icmp slt"));
-        assert_eq!(fib_ir.matches("call fn").count(), 3);
+        assert_eq!(fib_ir.matches("call fn").count(), 1);
 
         let (vm, aot) = run_both_pure_i32("function id(x) { return x; }\nid(-1);");
         assert_eq!(vm, "-1");
@@ -2397,6 +2397,159 @@ mod tests {
         );
         assert_eq!(vm, "6500000000");
         assert_eq!(vm, aot);
+    }
+
+    fn assert_pure_i32_range_error_parity(src: &str) {
+        let module = compile_source(src, "pure_i32_range_err.js").unwrap();
+        assert!(codegen::is_pure_int_eligible(
+            &module,
+            1,
+            &module.functions[1]
+        ));
+        let mut vm_heap = Heap::new();
+        let mut vm = Vm::new(module.clone(), &mut vm_heap);
+        let vm_err = vm.run(&mut vm_heap).unwrap_err();
+        assert!(matches!(
+            vm_err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_all_native(&module, &engine);
+        let mut aot_heap = Heap::new();
+        let mut aot_vm = Vm::new(module, &mut aot_heap);
+        let aot_err = engine.execute(&mut aot_vm, &mut aot_heap).unwrap_err();
+        assert!(matches!(
+            aot_err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(native_roots_unlinked(&mut aot_heap));
+    }
+
+    #[test]
+    fn pure_i32_tail_and_accum_loop_parity() {
+        let count_down_ir =
+            pure_i32_ir("function countDown(n) { if (n <= 0) return 0; return countDown(n - 1); }");
+        assert_eq!(count_down_ir.matches("call fn").count(), 0);
+        assert!(!count_down_ir.contains("sadd_overflow"));
+
+        let sum_to_ir =
+            pure_i32_ir("function sumTo(n) { if (n <= 0) return 0; return n + sumTo(n - 1); }");
+        assert_eq!(sum_to_ir.matches("call fn").count(), 0);
+        assert!(sum_to_ir.contains("sadd_overflow"));
+
+        let inf_ir = pure_i32_ir("function inf(n) { return 1 + inf(n); }");
+        assert_eq!(inf_ir.matches("call fn").count(), 0);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n[fib(0), fib(1), fib(2), fib(10), fib(25)].join(',');",
+        );
+        assert_eq!(vm, "0,1,1,55,75025");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fibLe(n) { if (n <= 1) return n; return fibLe(n - 1) + fibLe(n - 2); }\n[fibLe(0), fibLe(1), fibLe(10)].join(',');",
+        );
+        assert_eq!(vm, "0,1,55");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function constBase(n) { if (n < 2) return 5; return constBase(n - 1) + constBase(n - 2); }\nconstBase(6);",
+        );
+        assert_eq!(vm, "65");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function pairRec(a, b) { if (a < b) return a; return pairRec(a - 1, b) + pairRec(a - 2, b); }\npairRec(7, 3);",
+        );
+        assert_eq!(vm, "21");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function countDown(n) { if (n <= 0) return 0; return countDown(n - 1); }\n[countDown(0), countDown(10), countDown(5000)].join(',');",
+        );
+        assert_eq!(vm, "0,0,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumTo(n) { if (n <= 0) return 0; return n + sumTo(n - 1); }\n[sumTo(0), sumTo(100), sumTo(5000)].join(',');",
+        );
+        assert_eq!(vm, "0,5050,12502500");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumBig(n) { if (n < 1) return 0; return 1000000000 + sumBig(n - 1); }\nsumBig(5);",
+        );
+        assert_eq!(vm, "5000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumScaled(n) { if (n < 1) return 0; return n * 1000000 + sumScaled(n - 1); }\nsumScaled(100);",
+        );
+        assert_eq!(vm, "5050000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function incRec(n) { if (n < 1) return 3; return incRec(n - 1) + 1; }\nincRec(100);",
+        );
+        assert_eq!(vm, "103");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function decRec(n) { if (n < 1) return 50; return decRec(n - 1) - 1; }\ndecRec(100);",
+        );
+        assert_eq!(vm, "-50");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sharedRet(n) { let r = 0; if (n < 2) { r = n; } else { r = sharedRet(n - 1) + sharedRet(n - 2); } return r; }\nsharedRet(12);",
+        );
+        assert_eq!(vm, "144");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mixedPos(n) { if (n < 1) return -2000000000; return 1500000000 + mixedPos(n - 1); }\nmixedPos(2);",
+        );
+        assert_eq!(vm, "1000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mixedNeg(n) { if (n < 1) return 2000000000; return -1500000000 + mixedNeg(n - 1); }\nmixedNeg(2);",
+        );
+        assert_eq!(vm, "-1000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function alt(n, s) { if (n < 1) return 2000000000; return s + alt(n - 1, -s); }\nalt(4, 1500000000);",
+        );
+        assert_eq!(vm, "2000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function dbl(n) { if (n < 1) return 1; let x = dbl(n - 1); return x + x; }\ndbl(10);",
+        );
+        assert_eq!(vm, "1024");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function wrap(n) { if (n < 1) return 0; return (1000000000 + wrap(n - 1)) | 0; }\nwrap(3);",
+        );
+        assert_eq!(vm, "-1294967296");
+        assert_eq!(vm, aot);
+
+        assert_pure_i32_range_error_parity("function inf(n) { return 1 + inf(n); }\ninf(0);");
+
+        assert_pure_i32_range_error_parity("function inf(n) { return inf(n); }\ninf(0);");
+
+        assert_pure_i32_range_error_parity(
+            "function countDown(n) { if (n <= 0) return 0; return countDown(n - 1); }\ncountDown(15000);",
+        );
     }
 
     fn run_both_with_instr(
@@ -3209,6 +3362,104 @@ mod tests {
         assert!(native_roots_unlinked(&mut heap));
     }
 
+    fn inspect_pure_ctor_compile(src: &str, name: &str) -> (bool, usize, usize) {
+        let module = compile_source(src, "pure_ctor_fast.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        let proto = module
+            .functions
+            .iter()
+            .find(|p| module.strings[p.name_str as usize] == name)
+            .unwrap();
+        (
+            codegen::is_pure_ctor_proto(&module, proto),
+            engine.compiled_count,
+            engine.total_count,
+        )
+    }
+
+    #[test]
+    fn pure_ctor_fast_compile_and_fallback_parity() {
+        let (is_pure, compiled, total) = inspect_pure_ctor_compile(
+            "function Point(x, y) { this.x = x; this.y = y; }\nnew Point(1, 2);",
+            "Point",
+        );
+        assert!(is_pure);
+        assert_eq!(compiled, total);
+
+        let (is_pure, compiled, total) = inspect_pure_ctor_compile(
+            "function Tagged(a) { this.a = a; this.k = 'ok'; this.n = 42; this.f = true; return this; }\nnew Tagged(7);",
+            "Tagged",
+        );
+        assert!(is_pure);
+        assert_eq!(compiled, total);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function ProtoKey(x) { this.__proto__ = x; }", "ProtoKey");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function Dup(x, y) { this.x = x; this.x = y; }", "Dup");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function Five(a, b, c, d, e) { this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; }",
+            "Five",
+        );
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function Loopy(x) { for (let i = 0; i < 1; i++) this.x = x; }",
+            "Loopy",
+        );
+        assert!(!is_pure);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function RetObj(x) { this.x = x; return { x }; }", "RetObj");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function make() { let k = 1; return function Cap(x) { this.x = x; return k; }; }",
+            "Cap",
+        );
+        assert!(!is_pure);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p = new Point(3, 4); [p.x, p.y, p instanceof Point].join(',');",
+        );
+        assert_eq!(vm, "3,4,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst target = {}; const r = Point.call(target, 7, 8);\nconst holder = { init: Point }; holder.init(11, 12);\n[String(r), target.x, target.y, holder.x, holder.y].join(',');",
+        );
+        assert_eq!(vm, "undefined,7,8,11,12");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) = run_native_aot_err(
+            "'use strict';\nfunction Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);\n[globalThis.x, globalThis.y].join(',');",
+        );
+        assert_eq!(vm, "1,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Ctor(x, y) { this.x = x; this.y = y; }\nlet seen = [];\nObject.defineProperty(Ctor.prototype, 'x', { set(v) { seen.push(v); this._x = v * 2; }, get() { return this._x; }, configurable: true });\nconst a = new Ctor(5, 6); const b = new Ctor(9, 10);\n[a.x, a.y, b.x, b.y, seen.join(':'), a.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "10,6,18,10,5:9,false");
+        assert_eq!(vm, aot);
+    }
+
     #[test]
     fn call_method_one_and_array_push_fast_path_parity() {
         let (vm, aot) = run_both_native(
@@ -3525,5 +3776,64 @@ mod tests {
         assert_eq!(out, "s42:10:true");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn noopt_ion_strength_reduction_and_profile_selection() {
+        let (vm, aot) = run_both_native(
+            "function r(x) { return [x % 1, x % 2, x % -2, x % 4, x % -4, x % 3, x % -3, x % 7, x % -7, x % 97, x % -97, x % 2147483647, x % -2147483647, x % -2147483648].map((v) => Object.is(v, -0) ? '-0' : String(v)).join(','); }\n[0, 1, -1, 2, -2, 3, -3, 4, -4, 96, 97, -97, -98, 2147483647, -2147483647, -2147483648].map(r).join('|');",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mulConsts(x) { return ((x * 0) + (x * 1) + (x * -1) + (x * 2) + (x * 3) + (x * 4) + (x * 5) + (x * 8) + (x * 9) + (x * 16) + (x * 97)) | 0; }\n[0, 1, -1, 7, -13, 100000, -100000, 2147483647, -2147483648].map(mulConsts).join(',');",
+        );
+        assert_eq!(vm, aot);
+
+        let mod_loop_free = compile_source("function add(a, b) { return a + b; }", "t.js").unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_loop_free,
+            &mod_loop_free.functions[1]
+        ));
+
+        let mod_call_loop = compile_source(
+            "function walk(n, f) { let s = 0; for (let i = 0; i < n; i++) s = f(s); return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_call_loop,
+            &mod_call_loop.functions[1]
+        ));
+
+        let mod_records = compile_source(
+            "function records(n) { const list = []; for (let i = 0; i < n; i++) list.push({ s: i % 97 }); let t = 0; for (let i = 0; i < list.length; i++) t += list[i].s; return t; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(codegen::should_use_noopt_ion(
+            &mod_records,
+            &mod_records.functions[1]
+        ));
+
+        let mod_tight_loop = compile_source(
+            "function sumArr(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(!codegen::should_use_noopt_ion(
+            &mod_tight_loop,
+            &mod_tight_loop.functions[1]
+        ));
+
+        let mod_mixed_float = compile_source(
+            "function mixed(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); let s = 0.5; for (let i = 0; i < n; i++) s = s * 1.25 + 0.5; return s; }",
+            "t.js",
+        )
+        .unwrap();
+        assert!(!codegen::should_use_noopt_ion(
+            &mod_mixed_float,
+            &mod_mixed_float.functions[1]
+        ));
     }
 }

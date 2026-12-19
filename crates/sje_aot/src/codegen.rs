@@ -523,6 +523,182 @@ pub(crate) fn has_backward_jump(proto: &FunctionProto) -> bool {
         .any(|(pc, &instr)| is_backward_jump(pc, instr))
 }
 
+/// Returns `true` if `instr` unconditionally invokes a JS call or runtime
+/// allocation helper on its fast path.
+#[inline]
+fn is_loop_call_instr(instr: Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Call { .. }
+            | Instr::CallKnown { .. }
+            | Instr::CallMethod { .. }
+            | Instr::CallSpread { .. }
+            | Instr::Construct { .. }
+            | Instr::NewObject { .. }
+            | Instr::NewArray { .. }
+            | Instr::ArrayPush { .. }
+            | Instr::ArraySpread { .. }
+            | Instr::ObjectSpread { .. }
+            | Instr::MakeClosure { .. }
+    )
+}
+
+/// Returns `true` if `proto` (when lowered by [`lower_function`]) should use
+/// [`CompileProfile::NoOptIon`] rather than full e-graph optimization:
+/// - Loop-free non-entry functions (constructors, methods, closures, helpers).
+/// - Looping functions where every loop contains a fast-path call or allocation.
+/// - Non-float looping functions with at least one call/allocation loop.
+pub(crate) fn should_use_noopt_ion(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
+    let mut has_loop = false;
+    let mut any_call_loop = false;
+    let mut all_call_loops = true;
+    for (pc, &instr) in proto.code.iter().enumerate() {
+        if let Some(target) = instr_jump_target(instr)
+            && (target as usize) <= pc
+        {
+            has_loop = true;
+            if proto.code[target as usize..=pc]
+                .iter()
+                .any(|&inner| is_loop_call_instr(inner))
+            {
+                any_call_loop = true;
+            } else {
+                all_call_loops = false;
+            }
+        }
+    }
+    !has_loop || all_call_loops || (any_call_loop && !proto_uses_floats(compiled, proto))
+}
+
+/// Returns `true` if `proto` is a pure field-initializer constructor whose
+/// `new` calls are intercepted at runtime by `try_construct_pure_ctor_fast`.
+///
+/// Mirrors `PureCtorFastPath::analyze` in `sje_vm` without heap allocations so
+/// AOT can lower these rarely-entered bodies with `cold_fallback` and
+/// `CompileProfile::Fast`.
+pub(crate) fn is_pure_ctor_proto(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
+    const MAX_PURE_CTOR_FIELDS: usize = 4;
+    const MAX_PURE_CTOR_REGS: usize = 32;
+    const MAX_PURE_CTOR_CODE_LEN: usize = 32;
+
+    if proto.has_rest
+        || proto.is_arrow
+        || proto.is_generator
+        || proto.is_async
+        || proto.uses_arguments
+        || proto.num_local_cells != 0
+        || !proto.captured_params.is_empty()
+        || !proto.upvalues.is_empty()
+        || !proto.handlers.is_empty()
+        || !proto.return_handlers.is_empty()
+        || proto.code.is_empty()
+        || proto.code.len() > MAX_PURE_CTOR_CODE_LEN
+        || proto.arity > proto.num_regs
+        || (proto.num_regs as usize) > MAX_PURE_CTOR_REGS
+        || has_backward_jump(proto)
+    {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegState {
+        Unknown,
+        This,
+        Arg,
+        NonObjConst,
+    }
+
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
+    let mut regs = [RegState::Unknown; MAX_PURE_CTOR_REGS];
+    regs[..arity].fill(RegState::Arg);
+    regs[arity..num_regs].fill(RegState::NonObjConst);
+
+    let mut keys = [""; MAX_PURE_CTOR_FIELDS];
+    let mut field_count = 0usize;
+
+    for &instr in &proto.code {
+        match instr {
+            // Pure constructors run with a new object as `this`.
+            Instr::Nop | Instr::CoerceThis => {}
+            Instr::LoadThis { dst } => {
+                let d = dst as usize;
+                if d >= num_regs {
+                    return false;
+                }
+                regs[d] = RegState::This;
+            }
+            Instr::Move { dst, src } => {
+                let (d, s) = (dst as usize, src as usize);
+                if d >= num_regs || s >= num_regs {
+                    return false;
+                }
+                regs[d] = regs[s];
+            }
+            Instr::LoadUndef { dst }
+            | Instr::LoadNull { dst }
+            | Instr::LoadTrue { dst }
+            | Instr::LoadFalse { dst }
+            | Instr::LoadInt { dst, .. } => {
+                let d = dst as usize;
+                if d >= num_regs {
+                    return false;
+                }
+                regs[d] = RegState::NonObjConst;
+            }
+            Instr::LoadConst { dst, idx } => {
+                let d = dst as usize;
+                let Some(cval) = compiled.constants.get(idx as usize) else {
+                    return false;
+                };
+                let is_non_obj = matches!(
+                    cval,
+                    ConstValue::Int(_)
+                        | ConstValue::Float(_)
+                        | ConstValue::Str(_)
+                        | ConstValue::Bool(_)
+                        | ConstValue::Null
+                        | ConstValue::Undefined
+                        | ConstValue::BigInt(_)
+                );
+                if d >= num_regs || !is_non_obj {
+                    return false;
+                }
+                regs[d] = RegState::NonObjConst;
+            }
+            Instr::SetProp { obj, key, val, .. } => {
+                let (o, v) = (obj as usize, val as usize);
+                if o >= num_regs || v >= num_regs || regs[o] != RegState::This {
+                    return false;
+                }
+                if field_count >= MAX_PURE_CTOR_FIELDS {
+                    return false;
+                }
+                let Some(key_str) = compiled.strings.get(key as usize).map(String::as_str) else {
+                    return false;
+                };
+                if key_str == "__proto__" || keys[..field_count].contains(&key_str) {
+                    return false;
+                }
+                if !matches!(regs[v], RegState::Arg | RegState::NonObjConst) {
+                    return false;
+                }
+                keys[field_count] = key_str;
+                field_count += 1;
+            }
+            Instr::Return { val } => {
+                let v = val as usize;
+                return v < num_regs
+                    && field_count > 0
+                    && matches!(regs[v], RegState::This | RegState::NonObjConst);
+            }
+            _ => return false,
+        }
+    }
+
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PureF64RegTy {
     Invalid,
@@ -1141,7 +1317,8 @@ enum CompileProfile {
     /// Ion register allocation for compact register usage across calls.
     NoOptIon,
     /// Fast compilation (`opt_level = none`, single-pass register allocator)
-    /// for cold one-shot entry scripts and thin twin wrappers.
+    /// for cold one-shot entry scripts, pure field-initializer constructors,
+    /// and thin twin wrappers.
     Fast,
 }
 
@@ -2757,7 +2934,7 @@ fn compile_to_cranelift_inner(
             continue;
         };
         guard.fb_ctx_clean = false;
-        let use_fast_compile = {
+        let profile = {
             let scratch = guard.get_mut();
             cl_module.clear_context(&mut scratch.ctx);
             scratch
@@ -2795,7 +2972,8 @@ fn compile_to_cranelift_inner(
                 .returns
                 .push(AbiParam::new(types::I64));
 
-            let one_shot_entry = proto_id == 0 && !has_backward_jump(proto);
+            let has_loop = has_backward_jump(proto);
+            let one_shot_entry = proto_id == 0 && !has_loop;
             if let Some(cl_ifid) = i32_fn_ids[proto_id]
                 && has_loop_or_self_call(proto_id as u32, proto)
             {
@@ -2809,7 +2987,7 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else if let Some((cl_ffid, _)) = f64_twins[proto_id] {
                 lower_pure_f64_wrapper(
                     proto_id as u32,
@@ -2821,7 +2999,7 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else if let Some((cl_afid, _)) =
                 i32_array_twins.get(proto_id).and_then(Option::as_ref)
             {
@@ -2835,38 +3013,58 @@ fn compile_to_cranelift_inner(
                     &mut scratch.fb_ctx,
                     ptr_ty,
                 )?;
-                true
+                CompileProfile::Fast
             } else {
+                let cold_fallback = one_shot_entry || is_pure_ctor_proto(compiled, proto);
                 lower_function(
                     compiled,
                     proto_id as u32,
                     proto,
                     &fn_ids,
                     i32_fn_ids[proto_id],
-                    one_shot_entry,
+                    cold_fallback,
                     &mut helpers,
                     cl_module,
                     scratch,
                     ptr_ty,
                 )?;
-                one_shot_entry
+                if cold_fallback {
+                    CompileProfile::Fast
+                } else if should_use_noopt_ion(compiled, proto) {
+                    CompileProfile::NoOptIon
+                } else {
+                    CompileProfile::Speed
+                }
             }
         };
         guard.fb_ctx_clean = true;
 
-        if use_fast_compile {
-            define_function_with_profile(
-                cl_module,
-                cl_fid,
-                guard.get_mut(),
-                &mut fast_isa,
-                CompileProfile::Fast,
-            )
-            .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
-        } else {
-            cl_module
-                .define_function(cl_fid, &mut guard.get_mut().ctx)
+        match profile {
+            CompileProfile::Fast => {
+                define_function_with_profile(
+                    cl_module,
+                    cl_fid,
+                    guard.get_mut(),
+                    &mut fast_isa,
+                    CompileProfile::Fast,
+                )
                 .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
+            CompileProfile::NoOptIon => {
+                define_function_with_profile(
+                    cl_module,
+                    cl_fid,
+                    guard.get_mut(),
+                    &mut noopt_ion_isa,
+                    CompileProfile::NoOptIon,
+                )
+                .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
+            CompileProfile::Speed => {
+                cl_module
+                    .define_function(cl_fid, &mut guard.get_mut().ctx)
+                    .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+            }
         }
     }
 
@@ -3176,6 +3374,275 @@ fn merge_target_bounds(
 /// Maximum bytecode length for 1-level self-recursion inlining in pure-`i32` twins.
 const MAX_SELF_INLINE_CODE_LEN: usize = 24;
 
+/// Maximum tail-loop iterations in a pure-`i32` twin before deoptimizing to the
+/// VM so `RangeError` stack-overflow semantics remain exact (VM cap is 10,000).
+const MAX_TAIL_LOOP_ITERS: i32 = 4096;
+
+#[derive(Clone, Copy)]
+enum TailAddOperand {
+    /// Direct tail self-call (`return self(args)`).
+    None,
+    /// Additive tail self-call (`return other + self(args)` or `self(args) + other`).
+    Reg(u16),
+    /// Constant-offset tail self-call (`return self(args) + imm` or `self(args) - imm`).
+    Imm(i32),
+}
+
+#[derive(Clone, Copy)]
+struct TailSelfCall {
+    /// Last instruction PC consumed by the tail-call backedge (inclusive).
+    end_pc: usize,
+    operand: TailAddOperand,
+}
+
+#[derive(Clone, Copy)]
+struct TailLoopPlan {
+    /// Whether any loopified tail self-call accumulates an additive term.
+    needs_acc: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BaseVal {
+    Param(u8),
+    Const(i32),
+}
+
+#[derive(Clone, Copy)]
+struct BaseCaseGuard {
+    cc: IntCC,
+    lhs: BaseVal,
+    rhs: BaseVal,
+    ret: BaseVal,
+}
+
+struct TailLoopState {
+    header: Block,
+    acc_var: Option<Variable>,
+    iter_var: Variable,
+}
+
+/// Recognizes a trivial entry base-case guard at PC 0 (`if (a < b) return r;`
+/// or `if (a <= b) return r;`) so non-tail self-calls inside a tail-loopified
+/// pure-`i32` twin can short-circuit leaf calls without a recursive call frame.
+fn match_entry_base_case(proto: &FunctionProto, target_slot: &[u32]) -> Option<BaseCaseGuard> {
+    let arity = proto.arity as usize;
+    let code = &proto.code;
+    let mut reg_vals: [(u16, BaseVal); 4] = [(0, BaseVal::Const(0)); 4];
+    let mut val_len = 0usize;
+
+    let resolve = |reg: u16, reg_vals: &[(u16, BaseVal)]| -> Option<BaseVal> {
+        if (reg as usize) < arity {
+            Some(BaseVal::Param(reg as u8))
+        } else {
+            reg_vals
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == reg)
+                .map(|&(_, v)| v)
+        }
+    };
+
+    let mut pc = 0usize;
+    let (cc, lhs, rhs) = loop {
+        if pc >= code.len() || (pc > 0 && target_slot[pc] != u32::MAX) {
+            return None;
+        }
+        match code[pc] {
+            Instr::Nop => pc += 1,
+            Instr::LoadInt { dst, imm } if (dst as usize) >= arity => {
+                if val_len == reg_vals.len() {
+                    return None;
+                }
+                reg_vals[val_len] = (dst, BaseVal::Const(imm));
+                val_len += 1;
+                pc += 1;
+            }
+            Instr::LtIntImmJumpFalse { lhs, imm, .. } => {
+                let l = resolve(lhs, &reg_vals[..val_len])?;
+                pc += 1;
+                break (IntCC::SignedLessThan, l, BaseVal::Const(i32::from(imm)));
+            }
+            Instr::LtJumpFalse { lhs, rhs, .. } => {
+                let l = resolve(lhs, &reg_vals[..val_len])?;
+                let r = resolve(rhs, &reg_vals[..val_len])?;
+                pc += 1;
+                break (IntCC::SignedLessThan, l, r);
+            }
+            Instr::LeJumpFalse { lhs, rhs, .. } => {
+                let l = resolve(lhs, &reg_vals[..val_len])?;
+                let r = resolve(rhs, &reg_vals[..val_len])?;
+                pc += 1;
+                break (IntCC::SignedLessThanOrEqual, l, r);
+            }
+            _ => return None,
+        }
+    };
+
+    loop {
+        if pc >= code.len() || target_slot[pc] != u32::MAX {
+            return None;
+        }
+        match code[pc] {
+            Instr::Nop => pc += 1,
+            Instr::LoadInt { dst, imm } if (dst as usize) >= arity => {
+                if val_len == reg_vals.len() {
+                    return None;
+                }
+                reg_vals[val_len] = (dst, BaseVal::Const(imm));
+                val_len += 1;
+                pc += 1;
+            }
+            Instr::Move { dst, src } if (dst as usize) >= arity => {
+                let v = resolve(src, &reg_vals[..val_len])?;
+                if val_len == reg_vals.len() {
+                    return None;
+                }
+                reg_vals[val_len] = (dst, v);
+                val_len += 1;
+                pc += 1;
+            }
+            Instr::Return { val } => {
+                let ret = resolve(val, &reg_vals[..val_len])?;
+                return Some(BaseCaseGuard { cc, lhs, rhs, ret });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Checks whether the `CallKnown` at `call_pc` is a tail self-call or an
+/// associative additive-accumulator tail self-call (`return self(args)` or
+/// `return other + self(args)` / `return self(args) + imm`).
+fn match_tail_self_call(
+    code: &[Instr],
+    target_slot: &[u32],
+    call_pc: usize,
+) -> Option<TailSelfCall> {
+    let Instr::CallKnown { dst: call_dst, .. } = code[call_pc] else {
+        return None;
+    };
+    let mut call_regs = [call_dst; 8];
+    let mut call_reg_len = 1usize;
+    let mut cur_reg = call_dst;
+    let mut pc = call_pc + 1;
+
+    let (operand, mut cur_res) = loop {
+        if pc >= code.len() {
+            return None;
+        }
+        if target_slot[pc] != u32::MAX {
+            if let Instr::Return { val } = code[pc]
+                && val == cur_reg
+            {
+                return Some(TailSelfCall {
+                    end_pc: pc - 1,
+                    operand: TailAddOperand::None,
+                });
+            }
+            return None;
+        }
+        match code[pc] {
+            Instr::Nop => pc += 1,
+            Instr::Move { dst, src } if src == cur_reg => {
+                if !call_regs[..call_reg_len].contains(&dst) {
+                    if call_reg_len == call_regs.len() {
+                        return None;
+                    }
+                    call_regs[call_reg_len] = dst;
+                    call_reg_len += 1;
+                }
+                cur_reg = dst;
+                pc += 1;
+            }
+            Instr::Return { val } if val == cur_reg => {
+                return Some(TailSelfCall {
+                    end_pc: pc,
+                    operand: TailAddOperand::None,
+                });
+            }
+            Instr::Jump { target } if matches!(code.get(target as usize), Some(&Instr::Return { val }) if val == cur_reg) =>
+            {
+                return Some(TailSelfCall {
+                    end_pc: pc,
+                    operand: TailAddOperand::None,
+                });
+            }
+            Instr::Add { dst, lhs, rhs } => {
+                let op = if lhs == cur_reg && !call_regs[..call_reg_len].contains(&rhs) {
+                    TailAddOperand::Reg(rhs)
+                } else if rhs == cur_reg && !call_regs[..call_reg_len].contains(&lhs) {
+                    TailAddOperand::Reg(lhs)
+                } else {
+                    return None;
+                };
+                pc += 1;
+                break (op, dst);
+            }
+            Instr::AddIntImm { dst, lhs, imm } if lhs == cur_reg => {
+                pc += 1;
+                break (TailAddOperand::Imm(i32::from(imm)), dst);
+            }
+            Instr::SubIntImm { dst, lhs, imm } if lhs == cur_reg => {
+                pc += 1;
+                break (TailAddOperand::Imm(-i32::from(imm)), dst);
+            }
+            _ => return None,
+        }
+    };
+
+    loop {
+        if pc >= code.len() {
+            return None;
+        }
+        if target_slot[pc] != u32::MAX {
+            if let Instr::Return { val } = code[pc]
+                && val == cur_res
+            {
+                return Some(TailSelfCall {
+                    end_pc: pc - 1,
+                    operand,
+                });
+            }
+            return None;
+        }
+        match code[pc] {
+            Instr::Nop => pc += 1,
+            Instr::Move { dst, src } if src == cur_res => {
+                cur_res = dst;
+                pc += 1;
+            }
+            Instr::Return { val } if val == cur_res => {
+                return Some(TailSelfCall {
+                    end_pc: pc,
+                    operand,
+                });
+            }
+            Instr::Jump { target } if matches!(code.get(target as usize), Some(&Instr::Return { val }) if val == cur_res) =>
+            {
+                return Some(TailSelfCall {
+                    end_pc: pc,
+                    operand,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn analyze_tail_loop(code: &[Instr], target_slot: &[u32]) -> Option<TailLoopPlan> {
+    let mut any_tail = false;
+    let mut needs_acc = false;
+    for pc in 0..code.len() {
+        if let Some(tail) = match_tail_self_call(code, target_slot, pc) {
+            any_tail = true;
+            if !matches!(tail.operand, TailAddOperand::None) {
+                needs_acc = true;
+            }
+        }
+    }
+    any_tail.then_some(TailLoopPlan { needs_acc })
+}
+
 /// Reusable lowering buffers for a 1-level inlined pure-`i32` self-call body.
 #[derive(Default)]
 struct PureI32BodyScratch {
@@ -3219,6 +3686,8 @@ struct PureI32Shared<'a> {
     entry_consts: &'a [EntryConst],
     target_count: usize,
     zero_i32: Value,
+    tail_loop: Option<TailLoopPlan>,
+    base_guard: Option<BaseCaseGuard>,
     self_ref: Option<FuncRef>,
     deopt_block: Option<Block>,
 }
@@ -3230,6 +3699,26 @@ fn get_pure_i32_deopt(b: &mut FunctionBuilder<'_>, slot: &mut Option<Block>) -> 
         b.set_cold_block(blk);
         blk
     })
+}
+
+fn emit_pure_i32_self_call(
+    b: &mut FunctionBuilder<'_>,
+    shared: &mut PureI32Shared<'_>,
+    args: &[Value],
+) -> Value {
+    let callee = *shared.self_ref.get_or_insert_with(|| {
+        shared
+            .cl_module
+            .declare_func_in_func(shared.self_ifid, b.func)
+    });
+    let call = b.ins().call(callee, args);
+    let raw = b.inst_results(call)[0];
+    let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
+    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+    let ok = b.create_block();
+    b.ins().brif(is_deopt, deopt, &[], ok, &[]);
+    b.switch_to_block(ok);
+    b.ins().ireduce(types::I32, raw)
 }
 
 /// Lowers one instance of a pure-`i32` function body (either the outer function
@@ -3289,17 +3778,78 @@ fn lower_pure_i32_body(
     frame.cur_bounds.resize(num_regs, I32Range::TOP);
     frame.vars.clear();
     frame.vars.reserve(num_regs);
-    for r in 0..proto.num_regs {
-        let var = b.declare_var(types::I32);
-        let init = if (r as usize) < init_params.len() {
-            frame.cur_bounds[r as usize] = init_bounds[r as usize];
-            init_params[r as usize]
-        } else {
-            shared.zero_i32
-        };
-        b.def_var(var, init);
-        frame.vars.push(var);
-    }
+    let tail_state = if return_merge.is_none()
+        && let Some(plan) = shared.tail_loop
+    {
+        let header = b.create_block();
+        for _ in 0..init_params.len() {
+            b.append_block_param(header, types::I32);
+        }
+        if plan.needs_acc {
+            b.append_block_param(header, types::I32);
+        }
+        b.append_block_param(header, types::I32);
+
+        let iter_init = b.ins().iconst(types::I32, i64::from(MAX_TAIL_LOOP_ITERS));
+        let mut jump_args = [BlockArg::from(shared.zero_i32); MAX_DIRECT_ARITY as usize + 2];
+        let mut arg_len = 0usize;
+        for &p in init_params {
+            jump_args[arg_len] = p.into();
+            arg_len += 1;
+        }
+        if plan.needs_acc {
+            jump_args[arg_len] = shared.zero_i32.into();
+            arg_len += 1;
+        }
+        jump_args[arg_len] = iter_init.into();
+        arg_len += 1;
+        b.ins().jump(header, &jump_args[..arg_len]);
+        b.switch_to_block(header);
+
+        let hdr_params = b.block_params(header);
+        let mut param_vals = [shared.zero_i32; MAX_DIRECT_ARITY as usize];
+        param_vals[..init_params.len()].copy_from_slice(&hdr_params[..init_params.len()]);
+        let acc_init = plan.needs_acc.then(|| hdr_params[init_params.len()]);
+        let iter_param = hdr_params[init_params.len() + usize::from(plan.needs_acc)];
+
+        for r in 0..proto.num_regs {
+            let var = b.declare_var(types::I32);
+            let init = if (r as usize) < init_params.len() {
+                param_vals[r as usize]
+            } else {
+                shared.zero_i32
+            };
+            b.def_var(var, init);
+            frame.vars.push(var);
+        }
+
+        let acc_var = acc_init.map(|val| {
+            let v = b.declare_var(types::I32);
+            b.def_var(v, val);
+            v
+        });
+        let iter_var = b.declare_var(types::I32);
+        b.def_var(iter_var, iter_param);
+
+        Some(TailLoopState {
+            header,
+            acc_var,
+            iter_var,
+        })
+    } else {
+        for r in 0..proto.num_regs {
+            let var = b.declare_var(types::I32);
+            let init = if (r as usize) < init_params.len() {
+                frame.cur_bounds[r as usize] = init_bounds[r as usize];
+                init_params[r as usize]
+            } else {
+                shared.zero_i32
+            };
+            b.def_var(var, init);
+            frame.vars.push(var);
+        }
+        None
+    };
 
     let mut cur_feasible = true;
     let mut terminated = false;
@@ -3663,6 +4213,7 @@ fn lower_pure_i32_body(
                 let c = b.use_var(frame.vars[rhs as usize]);
                 let cond = b.ins().icmp(IntCC::SignedLessThan, a, c);
                 if let Some(cont_block) = return_merge
+                    && tail_state.as_ref().is_none_or(|t| t.acc_var.is_none())
                     && pc + 1 < code_len
                     && frame.pc_blocks[pc + 1].is_none()
                     && let Instr::Return { val } = proto.code[pc + 1]
@@ -3710,6 +4261,7 @@ fn lower_pure_i32_body(
                 let c = b.use_var(frame.vars[rhs as usize]);
                 let cond = b.ins().icmp(IntCC::SignedLessThanOrEqual, a, c);
                 if let Some(cont_block) = return_merge
+                    && tail_state.as_ref().is_none_or(|t| t.acc_var.is_none())
                     && pc + 1 < code_len
                     && frame.pc_blocks[pc + 1].is_none()
                     && let Instr::Return { val } = proto.code[pc + 1]
@@ -3756,6 +4308,7 @@ fn lower_pure_i32_body(
                 let a = b.use_var(frame.vars[lhs as usize]);
                 let cond = b.ins().icmp_imm_s(IntCC::SignedLessThan, a, i64::from(imm));
                 if let Some(cont_block) = return_merge
+                    && tail_state.as_ref().is_none_or(|t| t.acc_var.is_none())
                     && pc + 1 < code_len
                     && frame.pc_blocks[pc + 1].is_none()
                     && let Instr::Return { val } = proto.code[pc + 1]
@@ -3789,42 +4342,139 @@ fn lower_pure_i32_body(
                     call_args[i] = b.use_var(frame.vars[args_start as usize + i]);
                     call_arg_bounds[i] = frame.cur_bounds[args_start as usize + i];
                 }
-                let res_i32 = if let Some(inl) = inline_scratch.take() {
-                    let cont_block = b.create_block();
-                    b.append_block_param(cont_block, types::I32);
-                    let mut inl_frame = inl.as_frame();
-                    lower_pure_i32_body(
-                        b,
-                        shared,
-                        &mut inl_frame,
-                        None,
-                        &call_args[..argc as usize],
-                        &call_arg_bounds[..argc as usize],
-                        None,
-                        Some(cont_block),
-                    );
-                    b.switch_to_block(cont_block);
-                    b.block_params(cont_block)[0]
-                } else {
-                    let callee = *shared.self_ref.get_or_insert_with(|| {
-                        shared
-                            .cl_module
-                            .declare_func_in_func(shared.self_ifid, b.func)
-                    });
-                    let call = b.ins().call(callee, &call_args[..argc as usize]);
-                    let raw = b.inst_results(call)[0];
-                    let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
+                if let Some(tail_st) = tail_state.as_ref()
+                    && let Some(tail) = match_tail_self_call(&proto.code, shared.target_slot, pc)
+                {
+                    let mut backedge_args =
+                        [BlockArg::from(shared.zero_i32); MAX_DIRECT_ARITY as usize + 2];
+                    let mut arg_len = 0usize;
+                    for &arg in &call_args[..argc as usize] {
+                        backedge_args[arg_len] = arg.into();
+                        arg_len += 1;
+                    }
+                    if let Some(acc_var) = tail_st.acc_var {
+                        let cur_acc = b.use_var(acc_var);
+                        let next_acc = match tail.operand {
+                            TailAddOperand::None | TailAddOperand::Imm(0) => cur_acc,
+                            TailAddOperand::Reg(reg) => {
+                                if frame.cur_bounds[reg as usize].as_const() == Some(0) {
+                                    cur_acc
+                                } else {
+                                    let term = b.use_var(frame.vars[reg as usize]);
+                                    let (sum, ovf) = b.ins().sadd_overflow(cur_acc, term);
+                                    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+                                    let ok = b.create_block();
+                                    b.ins().brif(ovf, deopt, &[], ok, &[]);
+                                    b.switch_to_block(ok);
+                                    sum
+                                }
+                            }
+                            TailAddOperand::Imm(imm) => {
+                                let term = b.ins().iconst(types::I32, i64::from(imm));
+                                let (sum, ovf) = b.ins().sadd_overflow(cur_acc, term);
+                                let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+                                let ok = b.create_block();
+                                b.ins().brif(ovf, deopt, &[], ok, &[]);
+                                b.switch_to_block(ok);
+                                sum
+                            }
+                        };
+                        backedge_args[arg_len] = next_acc.into();
+                        arg_len += 1;
+                    }
+                    let cur_iter = b.use_var(tail_st.iter_var);
+                    let next_iter = b.ins().iadd_imm_s(cur_iter, -1);
+                    backedge_args[arg_len] = next_iter.into();
+                    arg_len += 1;
+                    let hit_cap = b.ins().icmp_imm_s(IntCC::Equal, next_iter, 0);
                     let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
-                    let ok = b.create_block();
-                    b.ins().brif(is_deopt, deopt, &[], ok, &[]);
-                    b.switch_to_block(ok);
-                    b.ins().ireduce(types::I32, raw)
-                };
-                b.def_var(frame.vars[dst as usize], res_i32);
-                frame.cur_bounds[dst as usize] = I32Range::TOP;
+                    b.ins().brif(
+                        hit_cap,
+                        deopt,
+                        &[],
+                        tail_st.header,
+                        &backedge_args[..arg_len],
+                    );
+                    terminated = true;
+                    pc = tail.end_pc;
+                } else {
+                    let res_i32 = if let Some(inl) = inline_scratch.take() {
+                        let cont_block = b.create_block();
+                        b.append_block_param(cont_block, types::I32);
+                        let mut inl_frame = inl.as_frame();
+                        lower_pure_i32_body(
+                            b,
+                            shared,
+                            &mut inl_frame,
+                            None,
+                            &call_args[..argc as usize],
+                            &call_arg_bounds[..argc as usize],
+                            None,
+                            Some(cont_block),
+                        );
+                        b.switch_to_block(cont_block);
+                        b.block_params(cont_block)[0]
+                    } else if let Some(guard) = shared.base_guard {
+                        let eval_base_val = |b: &mut FunctionBuilder<'_>, bv: BaseVal| -> Value {
+                            match bv {
+                                BaseVal::Param(idx) => call_args[idx as usize],
+                                BaseVal::Const(0) => shared.zero_i32,
+                                BaseVal::Const(imm) => b.ins().iconst(types::I32, i64::from(imm)),
+                            }
+                        };
+                        let cond = match (guard.lhs, guard.rhs) {
+                            (BaseVal::Param(idx), BaseVal::Const(imm)) => b.ins().icmp_imm_s(
+                                guard.cc,
+                                call_args[idx as usize],
+                                i64::from(imm),
+                            ),
+                            _ => {
+                                let l = eval_base_val(b, guard.lhs);
+                                let r = eval_base_val(b, guard.rhs);
+                                b.ins().icmp(guard.cc, l, r)
+                            }
+                        };
+                        let base_ret = eval_base_val(b, guard.ret);
+                        let do_call = b.create_block();
+                        let cont = b.create_block();
+                        b.append_block_param(cont, types::I32);
+                        b.ins().brif(cond, cont, &[base_ret.into()], do_call, &[]);
+
+                        b.switch_to_block(do_call);
+                        let reduced =
+                            emit_pure_i32_self_call(b, shared, &call_args[..argc as usize]);
+                        b.ins().jump(cont, &[reduced.into()]);
+
+                        b.switch_to_block(cont);
+                        b.block_params(cont)[0]
+                    } else {
+                        emit_pure_i32_self_call(b, shared, &call_args[..argc as usize])
+                    };
+                    b.def_var(frame.vars[dst as usize], res_i32);
+                    frame.cur_bounds[dst as usize] = I32Range::TOP;
+                }
             }
             Instr::Return { val } => {
-                let v = b.use_var(frame.vars[val as usize]);
+                let mut v = b.use_var(frame.vars[val as usize]);
+                if let Some(acc_var) = tail_state.as_ref().and_then(|t| t.acc_var) {
+                    let acc = b.use_var(acc_var);
+                    if frame.cur_bounds[val as usize].as_const() == Some(0) {
+                        v = acc;
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(acc, v);
+                        let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+                        if let Some(cont_block) = return_merge {
+                            b.ins().brif(ovf, deopt, &[], cont_block, &[sum.into()]);
+                            terminated = true;
+                            pc += 1;
+                            continue;
+                        }
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        v = sum;
+                    }
+                }
                 if let Some(cont_block) = return_merge {
                     b.ins().jump(cont_block, &[v.into()]);
                 } else {
@@ -3840,19 +4490,25 @@ fn lower_pure_i32_body(
     }
 
     if !terminated {
+        let ret_val = tail_state
+            .as_ref()
+            .and_then(|t| t.acc_var)
+            .map_or(shared.zero_i32, |acc_var| b.use_var(acc_var));
         if let Some(cont_block) = return_merge {
-            b.ins().jump(cont_block, &[shared.zero_i32.into()]);
+            b.ins().jump(cont_block, &[ret_val.into()]);
         } else {
-            let z = b.ins().iconst(types::I64, 0);
-            b.ins().return_(&[z]);
+            let ext = b.ins().uextend(types::I64, ret_val);
+            b.ins().return_(&[ext]);
         }
     }
 }
 
 /// Lowers a pure numeric function into raw unboxed `i32` Cranelift SSA with
 /// zero NaN-boxing overhead, exact hardware overflow deoptimization, wrapping
-/// bitwise-consumed arithmetic, dominating-bounds overflow elision, and 1-level
-/// self-recursion inlining for small loop-free recursive bodies.
+/// bitwise-consumed arithmetic, dominating-bounds overflow elision, tail and
+/// additive-accumulator self-recursion loopification (with entry base-case
+/// leaf short-circuiting), and 1-level self-recursion inlining for other small
+/// loop-free recursive bodies.
 fn lower_pure_i32_function(
     proto: &FunctionProto,
     self_ifid: ClFuncId,
@@ -3963,6 +4619,16 @@ fn lower_pure_i32_function(
         && !any_backedge
         && all_targets_in_code
         && matches!(self_call_count, 1..=2);
+    let tail_loop = if !any_backedge && all_targets_in_code && self_call_count > 0 {
+        analyze_tail_loop(&proto.code, target_slot)
+    } else {
+        None
+    };
+    let base_guard = if tail_loop.is_some() {
+        match_entry_base_case(proto, target_slot)
+    } else {
+        None
+    };
 
     let mut shared = PureI32Shared {
         proto,
@@ -3974,6 +4640,8 @@ fn lower_pure_i32_function(
         entry_consts: entry_consts.as_slice(),
         target_count: target_count as usize,
         zero_i32,
+        tail_loop,
+        base_guard,
         self_ref: None,
         deopt_block: None,
     };
@@ -3985,7 +4653,8 @@ fn lower_pure_i32_function(
         cur_bounds: &mut scratch.i32_cur_bounds,
         taken_bounds: &mut scratch.i32_taken_bounds,
     };
-    let inline_scratch = can_inline_self.then_some(&mut scratch.i32_inline);
+    let inline_scratch =
+        (can_inline_self && tail_loop.is_none()).then_some(&mut scratch.i32_inline);
 
     lower_pure_i32_body(
         &mut b,
@@ -5358,7 +6027,7 @@ fn lower_function(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
-    one_shot_entry: bool,
+    cold_fallback: bool,
     helpers: &mut HelperTable,
     cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
@@ -5396,9 +6065,9 @@ fn lower_function(
     }
     let mut exc_block: Option<Block> = None;
     let uses_floats = proto_uses_floats(compiled, proto);
-    // When `one_shot_entry` is true, the top-level script has no loops and
-    // executes once. Emit direct helper calls to keep codegen and object size lean.
-    let cold_fallback = one_shot_entry;
+    // When `cold_fallback` is true (one-shot top-level scripts without loops or
+    // pure field-initializer constructors intercepted at runtime), emit direct
+    // helper calls to keep codegen and object size lean.
     let has_loop = has_backward_jump(proto);
 
     b.append_block_params_for_function_params(entry_block);
@@ -8410,6 +9079,83 @@ fn emit_float_neg(
     b.block_params(merge_blk)[0]
 }
 
+/// Computes Hacker's Delight Chapter 10 signed 32-bit division magic multiplier
+/// `(mul_by, shift_by)` for non-power-of-two `d` (`d != 0, 1, -1`).
+fn magic_s32(d: i32) -> (i32, u32) {
+    debug_assert!(d != 0 && d != 1 && d != -1);
+    let two31: u32 = 0x8000_0000;
+    let mut p: u32 = 31;
+    let ad: u32 = d.unsigned_abs();
+    let t: u32 = two31 + ((d as u32) >> 31);
+    let anc: u32 = (t - 1).wrapping_sub(t % ad);
+    let mut q1: u32 = two31 / anc;
+    let mut r1: u32 = two31 - q1 * anc;
+    let mut q2: u32 = two31 / ad;
+    let mut r2: u32 = two31 - q2 * ad;
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mul_by = if d < 0 {
+        (q2 + 1).wrapping_neg() as i32
+    } else {
+        (q2 + 1) as i32
+    };
+    (mul_by, p - 32)
+}
+
+/// Strength-reduces signed 32-bit remainder `x % d` for a known safe constant
+/// `d` (`d != 0 && d != -1`) so `NoOptIon` emits division-free code.
+fn emit_srem_const_i32(b: &mut FunctionBuilder<'_>, x: Value, d: i32) -> Value {
+    debug_assert!(d != 0 && d != -1);
+    if d == 1 {
+        return b.ins().iconst(types::I32, 0);
+    }
+    if d.unsigned_abs().is_power_of_two() {
+        let k = d.trailing_zeros();
+        let t1 = if k > 1 {
+            b.ins().sshr_imm_s(x, i64::from(k - 1))
+        } else {
+            x
+        };
+        let t2 = b.ins().ushr_imm_s(t1, i64::from(32 - k));
+        let t3 = b.ins().iadd(x, t2);
+        let mask = (-1i32).wrapping_shl(k);
+        let t4 = b.ins().band_imm_s(t3, i64::from(mask));
+        return b.ins().isub(x, t4);
+    }
+    let (mul_by, shift_by) = magic_s32(d);
+    let m = b.ins().iconst(types::I32, i64::from(mul_by));
+    let mut q = b.ins().smulhi(x, m);
+    if d > 0 && mul_by < 0 {
+        q = b.ins().iadd(q, x);
+    } else if d < 0 && mul_by > 0 {
+        q = b.ins().isub(q, x);
+    }
+    if shift_by > 0 {
+        q = b.ins().sshr_imm_s(q, i64::from(shift_by));
+    }
+    let sign_fix = b.ins().ushr_imm_s(q, 31);
+    let quot = b.ins().iadd(q, sign_fix);
+    let prod = b.ins().imul_imm_s(quot, i64::from(d));
+    b.ins().isub(x, prod)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_int_rem(
     b: &mut FunctionBuilder<'_>,
@@ -8422,12 +9168,13 @@ fn emit_int_rem(
     slow_fn: FuncRef,
     exc_block: &mut Option<Block>,
 ) -> Value {
-    let safe_const_divisor = ck.const_i32().is_some_and(|v| v != 0 && v != -1);
+    let safe_const_divisor = ck.const_i32().filter(|&v| v != 0 && v != -1);
 
-    if safe_const_divisor && ak.is_i32() {
+    if let Some(divisor) = safe_const_divisor
+        && ak.is_i32()
+    {
         let ai = b.ins().ireduce(types::I32, a);
-        let ci = b.ins().ireduce(types::I32, c);
-        let rem = b.ins().srem(ai, ci);
+        let rem = emit_srem_const_i32(b, ai, divisor);
         let rem_zero = b.ins().icmp_imm_s(IntCC::Equal, rem, 0);
         let a_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ai, 0);
         let neg_zero = b.ins().band(rem_zero, a_neg);
@@ -8444,7 +9191,7 @@ fn emit_int_rem(
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
-    if safe_const_divisor {
+    if safe_const_divisor.is_some() {
         let a_int = emit_is_i32(b, a);
         b.ins().brif(a_int, div_blk, &[], slow_blk, &[]);
     } else {
@@ -8476,8 +9223,12 @@ fn emit_int_rem(
 
     b.switch_to_block(div_blk);
     let ai = b.ins().ireduce(types::I32, a);
-    let ci = b.ins().ireduce(types::I32, c);
-    let rem = b.ins().srem(ai, ci);
+    let rem = if let Some(divisor) = safe_const_divisor {
+        emit_srem_const_i32(b, ai, divisor)
+    } else {
+        let ci = b.ins().ireduce(types::I32, c);
+        b.ins().srem(ai, ci)
+    };
     let rem_zero = b.ins().icmp_imm_s(IntCC::Equal, rem, 0);
     let a_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, ai, 0);
     let neg_zero = b.ins().band(rem_zero, a_neg);
