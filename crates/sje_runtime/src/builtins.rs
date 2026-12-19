@@ -9,7 +9,7 @@ use sje_value::{JsValue, StrId, simd_str};
 use crate::{
     array_proto,
     error::{JsError, JsResult},
-    heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
+    heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey, PropKind},
     json::{json_parse, json_stringify},
     ops::{PrimitiveHint, from_usize_len, parse_js_bigint_str},
 };
@@ -33,8 +33,7 @@ pub fn install_builtins(heap: &mut Heap) {
     ]);
     let eval_key = heap.intern("eval");
     heap.eval_fn = heap.get_global(eval_key).and_then(JsValue::as_native_fn_id);
-    let boolean = heap.register_global_fn("Boolean", 1, builtin_boolean);
-    heap.native_fn_mut(boolean).is_constructor = true;
+    install_boolean(heap);
 
     install_symbol(heap);
     install_bigint(heap);
@@ -186,12 +185,14 @@ fn install_number(heap: &mut Heap) {
     heap.number_methods.insert(k_to_fixed, to_fixed);
     heap.number_methods.insert(k_to_string, to_string);
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
-    // Store callable conversion hook under internal call marker or handle via Number(...)
     let call_fn = heap.register_native_fn("Number", 1, builtin_number_call);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    let construct_fn = heap.register_native_fn("Number", 1, crate::wrapper::number_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("Number", JsValue::from_obj_id(obj));
 }
 
@@ -236,11 +237,14 @@ fn install_string(heap: &mut Heap) {
         heap.string_methods.insert(key, id);
     }
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("String", 1, builtin_string_call);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    let construct_fn = heap.register_native_fn("String", 1, crate::wrapper::string_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("String", JsValue::from_obj_id(obj));
 }
 
@@ -285,27 +289,11 @@ fn install_array(heap: &mut Heap) {
         heap.array_methods.insert(key, id);
     }
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("Array", 1, builtin_array_ctor);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
     heap.set_global("Array", JsValue::from_obj_id(obj));
 
-    // `Array.prototype.constructor` and the `Array[@@species]` accessor, which
-    // `ArraySpeciesCreate` reads.
-    let ctor_key = PropKey::Str(heap.well_known.constructor);
-    let ctor_val = JsValue::from_obj_id(obj);
-    let _ = heap.object_define_own_property(
-        proto,
-        ctor_key,
-        Some(ctor_val),
-        Some(true),
-        None,
-        None,
-        Some(false),
-        Some(true),
-    );
+    // The `Array[@@species]` accessor, which `ArraySpeciesCreate` reads.
     let getter = heap.register_native_fn("get [Symbol.species]", 0, array_proto::species_getter);
     let species_key = PropKey::Sym(heap.well_known_symbols.species);
     let _ = heap.object_define_own_property(
@@ -378,11 +366,8 @@ fn install_object(heap: &mut Heap) {
         ],
     );
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("Object", 1, builtin_object_ctor);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
     heap.object_ctor = Some(obj);
     heap.set_global("Object", JsValue::from_obj_id(obj));
 }
@@ -483,11 +468,12 @@ fn install_function_methods(heap: &mut Heap) {
     }
 
     let fn_ctor_obj = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(fn_ctor_obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("Function", 1, builtin_function_ctor);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(fn_ctor_obj, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.init_builtin_function(
+        fn_ctor_obj,
+        NativeCallSlots::constructor(call_fn),
+        Some(proto),
+    );
     heap.set_global("Function", JsValue::from_obj_id(fn_ctor_obj));
 }
 
@@ -509,11 +495,8 @@ fn install_disposable_stacks(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, dispose_sym, disp_fn);
 
     let ctor = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("DisposableStack", 0, disposable_stack_ctor);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(call_fn));
+    heap.init_builtin_function(ctor, NativeCallSlots::constructor(call_fn), Some(proto));
     heap.set_global("DisposableStack", JsValue::from_obj_id(ctor));
 
     // AsyncDisposableStack shares the same stack mechanics with asyncDispose alias.
@@ -534,9 +517,8 @@ fn install_disposable_stacks(heap: &mut Heap) {
     heap.set_object_symbol_prop(aproto, adispose_sym, adisp_fn);
 
     let actor = heap.alloc_object();
-    heap.set_object_prop(actor, proto_key, JsValue::from_obj_id(aproto));
     let acall_fn = heap.register_native_fn("AsyncDisposableStack", 0, async_disposable_stack_ctor);
-    heap.set_object_prop(actor, call_key, JsValue::from_native_fn_id(acall_fn));
+    heap.init_builtin_function(actor, NativeCallSlots::constructor(acall_fn), Some(aproto));
     heap.set_global("AsyncDisposableStack", JsValue::from_obj_id(actor));
 }
 
@@ -922,6 +904,19 @@ fn builtin_boolean(
     Ok(JsValue::from_bool(b))
 }
 
+fn install_boolean(heap: &mut Heap) {
+    let obj = heap.alloc_object();
+    let call_fn = heap.register_native_fn("Boolean", 1, builtin_boolean);
+    let construct_fn = heap.register_native_fn("Boolean", 1, crate::wrapper::boolean_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(heap.protos.boolean_proto));
+    heap.set_global("Boolean", JsValue::from_obj_id(obj));
+}
+
 fn install_symbol(heap: &mut Heap) {
     let obj = heap.alloc_object();
     let wks = heap.well_known_symbols;
@@ -960,13 +955,15 @@ fn install_symbol(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, wks.to_string_tag, tag_val);
     heap.set_object_symbol_prop(proto, wks.to_primitive, JsValue::from_native_fn_id(val_of));
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("Symbol", 0, builtin_symbol);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
-    let no_ctor_key = heap.intern("__no_construct__");
-    heap.set_object_prop(obj, no_ctor_key, JsValue::TRUE);
+    // `new Symbol()` throws, but `Symbol` is a constructor that subclasses can name.
+    let construct_fn = heap.register_native_fn("Symbol", 0, throw_not_new_constructible);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("Symbol", JsValue::from_obj_id(obj));
 }
 
@@ -988,14 +985,24 @@ fn install_bigint(heap: &mut Heap) {
     let to_string_tag = heap.well_known_symbols.to_string_tag;
     heap.set_object_symbol_prop(proto, to_string_tag, tag_val);
 
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("BigInt", 1, builtin_bigint_call);
-    let call_key = heap.intern("__call__");
-    heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
-    let no_ctor_key = heap.intern("__no_construct__");
-    heap.set_object_prop(obj, no_ctor_key, JsValue::TRUE);
+    let construct_fn = heap.register_native_fn("BigInt", 1, throw_not_new_constructible);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("BigInt", JsValue::from_obj_id(obj));
+}
+
+fn throw_not_new_constructible(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Target is not a constructor"))
 }
 
 fn symbol_for(
@@ -3815,63 +3822,49 @@ fn object_get_own_property_symbols(
 
 fn object_freeze(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        heap.object_freeze(oid);
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_freeze(aid);
+    if target.is_object_like() && !heap.set_integrity_level(invoker, target, true)? {
+        return Err(JsError::type_error("Cannot freeze object"));
     }
     Ok(target)
 }
 
 fn object_is_frozen(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let frozen = if let Some(oid) = target.as_obj_id() {
-        heap.object_is_frozen(oid)
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_is_frozen(aid)
-    } else {
-        true
-    };
+    let frozen = !target.is_object_like() || heap.test_integrity_level(invoker, target, true)?;
     Ok(JsValue::from_bool(frozen))
 }
 
 fn object_seal(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        heap.object_seal(oid);
+    if target.is_object_like() && !heap.set_integrity_level(invoker, target, false)? {
+        return Err(JsError::type_error("Cannot seal object"));
     }
     Ok(target)
 }
 
 fn object_is_sealed(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let sealed = if let Some(oid) = target.as_obj_id() {
-        heap.object_is_sealed(oid)
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_is_frozen(aid)
-    } else {
-        true
-    };
+    let sealed = !target.is_object_like() || heap.test_integrity_level(invoker, target, false)?;
     Ok(JsValue::from_bool(sealed))
 }
 
@@ -3882,18 +3875,8 @@ fn object_prevent_extensions(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            if !heap.proxy_prevent_extensions(invoker, oid)? {
-                return Err(JsError::type_error(
-                    "'preventExtensions' on proxy: trap returned falsish",
-                ));
-            }
-        } else {
-            heap.object_prevent_extensions(oid);
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_prevent_extensions(aid);
+    if target.is_object_like() && !heap.prevent_extensions_val(invoker, target)? {
+        return Err(JsError::type_error("Cannot prevent extensions"));
     }
     Ok(target)
 }
@@ -3905,17 +3888,7 @@ fn object_is_extensible(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ext = if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            heap.proxy_is_extensible(invoker, oid)?
-        } else {
-            heap.get_object(oid).is_extensible()
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.get_array(aid).extensible
-    } else {
-        false
-    };
+    let ext = target.is_object_like() && heap.is_extensible_val(invoker, target)?;
     Ok(JsValue::from_bool(ext))
 }
 

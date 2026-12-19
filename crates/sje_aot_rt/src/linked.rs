@@ -4,9 +4,12 @@
 use sje_compiler::decode_module;
 use sje_runtime::{ExecutionLimits, Heap, JsError, JsResult};
 use sje_value::JsValue;
-use sje_vm::Vm;
+use sje_vm::{Vm, VmIc};
 
-use crate::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, RUNTIME_SYMBOLS};
+use crate::{
+    AotContext, EXCEPTION_SENTINEL, NativeCalleeMru, NativeFnEntry, PureCtorMruCache,
+    RUNTIME_SYMBOLS,
+};
 
 /// Name of the [`LinkedModule`] data symbol that a native object file defines.
 pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
@@ -182,9 +185,16 @@ pub unsafe fn execute_native(
 
     vm.init_pure_ctors(heap.well_known.proto_key);
 
+    let ics_ptrs_vec = vm.ic_table_ptrs();
+    // Each inner `Vec<VmIc>` for compiled `proto_id < native_fns.len()` has a
+    // fixed length and is never reallocated even when `Vm::append_module` grows
+    // the outer `vm_ics` vector.
+    let vm_ics_ptrs_vec: Vec<*const VmIc> = (0..vm.prepared().module().functions.len())
+        .map(|i| vm.vm_ics_mut(i).as_mut_ptr().cast_const())
+        .collect();
     let consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
     let str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
-    let ics_ptrs_vec = vm.ic_table_ptrs();
+    let global_cache_ptr = vm.prepared().global_cache().as_ptr();
     let fast_arrays_ptr = heap.fast_arrays.as_ptr();
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
@@ -192,6 +202,7 @@ pub unsafe fn execute_native(
     let heap_ptr = heap as *mut Heap;
     let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
     let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
+    let globals_version_ptr = unsafe { &raw const (*heap_ptr).globals_version };
     let upvalues_ptr = unsafe { (*heap_ptr).upvalues.as_mut_ptr() as *mut u64 };
 
     let mut ctx = AotContext {
@@ -210,6 +221,12 @@ pub unsafe fn execute_native(
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),
         native_stack_bytes: 0,
+        global_cache_ptr,
+        globals_version_ptr,
+        pure_ctor_mru: PureCtorMruCache::EMPTY,
+        vm_ics_ptrs: vm_ics_ptrs_vec.as_ptr(),
+        mru_call: NativeCalleeMru::EMPTY,
+        mru_method: NativeCalleeMru::EMPTY,
     };
 
     // SAFETY: The caller guarantees that `entry` is the native entry function

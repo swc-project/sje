@@ -284,6 +284,32 @@ mod object_tests {
         );
         assert!(has_symbol(&method2, "sje_rt_call_method"));
         assert!(!has_symbol(&method2, "sje_rt_call_method_1"));
+
+        let ctor1 = emit("function Box(x) { this.x = x; }\nnew Box(1);");
+        assert!(has_symbol(&ctor1, "sje_rt_construct_1"));
+        assert!(!has_symbol(&ctor1, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor1, "sje_rt_construct_2"));
+
+        let ctor2 = emit("function Point(x, y) { this.x = x; this.y = y; }\nnew Point(1, 2);");
+        assert!(has_symbol(&ctor2, "sje_rt_construct_2"));
+        assert!(!has_symbol(&ctor2, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor2, "sje_rt_construct_1"));
+
+        let ctor3 = emit(
+            "function Vec3(x, y, z) { this.x = x; this.y = y; this.z = z; }\nnew Vec3(1, 2, 3);",
+        );
+        assert!(has_symbol(&ctor3, "sje_rt_construct"));
+        assert!(!has_symbol(&ctor3, "sje_rt_construct_1"));
+        assert!(!has_symbol(&ctor3, "sje_rt_construct_2"));
+
+        let call0 = emit("function run(f) { return f(); }\nrun(function () { return 1; });");
+        assert!(has_symbol(&call0, "sje_rt_call_0"));
+        assert!(!has_symbol(&call0, "sje_rt_call"));
+
+        let call1 =
+            emit("function run(f, x) { return f(x); }\nrun(function (a) { return a; }, 1);");
+        assert!(has_symbol(&call1, "sje_rt_call"));
+        assert!(!has_symbol(&call1, "sje_rt_call_0"));
     }
 
     #[test]
@@ -555,6 +581,12 @@ mod tests {
             "class A { #v = 4; get() { return this.#v; } }\nclass B extends A { get() { return super.get() + 1; } }\nconst b = new B(); const o = null; [b.get(), o?.a.b, typeof missingGlobal].join(',');",
         );
         assert_eq!(vm, "5,,undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "const p = { v: 'p' };\nconst o = { m() { return () => super.v; } };\nObject.setPrototypeOf(o, p);\no.m()();",
+        );
+        assert_eq!(vm, "p");
         assert_eq!(vm, aot);
 
         // Layer 3 iterators, generators, Promise, and async/await parity
@@ -3468,8 +3500,9 @@ mod tests {
         assert_eq!(vm, "undefined,7,8,11,12");
         assert_eq!(vm, aot);
 
-        let (err, unlinked) =
-            run_native_aot_err("function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);");
+        let (err, unlinked) = run_native_aot_err(
+            "'use strict';\nfunction Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);",
+        );
         assert!(matches!(
             err,
             JsError::Runtime {
@@ -3480,9 +3513,88 @@ mod tests {
         assert!(unlinked);
 
         let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);\n[globalThis.x, globalThis.y].join(',');",
+        );
+        assert_eq!(vm, "1,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
             "function Ctor(x, y) { this.x = x; this.y = y; }\nlet seen = [];\nObject.defineProperty(Ctor.prototype, 'x', { set(v) { seen.push(v); this._x = v * 2; }, get() { return this._x; }, configurable: true });\nconst a = new Ctor(5, 6); const b = new Ctor(9, 10);\n[a.x, a.y, b.x, b.y, seen.join(':'), a.hasOwnProperty('x')].join(',');",
         );
         assert_eq!(vm, "10,6,18,10,5:9,false");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn construct_mru_and_global_cache_invalidation() {
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nlet sum = 0; for (let i = 0; i < 20; i++) sum += new Box(i).x; const extra = new Box(7, 99); [sum, extra.x, Object.keys(extra).join(':')].join(',');",
+        );
+        assert_eq!(vm, "190,7,x");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nBox.prototype.tag = 'a';\nlet before = null; for (let i = 0; i < 8; i++) before = new Box(i);\nconst nextProto = { tag: 'b' }; Box.prototype = nextProto;\nlet after = null; for (let i = 0; i < 8; i++) after = new Box(i + 10);\n[before.x, before.tag, before instanceof Box, after.x, after.tag, Object.getPrototypeOf(after) === nextProto].join(',');",
+        );
+        assert_eq!(vm, "7,a,false,17,b,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.sum = function() { return this.x + this.y; };\nlet p1 = null; for (let i = 0; i < 8; i++) p1 = new Point(i, i + 1);\nconst p2Proto = { sum() { return this.x * 10 + this.y; } }; Point.prototype = p2Proto;\nlet p2 = null; for (let i = 0; i < 8; i++) p2 = new Point(i, i + 2);\n[p1.sum(), p1 instanceof Point, p2.sum(), p2 instanceof Point, Object.getPrototypeOf(p2) === p2Proto].join(',');",
+        );
+        assert_eq!(vm, "15,false,79,true,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfor (let i = 0; i < 5; i++) new Point(i, i);\nlet seen = 0; Point.prototype = { set x(v) { seen += v; this._x = v; }, get x() { return this._x; } };\nconst p = new Point(12, 34); [p.x, p.y, seen, p.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "12,34,12,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfunction Pair(a, b) { this.a = a; this.b = b; }\nlet total = 0; for (let i = 0; i < 10; i++) { const p = new Point(i, 1); const q = new Pair(2, i); total += p.x + p.y + q.a + q.b; } total;",
+        );
+        assert_eq!(vm, "120");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Box(x) { this.x = x; }\nlet last = null; for (let i = 0; i < 300; i++) last = new Box({ n: i }); last.x.n;",
+            8,
+        );
+        assert_eq!(out, "299");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function makeCtor(mode) { return mode ? function A(x, y) { this.x = x; this.y = y; } : function B(x, y) { this.x = x + 100; this.y = y + 100; }; }\nlet sum = 0; for (let i = 0; i < 200; i++) { const C = makeCtor(i % 2 === 0); const o = new C(i, 1); sum += o.x + o.y; } sum;",
+            8,
+        );
+        assert_eq!(out, "40100");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both_native(
+            "var g = 1;\nfunction readG() { let s = 0; for (let i = 0; i < 5; i++) s += g; return s; }\nconst a = readG(); g = 10; const b = readG(); g = 100; const c = readG(); [a, b, c].join(',');",
+        );
+        assert_eq!(vm, "5,50,500");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfunction make(x, y) { return new Point(x, y); }\nlet a = null; for (let i = 0; i < 5; i++) a = make(i, i + 1);\nPoint = function(x, y) { this.x = x * 10; this.y = y * 10; };\nconst b = make(3, 4); [a.x, a.y, b.x, b.y].join(',');",
+        );
+        assert_eq!(vm, "4,5,30,40");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "var g = 2;\nfunction readG() { return g; }\nconst a = readG(); eval('var dyn1 = 1, dyn2 = 2, dyn3 = 3, dyn4 = 4, dyn5 = 5; g = 9;'); const b = readG(); [a, b].join(',');",
+        );
+        assert_eq!(vm, "2,9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function readMissing() { return missingGlobalForCacheTest; }\nlet errName = 'none'; try { readMissing(); } catch (e) { errName = e.name; } errName;",
+        );
+        assert_eq!(vm, "ReferenceError");
         assert_eq!(vm, aot);
     }
 
@@ -3861,5 +3973,303 @@ mod tests {
             &mod_mixed_float,
             &mod_mixed_float.functions[1]
         ));
+    }
+
+    #[test]
+    fn call_0_and_mru_cache() {
+        let (vm, aot) = run_both(
+            "function counter() { let n = 0; return function () { n += 1; return n; }; }\nfunction run(k) { const next = counter(); let last = 0; for (let i = 0; i < k; i++) last = next(); return last; }\nrun(200);",
+        );
+        assert_eq!(vm, "200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let b = 10; return [function (a) { return b + (a ?? 1); }, function (a, c) { return b + (a ?? 1) + (c ?? 2); }, function (a, c, d) { return b + (a ?? 1) + (c ?? 2) + (d ?? 3); }, function (a, c, d, e) { return b + (a ?? 1) + (c ?? 2) + (d ?? 3) + (e ?? 4); }]; }\nfunction call0(f) { return f(); }\nconst fs = make(); [call0(fs[0]), call0(fs[0]), call0(fs[1]), call0(fs[2]), call0(fs[3])].join(',');",
+        );
+        assert_eq!(vm, "11,11,13,16,20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f1(a) { return a === undefined ? 1 : a; }\nfunction f2(a, b) { return (a === undefined ? 2 : a) + (b === undefined ? 3 : b); }\nfunction f3(a, b, c) { return (a === undefined ? 1 : a) + (b === undefined ? 2 : b) + (c === undefined ? 3 : c); }\nfunction f4(a, b, c, d) { return (a === undefined ? 1 : a) + (b === undefined ? 2 : b) + (c === undefined ? 3 : c) + (d === undefined ? 4 : d); }\nfunction call0(f) { return f(); }\nfunction run() { return [call0(f1), call0(f1), call0(f2), call0(f3), call0(f4)].join(','); }\nrun();",
+        );
+        assert_eq!(vm, "1,1,5,6,10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f0() { return 7; }\nfunction f2(a, b) { return a + (b === undefined ? 2 : b); }\nfunction f3(a, b, c) { return a + (b === undefined ? 2 : b) + (c === undefined ? 3 : c); }\nfunction f4(a, b, c, d) { return a + (b === undefined ? 2 : b) + (c === undefined ? 3 : c) + (d === undefined ? 4 : d); }\nfunction run() { const o = { f0: f0, f2: f2, f3: f3, f4: f4 }; return [o.f0(9), o.f0(9), o.f2(10), o.f2(10), o.f3(10), o.f4(10)].join(','); }\nrun();",
+        );
+        assert_eq!(vm, "7,7,12,12,15,19");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function base() { return this.v; }\nconst b = base.bind({ v: 42 }); const arrFn = Array; const o = { v: 9, make() { return () => this.v; } }; const arrow = o.make();\n[b(), arrFn().length, arrow()].join(',');",
+        );
+        assert_eq!(vm, "42,0,9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function many() { let a = 1, b = 2, c = 3, d = 4, e = 5; return function () { a += 1; e += a; return a + b + c + d + e; }; }\nconst f = many(); [f(), f(), f()].join(',');",
+        );
+        assert_eq!(vm, "18,22,27");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makePair() { let x = 10, y = 20; const inner = function () { y += 3; return y; }; const outer = function () { x += 1; const r = inner(); x += r; return x + y; }; return [outer, inner]; }\nconst p = makePair(); [p[0](), p[0](), p[1]()].join(',');",
+        );
+        assert_eq!(vm, "57,87,29");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeObj() { let a = 1, b = 10; const o = { outer(d) { a += d; const r = this.inner(d * 2); a += r; return a + b; }, inner(k) { b += k; return b; } }; return o; }\nconst o = makeObj(); [o.outer(2), o.outer(3)].join(',');",
+        );
+        assert_eq!(vm, "31,60");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeRec() { let n = 400; let sum = 0; const step = function () { if (n <= 0) return sum; sum += 1; n -= 1; return step(); }; return step; }\nmakeRec()();",
+        );
+        assert_eq!(vm, "400");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function rec(n) { if (n <= 0) return 0; return 1 + this.rec(n - 1); }\nfunction run() { const obj = { rec: rec }; return obj.rec(400); }\nrun();",
+        );
+        assert_eq!(vm, "400");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function run() { let sum = 0; for (let i = 0; i < 60; i++) { let f = i % 2 === 0 ? function () { return 1; } : function () { return 10; }; sum += f(); sum += f(); f = null; let o = i % 2 === 0 ? { step: function (d) { return d + 1; } } : { step: function (d) { return d + 100; } }; sum += o.step(2); sum += o.step(3); o = null; } return sum; }\nrun();",
+            1,
+        );
+        assert_eq!(out, "7020");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function make(tag, base) { let v = base; return function () { v += 1; return tag * 1000 + v; }; }\nfunction run() { let sum = 0; for (let i = 0; i < 60; i++) { let f = make(i, i * 2); sum += f(); sum += f(); f = null; const tmp = { a: i, b: i + 1 }; sum += tmp.a - tmp.a; } return sum; }\nrun();",
+        );
+        assert_eq!(out, "3547260");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function makeObj(base) { let v = base; return { step(d) { v += d; return v; } }; }\nfunction run() { let sum = 0; for (let i = 0; i < 60; i++) { let o = makeObj(i * 10); sum += o.step(1); sum += o.step(2); o = null; const tmp = { a: i, b: i + 1 }; sum += tmp.a - tmp.a; } return sum; }\nrun();",
+        );
+        assert_eq!(out, "35640");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const s = new Point(3, 4); p = p.add(s); eval('function dyn() { return 1; }'); p = p.add(s); return p.x + ':' + p.y; }\nrun();",
+        );
+        assert_eq!(vm, "7:10");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn loop_cold_site_analysis_and_parity() {
+        use sje_compiler::{ExceptionHandler, FunctionProto, Instr};
+
+        fn find_fn<'a>(
+            module: &'a sje_compiler::CompiledModule,
+            name: &str,
+        ) -> (usize, &'a FunctionProto) {
+            module
+                .functions
+                .iter()
+                .enumerate()
+                .find(|(_, p)| module.strings[p.name_str as usize] == name)
+                .unwrap_or_else(|| panic!("missing function {name}"))
+        }
+
+        fn prop_in_loop(
+            module: &sje_compiler::CompiledModule,
+            proto: &FunctionProto,
+            in_loop: &[bool],
+            name: &str,
+        ) -> bool {
+            proto
+                .code
+                .iter()
+                .enumerate()
+                .find_map(|(pc, instr)| match *instr {
+                    Instr::GetProp { key, .. } if module.strings[key as usize] == name => {
+                        Some(in_loop[pc])
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        fn all_in_loop(
+            proto: &FunctionProto,
+            in_loop: &[bool],
+            pred: impl Fn(&Instr) -> bool,
+            expected: bool,
+        ) -> bool {
+            proto
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, instr)| pred(instr))
+                .all(|(pc, _)| in_loop[pc] == expected)
+        }
+
+        fn analyze_fn(
+            src: &str,
+            name: &str,
+        ) -> (sje_compiler::CompiledModule, Vec<bool>, Vec<bool>) {
+            let module = compile_source(src, "loop.js").unwrap();
+            let hot = codegen::compute_called_in_loop_or_escaped(&module);
+            let (_, proto) = find_fn(&module, name);
+            let in_loop = codegen::compute_in_loop_pcs(proto);
+            (module, hot, in_loop)
+        }
+
+        fn in_loop_of(src: &str, name: &str) -> impl Fn(&str) -> bool + use<> {
+            let module = compile_source(src, "loop.js").unwrap();
+            let (id, proto) = find_fn(&module, name);
+            let in_loop = codegen::compute_in_loop_pcs(proto);
+            move |prop| prop_in_loop(&module, &module.functions[id], &in_loop, prop)
+        }
+
+        fn in_loop(body: &str) -> impl Fn(&str) -> bool + use<> {
+            in_loop_of(&format!("function f(n, o) {{ {body} }}"), "f")
+        }
+
+        fn call_hot(src: &str) -> impl Fn(&str) -> bool + use<> {
+            let module = compile_source(src, "calls.js").unwrap();
+            let hot = codegen::compute_called_in_loop_or_escaped(&module);
+            move |name| hot[find_fn(&module, name).0]
+        }
+
+        fn walk_src(n: u32) -> String {
+            format!(
+                "function Point(x, y) {{ this.x = x; this.y = y; }}\nPoint.prototype.add = function (o) {{ return new Point(this.x + o.x, this.y + o.y); }};\nfunction walk(n) {{ let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }}\nwalk({n});"
+            )
+        }
+
+        fn flow_src(n: u32) -> String {
+            format!(
+                "function flow(n, obj) {{ let acc = obj.init; for (let i = 0; i < n; i++) {{ if (i === 2) {{ acc += obj.cont; continue; }} if (i === 5) {{ acc += obj.brk; break; }} acc += i % 2 === 0 ? obj.even : obj.odd; }} return acc + obj.done; }}\nflow({n}, {{ init: 1, cont: 10, brk: 20, even: 3, odd: 4, done: 5 }});"
+            )
+        }
+
+        let (walk_mod, walk_hot, walk_in_loop) = analyze_fn(&walk_src(10), "walk");
+        let (point_id, _) = find_fn(&walk_mod, "Point");
+        let (walk_id, walk_proto) = find_fn(&walk_mod, "walk");
+        let add_id = (1..walk_mod.functions.len())
+            .find(|&id| id != point_id && id != walk_id)
+            .unwrap();
+        assert!(walk_hot[point_id]);
+        assert!(walk_hot[add_id]);
+        assert!(!walk_hot[walk_id]);
+        assert!(walk_in_loop.iter().any(|&v| v));
+        assert!(all_in_loop(
+            walk_proto,
+            &walk_in_loop,
+            |i| matches!(i, Instr::GetProp { .. }),
+            false,
+        ));
+        assert!(all_in_loop(
+            walk_proto,
+            &walk_in_loop,
+            |i| matches!(i, Instr::CallMethod { .. }),
+            true,
+        ));
+        assert!(!codegen::function_has_hot_prop_ic(
+            &walk_mod,
+            walk_proto,
+            false,
+            true,
+            &walk_in_loop,
+        ));
+
+        let p = in_loop("let s = o.a; while (n--) { s += o.b; while (s) s--; } return o.c;");
+        assert!(!p("a"));
+        assert!(p("b"));
+        assert!(!p("c"));
+
+        let p = in_loop("let s = o.a; while (n--) { if (n) s = o.b; else s = o.c; } s + o.d;");
+        assert!(!p("a"));
+        assert!(p("b"));
+        assert!(p("c"));
+        assert!(!p("d"));
+
+        let p = in_loop_of(&flow_src(10), "flow");
+        assert!(!p("init"));
+        assert!(p("cont"));
+        assert!(!p("brk"));
+        assert!(p("even"));
+        assert!(p("odd"));
+        assert!(!p("done"));
+
+        let p = in_loop("while (n--) { while (n) { if (n) { o.a; break; } } }");
+        assert!(p("a"));
+
+        let eh_proto = FunctionProto {
+            name_str: 0,
+            arity: 0,
+            length: 0,
+            has_rest: false,
+            is_arrow: false,
+            is_generator: false,
+            is_async: false,
+            uses_arguments: false,
+            num_regs: 2,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 0,
+            handlers: vec![ExceptionHandler {
+                try_start: 2,
+                try_end: 3,
+                catch_pc: 3,
+                catch_reg: 1,
+            }],
+            return_handlers: Vec::new(),
+            code: vec![
+                Instr::LoadInt { dst: 0, imm: 0 },
+                Instr::JumpIfFalse { cond: 0, target: 5 },
+                Instr::Throw { val: 0 },
+                Instr::Inc { reg: 0 },
+                Instr::Jump { target: 1 },
+                Instr::Return { val: 0 },
+            ],
+        };
+        assert_eq!(
+            codegen::compute_in_loop_pcs(&eh_proto),
+            vec![false, true, true, true, true, false]
+        );
+
+        let hot = call_hot("function h() {}\nfunction d(n) { while (n--) h(); }\nd(2);");
+        assert!(!hot("d"));
+        assert!(hot("h"));
+
+        let hot = call_hot("function f() {}\nf(); f();");
+        assert!(hot("f"));
+
+        let hot = call_hot("function f(n) { return n ? f(n - 1) : 0; }\nf(2);");
+        assert!(hot("f"));
+
+        let hot = call_hot("function a() { return b(); }\nfunction b() { return a(); }\na();");
+        assert!(hot("a"));
+        assert!(hot("b"));
+
+        let hot = call_hot("function f(v) { return v; }\n[1].map(f);");
+        assert!(hot("f"));
+
+        let (vm, aot) = run_both(&walk_src(25));
+        assert_eq!(vm, "75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(&flow_src(10));
+        assert_eq!(vm, "50");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(&walk_src(200));
+        assert_eq!(out, "600");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 }

@@ -14,6 +14,8 @@ pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
 pub mod regexp;
+#[rustfmt::skip]
+mod regexp_unicode_tables;
 pub mod shape;
 pub mod temporal;
 pub mod weak;
@@ -29,9 +31,9 @@ pub use exotic::{
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
-    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
-    NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
-    UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
+    NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey,
+    PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use ops::{PrimitiveHint, from_usize_len};
@@ -1390,6 +1392,139 @@ mod tests {
             heap.get_object_prop(heap.global_obj, suppressed_error),
             suppressed_error_val
         );
+    }
+
+    fn regexp_matches(pattern: &str, flags: &str, input: &str) -> bool {
+        CompiledRegExp::compile(pattern, flags)
+            .unwrap()
+            .exec_at(input, 0)
+            .is_some()
+    }
+
+    fn regexp_match_end(pattern: &str, flags: &str, input: &str) -> usize {
+        let m = CompiledRegExp::compile(pattern, flags)
+            .unwrap()
+            .exec_at(input, 0)
+            .unwrap();
+        m.captures[0].unwrap().1
+    }
+
+    fn regexp_rejects(pattern: &str, flags: &str) -> bool {
+        CompiledRegExp::compile(pattern, flags).is_err()
+    }
+
+    #[test]
+    fn regexp_unicode_property_escapes() {
+        assert!(regexp_matches(r"^\p{Script=Greek}$", "u", "α"));
+        assert!(!regexp_matches(r"^\p{sc=Grek}$", "u", "a"));
+
+        assert!(regexp_matches(r"^\p{scx=Deva}$", "u", "\u{0964}"));
+        assert!(!regexp_matches(r"^\p{sc=Deva}$", "u", "\u{0964}"));
+
+        assert!(regexp_matches(r"^\p{L}$", "u", "\u{10400}"));
+        let matched = regexp_matches(r"^\p{General_Category=Decimal_Number}$", "u", "٣");
+        assert!(matched);
+        assert!(!regexp_matches(r"^\p{Lu}$", "u", "a"));
+
+        assert!(regexp_matches(r"^\P{ASCII}$", "u", "é"));
+        assert!(!regexp_matches(r"^[\P{Any}]$", "u", "a"));
+
+        assert!(regexp_matches(r"^\p{space}$", "u", "\u{3000}"));
+        assert!(regexp_matches(r"^\p{Emoji_Presentation}$", "u", "⌚"));
+
+        assert!(regexp_matches(r"^\p{Lu}$", "iu", "a"));
+        assert!(regexp_matches(r"^\p{ASCII}$", "iv", "\u{017F}"));
+        assert!(!regexp_matches(r"^\P{ASCII}$", "iv", "\u{212A}"));
+
+        assert!(!regexp_matches(r"^\p{ASCII}$", "iu", "\u{0131}"));
+        assert!(regexp_matches(r"^\P{ASCII}$", "iv", "\u{0131}"));
+
+        assert!(regexp_matches(r"^\p{L}$", "", "p{L}"));
+    }
+
+    #[test]
+    fn regexp_unicode_property_escape_errors() {
+        assert!(regexp_rejects(r"\p{Foo}", "u"));
+
+        assert!(regexp_rejects(r"\p{ascii}", "u"));
+
+        assert!(regexp_rejects(r"\p{Script=Foo}", "u"));
+
+        assert!(regexp_rejects(r"\p{Block=Basic_Latin}", "u"));
+
+        assert!(regexp_rejects(r"\p{Greek}", "u"));
+
+        assert!(regexp_rejects(r"\p{ASCII=Y}", "u"));
+
+        assert!(regexp_rejects(r"\p{RGI_Emoji}", "u"));
+
+        assert!(regexp_rejects(r"\P{RGI_Emoji}", "v"));
+    }
+
+    #[test]
+    fn regexp_unicode_properties_of_strings() {
+        assert_eq!(regexp_match_end(r"\p{RGI_Emoji}", "v", "👨‍👩‍👧x"), 8);
+
+        let end = regexp_match_end(r"\p{Emoji_Keycap_Sequence}", "v", "#\u{FE0F}\u{20E3}");
+        assert_eq!(end, 3);
+
+        assert!(regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯🇵"));
+        assert!(!regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯"));
+
+        assert!(regexp_matches(r"^\p{RGI_Emoji}+$", "v", &"😀".repeat(400)));
+
+        assert!(regexp_matches(r"(?<=^[\q{ab|b}]+)c", "v", "abbc"));
+
+        let matched = regexp_matches(r"^[\p{Emoji_Keycap_Sequence}a]$", "v", "#\u{FE0F}\u{20E3}");
+        assert!(matched);
+    }
+
+    #[test]
+    fn regexp_unicode_sets_class_expressions() {
+        assert!(regexp_matches(r"^[\q{abc|d}]$", "v", "abc"));
+        assert!(!regexp_matches(r"^[\q{abc|d}]$", "v", "ab"));
+
+        assert_eq!(regexp_match_end(r"[\q{a|ab|abc}]", "v", "abcd"), 3);
+
+        assert!(regexp_matches(r"^[\q{}]$", "v", ""));
+
+        assert!(regexp_matches(r"^[[a-z]--[aeiou]]$", "v", "b"));
+        assert!(!regexp_matches(r"^[[a-z]--[aeiou]]$", "v", "e"));
+
+        assert!(regexp_matches(r"^[\w&&\d]$", "v", "5"));
+        assert!(!regexp_matches(r"^[\w&&\d]$", "v", "x"));
+
+        assert!(regexp_matches(r"^[\q{ab|c}--\q{ab}]$", "v", "c"));
+        assert!(!regexp_matches(r"^[\q{ab|c}--\q{ab}]$", "v", "ab"));
+
+        assert!(regexp_matches(r"^[^[^a]]$", "v", "a"));
+
+        assert!(!regexp_matches(r"^[\q{sk}--\q{ſK}]$", "iv", "sk"));
+
+        assert!(regexp_matches(r"^[\q{sk}]$", "iv", "ſK"));
+
+        assert!(regexp_matches(r"^[\q{ſ}]$", "iv", "s"));
+
+        assert!(regexp_matches(r"^[\q{ſ}&&\p{ASCII}]$", "iv", "s"));
+
+        assert!(!regexp_matches(r"^[\q{ſ}]$", "v", "s"));
+    }
+
+    #[test]
+    fn regexp_unicode_sets_class_errors() {
+        assert!(regexp_rejects(r"[^\q{ab}]", "v"));
+
+        assert!(regexp_rejects(r"[^\p{RGI_Emoji}]", "v"));
+
+        assert!(regexp_rejects(r"[a&&b--c]", "v"));
+
+        assert!(regexp_rejects(r"[a-z&&b]", "v"));
+
+        assert!(regexp_rejects(r"[a&&&b]", "v"));
+
+        assert!(regexp_rejects(r"[(]", "v"));
+
+        assert!(regexp_rejects(r"[a!!b]", "v"));
     }
 
     #[test]

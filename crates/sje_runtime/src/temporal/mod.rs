@@ -29,7 +29,7 @@ use self::tz::TimeZone;
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, NativeFn, PropKey},
+    heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey},
     ops::PrimitiveHint,
 };
 
@@ -183,41 +183,15 @@ pub(crate) fn install_constructor(
     construct: NativeFn,
 ) -> (ObjId, ObjId) {
     let proto = heap.protos.temporal_protos[kind as usize];
-    let ctor = heap.alloc_object_with_proto(Some(heap.protos.function_proto));
+    let ctor = heap.alloc_object();
     let call_fn = heap.register_native_fn(name, length as u16, throw_not_constructor_call);
     let construct_fn = heap.register_native_fn(name, length as u16, construct);
-    let call_key = heap.intern("__call__");
-    let construct_key = heap.intern("__construct__");
-    define_hidden(heap, ctor, call_key, JsValue::from_native_fn_id(call_fn));
-    define_hidden(
-        heap,
-        ctor,
-        construct_key,
-        JsValue::from_native_fn_id(construct_fn),
-    );
-    let length_key = heap.well_known.length;
-    define_property(
-        heap,
-        ctor,
-        PropKey::Str(length_key),
-        JsValue::from_i32(length),
-        false,
-        true,
-    );
-    let name_key = heap.well_known.name;
-    let name_val = JsValue::from_str_id(heap.intern(name));
-    define_property(heap, ctor, PropKey::Str(name_key), name_val, false, true);
-    let proto_key = heap.well_known.prototype;
-    define_property(
-        heap,
-        ctor,
-        PropKey::Str(proto_key),
-        JsValue::from_obj_id(proto),
-        false,
-        false,
-    );
-    let ctor_key = heap.well_known.constructor;
-    define_hidden(heap, proto, ctor_key, JsValue::from_obj_id(ctor));
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(ctor, slots, Some(proto));
     define_to_string_tag(heap, proto, &format!("Temporal.{name}"));
     let key = heap.intern(name);
     define_hidden(heap, ns, key, JsValue::from_obj_id(ctor));

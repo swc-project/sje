@@ -148,6 +148,32 @@ pub type NativeFn = fn(
     args: &[JsValue],
 ) -> JsResult<JsValue>;
 
+/// Internal `[[Call]]` and `[[Construct]]` behavior of a built-in function
+/// object, such as `Array` or `Date`, that is an ordinary object with native
+/// call slots instead of a native function value.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeCallSlots {
+    /// The native function that `[[Call]]` runs. Its name and arity give the
+    /// `name` and `length` own properties of the object.
+    pub call: NativeFnId,
+    /// The native function that `[[Construct]]` runs. `None` runs `call`.
+    pub construct: Option<NativeFnId>,
+    /// Whether the object has a `[[Construct]]` internal method.
+    pub is_constructor: bool,
+}
+
+impl NativeCallSlots {
+    /// Returns the slots of a constructor whose `[[Call]]` and `[[Construct]]`
+    /// both run `call`.
+    pub const fn constructor(call: NativeFnId) -> Self {
+        Self {
+            call,
+            construct: None,
+            is_constructor: true,
+        }
+    }
+}
+
 /// Metadata for a registered native host function.
 #[derive(Clone, Copy)]
 pub struct NativeFnEntry {
@@ -162,10 +188,6 @@ pub struct NativeFnEntry {
     /// Whether the function has a `[[Construct]]` internal method. Built-in methods
     /// and other non-constructor functions do not.
     pub is_constructor: bool,
-    /// The native function that `new` calls in place of `func`, for a built-in
-    /// constructor whose `[[Construct]]` differs from its `[[Call]]` (such as
-    /// `Boolean`). `None` means that `new` calls `func`.
-    pub construct: Option<NativeFnId>,
 }
 
 impl std::fmt::Debug for NativeFnEntry {
@@ -857,6 +879,8 @@ pub struct ObjectRareData {
     pub attrs: Option<FxHashMap<PropKey, PropAttrs>>,
     pub private_fields: Option<FxHashMap<u64, PrivateSlot>>,
     pub constructor_tag: Option<JsValue>,
+    /// Native `[[Call]]` and `[[Construct]]` behavior of a built-in function object.
+    pub native_call: Option<NativeCallSlots>,
     pub exotic: Option<ExoticObject>,
     /// Spilled shape-mode property slots once an object exceeds 4 properties
     /// or is pre-sized above 4 properties.
@@ -2641,6 +2665,74 @@ impl Heap {
         data.clone().downcast().ok()
     }
 
+    /// Returns the native call slots of a built-in function object.
+    #[inline]
+    pub fn native_call_slots(&self, oid: ObjId) -> Option<NativeCallSlots> {
+        self.get_object(oid).rare()?.native_call
+    }
+
+    /// Makes `ctor` a built-in function object with the native behavior in
+    /// `slots`.
+    ///
+    /// The object gets `Function.prototype` as its `[[Prototype]]` and own
+    /// `length` and `name` properties from the arity and name of `slots.call`.
+    /// When `proto` is given, `ctor.prototype` and `proto.constructor` link the
+    /// two objects with the attributes of built-in constructors.
+    pub fn init_builtin_function(
+        &mut self,
+        ctor: ObjId,
+        slots: NativeCallSlots,
+        proto: Option<ObjId>,
+    ) {
+        self.get_object_mut(ctor).rare_mut().native_call = Some(slots);
+        self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        let entry = self.native_fn(slots.call);
+        let props = [
+            (
+                self.well_known.length,
+                JsValue::from_i32(i32::from(entry.arity)),
+            ),
+            (self.well_known.name, JsValue::from_str_id(entry.name)),
+        ];
+        for (key, value) in props {
+            self.object_define_own_property(
+                ctor,
+                PropKey::Str(key),
+                Some(value),
+                Some(false),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            )
+            .expect("defining a built-in function property succeeds");
+        }
+        if let Some(proto) = proto {
+            self.object_define_own_property(
+                ctor,
+                PropKey::Str(self.well_known.prototype),
+                Some(JsValue::from_obj_id(proto)),
+                Some(false),
+                None,
+                None,
+                Some(false),
+                Some(false),
+            )
+            .expect("defining a built-in constructor prototype succeeds");
+            self.object_define_own_property(
+                proto,
+                PropKey::Str(self.well_known.constructor),
+                Some(JsValue::from_obj_id(ctor)),
+                Some(true),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            )
+            .expect("defining a built-in prototype constructor succeeds");
+        }
+    }
+
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
@@ -3174,7 +3266,6 @@ impl Heap {
             length_slot: FnNameSlot::Builtin,
             extra_props: None,
             is_constructor: false,
-            construct: None,
         });
         id
     }
@@ -3223,6 +3314,21 @@ impl Heap {
     pub(crate) fn register_global_fns(&mut self, fns: &[(&str, u16, NativeFn)]) {
         for &(name, arity, func) in fns {
             self.register_global_fn(name, arity, func);
+        }
+    }
+
+    /// Returns the `this` value that ECMA-262 OrdinaryCallBindThis binds for a call of a
+    /// non-strict function with `this_val`: `undefined` and `null` become the global object.
+    ///
+    /// Other primitive values stay unchanged: the runtime has no primitive wrapper objects
+    /// for ToObject yet. Native code (`sje_rt_coerce_this`) does not root the result, so a
+    /// result that is a new object must get a GC root there.
+    #[inline]
+    pub fn coerce_sloppy_this(&self, this_val: JsValue) -> JsValue {
+        if this_val.is_nullish() {
+            JsValue::from_obj_id(self.global_obj)
+        } else {
+            this_val
         }
     }
 
@@ -5149,7 +5255,8 @@ impl Heap {
     }
 
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
-    /// exotic callable such as `PromiseResolver`/`BoundNative`, or object with `__call__`).
+    /// exotic callable such as `PromiseResolver`/`BoundNative`, or built-in function object
+    /// with native call slots).
     pub fn is_callable_val(&self, val: JsValue) -> bool {
         if val.is_callable() {
             return true;
@@ -5168,9 +5275,7 @@ impl Heap {
                 }
                 _ => {}
             }
-            if let Some(&call_key) = self.intern_map.get("__call__") {
-                return self.has_own_object_prop(oid, call_key);
-            }
+            return self.native_call_slots(oid).is_some();
         }
         false
     }
@@ -5199,14 +5304,9 @@ impl Heap {
                 }
                 _ => {}
             }
-            if let Some(&no_ctor) = self.intern_map.get("__no_construct__")
-                && self.get_object_prop(oid, no_ctor).as_bool() == Some(true)
-            {
-                return false;
-            }
-            if let Some(&call_key) = self.intern_map.get("__call__") {
-                return self.has_own_object_prop(oid, call_key);
-            }
+            return self
+                .native_call_slots(oid)
+                .is_some_and(|slots| slots.is_constructor);
         }
         false
     }

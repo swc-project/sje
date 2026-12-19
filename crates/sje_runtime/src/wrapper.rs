@@ -11,7 +11,7 @@ use sje_value::{JsValue, ObjId, StrId};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, NativeFn, PropAttrs, PropKey, PropKind},
+    heap::{Heap, JsInvoker, PropAttrs, PropKey, PropKind},
     ops::{PrimitiveHint, from_usize_len},
     proxy_reflect::parse_canonical_array_index,
 };
@@ -278,69 +278,12 @@ impl Heap {
     }
 }
 
-/// Gives the `Boolean`, `Number`, and `String` constructors their `[[Construct]]`
-/// behavior, links each prototype back to its constructor, and gives
-/// `Boolean.prototype`, `Number.prototype`, and `String.prototype` their internal data
-/// slots (`false`, `+0`, and `""`).
+/// Gives `Boolean.prototype`, `Number.prototype`, and `String.prototype` their
+/// internal data slots (`false`, `+0`, and `""`).
 ///
-/// Runs after [`Heap::make_all_props_non_enumerable`], so it defines every property as
-/// non-enumerable itself.
+/// Runs after [`Heap::make_all_props_non_enumerable`], so it defines the `length` of
+/// `String.prototype` as non-enumerable itself.
 pub(crate) fn install_primitive_wrappers(heap: &mut Heap) {
-    let construct_key = heap.intern("__construct__");
-    let ctor_key = PropKey::Str(heap.well_known.constructor);
-    for (name, func, proto) in [
-        (
-            "Number",
-            number_construct as NativeFn,
-            heap.protos.number_proto,
-        ),
-        ("String", string_construct, heap.protos.string_proto),
-    ] {
-        let name_key = heap.intern(name);
-        let Some(ctor) = heap.get_global(name_key).and_then(JsValue::as_obj_id) else {
-            continue;
-        };
-        let nid = heap.register_native_fn(name, 1, func);
-        heap.native_fn_mut(nid).is_constructor = true;
-        define_hidden(
-            heap,
-            ctor,
-            PropKey::Str(construct_key),
-            JsValue::from_native_fn_id(nid),
-        );
-        define_hidden(heap, proto, ctor_key, JsValue::from_obj_id(ctor));
-    }
-
-    let boolean_key = heap.intern("Boolean");
-    if let Some(boolean) = heap
-        .get_global(boolean_key)
-        .and_then(JsValue::as_native_fn_id)
-    {
-        let construct = heap.register_native_fn("Boolean", 1, boolean_construct);
-        heap.native_fn_mut(construct).is_constructor = true;
-        heap.native_fn_mut(boolean).construct = Some(construct);
-        let extra = match heap.native_fn(boolean).extra_props {
-            Some(extra) => extra,
-            None => {
-                let extra = heap.alloc_object();
-                heap.native_fn_mut(boolean).extra_props = Some(extra);
-                extra
-            }
-        };
-        let proto = heap.protos.boolean_proto;
-        let _ = heap.object_define_own_property(
-            extra,
-            PropKey::Str(heap.well_known.prototype),
-            Some(JsValue::from_obj_id(proto)),
-            Some(false),
-            None,
-            None,
-            Some(false),
-            Some(false),
-        );
-        define_hidden(heap, proto, ctor_key, JsValue::from_native_fn_id(boolean));
-    }
-
     for (proto, prim) in [
         (heap.protos.boolean_proto, JsValue::FALSE),
         (heap.protos.number_proto, JsValue::ZERO),
@@ -368,20 +311,6 @@ pub(crate) fn install_primitive_wrappers(heap: &mut Heap) {
     heap.bump_proto_set_version();
 }
 
-/// Defines the writable, non-enumerable, configurable data property `key` on `obj`.
-fn define_hidden(heap: &mut Heap, obj: ObjId, key: PropKey, value: JsValue) {
-    let _ = heap.object_define_own_property(
-        obj,
-        key,
-        Some(value),
-        Some(true),
-        None,
-        None,
-        Some(false),
-        Some(true),
-    );
-}
-
 /// Returns the wrapper object for `prim`, with the prototype taken from `new.target`
 /// by the caller of the `[[Construct]]` function.
 fn wrap(heap: &mut Heap, prim: JsValue) -> JsResult<JsValue> {
@@ -407,7 +336,7 @@ pub(crate) fn number_ctor_value(
 }
 
 /// `new Number(value)`.
-fn number_construct(
+pub(crate) fn number_construct(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
@@ -418,7 +347,7 @@ fn number_construct(
 }
 
 /// `new String(value)`.
-fn string_construct(
+pub(crate) fn string_construct(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
@@ -432,7 +361,7 @@ fn string_construct(
 }
 
 /// `new Boolean(value)`.
-fn boolean_construct(
+pub(crate) fn boolean_construct(
     heap: &mut Heap,
     _: &mut dyn JsInvoker,
     _: JsValue,

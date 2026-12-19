@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=119`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -93,6 +93,11 @@ pub enum Instr {
     LoadThis {
         dst: u16,
     } = 6,
+    /// Replaces the `this` value of the current call by the result of ECMA-262
+    /// OrdinaryCallBindThis for a non-strict function: `undefined` and `null` become the
+    /// global object. The compiler emits it as the first instruction of a non-strict,
+    /// non-arrow function that reads `this`.
+    CoerceThis = 120,
     Move {
         dst: u16,
         src: u16,
@@ -402,6 +407,8 @@ pub enum Instr {
         dst: u16,
         obj: u16,
     } = 63,
+    /// Sets the `[[Prototype]]` of the ordinary object `obj` to `proto` when `proto` is an
+    /// object or `null`. Does nothing for other values.
     SetProto {
         obj: u16,
         proto: u16,
@@ -557,7 +564,7 @@ pub enum Instr {
     ToNumeric {
         dst: u16,
         src: u16,
-    } = 120,
+    } = 121,
     CallMethod {
         dst: u16,
         obj: u16,
@@ -604,6 +611,11 @@ pub enum Instr {
     IterClose {
         iter: u16,
     } = 100,
+    /// Suspends the generator with `val` and writes the resumption value to `dst`.
+    ///
+    /// The first `Yield` of a generator function ends its parameter binding. The VM runs
+    /// the function up to it when the function is called, and the resumption value of
+    /// that `Yield` is discarded.
     Yield {
         dst: u16,
         val: u16,
@@ -653,6 +665,10 @@ pub struct FunctionProto {
     pub name_str: u32,
     /// Declared parameter count (excluding rest parameter).
     pub arity: u16,
+    /// Value of the function's `length` property: the number of parameters before the
+    /// first parameter with an initializer or the rest parameter (ECMA-262
+    /// ExpectedArgumentCount).
+    pub length: u16,
     /// Whether the function has a `...rest` parameter at register `arity`.
     pub has_rest: bool,
     /// Whether this function is an arrow function (lexical `this`).

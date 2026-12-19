@@ -44,6 +44,7 @@ fn may_allocate_without_gc_poll(instr: Instr) -> bool {
             | Instr::Return { .. }
             | Instr::Throw { .. }
             | Instr::Nop
+            | Instr::CoerceThis
             | Instr::SetGlobal { .. }
             | Instr::GetUpval { .. }
             | Instr::SetUpval { .. }
