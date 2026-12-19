@@ -76,6 +76,9 @@ const _: () = {
     assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
     assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
     assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>());
+    assert!(TAG_MASK == !((1u64 << 47) - 1));
+    assert!((INT_TAG & !TAG_MASK) == 0);
+    assert!((OBJECT_TAG & !TAG_MASK) == 0);
 };
 
 /// Returns `true` if native code for `instr` can call into the runtime in a way
@@ -796,20 +799,17 @@ fn analyze_i32_array_body(
         return None;
     }
 
-    let mut is_target = vec![false; code_len];
-    is_target[0] = true;
+    // Fast zero-allocation reject before allocating CFG/worklist buffers:
+    // candidates must contain at least one empty `NewArray` before a loop.
     let mut min_backedge_target = usize::MAX;
-    let mut new_array_slot: Vec<Option<u8>> = vec![None; code_len];
     let mut new_array_pcs = [0usize; MAX_LOCAL_ARRAYS];
     let mut num_arrays = 0usize;
-
     for (pc, &instr) in proto.code.iter().enumerate() {
         if let Some(t) = instr_jump_target(instr) {
             let t = t as usize;
             if t >= code_len {
                 return None;
             }
-            is_target[t] = true;
             if t <= pc {
                 min_backedge_target = min_backedge_target.min(t);
             }
@@ -818,12 +818,10 @@ fn analyze_i32_array_body(
             if count != 0 || num_arrays >= MAX_LOCAL_ARRAYS {
                 return None;
             }
-            new_array_slot[pc] = Some(num_arrays as u8);
             new_array_pcs[num_arrays] = pc;
             num_arrays += 1;
         }
     }
-
     if num_arrays == 0 || min_backedge_target == usize::MAX {
         return None;
     }
@@ -833,6 +831,18 @@ fn analyze_i32_array_body(
         if arr_pc >= min_backedge_target {
             return None;
         }
+    }
+
+    let mut is_target = vec![false; code_len];
+    is_target[0] = true;
+    let mut new_array_slot: Vec<Option<u8>> = vec![None; code_len];
+    for &instr in &proto.code {
+        if let Some(t) = instr_jump_target(instr) {
+            is_target[t as usize] = true;
+        }
+    }
+    for (slot, &arr_pc) in new_array_pcs[..num_arrays].iter().enumerate() {
+        new_array_slot[arr_pc] = Some(slot as u8);
     }
 
     let mut entry_states: Vec<Option<Vec<I32ArrRegTy>>> = vec![None; code_len];
@@ -2218,6 +2228,60 @@ pub fn compile_to_cranelift<M: Module>(
     compile_to_cranelift_inner(compiled, &mut ModuleBridge(cl_module))
 }
 
+/// Returns `true` if `proto` contains an integer/number remainder instruction
+/// (`%`), which benefits from Cranelift's e-graph constant-divisor strength
+/// reduction into a multiply-high sequence instead of hardware division.
+fn proto_has_rem(proto: &FunctionProto) -> bool {
+    proto.code.iter().any(|i| matches!(i, Instr::Rem { .. }))
+}
+
+/// Returns `true` if a general NaN-boxed function can skip Cranelift's mid-end
+/// e-graph pass ([`CompileProfile::NoOptIon`]) while preserving Ion register
+/// allocation and full runtime performance:
+///
+/// - Functions containing `%` stay on [`CompileProfile::Speed`] for constant-divisor
+///   strength reduction.
+/// - Loop-free functions cannot benefit from e-graph LICM.
+/// - Looping functions whose loop span is dominated by JS/runtime calls and has
+///   no inline property/element IC or division/remainder inside the loops gain
+///   little from e-graph GVN/alias analysis across opaque calls.
+fn use_noopt_ion_for_boxed(proto: &FunctionProto) -> bool {
+    if proto_has_rem(proto) {
+        return false;
+    }
+    let mut min_loop_start = usize::MAX;
+    let mut max_backedge_end = 0usize;
+    for (pc, &instr) in proto.code.iter().enumerate() {
+        if let Some(t) = instr_jump_target(instr)
+            && (t as usize) <= pc
+        {
+            min_loop_start = min_loop_start.min(t as usize);
+            max_backedge_end = max_backedge_end.max(pc);
+        }
+    }
+    if min_loop_start == usize::MAX {
+        return true;
+    }
+    let loop_slice = &proto.code[min_loop_start..=max_backedge_end];
+    let mut has_call = false;
+    for &instr in loop_slice {
+        match instr {
+            Instr::Call { .. }
+            | Instr::CallMethod { .. }
+            | Instr::Construct { .. }
+            | Instr::CallSpread { .. } => has_call = true,
+            Instr::GetProp { .. }
+            | Instr::SetProp { .. }
+            | Instr::GetElem { .. }
+            | Instr::SetElem { .. }
+            | Instr::Div { .. }
+            | Instr::Rem { .. } => return false,
+            _ => {}
+        }
+    }
+    has_call
+}
+
 fn compile_to_cranelift_inner(
     compiled: &CompiledModule,
     cl_module: &mut dyn ClModule,
@@ -2230,8 +2294,7 @@ fn compile_to_cranelift_inner(
     // Pass 1: Declare every eligible function AND its optional unboxed twin.
     let mut fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
     let mut i32_fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
-    let mut f64_twins: Vec<Option<(ClFuncId, PureF64Plan)>> =
-        (0..compiled.functions.len()).map(|_| None).collect();
+    let mut f64_twins: Vec<Option<(ClFuncId, PureF64Plan)>> = Vec::new();
     let mut i32_array_twins: Vec<Option<(ClFuncId, I32ArrayPlan)>> = Vec::new();
     let mut sig = cl_module.make_signature();
     let mut any_eligible = false;
@@ -2271,6 +2334,9 @@ fn compile_to_cranelift_inner(
             }
             sig.returns.push(AbiParam::new(types::F64));
             let ffid = cl_module.declare_anonymous_function(&sig)?;
+            if f64_twins.is_empty() {
+                f64_twins.resize_with(compiled.functions.len(), || None);
+            }
             f64_twins[proto_id] = Some((ffid, plan));
         } else if let Some(plan) = analyze_i32_array_body(compiled, proto_id as u32, proto) {
             cl_module.clear_signature(&mut sig);
@@ -2295,12 +2361,16 @@ fn compile_to_cranelift_inner(
     let mut guard = CompilerScratchGuard::take();
 
     // Pass 2a: Define unboxed `i32` twin functions.
+    // `lower_pure_i32_function` already emits tight unboxed SSA with constant
+    // propagation, range-based overflow elision, constant-shift folding, and
+    // self-recursion inlining (and never emits `srem`/`sdiv`), so skipping
+    // Cranelift's e-graph pass preserves code quality while cutting compile time.
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
         let Some(cl_ifid) = i32_fn_ids[proto_id] else {
             continue;
         };
         guard.fb_ctx_clean = false;
-        let use_fast_compile = {
+        {
             let scratch = guard.get_mut();
             cl_module.clear_context(&mut scratch.ctx);
             for _ in 0..proto.arity {
@@ -2318,62 +2388,63 @@ fn compile_to_cranelift_inner(
                 .returns
                 .push(AbiParam::new(types::I64));
 
-            lower_pure_i32_function(proto, cl_ifid, cl_module, scratch)
-        };
-        guard.fb_ctx_clean = true;
-        if use_fast_compile {
-            define_function_with_profile(
-                cl_module,
-                cl_ifid,
-                guard.get_mut(),
-                &mut noopt_ion_isa,
-                CompileProfile::NoOptIon,
-            )
-            .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
-        } else {
-            cl_module
-                .define_function(cl_ifid, &mut guard.get_mut().ctx)
-                .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
+            lower_pure_i32_function(proto, cl_ifid, cl_module, scratch);
         }
+        guard.fb_ctx_clean = true;
+        define_function_with_profile(
+            cl_module,
+            cl_ifid,
+            guard.get_mut(),
+            &mut noopt_ion_isa,
+            CompileProfile::NoOptIon,
+        )
+        .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
     }
 
     // Pass 2b: Define unboxed `f64` twin functions.
-    for (proto_id, proto) in compiled.functions.iter().enumerate() {
-        let Some((cl_ffid, ref plan)) = f64_twins[proto_id] else {
-            continue;
-        };
-        guard.fb_ctx_clean = false;
-        {
-            let scratch = guard.get_mut();
-            cl_module.clear_context(&mut scratch.ctx);
-            for _ in 0..proto.arity {
+    if !f64_twins.is_empty() {
+        for (proto_id, proto) in compiled.functions.iter().enumerate() {
+            let Some((cl_ffid, ref plan)) = f64_twins[proto_id] else {
+                continue;
+            };
+            guard.fb_ctx_clean = false;
+            {
+                let scratch = guard.get_mut();
+                cl_module.clear_context(&mut scratch.ctx);
+                for _ in 0..proto.arity {
+                    scratch
+                        .ctx
+                        .func
+                        .signature
+                        .params
+                        .push(AbiParam::new(types::F64));
+                }
                 scratch
                     .ctx
                     .func
                     .signature
-                    .params
+                    .returns
                     .push(AbiParam::new(types::F64));
-            }
-            scratch
-                .ctx
-                .func
-                .signature
-                .returns
-                .push(AbiParam::new(types::F64));
 
-            lower_pure_f64_function(
-                compiled,
-                proto,
-                plan,
+                lower_pure_f64_function(
+                    compiled,
+                    proto,
+                    plan,
+                    cl_module,
+                    &mut scratch.ctx,
+                    &mut scratch.fb_ctx,
+                );
+            }
+            guard.fb_ctx_clean = true;
+            define_function_with_profile(
                 cl_module,
-                &mut scratch.ctx,
-                &mut scratch.fb_ctx,
-            );
-        }
-        guard.fb_ctx_clean = true;
-        cl_module
-            .define_function(cl_ffid, &mut guard.get_mut().ctx)
+                cl_ffid,
+                guard.get_mut(),
+                &mut noopt_ion_isa,
+                CompileProfile::NoOptIon,
+            )
             .map_err(|e| format!("Cranelift f64 codegen failed for fn {proto_id}: {e}"))?;
+        }
     }
 
     // Pass 2c: Define unboxed `i32` + local dense-array twin functions.
@@ -2413,11 +2484,24 @@ fn compile_to_cranelift_inner(
                 )?;
             }
             guard.fb_ctx_clean = true;
-            cl_module
-                .define_function(cl_afid, &mut guard.get_mut().ctx)
+            if proto_has_rem(proto) {
+                cl_module
+                    .define_function(cl_afid, &mut guard.get_mut().ctx)
+                    .map_err(|e| {
+                        format!("Cranelift i32-array codegen failed for fn {proto_id}: {e:?}")
+                    })?;
+            } else {
+                define_function_with_profile(
+                    cl_module,
+                    cl_afid,
+                    guard.get_mut(),
+                    &mut noopt_ion_isa,
+                    CompileProfile::NoOptIon,
+                )
                 .map_err(|e| {
                     format!("Cranelift i32-array codegen failed for fn {proto_id}: {e:?}")
                 })?;
+            }
         }
     }
 
@@ -2472,11 +2556,11 @@ fn compile_to_cranelift_inner(
                     ptr_ty,
                 )?;
                 true
-            } else if let Some((cl_ffid, _)) = f64_twins[proto_id] {
+            } else if let Some((cl_ffid, _)) = f64_twins.get(proto_id).and_then(Option::as_ref) {
                 lower_pure_f64_wrapper(
                     proto_id as u32,
                     proto,
-                    cl_ffid,
+                    *cl_ffid,
                     &mut helpers,
                     cl_module,
                     &mut scratch.ctx,
@@ -2523,6 +2607,15 @@ fn compile_to_cranelift_inner(
                 guard.get_mut(),
                 &mut fast_isa,
                 CompileProfile::Fast,
+            )
+            .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
+        } else if use_noopt_ion_for_boxed(proto) {
+            define_function_with_profile(
+                cl_module,
+                cl_fid,
+                guard.get_mut(),
+                &mut noopt_ion_isa,
+                CompileProfile::NoOptIon,
             )
             .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
         } else {
@@ -3520,7 +3613,7 @@ fn lower_pure_i32_function(
     self_ifid: ClFuncId,
     cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
-) -> bool {
+) {
     let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
     let live_in = &mut scratch.i32_live_in;
     let target_slot = &mut scratch.i32_target_slot;
@@ -3668,7 +3761,6 @@ fn lower_pure_i32_function(
 
     b.seal_all_blocks();
     b.finalize(shared.cl_module.target_config());
-    can_inline_self
 }
 
 #[cfg(all(test, feature = "jit"))]
@@ -6867,16 +6959,25 @@ fn emit_get_prop_ic_inline(
     let merge_blk = b.create_block();
     b.append_block_param(merge_blk, types::I64);
 
-    let obj_tag = b.ins().band_imm_s(obj, TAG_MASK as i64);
-    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, OBJECT_TAG as i64);
+    let obj_idx64 = b.ins().bxor_imm_s(obj, OBJECT_TAG as i64);
+    let obj_hi = b.ins().ushr_imm_s(obj_idx64, 32);
+    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_hi, 0);
     b.ins().brif(is_obj, check_shape_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
-    let obj_idx32 = b.ins().ireduce(types::I32, obj);
-    let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let view_size = core::mem::size_of::<FastObjectView>();
+    let obj_idx = if ptr_ty == types::I64 {
+        obj_idx64
+    } else {
+        b.ins().ireduce(ptr_ty, obj_idx64)
+    };
+    let obj_off = if view_size.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(view_size.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, view_size as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
@@ -6961,16 +7062,25 @@ fn emit_set_prop_ic_inline(
     b.set_cold_block(slow_blk);
     let merge_blk = b.create_block();
 
-    let obj_tag = b.ins().band_imm_s(obj, TAG_MASK as i64);
-    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, OBJECT_TAG as i64);
+    let obj_idx64 = b.ins().bxor_imm_s(obj, OBJECT_TAG as i64);
+    let obj_hi = b.ins().ushr_imm_s(obj_idx64, 32);
+    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_hi, 0);
     b.ins().brif(is_obj, check_shape_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(check_shape_blk);
     let ptr_bytes = ptr_ty.bytes() as i32;
-    let view_size = core::mem::size_of::<FastObjectView>() as i64;
-    let obj_idx32 = b.ins().ireduce(types::I32, obj);
-    let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
-    let obj_off = b.ins().imul_imm_s(obj_idx, view_size);
+    let view_size = core::mem::size_of::<FastObjectView>();
+    let obj_idx = if ptr_ty == types::I64 {
+        obj_idx64
+    } else {
+        b.ins().ireduce(ptr_ty, obj_idx64)
+    };
+    let obj_off = if view_size.is_power_of_two() {
+        b.ins()
+            .ishl_imm_s(obj_idx, i64::from(view_size.trailing_zeros()))
+    } else {
+        b.ins().imul_imm_s(obj_idx, view_size as i64)
+    };
     let objs_base = b
         .ins()
         .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
@@ -7320,17 +7430,19 @@ fn next_fall_block(
 
 #[inline]
 fn emit_is_i32(b: &mut FunctionBuilder<'_>, val: Value) -> Value {
-    let tag = b.ins().band_imm_s(val, TAG_MASK as i64);
-    b.ins().icmp_imm_s(IntCC::Equal, tag, INT_TAG as i64)
+    let diff = b.ins().bxor_imm_s(val, INT_TAG as i64);
+    let hi = b.ins().ushr_imm_s(diff, 47);
+    b.ins().icmp_imm_s(IntCC::Equal, hi, 0)
 }
 
 #[inline]
 fn emit_both_i32(b: &mut FunctionBuilder<'_>, a: Value, c: Value) -> Value {
-    let ta = b.ins().band_imm_s(a, TAG_MASK as i64);
-    let tc = b.ins().band_imm_s(c, TAG_MASK as i64);
-    let a_ok = b.ins().icmp_imm_s(IntCC::Equal, ta, INT_TAG as i64);
-    let c_ok = b.ins().icmp_imm_s(IntCC::Equal, tc, INT_TAG as i64);
-    b.ins().band(a_ok, c_ok)
+    let int_tag = b.ins().iconst(types::I64, INT_TAG as i64);
+    let da = b.ins().bxor(a, int_tag);
+    let dc = b.ins().bxor(c, int_tag);
+    let combined = b.ins().bor(da, dc);
+    let hi = b.ins().ushr_imm_s(combined, 47);
+    b.ins().icmp_imm_s(IntCC::Equal, hi, 0)
 }
 
 #[inline]

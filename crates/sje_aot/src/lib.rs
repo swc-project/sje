@@ -237,6 +237,23 @@ mod object_tests {
         );
         assert_eq!(linked_module(&mac), (AOT_ABI_VERSION, 3));
 
+        let multi_profile_src = "function mix(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; }\nfunction frac(n) { let s = 0.5; for (let i = 0; i < n; i++) s += i / 2; return s; }\nfunction arrNoRem(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a[n - 1]; }\nfunction arrRem(n) { const a = []; for (let i = 0; i < n; i++) a.push(i % 7); return a[n - 1]; }\nfunction Point(x, y) { this.x = x; this.y = y; }\nfunction callLoop(n) { const a = []; for (let i = 0; i < n; i++) a.push('x' + i); return a.length; }\nfunction remLoop(n) { let s = 0; for (let i = 0; i < n; i++) s += i % 13; return s; }\nconst p = new Point(1, 2); mix(5) + frac(4) + arrNoRem(3) + arrRem(5) + callLoop(3) + remLoop(10) + p.x + p.y;";
+        let host_obj_1 = emit(multi_profile_src);
+        let linux_multi = emit_for(multi_profile_src, "x86_64-unknown-linux-gnu");
+        let mac_multi = emit_for(multi_profile_src, "aarch64-apple-darwin");
+        let host_obj_2 = emit(multi_profile_src);
+        assert_eq!(
+            format_and_arch(&linux_multi),
+            (object::BinaryFormat::Elf, object::Architecture::X86_64)
+        );
+        assert_eq!(
+            format_and_arch(&mac_multi),
+            (object::BinaryFormat::MachO, object::Architecture::Aarch64)
+        );
+        assert_eq!(linked_module(&linux_multi), (AOT_ABI_VERSION, 3));
+        assert_eq!(linked_module(&mac_multi), (AOT_ABI_VERSION, 3));
+        assert_eq!(host_obj_1, host_obj_2);
+
         let module = compile_source("1;", "obj.js").unwrap();
         let unsupported = emit_target_object_bytes(
             &module,
@@ -2844,5 +2861,31 @@ mod tests {
             1,
             &escaping.functions[1]
         ));
+    }
+
+    #[test]
+    fn compile_profile_and_tag_check_parity() {
+        let multi_src = "function mix(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nfunction frac(n) { let s = 0.25; for (let i = 0; i < n; i++) s += (i * 1.5) / 2; return s; }\nfunction arrNoRem(n) { const a = []; for (let i = 0; i < n; i++) a.push(i + 1); return a[n - 1]; }\nfunction arrWithRem(n) { const a = []; for (let i = 0; i < n; i++) a.push(i % 11); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }\nfunction Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction callLoop(n) { let p = new Point(0, 0); const d = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(d); return p.x + p.y; }\nfunction propRemLoop(n) { const list = []; for (let i = 0; i < n; i++) list.push({ v: i % 17 }); let s = 0; for (let i = 0; i < list.length; i++) s += list[i].v; return s; }\n[mix(100), frac(10), arrNoRem(10), arrWithRem(30), callLoop(20), propRemLoop(40)].join(',');";
+        let (vm, aot) = run_both_native(multi_src);
+        assert_eq!(vm, aot);
+
+        // Repeated JIT and object compilations reuse cached ISAs and scratch cleanly.
+        let module = compile_source(multi_src, "repeat.js").unwrap();
+        let obj1 = emit_object_bytes(&module, "repeat").unwrap();
+        let obj2 = emit_object_bytes(&module, "repeat").unwrap();
+        assert_eq!(obj1, obj2);
+        for _ in 0..3 {
+            let engine = AotEngine::compile(&module).unwrap();
+            let mut heap = Heap::new();
+            let mut vm_inst = Vm::new(module.clone(), &mut heap);
+            let val = engine.execute(&mut vm_inst, &mut heap).unwrap();
+            assert_eq!(heap.value_to_string(val), vm);
+        }
+
+        // Compact INT_TAG and OBJECT_TAG checks handle every non-i32 / non-object value kind.
+        let (vm, aot) = run_both_native(
+            "function add(a, b) { return a + b; }\nfunction lt(a, b) { return a < b; }\nfunction readX(o) { return o.x; }\nfunction writeX(o, v) { o.x = v; return o.x; }\nconst sym = Symbol('s'); const obj = { x: 1 }; const arr = [10]; arr.x = 2; const fn = function() {}; fn.x = 3;\n[add(1, 2), add(1, 1.5), add(NaN, 1), Object.is(add(-0, -0), -0), add(Infinity, 1), add('a', 1), add(1n, 2n), lt(1, 2), lt(1, 1.5), lt(NaN, 1), lt(-0, 0), lt('1', '2'), readX(obj), readX(arr), readX(fn), readX('hi'), readX(42), readX(sym), writeX(obj, 9), writeX(arr, 8), obj.x, arr.x].join('|');",
+        );
+        assert_eq!(vm, aot);
     }
 }
