@@ -19,7 +19,6 @@ const cases = {
   immer: { result: [[{ done: false }], [{ done: true }, { done: false }], true, true] },
   lodash: {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
-    known: 'Uncaught JsValue::Object(ObjId(_))',
   },
   'lodash-compact': { result: [['red', 'blue'], 7] },
   prettier: {
