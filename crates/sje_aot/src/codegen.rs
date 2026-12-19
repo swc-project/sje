@@ -65,6 +65,12 @@ const _: () = {
     assert!(
         core::mem::offset_of!(AotContext, native_roots_head) == 7 * core::mem::size_of::<usize>()
     );
+    assert!(
+        core::mem::offset_of!(AotContext, alloc_since_gc_ptr) == 8 * core::mem::size_of::<usize>()
+    );
+    assert!(
+        core::mem::offset_of!(AotContext, gc_threshold_ptr) == 9 * core::mem::size_of::<usize>()
+    );
     assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
     assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
     assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>());
@@ -113,20 +119,35 @@ fn may_run_js(instr: Instr) -> bool {
     )
 }
 
+/// Returns `true` if `instr` at `pc` is a backward branch (a loop back-edge)
+/// where native code polls the GC threshold.
+#[inline]
+fn is_backward_jump(pc: usize, instr: Instr) -> bool {
+    instr_jump_target(instr).is_some_and(|target| target as usize <= pc)
+}
+
+/// Returns `true` if native code for `instr` at `pc` can collect garbage,
+/// either by invoking JavaScript or by polling the GC threshold on a backward
+/// branch.
+#[inline]
+fn may_gc(pc: usize, instr: Instr) -> bool {
+    may_run_js(instr) || is_backward_jump(pc, instr)
+}
+
 /// GC root frame of one activation of a NaN-boxed native function.
 ///
 /// The garbage collector cannot see values in Cranelift variables. Before each
-/// runtime call that can run JavaScript, and so collect garbage, the function
-/// stores the registers that the call reads or that are live after it (except
-/// known non-heap values and caller-rooted arguments/`this`) into this
-/// [`NativeRootFrame`] in ascending register order. When every such call has an
-/// empty root set, no frame is allocated or linked.
+/// runtime call that can run JavaScript or each loop back-edge GC safepoint,
+/// the function stores the registers that the instruction reads or that are
+/// live after it (except known non-heap values and caller-rooted
+/// arguments/`this`) into this [`NativeRootFrame`] in ascending register order.
+/// When every such point has an empty root set, no frame is allocated or linked.
 struct RootFrame<'a> {
     slot: Option<StackSlot>,
     vars: &'a [Variable],
     ptr_ty: types::Type,
     head_offset: i32,
-    /// Registers to root for a runtime call made by each instruction.
+    /// Registers to root for a runtime call or GC poll made by each instruction.
     /// `None` when no instruction needs to spill any roots, so the frame is not linked.
     call_roots: Option<&'a RegSetTable>,
     /// Values of the registers to root for the instruction being lowered.
@@ -138,7 +159,7 @@ struct RootFrame<'a> {
     #[cfg(debug_assertions)]
     capacity: usize,
     #[cfg(debug_assertions)]
-    current_may_run_js: Cell<bool>,
+    current_may_gc: Cell<bool>,
 }
 
 impl<'a> RootFrame<'a> {
@@ -178,7 +199,7 @@ impl<'a> RootFrame<'a> {
             #[cfg(debug_assertions)]
             capacity: max_call_roots,
             #[cfg(debug_assertions)]
-            current_may_run_js: Cell::new(false),
+            current_may_gc: Cell::new(false),
         }
     }
 
@@ -214,26 +235,26 @@ impl<'a> RootFrame<'a> {
     }
 
     /// Clears cached root values without reading Cranelift variables when the
-    /// current instruction is statically known not to run JavaScript.
-    fn skip(&self, instr: Instr) {
+    /// current instruction is statically known not to trigger GC.
+    fn skip(&self, pc: usize, instr: Instr) {
         #[cfg(debug_assertions)]
-        self.current_may_run_js.set(may_run_js(instr));
+        self.current_may_gc.set(may_gc(pc, instr));
         #[cfg(not(debug_assertions))]
-        let _ = instr;
+        let _ = (pc, instr);
         self.values.borrow_mut().clear();
     }
 
-    /// Reads the registers that runtime calls of the instruction at `pc` root.
-    /// Call at the start of each instruction.
+    /// Reads the registers that runtime calls or GC polls of the instruction
+    /// at `pc` root. Call at the start of each instruction.
     fn begin(&self, b: &mut FunctionBuilder<'_>, pc: usize, instr: Instr) {
         #[cfg(debug_assertions)]
-        self.current_may_run_js.set(may_run_js(instr));
+        self.current_may_gc.set(may_gc(pc, instr));
         let Some(call_roots) = self.call_roots else {
             return;
         };
         let mut values = self.values.borrow_mut();
         values.clear();
-        if may_run_js(instr) {
+        if may_gc(pc, instr) {
             for r in call_roots.iter_row(pc, self.vars.len()) {
                 values.push(b.use_var(self.vars[r]));
             }
@@ -245,8 +266,8 @@ impl<'a> RootFrame<'a> {
     fn spill(&self, b: &mut FunctionBuilder<'_>) {
         #[cfg(debug_assertions)]
         debug_assert!(
-            self.current_may_run_js.get(),
-            "spill for instruction where may_run_js is false"
+            self.current_may_gc.get(),
+            "spill for instruction where may_gc is false"
         );
         let Some(slot) = self.slot else {
             debug_assert!(self.values.borrow().is_empty());
@@ -273,6 +294,37 @@ impl<'a> RootFrame<'a> {
             .store(MachMemFlags::trusted(), len, frame, Self::LEN);
     }
 
+    /// Stores the registers to root for a cold loop-back-edge GC safepoint.
+    ///
+    /// Unlike [`Self::spill`], when the root set is empty and a frame is
+    /// linked, this writes `len = 0` so dead objects from earlier spills in the
+    /// same function can be collected.
+    fn spill_for_gc_poll(&self, b: &mut FunctionBuilder<'_>) {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.current_may_gc.get(),
+            "spill_for_gc_poll for instruction where may_gc is false"
+        );
+        let Some(slot) = self.slot else {
+            debug_assert!(self.values.borrow().is_empty());
+            return;
+        };
+        let values = self.values.borrow();
+        #[cfg(debug_assertions)]
+        debug_assert!(values.len() <= self.capacity);
+        let ptr_ty = self.ptr_ty;
+        let frame = b.ins().stack_addr(ptr_ty, slot, 0);
+        let mut count = 0;
+        for &v in values.iter() {
+            b.ins()
+                .store(MachMemFlags::trusted(), v, frame, Self::HEADER + count * 8);
+            count += 1;
+        }
+        let len = b.ins().iconst(ptr_ty, i64::from(count));
+        b.ins()
+            .store(MachMemFlags::trusted(), len, frame, Self::LEN);
+    }
+
     /// Spills like [`RootFrame::spill`], but only when an operand is an object.
     ///
     /// Numeric and string conversion helpers run JavaScript only through
@@ -281,8 +333,8 @@ impl<'a> RootFrame<'a> {
     fn spill_if_object(&self, b: &mut FunctionBuilder<'_>, operands: &[Value]) {
         #[cfg(debug_assertions)]
         debug_assert!(
-            self.current_may_run_js.get(),
-            "spill_if_object for instruction where may_run_js is false"
+            self.current_may_gc.get(),
+            "spill_if_object for instruction where may_gc is false"
         );
         if self.values.borrow().is_empty() {
             return;
@@ -447,7 +499,7 @@ pub(crate) fn has_backward_jump(proto: &FunctionProto) -> bool {
         .code
         .iter()
         .enumerate()
-        .any(|(pc, &instr)| instr_jump_target(instr).is_some_and(|target| target as usize <= pc))
+        .any(|(pc, &instr)| is_backward_jump(pc, instr))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1720,9 +1772,10 @@ enum Helper {
     CallSpread,
     Construct,
     Throw,
+    GcSafepoint,
 }
 
-const HELPER_COUNT: usize = 52;
+const HELPER_COUNT: usize = 53;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -1926,6 +1979,7 @@ impl HelperTable {
                 Some(i64t),
             ),
             Helper::Throw => ("sje_rt_throw", &[ptr_ty, i64t], Some(i64t)),
+            Helper::GcSafepoint => ("sje_rt_gc_safepoint", &[ptr_ty], None),
         };
 
         module.clear_signature(&mut self.sig);
@@ -4640,7 +4694,12 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
 pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
     const FIXED_OVERHEAD_BYTES: u32 = 1024;
     let args_slot_bytes = max_stack_args(proto).saturating_mul(8);
-    let root_frame_bytes = if proto.code.iter().any(|&instr| may_run_js(instr)) {
+    let root_frame_bytes = if proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| may_gc(pc, instr))
+    {
         (core::mem::size_of::<NativeRootFrame>() as u32).saturating_add(
             u32::from(proto.num_regs)
                 .saturating_add(1)
@@ -4666,7 +4725,7 @@ fn max_call_roots_for_proto(
             .code
             .iter()
             .enumerate()
-            .filter(|&(_, &instr)| may_run_js(instr))
+            .filter(|&(pc, &instr)| may_gc(pc, instr))
             .map(|(pc, _)| table.count_row(pc, num_regs))
             .max()
             .unwrap_or(0)
@@ -4676,8 +4735,12 @@ fn max_call_roots_for_proto(
 /// Returns `true` if lowering `proto` allocates and links a [`RootFrame`].
 #[cfg(all(test, feature = "jit"))]
 pub(crate) fn needs_root_frame(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
-    let may_run_js_any = proto.code.iter().any(|&instr| may_run_js(instr));
-    if !may_run_js_any {
+    let may_gc_any = proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| may_gc(pc, instr));
+    if !may_gc_any {
         return false;
     }
     let mut liveness = LivenessScratch::default();
@@ -4793,12 +4856,16 @@ fn lower_function(
     }
     let vars: &[Variable] = scratch.vars.as_slice();
 
-    let may_run_js_any = proto.code.iter().any(|&instr| may_run_js(instr));
+    let may_gc_any = proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| may_gc(pc, instr));
     let need_live_out = has_fusable_cond_branch(&proto.code, pc_blocks);
     let (call_roots, live_out) =
         scratch
             .liveness
-            .analyze(proto, &compiled.constants, may_run_js_any, need_live_out);
+            .analyze(proto, &compiled.constants, may_gc_any, need_live_out);
     let known = &mut scratch.known_vals;
     if cold_fallback {
         known.clear();
@@ -4890,12 +4957,19 @@ fn lower_function(
                 };
                 if dst == Some(cond_reg) && !live_out.contains_or_unknown(pc + 1, cond_reg) {
                     let tgt = pc_blocks[target as usize].unwrap();
+                    let is_backedge = target as usize <= pc + 1;
+                    let branch_tgt = if is_backedge {
+                        roots.begin(&mut b, pc + 1, proto.code[pc + 1]);
+                        b.create_block()
+                    } else {
+                        tgt
+                    };
                     let (fall, fall_is_pc_block) =
                         next_fall_block(&mut b, pc_blocks, pc + 2, code_len);
                     let (when_true, when_false) = if jump_if_true {
-                        (tgt, fall)
+                        (branch_tgt, fall)
                     } else {
-                        (fall, tgt)
+                        (fall, branch_tgt)
                     };
                     match instr {
                         Instr::Lt { lhs, rhs, .. } => {
@@ -5092,6 +5166,10 @@ fn lower_function(
                         }
                         _ => unreachable!(),
                     }
+                    if is_backedge {
+                        b.switch_to_block(branch_tgt);
+                        emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                    }
                     if !cold_fallback {
                         known.step(instr, &compiled.constants);
                     }
@@ -5106,10 +5184,11 @@ fn lower_function(
             }
         }
 
-        if cold_fallback || instr_may_run_js_with_known(instr, known) {
+        if cold_fallback || is_backward_jump(pc, instr) || instr_may_run_js_with_known(instr, known)
+        {
             roots.begin(&mut b, pc, instr);
         } else {
-            roots.skip(instr);
+            roots.skip(pc, instr);
         }
 
         match instr {
@@ -5825,15 +5904,25 @@ fn lower_function(
             }
             Instr::Jump { target } => {
                 let tgt = pc_blocks[target as usize].unwrap();
-                b.ins().jump(tgt, &[]);
+                if target as usize <= pc {
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                } else {
+                    b.ins().jump(tgt, &[]);
+                }
                 terminated = true;
             }
             Instr::JumpIfFalse { cond, target } => {
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let v = b.use_var(vars[cond as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                emit_to_bool_br(&mut b, ctx_val, v, h, fall, tgt);
+                emit_to_bool_br(&mut b, ctx_val, v, h, fall, branch_tgt);
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                }
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -5844,8 +5933,14 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::ToBoolean)?;
                 let v = b.use_var(vars[cond as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                emit_to_bool_br(&mut b, ctx_val, v, h, tgt, fall);
+                emit_to_bool_br(&mut b, ctx_val, v, h, branch_tgt, fall);
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                }
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -5859,8 +5954,14 @@ fn lower_function(
                     b.ins()
                         .icmp_imm_s(IntCC::Equal, masked, JsValue::UNDEFINED.raw_bits() as i64);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                b.ins().brif(is_nullish, tgt, &[], fall, &[]);
+                b.ins().brif(is_nullish, branch_tgt, &[], fall, &[]);
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                }
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -5874,8 +5975,14 @@ fn lower_function(
                     b.ins()
                         .icmp_imm_s(IntCC::Equal, masked, JsValue::UNDEFINED.raw_bits() as i64);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
-                b.ins().brif(is_nullish, fall, &[], tgt, &[]);
+                b.ins().brif(is_nullish, fall, &[], branch_tgt, &[]);
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
+                }
                 if fall_is_pc_block {
                     terminated = true;
                 } else {
@@ -5887,10 +5994,12 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
                 if cold_fallback {
                     let cond = emit_cold_cmp(&mut b, ctx_val, a, c, h);
-                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
                     emit_float_cmp_br(
                         &mut b,
@@ -5902,7 +6011,7 @@ fn lower_function(
                         FloatCC::LessThan,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
                 } else {
                     emit_int_cmp_br(
@@ -5915,8 +6024,12 @@ fn lower_function(
                         IntCC::SignedLessThan,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
+                }
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
                 }
                 if fall_is_pc_block {
                     terminated = true;
@@ -5929,6 +6042,8 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
                 if uses_floats {
                     emit_float_cmp_br(
@@ -5941,7 +6056,7 @@ fn lower_function(
                         FloatCC::LessThanOrEqual,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
                 } else {
                     emit_int_cmp_br(
@@ -5954,8 +6069,12 @@ fn lower_function(
                         IntCC::SignedLessThanOrEqual,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
+                }
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
                 }
                 if fall_is_pc_block {
                     terminated = true;
@@ -5967,13 +6086,15 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Lt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let tgt = pc_blocks[target as usize].unwrap();
+                let is_backedge = target as usize <= pc;
+                let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
                 if cold_fallback {
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
                     let cond = emit_cold_cmp(&mut b, ctx_val, a, boxed_imm, h);
-                    b.ins().brif(cond, fall, &[], tgt, &[]);
+                    b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
                     emit_float_lt_imm_br(
                         &mut b,
@@ -5983,7 +6104,7 @@ fn lower_function(
                         imm as i32,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
                 } else {
                     emit_int_lt_imm_br(
@@ -5994,8 +6115,12 @@ fn lower_function(
                         imm as i32,
                         h,
                         fall,
-                        tgt,
+                        branch_tgt,
                     );
+                }
+                if is_backedge {
+                    b.switch_to_block(branch_tgt);
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
                 }
                 if fall_is_pc_block {
                     terminated = true;
@@ -6421,6 +6546,40 @@ fn lower_function(
 
     b.seal_all_blocks();
     b.finalize(cl_module.target_config());
+    Ok(())
+}
+
+/// Polls `alloc_since_gc >= gc_threshold` on a loop back-edge, spilling live
+/// heap roots and calling `sje_rt_gc_safepoint` on a cold path before jumping
+/// to `tgt`.
+fn emit_gc_poll_jump(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    ptr_ty: types::Type,
+    roots: &RootFrame<'_>,
+    refs: &mut FuncRefs<'_>,
+    tgt: Block,
+) -> Result<(), String> {
+    let ptr_bytes = ptr_ty.bytes() as i32;
+    let alloc_ptr = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, 8 * ptr_bytes);
+    let alloc = b.ins().load(ptr_ty, MachMemFlags::trusted(), alloc_ptr, 0);
+    let thresh_ptr = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, 9 * ptr_bytes);
+    let thresh = b.ins().load(ptr_ty, MachMemFlags::trusted(), thresh_ptr, 0);
+    let should_gc = b
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, alloc, thresh);
+    let gc_blk = b.create_block();
+    b.set_cold_block(gc_blk);
+    b.ins().brif(should_gc, gc_blk, &[], tgt, &[]);
+    b.switch_to_block(gc_blk);
+    roots.spill_for_gc_poll(b);
+    let h = refs.helper(b.func, Helper::GcSafepoint)?;
+    b.ins().call(h, &[ctx]);
+    b.ins().jump(tgt, &[]);
     Ok(())
 }
 
