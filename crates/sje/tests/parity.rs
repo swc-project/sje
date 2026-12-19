@@ -305,6 +305,12 @@ fn executable() {
     );
 
     check(
+        "with_shadows_register_local",
+        "function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nconsole.log(f(1));",
+        "2\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",

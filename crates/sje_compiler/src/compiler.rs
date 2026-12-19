@@ -7274,7 +7274,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
-            if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name) {
+            // A `with` object inside the binding's scope can shadow the local.
+            if self.cur().inner_with_count(name) == 0
+                && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+            {
                 return Ok(r);
             }
         }
