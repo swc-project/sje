@@ -39,7 +39,7 @@ fn optimize_function(func: &mut FunctionProto, scratch: &mut OptimizerScratch) {
             let mut pc_map = [0u32; STACK_SCRATCH_LEN];
             compact_and_remap(func, is_target, &mut pc_map[..needed], has_jumps);
         } else {
-            compact_without_targets(&mut func.code);
+            compact_without_targets(func);
         }
     } else {
         scratch.is_target.clear();
@@ -51,7 +51,7 @@ fn optimize_function(func: &mut FunctionProto, scratch: &mut OptimizerScratch) {
             scratch.pc_map.resize(needed, 0);
             compact_and_remap(func, is_target, &mut scratch.pc_map[..needed], has_jumps);
         } else {
-            compact_without_targets(&mut func.code);
+            compact_without_targets(func);
         }
     }
 }
@@ -96,6 +96,7 @@ fn mark_targets(func: &FunctionProto, is_target: &mut [bool]) -> bool {
 fn run_peephole_pass(code: &mut [Instr], is_target: &[bool]) {
     // Pass 1: Peephole instruction fusion (replacing fused instructions with Nop
     // first so all offsets remain valid until compaction).
+    // Keep a fused operation at its operator PC so it retains the operator location.
     // Dispatch on `code[i]` first so non-matching instructions never touch
     // `code[i + 1]` or `is_target[i + 1]`.
     let len = code.len();
@@ -126,12 +127,12 @@ fn run_peephole_pass(code: &mut [Instr], is_target: &[bool]) {
                                 } = code[i + 2]
                                 && jcond == cond
                             {
-                                code[i] = Instr::LtIntImmJumpFalse {
+                                code[i + 1] = Instr::LtIntImmJumpFalse {
                                     lhs,
                                     imm: imm16,
                                     target,
                                 };
-                                code[i + 1] = Instr::Nop;
+                                code[i] = Instr::Nop;
                                 code[i + 2] = Instr::Nop;
                                 i += 3;
                                 continue;
@@ -139,23 +140,23 @@ fn run_peephole_pass(code: &mut [Instr], is_target: &[bool]) {
                         }
                         // LoadInt { dst: t, imm } + Add { dst, lhs, rhs: t } -> AddIntImm
                         Instr::Add { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            code[i] = Instr::AddIntImm {
+                            code[i + 1] = Instr::AddIntImm {
                                 dst,
                                 lhs,
                                 imm: imm16,
                             };
-                            code[i + 1] = Instr::Nop;
+                            code[i] = Instr::Nop;
                             i += 2;
                             continue;
                         }
                         // LoadInt { dst: t, imm } + Sub { dst, lhs, rhs: t } -> SubIntImm
                         Instr::Sub { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            code[i] = Instr::SubIntImm {
+                            code[i + 1] = Instr::SubIntImm {
                                 dst,
                                 lhs,
                                 imm: imm16,
                             };
-                            code[i + 1] = Instr::Nop;
+                            code[i] = Instr::Nop;
                             i += 2;
                             continue;
                         }
@@ -201,7 +202,8 @@ fn run_peephole_pass(code: &mut [Instr], is_target: &[bool]) {
 
 /// Fused dead-code elimination and in-place compaction for functions with no
 /// jump targets or exception/return handlers.
-fn compact_without_targets(code: &mut Vec<Instr>) {
+fn compact_without_targets(func: &mut FunctionProto) {
+    let code = &mut func.code;
     let old_len = code.len();
     let mut write_pc = 0usize;
     for old_pc in 0..old_len {
@@ -211,6 +213,9 @@ fn compact_without_targets(code: &mut Vec<Instr>) {
         }
         if write_pc != old_pc {
             code[write_pc] = instr;
+            if let Some(source) = &mut func.source {
+                source.positions[write_pc] = source.positions[old_pc];
+            }
         }
         write_pc += 1;
         if matches!(
@@ -221,6 +226,9 @@ fn compact_without_targets(code: &mut Vec<Instr>) {
         }
     }
     code.truncate(write_pc);
+    if let Some(source) = &mut func.source {
+        source.positions.truncate(write_pc);
+    }
 }
 
 /// Fused dead-code elimination, in-place compaction, and target remapping.
@@ -253,6 +261,9 @@ fn compact_and_remap(
         }
         if write_pc != old_pc {
             func.code[write_pc] = instr;
+            if let Some(source) = &mut func.source {
+                source.positions[write_pc] = source.positions[old_pc];
+            }
         }
         write_pc += 1;
     }
@@ -264,6 +275,9 @@ fn compact_and_remap(
     }
 
     func.code.truncate(write_pc);
+    if let Some(source) = &mut func.source {
+        source.positions.truncate(write_pc);
+    }
 
     if has_jumps {
         for instr in &mut func.code {

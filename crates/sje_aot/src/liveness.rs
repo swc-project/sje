@@ -850,6 +850,7 @@ mod tests {
 
     fn pc0_loop_proto() -> FunctionProto {
         FunctionProto {
+            source: None,
             name_str: 0,
             arity: 1,
             has_rest: false,

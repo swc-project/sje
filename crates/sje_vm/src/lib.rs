@@ -4589,6 +4589,7 @@ mod tests {
 
         let lower_ops = |code: Vec<Instr>, num_regs: u16| -> Vec<u8> {
             let func = FunctionProto {
+                source: None,
                 name_str: 0,
                 arity: 0,
                 has_rest: false,
@@ -4616,6 +4617,7 @@ mod tests {
 
         let run_empty_upval_fused = || -> (Vec<u8>, JsValue, JsValue) {
             let closure_proto = FunctionProto {
+                source: None,
                 name_str: 0,
                 arity: 0,
                 has_rest: false,
@@ -4646,6 +4648,7 @@ mod tests {
                 ],
             };
             let entry_proto = FunctionProto {
+                source: None,
                 name_str: 0,
                 arity: 0,
                 has_rest: false,
