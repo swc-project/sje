@@ -1966,7 +1966,9 @@ impl Heap {
     pub(crate) fn register_global_fn(&mut self, name: &str, arity: u16, func: NativeFn) {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
-        self.set_global_by_id(key, JsValue::from_native_fn_id(id));
+        let val = JsValue::from_native_fn_id(id);
+        self.set_global_by_id(key, val);
+        self.set_object_prop(self.global_obj, key, val);
     }
 
     /// Registers a slice of native functions onto the global object.
