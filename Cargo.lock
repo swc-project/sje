@@ -1027,6 +1027,7 @@ dependencies = [
  "sje_malloc",
  "sje_runtime",
  "sje_vm",
+ "target-lexicon",
 ]
 
 [[package]]
@@ -1045,6 +1046,7 @@ dependencies = [
  "sje_runtime",
  "sje_value",
  "sje_vm",
+ "target-lexicon",
 ]
 
 [[package]]

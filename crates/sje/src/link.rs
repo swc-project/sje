@@ -6,12 +6,10 @@ use std::{
     process::Command,
 };
 
+use target_lexicon::{OperatingSystem, Triple, Vendor};
+
 /// File name of the static library of `sje_aot_launcher`.
-const LAUNCHER_LIB: &str = if cfg!(windows) {
-    "sje_aot_launcher.lib"
-} else {
-    "libsje_aot_launcher.a"
-};
+const LAUNCHER_LIB: &str = "libsje_aot_launcher.a";
 
 /// Environment variable that sets the path of the launcher library when
 /// `--runtime-lib` is not given.
@@ -22,25 +20,28 @@ const RUNTIME_LIB_ENV: &str = "SJE_RUNTIME_LIB";
 pub struct LinkOptions {
     /// Path of the static library of `sje_aot_launcher`.
     pub runtime_lib: Option<PathBuf>,
-    /// Linker driver command. The default is `$CC`, or `cc`.
+    /// Linker driver command, split at whitespace into the program and its
+    /// first arguments. The default is `$CC`, or `cc`.
     pub linker: Option<String>,
+    /// Target of the executable. `None` selects the host.
+    pub target: Option<Triple>,
 }
 
 /// Links the native object file `object` with the launcher library into the
 /// executable `output`.
 pub fn link_executable(object: &[u8], output: &Path, options: &LinkOptions) -> Result<(), String> {
-    if cfg!(windows) {
-        return Err(
-            "linking executables is not supported on Windows; use `--emit=obj` to write the object file"
-                .to_owned(),
-        );
-    }
-    let runtime_lib = find_runtime_lib(options)?;
+    let host = Triple::host();
+    let target = options.target.as_ref().unwrap_or(&host);
+    let system_args = system_link_args(target)?;
+    let runtime_lib = find_runtime_lib(options, *target == host)?;
     let linker = options
         .linker
         .clone()
-        .or_else(|| env::var("CC").ok().filter(|cc| !cc.is_empty()))
+        .or_else(|| env::var("CC").ok())
+        .filter(|cc| !cc.trim().is_empty())
         .unwrap_or_else(|| "cc".to_owned());
+    let mut linker_words = linker.split_whitespace();
+    let program = linker_words.next().unwrap_or("cc");
 
     let mut object_path = output.as_os_str().to_owned();
     object_path.push(".sje-link.o");
@@ -48,13 +49,14 @@ pub fn link_executable(object: &[u8], output: &Path, options: &LinkOptions) -> R
     fs::write(&object_path, object)
         .map_err(|e| format!("failed to write `{}`: {e}", object_path.display()))?;
 
-    let mut command = Command::new(&linker);
+    let mut command = Command::new(program);
     command
+        .args(linker_words)
         .arg(&object_path)
         .arg(&runtime_lib)
         .arg("-o")
         .arg(output)
-        .args(system_link_args());
+        .args(system_args);
     let result = command.output();
     let _ = fs::remove_file(&object_path);
     let out = result.map_err(|e| format!("failed to run the linker `{linker}`: {e}"))?;
@@ -70,12 +72,20 @@ pub fn link_executable(object: &[u8], output: &Path, options: &LinkOptions) -> R
 
 /// Returns the launcher library path from the options, from
 /// [`RUNTIME_LIB_ENV`], or from the directory of the running `sje` binary.
-fn find_runtime_lib(options: &LinkOptions) -> Result<PathBuf, String> {
+///
+/// The library next to the binary is for the host, so a build for another
+/// target must name the library explicitly.
+fn find_runtime_lib(options: &LinkOptions, host_target: bool) -> Result<PathBuf, String> {
     if let Some(path) = &options.runtime_lib {
         return existing_file(path.clone());
     }
     if let Some(path) = env::var_os(RUNTIME_LIB_ENV).filter(|p| !p.is_empty()) {
         return existing_file(PathBuf::from(path));
+    }
+    if !host_target {
+        return Err(format!(
+            "linking for another target needs the runtime library of that target; build it with `cargo build -p sje_aot_launcher --target <triple>`, and pass `--runtime-lib <path>` or set `{RUNTIME_LIB_ENV}`"
+        ));
     }
     let dir = env::current_exe()
         .ok()
@@ -102,14 +112,14 @@ fn existing_file(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 /// Returns the linker arguments for the system libraries that the launcher
-/// library needs, from `rustc --print native-static-libs`, and for removing
-/// unused sections.
-fn system_link_args() -> &'static [&'static str] {
-    if cfg!(target_vendor = "apple") {
+/// library needs on `target`, from `rustc --print native-static-libs`, and for
+/// removing unused sections.
+fn system_link_args(target: &Triple) -> Result<&'static [&'static str], String> {
+    if target.vendor == Vendor::Apple {
         // The compiler driver links libSystem.
-        &["-Wl,-dead_strip"]
-    } else {
-        &[
+        Ok(&["-Wl,-dead_strip"])
+    } else if target.operating_system == OperatingSystem::Linux {
+        Ok(&[
             "-Wl,--gc-sections",
             "-lgcc_s",
             "-lutil",
@@ -118,6 +128,10 @@ fn system_link_args() -> &'static [&'static str] {
             "-lm",
             "-ldl",
             "-lc",
-        ]
+        ])
+    } else {
+        Err(format!(
+            "linking executables for `{target}` is not supported; use `--emit=obj` to write the object file"
+        ))
     }
 }

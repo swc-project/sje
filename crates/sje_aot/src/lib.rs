@@ -10,16 +10,20 @@ mod dispatch_budget;
 mod jit;
 mod liveness;
 
-use cranelift_codegen::ir::Endianness;
+use std::sync::Arc;
+
+use cranelift_codegen::{ir::Endianness, isa::TargetIsa};
 use cranelift_module::{DataDescription, FuncId as ClFuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use sje_aot_rt::{AOT_ABI_VERSION, LINKED_MODULE_SYMBOL};
 use sje_compiler::{CompiledModule, encode_module};
 
+pub use target_lexicon::Triple;
+
 #[cfg(feature = "jit")]
 pub use crate::jit::{AotEngine, eval_aot_source};
 use crate::{
-    codegen::{build_host_isa, compile_to_cranelift},
+    codegen::{build_host_isa, build_target_isa, compile_to_cranelift},
     dispatch_budget::plan_native_fns,
 };
 
@@ -31,8 +35,33 @@ use crate::{
 /// [`LINKED_MODULE_SYMBOL`]. A program that links the object file with
 /// `sje_aot_rt` runs the module with
 /// [`run_linked_module`](sje_aot_rt::run_linked_module).
+///
+/// The machine code is for the host and may use every CPU feature of the
+/// host. Use [`emit_target_object_bytes`] for code that must run on other
+/// machines.
 pub fn emit_object_bytes(module: &CompiledModule, name: &str) -> Result<Vec<u8>, String> {
-    let isa = build_host_isa(true)?;
+    emit_object_with_isa(module, name, build_host_isa(true)?)
+}
+
+/// Emits a native object file like [`emit_object_bytes`], with machine code for
+/// `target` that uses only the baseline CPU features of its architecture.
+///
+/// `x86_64` and `aarch64` targets are supported. A target with an architecture
+/// other than the host architecture needs the `cross-target` feature. The
+/// object file format follows the target: ELF, Mach-O, or COFF.
+pub fn emit_target_object_bytes(
+    module: &CompiledModule,
+    name: &str,
+    target: &Triple,
+) -> Result<Vec<u8>, String> {
+    emit_object_with_isa(module, name, build_target_isa(target, true)?)
+}
+
+fn emit_object_with_isa(
+    module: &CompiledModule,
+    name: &str,
+    isa: Arc<dyn TargetIsa>,
+) -> Result<Vec<u8>, String> {
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
@@ -171,6 +200,50 @@ mod object_tests {
             .filter(|(offset, _)| (start..start + len).contains(offset))
             .count();
         (version, relocs)
+    }
+
+    #[cfg(feature = "cross-target")]
+    fn emit_for(src: &str, target: &str) -> Vec<u8> {
+        let module = compile_source(src, "obj.js").unwrap();
+        emit_target_object_bytes(&module, "obj", &target.parse().unwrap()).unwrap()
+    }
+
+    #[cfg(feature = "cross-target")]
+    fn format_and_arch(bytes: &[u8]) -> (object::BinaryFormat, object::Architecture) {
+        let file = object::File::parse(bytes).unwrap();
+        (file.format(), file.architecture())
+    }
+
+    #[cfg(feature = "cross-target")]
+    #[test]
+    fn object_file_targets() {
+        let linux = emit_for(
+            "function add(a, b) { return a + b; }\nadd(1, 2);",
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(
+            format_and_arch(&linux),
+            (object::BinaryFormat::Elf, object::Architecture::X86_64)
+        );
+        assert_eq!(linked_module(&linux), (AOT_ABI_VERSION, 3));
+
+        let mac = emit_for(
+            "function add(a, b) { return a + b; }\nadd(1, 2);",
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(
+            format_and_arch(&mac),
+            (object::BinaryFormat::MachO, object::Architecture::Aarch64)
+        );
+        assert_eq!(linked_module(&mac), (AOT_ABI_VERSION, 3));
+
+        let module = compile_source("1;", "obj.js").unwrap();
+        let unsupported = emit_target_object_bytes(
+            &module,
+            "obj",
+            &"riscv64gc-unknown-linux-gnu".parse().unwrap(),
+        );
+        assert!(unsupported.is_err());
     }
 
     #[test]

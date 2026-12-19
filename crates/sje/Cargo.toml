@@ -10,6 +10,9 @@ repository.workspace  = true
 version               = "0.0.0"
 
 [features]
+# Lets `sje build --target` generate code for an architecture that is not the
+# host. Without it, `--target` accepts only targets of the host architecture.
+cross-target = ["sje_aot/cross-target"]
 # Adds `--engine=jit`, which generates machine code in memory at run time.
 jit = ["sje_aot/jit"]
 
@@ -19,3 +22,4 @@ sje_compiler = { workspace = true }
 sje_malloc   = { workspace = true }
 sje_runtime  = { workspace = true }
 sje_vm       = { workspace = true }
+target-lexicon = { workspace = true }

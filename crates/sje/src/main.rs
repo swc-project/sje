@@ -14,7 +14,7 @@ use std::{
 
 #[cfg(feature = "jit")]
 use sje_aot::AotEngine;
-use sje_aot::emit_object_bytes;
+use sje_aot::{Triple, emit_object_bytes, emit_target_object_bytes};
 use sje_compiler::{
     CompiledModule, compile_module_source, compile_source, decode_module, encode_module,
 };
@@ -132,6 +132,20 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 link_options.runtime_lib = Some(PathBuf::from(&args[i]));
+            }
+            "--target" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: missing triple for --target");
+                    return ExitCode::FAILURE;
+                }
+                match args[i].parse::<Triple>() {
+                    Ok(triple) => link_options.target = Some(triple),
+                    Err(e) => {
+                        eprintln!("error: invalid target `{}`: {e}", args[i]);
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "--linker" => {
                 i += 1;
@@ -449,7 +463,11 @@ fn build_native(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("sje_module");
-    let obj_bytes = match emit_object_bytes(&module, obj_name) {
+    let obj_bytes = match &link_options.target {
+        Some(target) => emit_target_object_bytes(&module, obj_name, target),
+        None => emit_object_bytes(&module, obj_name),
+    };
+    let obj_bytes = match obj_bytes {
         Ok(b) => b,
         Err(e) => {
             eprintln!("AOT build error: {e}");
@@ -490,6 +508,6 @@ fn print_usage() {
     println!("  sje -e <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje compile <file.js> -o <out.sjec> [--profile]");
     println!(
-        "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--runtime-lib <path>] [--linker <cmd>] [--profile]"
+        "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--target <triple>] [--runtime-lib <path>] [--linker <cmd>] [--profile]"
     );
 }

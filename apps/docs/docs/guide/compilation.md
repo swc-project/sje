@@ -67,3 +67,26 @@ To write only the object file, use the `.o` extension or `--emit=obj`. You can i
 ```sh
 sje build hello.js -o hello.o
 ```
+
+## Build for another target
+
+Without `--target`, the native code is for the build machine and can use all of its CPU features.
+The executable may not run on another machine with the same architecture.
+To build for other machines, pass a target triple. SJE then uses only the baseline features of the architecture.
+SJE supports `x86_64` and `aarch64` targets.
+For a target with another architecture than the build machine, build `sje` with the `cross-target` feature.
+
+```sh
+cargo build --release --locked -p sje --features cross-target
+sje build hello.js -o hello.o --target aarch64-unknown-linux-gnu
+```
+
+To link an executable for another target, build `sje_aot_launcher` for that target, and pass a linker for it.
+SJE links executables for macOS, iOS, and Linux targets.
+
+```sh
+cargo build --release --locked -p sje_aot_launcher --target aarch64-unknown-linux-gnu
+sje build hello.js -o hello --target aarch64-unknown-linux-gnu \
+  --runtime-lib target/aarch64-unknown-linux-gnu/release/libsje_aot_launcher.a \
+  --linker aarch64-linux-gnu-gcc
+```
