@@ -10,10 +10,7 @@ use sje_runtime::{Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
-use crate::{
-    codegen::{build_host_isa, compile_to_cranelift},
-    dispatch_budget::plan_native_fns,
-};
+use crate::codegen::{build_host_isa, compile_to_cranelift_with_plans};
 
 /// Native execution engine backed by Cranelift-compiled machine code with
 /// seamless fallback to [`Vm`] for non-native functions.
@@ -32,12 +29,12 @@ impl AotEngine {
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol_lookup_fn(Box::new(lookup_runtime_symbol));
         let mut jit = JITModule::new(builder);
-        let fn_ids = compile_to_cranelift(module, &mut jit)?;
+        let (fn_ids, plans) = compile_to_cranelift_with_plans(module, &mut jit)?;
         jit.finalize_definitions().map_err(|e| e.to_string())?;
 
         let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
         let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
-        let native_fns: Vec<NativeFnEntry> = plan_native_fns(module, &fn_ids)
+        let native_fns: Vec<NativeFnEntry> = plans
             .into_iter()
             .map(|plan| match plan.direct {
                 Some((fid, stack_bytes)) => NativeFnEntry {

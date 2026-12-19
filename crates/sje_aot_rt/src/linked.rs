@@ -2,11 +2,11 @@
 //! native object file that was linked into the program.
 
 use sje_compiler::decode_module;
-use sje_runtime::{Heap, JsError, JsResult};
+use sje_runtime::{FastObjectView, Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
-use crate::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, RUNTIME_SYMBOLS};
+use crate::{AotContext, AotMethodIcEntry, EXCEPTION_SENTINEL, NativeFnEntry, RUNTIME_SYMBOLS};
 
 /// Name of the [`LinkedModule`] data symbol that a native object file defines.
 pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
@@ -19,7 +19,7 @@ pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
 /// the layouts of the shared structures change. Increase `REVISION` for other
 /// changes to the calling convention or to the meaning of a helper.
 pub const AOT_ABI_VERSION: u64 = {
-    const REVISION: &[u8] = b"sje-aot-abi-1";
+    const REVISION: &[u8] = b"sje-aot-abi-2";
 
     let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, REVISION);
     let mut i = 0;
@@ -30,6 +30,8 @@ pub const AOT_ABI_VERSION: u64 = {
     }
     let sizes = [
         core::mem::size_of::<usize>() as u64,
+        core::mem::size_of::<FastObjectView>() as u64,
+        core::mem::size_of::<AotMethodIcEntry>() as u64,
         core::mem::size_of::<AotContext>() as u64,
         core::mem::size_of::<NativeFnEntry>() as u64,
         core::mem::size_of::<LinkedModule>() as u64,
@@ -150,6 +152,25 @@ pub unsafe fn execute_native(
     let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
     let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
         vm.prepared.ics.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let total_method_ics: usize = vm.prepared.module.functions[..native_fns.len()]
+        .iter()
+        .map(|f| f.ic_count as usize)
+        .sum();
+    let mut method_ics_storage = vec![AotMethodIcEntry::uninit(); total_method_ics];
+    let mut method_ics_ptrs_vec = Vec::with_capacity(native_fns.len());
+    let mut method_ic_off = 0usize;
+    let method_ics_base = method_ics_storage.as_mut_ptr();
+    for f in &vm.prepared.module.functions[..native_fns.len()] {
+        let count = f.ic_count as usize;
+        let ptr = if count == 0 {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: `method_ic_off + count <= total_method_ics == method_ics_storage.len()`.
+            unsafe { method_ics_base.add(method_ic_off) }
+        };
+        method_ics_ptrs_vec.push(ptr);
+        method_ic_off += count;
+    }
     let fast_arrays_ptr = heap.fast_arrays.as_ptr();
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
@@ -157,6 +178,7 @@ pub unsafe fn execute_native(
     let heap_ptr = heap as *mut Heap;
     let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
     let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
+    let gc_collections_ptr = unsafe { &raw const (*heap_ptr).gc_collections };
 
     let mut ctx = AotContext {
         heap: heap_ptr,
@@ -169,10 +191,12 @@ pub unsafe fn execute_native(
         native_roots_head,
         alloc_since_gc_ptr,
         gc_threshold_ptr,
+        gc_collections_ptr,
+        method_ics_ptrs: method_ics_ptrs_vec.as_ptr(),
+        native_stack_bytes: 0,
         last_error: None,
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),
-        native_stack_bytes: 0,
     };
 
     // SAFETY: The caller guarantees that `entry` is the native entry function

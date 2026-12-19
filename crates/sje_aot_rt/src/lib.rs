@@ -10,11 +10,11 @@ mod linked;
 use std::slice;
 
 use sje_runtime::{
-    FastArrayView, FastObjectView, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult,
-    NativeRootFrame, PropKey, ShapeIc,
+    FAST_OBJ_NO_PROTO, FAST_OBJ_NON_FAST_SHAPE, FastArrayView, FastObjectView, Heap,
+    IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::Vm;
+use sje_vm::{Vm, VmIc};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
@@ -108,11 +108,67 @@ const _: () = {
     assert!(core::mem::size_of::<LocalBufState>() == 2 * core::mem::size_of::<usize>());
 };
 
+/// Inline monomorphic prototype-method call cache entry read directly by
+/// Cranelift-generated machine code.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AotMethodIcEntry {
+    /// Offset 0: expected receiver `FastObjectView::shape_and_flags`, or [`IC_UNINITIALIZED`].
+    pub recv_shape: u32,
+    /// Offset 4: expected receiver `FastObjectView::proto_oid`, or [`FAST_OBJ_NO_PROTO`].
+    pub proto_oid: u32,
+    /// Offset 8: expected prototype `FastObjectView::shape_and_flags`.
+    pub proto_shape: u32,
+    /// Offset 12: property slot index on `proto_oid`.
+    pub proto_slot: u32,
+    /// Offset 16: conservative native stack bytes of the target (`NativeFnEntry::stack_bytes`).
+    pub stack_bytes: u32,
+    /// Offset 20: explicit padding for 8-byte alignment of the fields below.
+    pub _pad: u32,
+    /// Offset 24: expected `JsValue::raw_bits()` stored in `proto_oid`'s `proto_slot`.
+    pub method_bits: u64,
+    /// Offset 32: expected `Heap::gc_collections` epoch.
+    pub gc_epoch: usize,
+    /// Offset 32 + ptr_bytes: compiled native entry point `(ctx, this, a0..a_{argc-1}) -> u64`.
+    pub fn_ptr: *const u8,
+}
+
+impl AotMethodIcEntry {
+    #[inline(always)]
+    pub const fn uninit() -> Self {
+        Self {
+            recv_shape: IC_UNINITIALIZED,
+            proto_oid: FAST_OBJ_NO_PROTO,
+            proto_shape: IC_UNINITIALIZED,
+            proto_slot: 0,
+            stack_bytes: 0,
+            _pad: 0,
+            method_bits: 0,
+            gc_epoch: 0,
+            fn_ptr: core::ptr::null(),
+        }
+    }
+}
+
+const _: () = {
+    let ptr = core::mem::size_of::<usize>();
+    assert!(core::mem::offset_of!(AotMethodIcEntry, recv_shape) == 0);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_oid) == 4);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_shape) == 8);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_slot) == 12);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, stack_bytes) == 16);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, method_bits) == 24);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, gc_epoch) == 32);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, fn_ptr) == 32 + ptr);
+    assert!(core::mem::size_of::<AotMethodIcEntry>() == 32 + 2 * ptr);
+};
+
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
 /// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, `ics_ptrs`,
-/// `native_roots_head`, `alloc_since_gc_ptr`, and `gc_threshold_ptr` directly
+/// `native_roots_head`, `alloc_since_gc_ptr`, `gc_threshold_ptr`,
+/// `gc_collections_ptr`, `method_ics_ptrs`, and `native_stack_bytes` directly
 /// at constant byte offsets from `ctx`.
 #[repr(C)]
 pub struct AotContext {
@@ -136,11 +192,30 @@ pub struct AotContext {
     pub alloc_since_gc_ptr: *const usize,
     /// Offset 9 * ptr_bytes: pointer to `Heap::gc_threshold`.
     pub gc_threshold_ptr: *const usize,
+    /// Offset 10 * ptr_bytes: pointer to `Heap::gc_collections`.
+    pub gc_collections_ptr: *const usize,
+    /// Offset 11 * ptr_bytes: per-function inline method IC table pointers.
+    pub method_ics_ptrs: *const *mut AotMethodIcEntry,
+    /// Offset 12 * ptr_bytes: current conservative native call stack bytes.
+    pub native_stack_bytes: u32,
     pub last_error: Option<JsError>,
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
-    pub native_stack_bytes: u32,
 }
+
+const _: () = {
+    let ptr = core::mem::size_of::<usize>();
+    assert!(core::mem::offset_of!(AotContext, consts_ptr) == 2 * ptr);
+    assert!(core::mem::offset_of!(AotContext, fast_arrays_ptr) == 4 * ptr);
+    assert!(core::mem::offset_of!(AotContext, fast_objects_ptr) == 5 * ptr);
+    assert!(core::mem::offset_of!(AotContext, ics_ptrs) == 6 * ptr);
+    assert!(core::mem::offset_of!(AotContext, native_roots_head) == 7 * ptr);
+    assert!(core::mem::offset_of!(AotContext, alloc_since_gc_ptr) == 8 * ptr);
+    assert!(core::mem::offset_of!(AotContext, gc_threshold_ptr) == 9 * ptr);
+    assert!(core::mem::offset_of!(AotContext, gc_collections_ptr) == 10 * ptr);
+    assert!(core::mem::offset_of!(AotContext, method_ics_ptrs) == 11 * ptr);
+    assert!(core::mem::offset_of!(AotContext, native_stack_bytes) == 12 * ptr);
+};
 
 impl AotContext {
     #[inline(always)]
@@ -1395,6 +1470,86 @@ unsafe fn sje_rt_call_method_dispatch(
 }
 
 #[cold]
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_populate_method_ic(
+    ctx: *mut AotContext,
+    heap: &Heap,
+    oid: ObjId,
+    key: StrId,
+    proto_id: u32,
+    ic_idx: u32,
+    argc: u32,
+    vm_ic: VmIc,
+    method: JsValue,
+    entry: NativeFnEntry,
+) {
+    if argc > u32::from(MAX_DIRECT_ARITY) || u32::from(entry.arity) != argc {
+        return;
+    }
+    let VmIc::ProtoRead {
+        gc_epoch,
+        recv_shape,
+        proto_oid,
+        proto_shape,
+        proto_slot,
+    } = vm_ic
+    else {
+        return;
+    };
+    if gc_epoch != heap.gc_collections {
+        return;
+    }
+    let obj = heap.get_object(oid);
+    if !obj.is_fast_shape()
+        || obj.shape_id != recv_shape
+        || obj.prototype != Some(proto_oid)
+        || heap.shapes.lookup_slot(recv_shape, key).is_some()
+    {
+        return;
+    }
+    let proto = heap.get_object(proto_oid);
+    if !proto.is_fast_shape()
+        || proto.shape_id != proto_shape
+        || heap.shapes.lookup_slot(proto_shape, key) != Some(proto_slot)
+        || proto.get_slot(proto_slot as usize) != method
+    {
+        return;
+    }
+    let pid = proto_id as usize;
+    if pid >= unsafe { (*ctx).native_fns_len } {
+        return;
+    }
+    let ic_row = unsafe { *(*ctx).method_ics_ptrs.add(pid) };
+    if ic_row.is_null() {
+        return;
+    }
+    debug_assert!(recv_shape < FAST_OBJ_NON_FAST_SHAPE);
+    debug_assert!(proto_shape < FAST_OBJ_NON_FAST_SHAPE);
+    debug_assert!(proto_oid.0 != FAST_OBJ_NO_PROTO);
+    debug_assert_eq!(heap.fast_objects[oid.index()].shape_and_flags, recv_shape);
+    debug_assert_eq!(heap.fast_objects[oid.index()].proto_oid, proto_oid.0);
+    debug_assert_eq!(
+        heap.fast_objects[proto_oid.index()].shape_and_flags,
+        proto_shape
+    );
+    debug_assert!(!entry.ptr.is_null());
+    debug_assert!(entry.stack_bytes > 0);
+    unsafe {
+        *ic_row.add(ic_idx as usize) = AotMethodIcEntry {
+            recv_shape,
+            proto_oid: proto_oid.0,
+            proto_shape,
+            proto_slot,
+            stack_bytes: entry.stack_bytes,
+            _pad: 0,
+            method_bits: method.raw_bits(),
+            gc_epoch,
+            fn_ptr: entry.ptr,
+        };
+    }
+}
+
+#[cold]
 #[inline(never)]
 unsafe fn sje_rt_call_method_slow(
     ctx: *mut AotContext,
@@ -1420,6 +1575,24 @@ unsafe fn sje_rt_call_method_slow(
                         vm.prepared.ics[pid][ic_i] = ic;
                     }
                     vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
+                    if let Some(fid) = m.as_func_id()
+                        && let Some(entry) = lookup_native_entry(ctx, fid)
+                    {
+                        try_populate_method_ic(
+                            ctx,
+                            heap,
+                            oid,
+                            key,
+                            proto_id,
+                            ic_idx,
+                            argc,
+                            vm.prepared.vm_ics[pid][ic_i],
+                            m,
+                            entry,
+                        );
+                        (*ctx).refresh_views();
+                        return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
+                    }
                     m
                 }
                 Err(e) => {
@@ -1457,12 +1630,15 @@ unsafe extern "C" fn sje_rt_call_method(
         let heap = (*ctx).heap();
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
-            if let Some(method) =
-                vm.prepared.vm_ics[proto_id as usize][ic_idx as usize].get_prop_fast(heap, oid)
-            {
+            let vm_ic = vm.prepared.vm_ics[proto_id as usize][ic_idx as usize];
+            if let Some(method) = vm_ic.get_prop_fast(heap, oid) {
                 if let Some(fid) = method.as_func_id()
                     && let Some(entry) = lookup_native_entry(ctx, fid)
                 {
+                    let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
+                    try_populate_method_ic(
+                        ctx, heap, oid, key, proto_id, ic_idx, argc, vm_ic, method, entry,
+                    );
                     return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
                 }
                 return sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, false);

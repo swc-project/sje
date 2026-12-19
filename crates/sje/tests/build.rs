@@ -96,9 +96,9 @@ fn executable() {
 
     let (vm, native) = run_both(
         "objects",
-        "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nconsole.log(JSON.stringify(new Point(1, 2).add(new Point(3, 4))));",
+        "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const s = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(s); return p; }\nconsole.log(JSON.stringify(walk(50)));",
     );
-    assert_eq!(vm, ("{\"x\":4,\"y\":6}\n".to_owned(), true));
+    assert_eq!(vm, ("{\"x\":50,\"y\":100}\n".to_owned(), true));
     assert_eq!(native, vm);
 
     let (vm, native) = run_both(

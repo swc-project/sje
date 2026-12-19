@@ -842,16 +842,29 @@ impl Default for FastArrayView {
     }
 }
 
-/// Flat C-compatible descriptor for an object's shape and property slots,
-/// used by Cranelift-generated inline `GetProp`/`SetProp` IC fast paths.
+/// Bit flag stored in [`FastObjectView::shape_and_flags`] for non-fast-shape
+/// or freed objects. Disjoint from both valid shape IDs (`< FAST_OBJ_NON_FAST_SHAPE`)
+/// and [`crate::IC_UNINITIALIZED`] (`u32::MAX`).
+pub const FAST_OBJ_NON_FAST_SHAPE: u32 = 1 << 31;
+
+/// Sentinel stored in [`FastObjectView::proto_oid`] when an object has a `null`
+/// prototype or has been freed.
+pub const FAST_OBJ_NO_PROTO: u32 = u32::MAX;
+
+/// Flat C-compatible descriptor for an object's shape, fast-shape status,
+/// prototype handle, and property slots, used by Cranelift-generated inline
+/// `GetProp`/`SetProp`/`CallMethod` IC fast paths.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FastObjectView {
     pub slots: *mut u64,
-    pub shape_id: u32,
-    /// `0` when the object uses shape-mode slots and is mutable; non-zero for
-    /// dictionary mode, frozen objects, or freed slots.
-    pub flags: u32,
+    /// `shape_id` (`< FAST_OBJ_NON_FAST_SHAPE`) when the object uses mutable
+    /// shape-mode slots, or [`FAST_OBJ_NON_FAST_SHAPE`] for dictionary mode,
+    /// non-extensible/sealed/frozen objects, custom descriptors, exotics, or
+    /// freed slots.
+    pub shape_and_flags: u32,
+    /// `ObjId` of `[[Prototype]]`, or [`FAST_OBJ_NO_PROTO`] for `null` / freed.
+    pub proto_oid: u32,
 }
 
 impl Default for FastObjectView {
@@ -859,8 +872,23 @@ impl Default for FastObjectView {
     fn default() -> Self {
         Self {
             slots: core::ptr::null_mut(),
-            shape_id: u32::MAX,
-            flags: 1,
+            shape_and_flags: FAST_OBJ_NON_FAST_SHAPE,
+            proto_oid: FAST_OBJ_NO_PROTO,
+        }
+    }
+}
+
+impl FastObjectView {
+    #[inline(always)]
+    fn from_object(obj: &JsObject) -> Self {
+        Self {
+            slots: obj.slots_ptr_u64(),
+            shape_and_flags: if obj.is_fast_shape() {
+                obj.shape_id
+            } else {
+                FAST_OBJ_NON_FAST_SHAPE
+            },
+            proto_oid: obj.prototype.map_or(FAST_OBJ_NO_PROTO, |p| p.0),
         }
     }
 }
@@ -1056,11 +1084,7 @@ impl Heap {
             let id = ObjId(objects.len() as u32);
             let (block_id, slots_ptr) = slot_pool.alloc_block();
             let obj = JsObject::new_inline(proto, block_id, slots_ptr);
-            fast_objects.push(FastObjectView {
-                slots: slots_ptr.cast::<u64>(),
-                shape_id: obj.shape_id,
-                flags: 0,
-            });
+            fast_objects.push(FastObjectView::from_object(&obj));
             objects.push(Some(obj));
             id
         };
@@ -1682,11 +1706,7 @@ impl Heap {
         self.alloc_since_gc += 1;
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
-        let view = FastObjectView {
-            slots: slots_ptr.cast::<u64>(),
-            shape_id: obj.shape_id,
-            flags: 0,
-        };
+        let view = FastObjectView::from_object(&obj);
         if let Some(slot) = self.free_objects.pop() {
             self.objects[slot as usize] = Some(obj);
             self.fast_objects[slot as usize] = view;
@@ -1709,11 +1729,7 @@ impl Heap {
         } else {
             JsObject::new_overflow(Some(self.protos.object_proto), cap)
         };
-        let view = FastObjectView {
-            slots: obj.slots_ptr_u64(),
-            shape_id: obj.shape_id,
-            flags: 0,
-        };
+        let view = FastObjectView::from_object(&obj);
         if let Some(slot) = self.free_objects.pop() {
             self.objects[slot as usize] = Some(obj);
             self.fast_objects[slot as usize] = view;
@@ -1779,23 +1795,18 @@ impl Heap {
     pub fn sync_object_view(&mut self, id: ObjId) {
         let idx = id.index();
         self.fast_objects[idx] = match &self.objects[idx] {
-            Some(obj) => FastObjectView {
-                slots: obj.slots_ptr_u64(),
-                shape_id: obj.shape_id,
-                flags: u32::from(!obj.is_fast_shape()),
-            },
+            Some(obj) => FastObjectView::from_object(obj),
             None => FastObjectView::default(),
         };
     }
 
-    /// Directly refreshes `fast_objects[id]` for a verified fast-shape object.
+    /// Directly refreshes `fast_objects[id]` for a verified fast-shape object
+    /// whose `[[Prototype]]` has not changed.
     #[inline(always)]
     fn sync_fast_object_view(&mut self, id: ObjId, slots: *mut u64, shape_id: u32) {
-        self.fast_objects[id.index()] = FastObjectView {
-            slots,
-            shape_id,
-            flags: 0,
-        };
+        let view = &mut self.fast_objects[id.index()];
+        view.slots = slots;
+        view.shape_and_flags = shape_id;
     }
 
     #[cfg(test)]
@@ -1819,6 +1830,7 @@ impl Heap {
     #[inline]
     pub fn set_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
         self.get_object_mut(obj_id).prototype = proto;
+        self.fast_objects[obj_id.index()].proto_oid = proto.map_or(FAST_OBJ_NO_PROTO, |p| p.0);
         self.bump_proto_set_version();
     }
 
@@ -1888,15 +1900,11 @@ impl Heap {
             if obj.try_push_inline_slot(value) {
                 let expected_slots = obj.slots_ptr_u64();
                 debug_assert_eq!(self.fast_objects[idx].slots, expected_slots);
-                debug_assert_eq!(self.fast_objects[idx].flags, 0);
-                self.fast_objects[idx].shape_id = to_shape;
+                debug_assert!(self.fast_objects[idx].shape_and_flags < FAST_OBJ_NON_FAST_SHAPE);
+                self.fast_objects[idx].shape_and_flags = to_shape;
             } else {
                 let slots_ptr = self.push_object_slot_slow(id, value);
-                self.fast_objects[idx] = FastObjectView {
-                    slots: slots_ptr,
-                    shape_id: to_shape,
-                    flags: 0,
-                };
+                self.sync_fast_object_view(id, slots_ptr, to_shape);
             }
             true
         } else {
@@ -2640,8 +2648,8 @@ impl Heap {
             obj.shape_id = new_shape;
             if obj.try_push_inline_slot(value) {
                 debug_assert_eq!(self.fast_objects[idx].slots, obj.slots_ptr_u64());
-                debug_assert_eq!(self.fast_objects[idx].flags, 0);
-                self.fast_objects[idx].shape_id = new_shape;
+                debug_assert!(self.fast_objects[idx].shape_and_flags < FAST_OBJ_NON_FAST_SHAPE);
+                self.fast_objects[idx].shape_and_flags = new_shape;
             } else {
                 let slots_ptr = self.push_object_slot_slow(oid, value);
                 self.sync_fast_object_view(oid, slots_ptr, new_shape);
@@ -3263,8 +3271,8 @@ impl Heap {
             obj.shape_id = new_shape;
             if obj.try_push_inline_slot(value) {
                 debug_assert_eq!(self.fast_objects[idx].slots, obj.slots_ptr_u64());
-                debug_assert_eq!(self.fast_objects[idx].flags, 0);
-                self.fast_objects[idx].shape_id = new_shape;
+                debug_assert!(self.fast_objects[idx].shape_and_flags < FAST_OBJ_NON_FAST_SHAPE);
+                self.fast_objects[idx].shape_and_flags = new_shape;
             } else {
                 let slots_ptr = self.push_object_slot_slow(obj_id, value);
                 self.sync_fast_object_view(obj_id, slots_ptr, new_shape);

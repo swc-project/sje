@@ -13,7 +13,7 @@ use cranelift_codegen::{
     Context,
     control::ControlPlane,
     ir::{
-        AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, Signature,
+        AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, SigRef, Signature,
         StackSlot, StackSlotData, StackSlotKind, Value,
         condcodes::{FloatCC, IntCC},
         types,
@@ -30,10 +30,15 @@ use sje_value::{
     NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
 };
 
-use sje_aot_rt::{AotContext, EXCEPTION_SENTINEL, LocalBufState};
+use sje_aot_rt::{
+    AotContext, AotMethodIcEntry, EXCEPTION_SENTINEL, LocalBufState, MAX_NATIVE_STACK_BYTES,
+};
 use target_lexicon::{Architecture, Triple};
 
-use crate::liveness::{LivenessScratch, RegSetTable};
+use crate::{
+    dispatch_budget::{NativeFnPlan, plan_native_fns},
+    liveness::{LivenessScratch, RegSetTable},
+};
 
 pub use sje_aot_rt::MAX_DIRECT_ARITY;
 
@@ -54,8 +59,20 @@ const _: () = {
     assert!(core::mem::offset_of!(LocalBufState, data) == 0);
     assert!(core::mem::offset_of!(LocalBufState, cap) == core::mem::size_of::<usize>());
     assert!(core::mem::offset_of!(FastObjectView, slots) == 0);
-    assert!(core::mem::offset_of!(FastObjectView, shape_id) == core::mem::size_of::<usize>());
-    assert!(core::mem::offset_of!(FastObjectView, flags) == core::mem::size_of::<usize>() + 4);
+    assert!(
+        core::mem::offset_of!(FastObjectView, shape_and_flags) == core::mem::size_of::<usize>()
+    );
+    assert!(core::mem::offset_of!(FastObjectView, proto_oid) == core::mem::size_of::<usize>() + 4);
+    assert!(core::mem::size_of::<FastObjectView>() == core::mem::size_of::<usize>() + 8);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, recv_shape) == 0);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_oid) == 4);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_shape) == 8);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, proto_slot) == 12);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, stack_bytes) == 16);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, method_bits) == 24);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, gc_epoch) == 32);
+    assert!(core::mem::offset_of!(AotMethodIcEntry, fn_ptr) == 32 + core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<AotMethodIcEntry>() == 32 + 2 * core::mem::size_of::<usize>());
     assert!(core::mem::offset_of!(AotContext, consts_ptr) == 2 * core::mem::size_of::<usize>());
     assert!(
         core::mem::offset_of!(AotContext, fast_arrays_ptr) == 4 * core::mem::size_of::<usize>()
@@ -72,6 +89,15 @@ const _: () = {
     );
     assert!(
         core::mem::offset_of!(AotContext, gc_threshold_ptr) == 9 * core::mem::size_of::<usize>()
+    );
+    assert!(
+        core::mem::offset_of!(AotContext, gc_collections_ptr) == 10 * core::mem::size_of::<usize>()
+    );
+    assert!(
+        core::mem::offset_of!(AotContext, method_ics_ptrs) == 11 * core::mem::size_of::<usize>()
+    );
+    assert!(
+        core::mem::offset_of!(AotContext, native_stack_bytes) == 12 * core::mem::size_of::<usize>()
     );
     assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
     assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
@@ -2215,13 +2241,20 @@ pub fn compile_to_cranelift<M: Module>(
     compiled: &CompiledModule,
     cl_module: &mut M,
 ) -> Result<Vec<Option<ClFuncId>>, String> {
+    compile_to_cranelift_with_plans(compiled, cl_module).map(|(fn_ids, _)| fn_ids)
+}
+
+pub(crate) fn compile_to_cranelift_with_plans<M: Module>(
+    compiled: &CompiledModule,
+    cl_module: &mut M,
+) -> Result<(Vec<Option<ClFuncId>>, Vec<NativeFnPlan>), String> {
     compile_to_cranelift_inner(compiled, &mut ModuleBridge(cl_module))
 }
 
 fn compile_to_cranelift_inner(
     compiled: &CompiledModule,
     cl_module: &mut dyn ClModule,
-) -> Result<Vec<Option<ClFuncId>>, String> {
+) -> Result<(Vec<Option<ClFuncId>>, Vec<NativeFnPlan>), String> {
     let ptr_ty = cl_module.target_config().pointer_type();
     let mut helpers = HelperTable::new(cl_module, ptr_ty);
     let mut fast_isa = None;
@@ -2288,8 +2321,16 @@ fn compile_to_cranelift_inner(
         }
     }
 
+    let plans = plan_native_fns(compiled, &fn_ids);
     if !any_eligible {
-        return Ok(fn_ids);
+        return Ok((fn_ids, plans));
+    }
+
+    let mut eligible_method_arities: u8 = 0;
+    for plan in plans.iter().skip(1) {
+        if plan.direct.is_some() {
+            eligible_method_arities |= 1u8 << plan.arity;
+        }
     }
 
     let mut guard = CompilerScratchGuard::take();
@@ -2506,6 +2547,7 @@ fn compile_to_cranelift_inner(
                     &fn_ids,
                     i32_fn_ids[proto_id],
                     one_shot_entry,
+                    eligible_method_arities,
                     &mut helpers,
                     cl_module,
                     scratch,
@@ -2532,7 +2574,7 @@ fn compile_to_cranelift_inner(
         }
     }
 
-    Ok(fn_ids)
+    Ok((fn_ids, plans))
 }
 
 /// Inclusive signed 32-bit integer range (`min <= max` always holds).
@@ -5018,6 +5060,7 @@ fn lower_function(
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
     one_shot_entry: bool,
+    eligible_method_arities: u8,
     helpers: &mut HelperTable,
     cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
@@ -5150,6 +5193,7 @@ fn lower_function(
     let fast_arrays_offset = 4 * ptr_bytes;
     let fast_objects_offset = 5 * ptr_bytes;
     let ics_ptrs_offset = 6 * ptr_bytes;
+    let method_ics_ptrs_offset = 11 * ptr_bytes;
 
     // Cache this function's IC table pointer once at function entry (IC slice never moves!).
     let fn_ics_ptr = if !cold_fallback && proto.ic_count > 0 {
@@ -5165,6 +5209,35 @@ fn lower_function(
     } else {
         None
     };
+
+    let has_inline_method_call = !cold_fallback
+        && eligible_method_arities != 0
+        && proto.ic_count > 0
+        && proto.code.iter().any(|&instr| {
+            matches!(
+                instr,
+                Instr::CallMethod { key, argc, .. }
+                    if is_inlineable_call_method(compiled, key, argc, eligible_method_arities)
+            )
+        });
+    let fn_method_ics_ptr = if has_inline_method_call {
+        let method_ics_table_base = b.ins().load(
+            ptr_ty,
+            MachMemFlags::trusted(),
+            ctx_val,
+            method_ics_ptrs_offset,
+        );
+        Some(b.ins().load(
+            ptr_ty,
+            MachMemFlags::trusted(),
+            method_ics_table_base,
+            (proto_id as i32) * ptr_bytes,
+        ))
+    } else {
+        None
+    };
+    let mut direct_call_sigs: [Option<SigRef>; (MAX_DIRECT_ARITY + 1) as usize] =
+        [None; (MAX_DIRECT_ARITY + 1) as usize];
 
     // Only split a dedicated `body_block` when PC 0 is a jump target so loops
     // jumping back to PC 0 do not re-run register init or root-frame linking.
@@ -6682,15 +6755,56 @@ fn lower_function(
             } => {
                 let h = refs.helper(b.func, Helper::CallMethod)?;
                 let o = b.use_var(vars[obj as usize]);
-                let k = b.ins().iconst(types::I32, key as i64);
-                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
-                let cnt = b.ins().iconst(types::I32, argc as i64);
-                let p = b.ins().iconst(types::I32, proto_id as i64);
-                let ic_v = b.ins().iconst(types::I32, ic as i64);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
-                let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                let res = if !cold_fallback
+                    && !known.get(obj).is_non_object_tag()
+                    && is_inlineable_call_method(compiled, key, argc, eligible_method_arities)
+                    && let Some(method_ics_ptr) = fn_method_ics_ptr
+                {
+                    let sig_ref = *direct_call_sigs[argc as usize].get_or_insert_with(|| {
+                        let mut sig = Signature::new(b.func.signature.call_conv);
+                        sig.params.push(AbiParam::new(ptr_ty));
+                        sig.params.push(AbiParam::new(types::I64));
+                        for _ in 0..argc {
+                            sig.params.push(AbiParam::new(types::I64));
+                        }
+                        sig.returns.push(AbiParam::new(types::I64));
+                        b.import_signature(sig)
+                    });
+                    let mut call_args = [ctx_val; 2 + MAX_DIRECT_ARITY as usize];
+                    call_args[0] = ctx_val;
+                    call_args[1] = o;
+                    for i in 0..argc {
+                        call_args[2 + i as usize] = b.use_var(vars[(args_start + i) as usize]);
+                    }
+                    emit_call_method_ic_inline(
+                        &mut b,
+                        &roots,
+                        ctx_val,
+                        o,
+                        key,
+                        &call_args[..2 + argc as usize],
+                        args_slot,
+                        proto_id,
+                        ic,
+                        method_ics_ptr,
+                        fast_objects_offset,
+                        ptr_ty,
+                        sig_ref,
+                        h,
+                        exc_block,
+                    )
+                } else {
+                    let k = b.ins().iconst(types::I32, key as i64);
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                    let cnt = b.ins().iconst(types::I32, argc as i64);
+                    let p = b.ins().iconst(types::I32, proto_id as i64);
+                    let ic_v = b.ins().iconst(types::I32, ic as i64);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, o, k, ptr, cnt, p, ic_v]);
+                    let r = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, r, exc_block);
+                    r
+                };
                 b.def_var(vars[dst as usize], res);
             }
             Instr::CallSpread {
@@ -6888,25 +7002,10 @@ fn emit_get_prop_ic_inline(
         fn_ics_ptr,
         (ic as i32) * 8,
     );
-    let hit = if cfg!(target_endian = "little") {
-        // `FastObjectView` lays out `shape_id: u32` then `flags: u32` at `ptr_bytes`.
-        // One 64-bit load + compare verifies `shape_id == ic_shape && flags == 0` in 1 op.
-        let shape_and_flags =
-            b.ins()
-                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-        let expected = b.ins().uextend(types::I64, ic_shape);
-        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
-    } else {
-        let obj_shape = b
-            .ins()
-            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-        let obj_flags = b
-            .ins()
-            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
-        let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
-        let not_dict = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-        b.ins().band(shape_eq, not_dict)
-    };
+    let obj_shape = b
+        .ins()
+        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    let hit = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
@@ -6982,23 +7081,10 @@ fn emit_set_prop_ic_inline(
         fn_ics_ptr,
         (ic as i32) * 8,
     );
-    let hit = if cfg!(target_endian = "little") {
-        let shape_and_flags =
-            b.ins()
-                .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-        let expected = b.ins().uextend(types::I64, ic_shape);
-        b.ins().icmp(IntCC::Equal, shape_and_flags, expected)
-    } else {
-        let obj_shape = b
-            .ins()
-            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
-        let obj_flags = b
-            .ins()
-            .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes + 4);
-        let shape_eq = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
-        let mutable_shape = b.ins().icmp_imm_s(IntCC::Equal, obj_flags, 0);
-        b.ins().band(shape_eq, mutable_shape)
-    };
+    let obj_shape = b
+        .ins()
+        .load(types::I32, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    let hit = b.ins().icmp(IntCC::Equal, obj_shape, ic_shape);
     b.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
     b.switch_to_block(hit_blk);
@@ -7025,6 +7111,229 @@ fn emit_set_prop_ic_inline(
     emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
+}
+
+#[inline]
+fn is_inlineable_call_method(
+    compiled: &CompiledModule,
+    key: u32,
+    argc: u16,
+    eligible_method_arities: u8,
+) -> bool {
+    argc <= MAX_DIRECT_ARITY
+        && (eligible_method_arities & (1u8 << argc)) != 0
+        && !(argc == 1 && compiled.strings.get(key as usize).map(String::as_str) == Some("push"))
+}
+
+/// Inline monomorphic prototype-method call (`CallMethod`) directly in machine code.
+#[allow(clippy::too_many_arguments)]
+fn emit_call_method_ic_inline(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    ctx: Value,
+    obj: Value,
+    key: u32,
+    call_args: &[Value],
+    args_slot: Option<StackSlot>,
+    proto_id: u32,
+    ic: u32,
+    fn_method_ics_ptr: Value,
+    fast_objects_offset: i32,
+    ptr_ty: types::Type,
+    sig_ref: SigRef,
+    slow_fn: FuncRef,
+    exc_block: Block,
+) -> Value {
+    let check_recv_blk = b.create_block();
+    let check_proto_blk = b.create_block();
+    let check_method_blk = b.create_block();
+    let call_blk = b.create_block();
+    let slow_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+
+    let obj_tag = b.ins().band_imm_s(obj, TAG_MASK as i64);
+    let is_obj = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, OBJECT_TAG as i64);
+    b.ins().brif(is_obj, check_recv_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(check_recv_blk);
+    let ptr_bytes = ptr_ty.bytes() as i32;
+    let entry_size = 32 + 2 * ptr_bytes;
+    let entry_off = (ic as i32) * entry_size;
+    let view_size = (ptr_bytes + 8) as i64;
+    let obj_idx32 = b.ins().ireduce(types::I32, obj);
+    let obj_idx = b.ins().uextend(ptr_ty, obj_idx32);
+    let obj_off = if view_size == 16 {
+        b.ins().ishl_imm_s(obj_idx, 4)
+    } else {
+        b.ins().imul_imm_s(obj_idx, view_size)
+    };
+    let objs_base = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, fast_objects_offset);
+    let view_ptr = b.ins().iadd(objs_base, obj_off);
+
+    // Compare `(shape_and_flags: u32, proto_oid: u32)` against `(entry.recv_shape, entry.proto_oid)`
+    // in one 64-bit load + compare; both structs lay out the two `u32` fields consecutively.
+    let actual_recv_proto = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    let expected_recv_proto = b.ins().load(
+        types::I64,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off,
+    );
+    let recv_ok = b
+        .ins()
+        .icmp(IntCC::Equal, actual_recv_proto, expected_recv_proto);
+
+    let gc_epoch_ptr = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, 10 * ptr_bytes);
+    let cur_epoch = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), gc_epoch_ptr, 0);
+    let expected_epoch = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 32,
+    );
+    let epoch_ok = b.ins().icmp(IntCC::Equal, cur_epoch, expected_epoch);
+    let recv_and_epoch_ok = b.ins().band(recv_ok, epoch_ok);
+    b.ins()
+        .brif(recv_and_epoch_ok, check_proto_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(check_proto_blk);
+    let proto_idx = if cfg!(target_endian = "little") && ptr_ty == types::I64 {
+        b.ins().ushr_imm_s(expected_recv_proto, 32)
+    } else {
+        let proto_oid32 = b.ins().load(
+            types::I32,
+            MachMemFlags::trusted(),
+            fn_method_ics_ptr,
+            entry_off + 4,
+        );
+        b.ins().uextend(ptr_ty, proto_oid32)
+    };
+    let proto_off = if view_size == 16 {
+        b.ins().ishl_imm_s(proto_idx, 4)
+    } else {
+        b.ins().imul_imm_s(proto_idx, view_size)
+    };
+    let proto_view_ptr = b.ins().iadd(objs_base, proto_off);
+    let proto_shape_actual = b.ins().load(
+        types::I32,
+        MachMemFlags::trusted(),
+        proto_view_ptr,
+        ptr_bytes,
+    );
+    let proto_shape_expected = b.ins().load(
+        types::I32,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 8,
+    );
+    let proto_shape_ok = b
+        .ins()
+        .icmp(IntCC::Equal, proto_shape_actual, proto_shape_expected);
+    b.ins()
+        .brif(proto_shape_ok, check_method_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(check_method_blk);
+    let proto_slots = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), proto_view_ptr, 0);
+    let proto_slot32 = b.ins().load(
+        types::I32,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 12,
+    );
+    let proto_slot = b.ins().uextend(ptr_ty, proto_slot32);
+    let proto_slot_off = b.ins().ishl_imm_s(proto_slot, 3);
+    let proto_slot_addr = b.ins().iadd(proto_slots, proto_slot_off);
+    let actual_method = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), proto_slot_addr, 0);
+    let expected_method = b.ins().load(
+        types::I64,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 24,
+    );
+    let method_ok = b.ins().icmp(IntCC::Equal, actual_method, expected_method);
+
+    let alloc_ptr = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, 8 * ptr_bytes);
+    let alloc = b.ins().load(ptr_ty, MachMemFlags::trusted(), alloc_ptr, 0);
+    let thresh_ptr = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, 9 * ptr_bytes);
+    let thresh = b.ins().load(ptr_ty, MachMemFlags::trusted(), thresh_ptr, 0);
+    let alloc_ok = b.ins().icmp(IntCC::UnsignedLessThan, alloc, thresh);
+
+    let used_stack = b
+        .ins()
+        .load(types::I32, MachMemFlags::trusted(), ctx, 12 * ptr_bytes);
+    let callee_stack = b.ins().load(
+        types::I32,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 16,
+    );
+    let next_stack = b.ins().iadd(used_stack, callee_stack);
+    let stack_ok = b.ins().icmp_imm_s(
+        IntCC::UnsignedLessThanOrEqual,
+        next_stack,
+        MAX_NATIVE_STACK_BYTES as i64,
+    );
+
+    let ok1 = b.ins().band(method_ok, alloc_ok);
+    let ok = b.ins().band(ok1, stack_ok);
+    b.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(call_blk);
+    let fn_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        fn_method_ics_ptr,
+        entry_off + 32 + ptr_bytes,
+    );
+    b.ins()
+        .store(MachMemFlags::trusted(), next_stack, ctx, 12 * ptr_bytes);
+    roots.spill(b);
+    let call = b.ins().call_indirect(sig_ref, fn_ptr, call_args);
+    let fast_res = b.inst_results(call)[0];
+    b.ins()
+        .store(MachMemFlags::trusted(), used_stack, ctx, 12 * ptr_bytes);
+    emit_exc_check_or_jump(b, fast_res, exc_block, merge_blk, &[fast_res.into()]);
+
+    b.switch_to_block(slow_blk);
+    let argc = (call_args.len() - 2) as u16;
+    let ptr = if argc == 0 {
+        b.ins().iconst(ptr_ty, 0)
+    } else {
+        let ss = args_slot.expect("args stack slot");
+        for (i, &arg) in call_args[2..].iter().enumerate() {
+            b.ins().stack_store(ptr_ty, arg, ss, (i as i32) * 8);
+        }
+        b.ins().stack_addr(ptr_ty, ss, 0)
+    };
+    let k = b.ins().iconst(types::I32, key as i64);
+    let cnt = b.ins().iconst(types::I32, argc as i64);
+    let p = b.ins().iconst(types::I32, proto_id as i64);
+    let ic_v = b.ins().iconst(types::I32, ic as i64);
+    roots.spill(b);
+    let call = b.ins().call(slow_fn, &[ctx, obj, k, ptr, cnt, p, ic_v]);
+    let slow_res = b.inst_results(call)[0];
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.block_params(merge_blk)[0]
 }
 
 /// Inline `.length` read for dense arrays in looping functions, falling back

@@ -161,6 +161,10 @@ impl ShapeTable {
         if current_len >= MAX_SHAPE_PROPERTIES {
             return None;
         }
+        assert!(
+            self.shapes.len() < crate::FAST_OBJ_NON_FAST_SHAPE as usize,
+            "shape table exhausted"
+        );
 
         let new_id = self.shapes.len() as u32;
         let slot = current_len as u32;

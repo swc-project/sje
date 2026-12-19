@@ -23,8 +23,8 @@ pub use target_lexicon::Triple;
 #[cfg(feature = "jit")]
 pub use crate::jit::{AotEngine, eval_aot_source};
 use crate::{
-    codegen::{build_host_isa, build_target_isa, compile_to_cranelift},
-    dispatch_budget::plan_native_fns,
+    codegen::{build_host_isa, build_target_isa, compile_to_cranelift_with_plans},
+    dispatch_budget::NativeFnPlan,
 };
 
 /// Emits a native platform object file (`.o` / `.obj`) for `module`.
@@ -65,8 +65,8 @@ fn emit_object_with_isa(
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
-    let fn_ids = compile_to_cranelift(module, &mut obj_module)?;
-    define_linked_module(&mut obj_module, module, &fn_ids)?;
+    let (fn_ids, plans) = compile_to_cranelift_with_plans(module, &mut obj_module)?;
+    define_linked_module(&mut obj_module, module, &fn_ids, &plans)?;
     let product = obj_module.finish();
     product.emit().map_err(|e| e.to_string())
 }
@@ -80,6 +80,7 @@ fn define_linked_module(
     obj: &mut ObjectModule,
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
+    plans: &[NativeFnPlan],
 ) -> Result<(), String> {
     let ptr = obj.isa().pointer_bytes() as usize;
     let big_endian = obj.isa().endianness() == Endianness::Big;
@@ -126,7 +127,6 @@ fn define_linked_module(
 
     // `NativeFnEntry { ptr, arity: u16, stack_bytes: u32 }`.
     let entry_size = ptr + 8;
-    let plans = plan_native_fns(module, fn_ids);
     let mut table = vec![0u8; entry_size * plans.len()];
     for (i, plan) in plans.iter().enumerate() {
         put_u16(&mut table, i * entry_size + ptr, plan.arity);
@@ -276,6 +276,7 @@ mod tests {
     use sje_vm::Vm;
 
     use super::*;
+    use crate::codegen::compile_to_cranelift;
 
     fn run_both_with(
         src: &str,
@@ -2844,5 +2845,112 @@ mod tests {
             1,
             &escaping.functions[1]
         ));
+    }
+
+    #[test]
+    fn inline_call_method_ic_parity_and_invalidation() {
+        let (vm, aot) = run_both_all_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + ':' + p.y; }\nwalk(100);",
+        );
+        assert_eq!(vm, "100:200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function A(v) { this.v = v; }\nA.prototype.add = function(x) { return this.v + x; };\nfunction B(v) { this.w = v; this.v = v; }\nB.prototype.add = function(x) { return this.v * x; };\nfunction run(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i].add(3); return s; }\nrun([new A(2), new B(4), new A(5), new B(6)]);",
+        );
+        assert_eq!(vm, "43");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "const protoA = { add(x) { return this.v + x; } };\nconst protoB = { add(x) { return this.v * x; } };\nconst a = Object.create(protoA); a.v = 10;\nconst b = Object.create(protoB); b.v = 10;\nfunction callSite(o, x) { return o.add(x); }\nfunction run() { return callSite(a, 5) + ':' + callSite(a, 2) + ':' + callSite(b, 5) + ':' + callSite(a, 3); }\nrun();",
+        );
+        assert_eq!(vm, "15:12:50:13");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "const p1 = { add(x) { return this.v + x; } };\nconst p2 = { add(x) { return this.v - x; } };\nfunction run() { const o = Object.create(p1); o.v = 20; let out = ''; for (let i = 0; i < 4; i++) { if (i === 2) Object.setPrototypeOf(o, p2); out += o.add(3) + ','; } return out; }\nrun();",
+        );
+        assert_eq!(vm, "23,23,17,17,");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function Box(v) { this.v = v; }\nBox.prototype.add = function(x) { return this.v + x; };\nfunction setAdd(proto, fn) { proto.add = fn; }\nfunction run() { const b = new Box(10); let sum = 0; const fn2 = function(x) { return this.v * x; }; const fn3 = function(x) { return this.v - x; }; for (let i = 0; i < 6; i++) { if (i === 2) setAdd(Box.prototype, fn2); if (i === 4) setAdd(Box.prototype, fn3); sum += b.add(2); } return sum; }\nrun();",
+        );
+        assert_eq!(vm, "80");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function Box(v) { this.v = v; }\nBox.prototype.add = function(x) { return this.v + x; };\nfunction run() { const a = new Box(5); const b = new Box(5); const first = a.add(2) + b.add(2); b.add = function(x) { return this.v + x + 100; }; return first + ':' + a.add(2) + ':' + b.add(2); }\nrun();",
+        );
+        assert_eq!(vm, "14:7:107");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function Box(v) { this.v = v; }\nBox.prototype.add = function(x) { return this.v + x; };\nfunction invoke(r, x) { return r.add(x); }\nfunction safeInvoke(r, x) { try { return String(invoke(r, x)); } catch (e) { return e.name; } }\nArray.prototype.add = function(x) { return this.length + x; };\nNumber.prototype.add = function(x) { return this + x; };\nconst b = new Box(4);\n[safeInvoke(b, 3), safeInvoke(b, 6), safeInvoke(null, 1), safeInvoke(undefined, 1), safeInvoke(10, 5), safeInvoke([1, 2], 7)].join(',');",
+        );
+        assert_eq!(vm, "7,10,TypeError,TypeError,15,9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function C(v) { this.v = v; }\nC.prototype.mix = function(a, b) { return this.v + (a === undefined ? 100 : a) + (b === undefined ? 1000 : b); };\nfunction call1(o, a) { return o.mix(a); }\nfunction call3(o, a, b, c) { return o.mix(a, b, c); }\nfunction run() { const c = new C(1); return call1(c, 2) + ':' + call1(c, 3) + ':' + call3(c, 4, 5, 99) + ':' + call3(c, 6, 7, 88); }\nrun();",
+        );
+        assert_eq!(vm, "1003:1004:10:14");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function M(v) { this.v = v; }\nM.prototype.m0 = function() { return this.v; };\nM.prototype.m2 = function(a, b) { return this.v + a + b; };\nM.prototype.m3 = function(a, b, c) { return this.v + a + b + c; };\nM.prototype.m4 = function(a, b, c, d) { return this.v + a + b + c + d; };\nfunction run() { const m = new M(1); let s = 0; for (let i = 0; i < 4; i++) s += m.m0() + m.m2(1, 2) + m.m3(1, 2, 3) + m.m4(1, 2, 3, 4); return s; }\nrun();",
+        );
+        assert_eq!(vm, "92");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function D(v) { this.v = v; }\nD.prototype.f = function(x) { return this.v + x; };\nfunction run() { const d = new D(5); const a = d.f(1) + d.f(2); Object.defineProperty(D.prototype, 'f', { get() { return function(x) { return this.v * x; }; } }); return a + ':' + d.f(3); }\nrun();",
+        );
+        assert_eq!(vm, "13:15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function D(v) { this.v = v; }\nD.prototype.f = function(x) { return this.v + x; };\nfunction callF(o, x) { return o.f(x); }\nconst d = new D(5);\nconst a = callF(d, 1) + callF(d, 2);\ndelete D.prototype.f;\nlet err = '';\ntry { callF(d, 3); } catch (e) { err = e.name; }\na + ':' + err;",
+        );
+        assert_eq!(vm, "13:TypeError");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const step = new Point(3, 4); const keep = { tag: 77 }; for (let i = 0; i < 30; i++) p = p.add(step); return p.x + ':' + p.y + ':' + keep.tag; }\nrun();",
+            1,
+        );
+        assert_eq!(out, "91:122:77");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (err, unlinked) = run_native_aot_err(
+            "function Boom(v) { this.v = v; }\nBoom.prototype.go = function(n) { if (n === 3) throw this.v + n; return n + 1; };\nfunction run() { const b = new Boom(39); let s = 0; for (let i = 0; i < 5; i++) s += b.go(i); return s; }\nrun();",
+        );
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.step = function(n) { if (n === 2) eval('var extra = 100'); return new Point(this.x + 1, this.y + 2); };\nfunction run() { let p = new Point(0, 0); for (let i = 0; i < 5; i++) p = p.step(i); return p.x + ':' + p.y + ':' + extra; }\nrun();",
+        );
+        assert_eq!(vm, "5:10:100");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function Node() {}\nNode.prototype.rec = function(n) { return n <= 0 ? 0 : 1 + this.rec(n - 1); };\nfunction run() { const n = new Node(); return n.rec(1500); }\nrun();",
+        );
+        assert_eq!(vm, "1500");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function Node() {}\nNode.prototype.inf = function() { return this.inf(); };\nfunction run() { return new Node().inf(); }\nrun();",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
     }
 }

@@ -157,8 +157,9 @@ pub struct BoundFunctionState {
 
 /// Exotic internal slots attached to specialized ECMAScript objects.
 ///
-/// Any object carrying `ExoticObject` sets `FastObjectView.flags = 1`, keeping
-/// plain object inline-cache paths completely branch-free.
+/// Any object carrying `ExoticObject` sets `FastObjectView.shape_and_flags`
+/// to [`crate::FAST_OBJ_NON_FAST_SHAPE`], keeping plain object inline-cache
+/// paths completely branch-free.
 #[derive(Clone, Debug)]
 pub enum ExoticObject {
     Generator(Box<GeneratorState>),

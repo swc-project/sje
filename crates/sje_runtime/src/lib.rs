@@ -23,10 +23,10 @@ pub use exotic::{
     PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use heap::{
-    BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
-    JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
-    NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
-    UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    BuiltinPrototypes, FAST_OBJ_NO_PROTO, FAST_OBJ_NON_FAST_SHAPE, FastArrayView, FastObjectView,
+    Heap, JsArray, JsClosure, JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol,
+    NativeFn, NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs,
+    PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::ProxyState;
@@ -1166,10 +1166,13 @@ mod tests {
             assert!(heap.get_object(obj).rare().is_none());
             assert_eq!(heap.fast_objects[obj.index()].slots, initial_ptr);
             assert_eq!(
-                heap.fast_objects[obj.index()].shape_id,
+                heap.fast_objects[obj.index()].shape_and_flags,
                 heap.get_object(obj).shape_id
             );
-            assert_eq!(heap.fast_objects[obj.index()].flags, 0);
+            assert_eq!(
+                heap.fast_objects[obj.index()].proto_oid,
+                heap.protos.object_proto.0
+            );
         }
 
         // 5th property spills to `rare.overflow_slots`, recycles the inline block, and updates FastObjectView.
@@ -1183,7 +1186,14 @@ mod tests {
             heap.fast_objects[obj.index()].slots,
             heap.get_object(obj).slots_ptr_u64()
         );
-        assert_eq!(heap.fast_objects[obj.index()].flags, 0);
+        assert_eq!(
+            heap.fast_objects[obj.index()].shape_and_flags,
+            heap.get_object(obj).shape_id
+        );
+        assert_eq!(
+            heap.fast_objects[obj.index()].proto_oid,
+            heap.protos.object_proto.0
+        );
 
         heap.set_object_prop(obj, keys[5], JsValue::from_i32(50));
         for (i, &k) in keys.iter().enumerate() {
@@ -1214,6 +1224,18 @@ mod tests {
         assert_eq!(
             heap.fast_objects[large.index()].slots,
             heap.get_object(large).slots_ptr_u64()
+        );
+
+        let proto_a = heap.alloc_object();
+        let proto_b = heap.alloc_object();
+        let child = heap.alloc_object_with_proto(Some(proto_a));
+        assert_eq!(heap.fast_objects[child.index()].proto_oid, proto_a.0);
+        heap.set_object_prototype(child, Some(proto_b));
+        assert_eq!(heap.fast_objects[child.index()].proto_oid, proto_b.0);
+        heap.set_object_prototype(child, None);
+        assert_eq!(
+            heap.fast_objects[child.index()].proto_oid,
+            FAST_OBJ_NO_PROTO
         );
     }
 
@@ -1272,7 +1294,10 @@ mod tests {
         let (_, _, free_after_del) = heap.slot_pool_stats();
         assert!(!heap.get_object(dict_obj).is_inline_slots());
         assert_eq!(free_after_del, free_before_del + 1);
-        assert_ne!(heap.fast_objects[dict_obj.index()].flags, 0);
+        assert_eq!(
+            heap.fast_objects[dict_obj.index()].shape_and_flags,
+            FAST_OBJ_NON_FAST_SHAPE
+        );
         assert_eq!(heap.get_object_prop(dict_obj, keys[0]), JsValue::UNDEFINED);
         assert_eq!(
             heap.get_object_prop(dict_obj, keys[1]),
