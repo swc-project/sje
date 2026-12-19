@@ -2021,10 +2021,14 @@ impl Heap {
                             None => {
                                 let id = self.alloc_object();
                                 self.get_array_mut(aid).extra_props = Some(id);
-                                self.sync_array_view(aid);
                                 id
                             }
                         };
+                        // Another path may have created `extra_props` without
+                        // dropping the dense view. Compiled indexed reads trust
+                        // that view, so drop it before an element gets a
+                        // descriptor of its own.
+                        self.sync_array_view(aid);
                         if !has_extra_desc && exists {
                             let cur_val = self.get_array(aid).elements[idx];
                             self.force_set_own_raw_value(extra, key, cur_val);
@@ -2065,6 +2069,7 @@ impl Heap {
                     None => {
                         let id = self.alloc_object();
                         self.get_array_mut(aid).extra_props = Some(id);
+                        self.sync_array_view(aid);
                         id
                     }
                 };
