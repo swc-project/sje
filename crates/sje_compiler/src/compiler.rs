@@ -935,7 +935,18 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
-    iter_close: Option<u16>,
+    /// Iterator to close when control leaves the loop early.
+    iter_close: Option<LoopIterClose>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopIterClose {
+    iter: u16,
+    is_async: bool,
+    /// Index in `try_exclusions` of the loop body's exception handler range.
+    try_depth: usize,
+    /// Scope depth that encloses the loop.
+    scope_depth: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -943,6 +954,8 @@ struct FinallyEntry<B> {
     stmts: SubRange<Stmt<B>>,
     loop_depth: usize,
     try_depth: usize,
+    /// Scope depth that encloses the `try` statement.
+    scope_depth: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -954,8 +967,28 @@ struct UsingResource {
 
 struct UsingScope {
     depth: u32,
+    /// Length of `try_exclusions` when the scope was created. The `try` statements
+    /// at this index or deeper are inside the scope.
+    try_depth: usize,
     resources: Vec<UsingResource>,
     exclusions: Vec<(u32, u32)>,
+}
+
+/// The `using` disposals that `emit_abrupt_cleanup` has emitted so far.
+struct EmittedDisposals {
+    /// The scopes at this depth or deeper are disposed.
+    below: u32,
+    /// For each disposal step, the minimum scope depth that it disposed and the
+    /// pc after its code.
+    steps: Vec<(u32, u32)>,
+}
+
+/// Compiler state that `emit_abrupt_cleanup` removes while it emits cleanup code
+/// and restores afterwards.
+struct PoppedCleanup<'a, B> {
+    finallies: Vec<FinallyEntry<B>>,
+    unwinds: Vec<ReturnUnwindEntry>,
+    loops: Vec<LoopContext<'a>>,
 }
 
 struct ReturnUnwindEntry {
@@ -2796,8 +2829,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .last()
             .is_none_or(|scope| scope.depth != depth)
         {
+            let try_depth = cur.try_exclusions.len();
             cur.using_scopes.push(UsingScope {
                 depth,
+                try_depth,
                 resources: Vec::new(),
                 exclusions: Vec::new(),
             });
@@ -2923,6 +2958,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
+        self.emit_active_disposals_between(min_depth, u32::MAX);
+    }
+
+    /// Disposes the active `using` scopes whose depth is at least `min_depth` and
+    /// less than `max_depth`, innermost first.
+    fn emit_active_disposals_between(&mut self, min_depth: u32, max_depth: u32) {
         if self.cur().using_scopes.is_empty() {
             return;
         }
@@ -2932,7 +2973,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .iter()
             .enumerate()
             .rev()
-            .filter_map(|(idx, scope)| (scope.depth >= min_depth).then_some(idx))
+            .filter_map(|(idx, scope)| {
+                (scope.depth >= min_depth && scope.depth < max_depth).then_some(idx)
+            })
             .collect();
         for idx in matching_indices {
             let resources: Vec<UsingResource> = self.cur().using_scopes[idx].resources.clone();
@@ -3002,21 +3045,107 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for scope in &mut cur.using_scopes[idx..] {
                 scope.exclusions.push((disp_start, disp_end));
             }
+            // The `try` statements inside the scope have already been left.
+            let try_depth = cur.using_scopes[idx].try_depth;
+            for ex in &mut cur.try_exclusions[try_depth..] {
+                ex.push((disp_start, disp_end));
+            }
         }
     }
 
-    fn emit_enclosing_finallies(&mut self, min_loop_depth: usize) -> Result<(), CompileError> {
-        if self
-            .cur()
-            .finally_stack
-            .last()
-            .is_none_or(|top| top.loop_depth < min_loop_depth)
-        {
-            return Ok(());
+    /// Emits the cleanup code for an abrupt completion that leaves the loops at
+    /// `loops[loop_from..]` and the `finally` blocks at loop depth `min_loop_depth`
+    /// or deeper. The cleanup runs innermost first: the `finally` blocks inside a
+    /// loop run before its iterator is closed. With `dispose`, the cleanup also
+    /// disposes all active `using` scopes, each before the `finally` blocks and
+    /// iterator closings that enclose it.
+    fn emit_abrupt_cleanup(
+        &mut self,
+        loop_from: usize,
+        min_loop_depth: usize,
+        dispose: bool,
+    ) -> Result<(), CompileError> {
+        let mut popped = PoppedCleanup {
+            finallies: Vec::new(),
+            unwinds: Vec::new(),
+            loops: Vec::new(),
+        };
+        let result =
+            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose, &mut popped);
+        let cur = self.cur_mut();
+        cur.loops.extend(popped.loops.into_iter().rev());
+        cur.return_unwind_stack
+            .extend(popped.unwinds.into_iter().rev());
+        cur.finally_stack.extend(popped.finallies.into_iter().rev());
+        result
+    }
+
+    fn emit_abrupt_cleanup_steps(
+        &mut self,
+        loop_from: usize,
+        min_loop_depth: usize,
+        dispose: bool,
+        popped: &mut PoppedCleanup<'a, B>,
+    ) -> Result<(), CompileError> {
+        let mut disposals = dispose.then_some(EmittedDisposals {
+            below: u32::MAX,
+            steps: Vec::new(),
+        });
+        // Leave each loop with the loop stack of its own nesting level, so that the
+        // `finally` blocks compiled here see only the loops that enclose them.
+        while self.cur().loops.len() > loop_from {
+            let depth = self.cur().loops.len();
+            self.emit_popped_finallies(depth, disposals.as_mut(), popped)?;
+            let ctx = self.cur_mut().loops.pop().unwrap();
+            if let Some(close) = ctx.iter_close {
+                if let Some(disposals) = disposals.as_mut() {
+                    self.emit_disposals_down_to(close.scope_depth + 1, disposals);
+                }
+                self.emit_loop_iter_close(close);
+            }
+            popped.loops.push(ctx);
         }
-        let mut popped_finallies: Vec<FinallyEntry<B>> = Vec::new();
-        let mut popped_unwinds: Vec<ReturnUnwindEntry> = Vec::new();
-        let mut result = Ok(());
+        self.emit_popped_finallies(min_loop_depth, disposals.as_mut(), popped)?;
+        let Some(mut disposals) = disposals else {
+            return Ok(());
+        };
+        self.emit_disposals_down_to(0, &mut disposals);
+        // The handlers of a disposed scope must not catch errors from the cleanup
+        // code that follows its disposal.
+        let end = self.cur().current_pc();
+        for (min_depth, after_pc) in disposals.steps {
+            if after_pc < end {
+                for scope in &mut self.cur_mut().using_scopes {
+                    if scope.depth >= min_depth {
+                        scope.exclusions.push((after_pc, end));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Disposes the active `using` scopes at depth `min_depth` or deeper that
+    /// `disposals` does not already contain.
+    fn emit_disposals_down_to(&mut self, min_depth: u32, disposals: &mut EmittedDisposals) {
+        if min_depth >= disposals.below {
+            return;
+        }
+        self.emit_active_disposals_between(min_depth, disposals.below);
+        disposals.below = min_depth;
+        disposals.steps.push((min_depth, self.cur().current_pc()));
+    }
+
+    /// Emits the `finally` blocks at loop depth `min_loop_depth` or deeper,
+    /// innermost first, and moves their entries to `popped`. With `disposals`, the
+    /// `using` scopes inside each `try` block are disposed before its `finally`
+    /// block.
+    fn emit_popped_finallies(
+        &mut self,
+        min_loop_depth: usize,
+        mut disposals: Option<&mut EmittedDisposals>,
+        popped: &mut PoppedCleanup<'a, B>,
+    ) -> Result<(), CompileError> {
         while self
             .cur()
             .finally_stack
@@ -3024,23 +3153,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|top| top.loop_depth >= min_loop_depth)
         {
             let entry = self.cur_mut().finally_stack.pop().unwrap();
+            if let Some(disposals) = disposals.as_deref_mut() {
+                self.emit_disposals_down_to(entry.scope_depth + 1, disposals);
+            }
             if self.cur().is_generator {
                 while let Some(unwind) = self.cur_mut().return_unwind_stack.pop() {
                     let is_finally = unwind.is_finally;
-                    popped_unwinds.push(unwind);
+                    popped.unwinds.push(unwind);
                     if is_finally {
                         break;
                     }
                 }
             }
+            popped.finallies.push(entry);
             let fin_start = self.cur().current_pc();
             self.enter_scope();
             for id in entry.stmts.iter() {
                 let s = self.ast.get_node_in_sub_range(id);
-                if let Err(e) = self.compile_stmt(s) {
-                    result = Err(e);
-                    break;
-                }
+                self.compile_stmt(s)?;
             }
             self.leave_scope();
             let fin_end = self.cur().current_pc();
@@ -3048,18 +3178,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for ex in &mut cur.try_exclusions[entry.try_depth..] {
                 ex.push((fin_start, fin_end));
             }
-            popped_finallies.push(entry);
-            if result.is_err() {
-                break;
-            }
         }
-        for unwind in popped_unwinds.into_iter().rev() {
-            self.cur_mut().return_unwind_stack.push(unwind);
-        }
-        for entry in popped_finallies.into_iter().rev() {
-            self.cur_mut().finally_stack.push(entry);
-        }
-        result
+        Ok(())
     }
 
     fn emit_generator_return_exit(&mut self, ret_reg: u16) {
@@ -3082,6 +3202,316 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_active_disposals_above(0);
             self.cur_mut().emit(Instr::Return { val: ret_reg });
         }
+    }
+
+    /// Emits a return completion with the value in `val`, running the enclosing
+    /// cleanup code (iterator closing, disposals, and `finally` blocks) first.
+    fn emit_return_completion(&mut self, val: u16) -> Result<(), CompileError> {
+        if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
+            self.emit_generator_return_exit(val);
+            return Ok(());
+        }
+        self.emit_abrupt_cleanup(0, 0, true)?;
+        self.cur_mut().emit(Instr::Return { val });
+        Ok(())
+    }
+
+    /// Closes the iterator of a loop that control leaves early.
+    ///
+    /// The closing code is excluded from the exception handlers inside the loop,
+    /// so an error from closing does not close the same iterator again.
+    fn emit_loop_iter_close(&mut self, close: LoopIterClose) {
+        let close_start = self.cur().current_pc();
+        if close.is_async {
+            self.emit_async_iterator_close(close.iter);
+        } else {
+            self.cur_mut().emit(Instr::IterClose { iter: close.iter });
+        }
+        let close_end = self.cur().current_pc();
+        for ex in &mut self.cur_mut().try_exclusions[close.try_depth..] {
+            ex.push((close_start, close_end));
+        }
+    }
+
+    /// Throws a `TypeError` unless the value in `val` is an object.
+    fn emit_require_object(&mut self, val: u16, message: &'static str) {
+        let save = self.cur().next_reg;
+        let ty_reg = self.cur_mut().alloc_reg();
+        let str_reg = self.cur_mut().alloc_reg();
+        let eq_reg = self.cur_mut().alloc_reg();
+        let null_jump = self.cur_mut().emit(Instr::JumpIfNullish { val, target: 0 });
+        self.cur_mut().emit(Instr::TypeOf {
+            dst: ty_reg,
+            src: val,
+        });
+        let mut ok_jumps = Vec::with_capacity(2);
+        for ty in ["object", "function"] {
+            let sid = self.intern_str(ty);
+            let idx = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst { dst: str_reg, idx });
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: eq_reg,
+                lhs: ty_reg,
+                rhs: str_reg,
+            });
+            ok_jumps.push(self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: eq_reg,
+                target: 0,
+            }));
+        }
+        let fail_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(null_jump, fail_pc);
+        let msg = self.intern_str(message);
+        self.cur_mut().emit(Instr::ThrowTypeError { msg });
+        let ok_pc = self.cur().current_pc();
+        for jp in ok_jumps {
+            self.cur_mut().patch_jump(jp, ok_pc);
+        }
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Emits `AsyncIteratorClose(iter, NormalCompletion)`: calls `iter.return()` when
+    /// it exists, awaits the result, and requires the awaited result to be an object.
+    fn emit_async_iterator_close(&mut self, iter: u16) {
+        let save = self.cur().next_reg;
+        let method_reg = self.cur_mut().alloc_reg();
+        let res_reg = self.cur_mut().alloc_reg();
+        let return_key = self.intern_str("return");
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: method_reg,
+            obj: iter,
+            key: return_key,
+            ic,
+        });
+        let skip = self.cur_mut().emit(Instr::JumpIfNullish {
+            val: method_reg,
+            target: 0,
+        });
+        self.cur_mut().emit(Instr::CallWithThis {
+            dst: res_reg,
+            callee: method_reg,
+            this_reg: iter,
+            args_start: 0,
+            argc: 0,
+        });
+        self.cur_mut().emit(Instr::Await {
+            dst: res_reg,
+            val: res_reg,
+        });
+        self.emit_require_object(res_reg, "Iterator result is not an object");
+        let end = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip, end);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Compiles `yield* arg` into `dst`, delegating `next`, `throw`, and `return`
+    /// resumptions to the inner iterator.
+    fn compile_yield_star(&mut self, arg: Option<Expr<B>>, dst: u16) -> Result<(), CompileError> {
+        let save = self.cur().next_reg;
+        let is_async = self.cur().is_async;
+        let src_reg = self.cur_mut().alloc_reg();
+        let iter_reg = self.cur_mut().alloc_reg();
+        let next_reg = self.cur_mut().alloc_reg();
+        let received_reg = self.cur_mut().alloc_reg();
+        let res_reg = self.cur_mut().alloc_reg();
+        let done_reg = self.cur_mut().alloc_reg();
+        let val_reg = self.cur_mut().alloc_reg();
+        let method_reg = self.cur_mut().alloc_reg();
+        if let Some(arg) = arg {
+            self.compile_expr_into(arg, src_reg)?;
+        } else {
+            self.cur_mut().emit(Instr::LoadUndef { dst: src_reg });
+        }
+        self.cur_mut().emit(Instr::GetIterator {
+            dst: iter_reg,
+            src: src_reg,
+            is_async,
+        });
+        let next_key = self.intern_str("next");
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: next_reg,
+            obj: iter_reg,
+            key: next_key,
+            ic,
+        });
+        self.cur_mut().emit(Instr::LoadUndef { dst: received_reg });
+        let not_object = "Iterator result is not an object";
+        let done_key = self.intern_str("done");
+        let value_key = self.intern_str("value");
+
+        // Normal resumption: innerResult = Call(next, iterator, received).
+        let next_pc = self.cur().current_pc();
+        self.cur_mut().emit(Instr::CallWithThis {
+            dst: res_reg,
+            callee: next_reg,
+            this_reg: iter_reg,
+            args_start: received_reg,
+            argc: 1,
+        });
+        if is_async {
+            self.cur_mut().emit(Instr::Await {
+                dst: res_reg,
+                val: res_reg,
+            });
+        }
+        // `next` and `throw` results: finish the delegation when `done` is true.
+        let check_pc = self.cur().current_pc();
+        self.emit_require_object(res_reg, not_object);
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: done_reg,
+            obj: res_reg,
+            key: done_key,
+            ic,
+        });
+        let done_jump = self.cur_mut().emit(Instr::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+        // Yield the inner result value and wait for the next resumption.
+        let yield_value_pc = self.cur().current_pc();
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: val_reg,
+            obj: res_reg,
+            key: value_key,
+            ic,
+        });
+        let yield_pc = self.cur_mut().emit(Instr::Yield {
+            dst: received_reg,
+            val: val_reg,
+        }) as u32;
+        self.cur_mut().emit(Instr::Jump { target: next_pc });
+
+        // Throw resumption: forward to `iterator.throw`, or close the iterator and
+        // throw a TypeError when it has no `throw` method.
+        let throw_pc = self.cur().current_pc();
+        self.cur_mut().handlers.push(ExceptionHandler {
+            try_start: yield_pc,
+            try_end: yield_pc + 1,
+            catch_pc: throw_pc,
+            catch_reg: received_reg,
+        });
+        let throw_key = self.intern_str("throw");
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: method_reg,
+            obj: iter_reg,
+            key: throw_key,
+            ic,
+        });
+        let no_throw_jump = self.cur_mut().emit(Instr::JumpIfNullish {
+            val: method_reg,
+            target: 0,
+        });
+        self.cur_mut().emit(Instr::CallWithThis {
+            dst: res_reg,
+            callee: method_reg,
+            this_reg: iter_reg,
+            args_start: received_reg,
+            argc: 1,
+        });
+        if is_async {
+            self.cur_mut().emit(Instr::Await {
+                dst: res_reg,
+                val: res_reg,
+            });
+        }
+        self.cur_mut().emit(Instr::Jump { target: check_pc });
+        let no_throw_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(no_throw_jump, no_throw_pc);
+        if is_async {
+            self.emit_async_iterator_close(iter_reg);
+        } else {
+            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+        }
+        let msg = self.intern_str("The iterator does not provide a 'throw' method");
+        self.cur_mut().emit(Instr::ThrowTypeError { msg });
+
+        // Return resumption: forward to `iterator.return`, or return directly when
+        // the iterator has no `return` method.
+        let return_pc = self.cur().current_pc();
+        self.cur_mut().return_handlers.push(ReturnHandler {
+            try_start: yield_pc,
+            try_end: yield_pc + 1,
+            handler_pc: return_pc,
+            ret_reg: received_reg,
+        });
+        let return_key = self.intern_str("return");
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: method_reg,
+            obj: iter_reg,
+            key: return_key,
+            ic,
+        });
+        let no_return_jump = self.cur_mut().emit(Instr::JumpIfNullish {
+            val: method_reg,
+            target: 0,
+        });
+        self.cur_mut().emit(Instr::CallWithThis {
+            dst: res_reg,
+            callee: method_reg,
+            this_reg: iter_reg,
+            args_start: received_reg,
+            argc: 1,
+        });
+        if is_async {
+            self.cur_mut().emit(Instr::Await {
+                dst: res_reg,
+                val: res_reg,
+            });
+        }
+        self.emit_require_object(res_reg, not_object);
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: done_reg,
+            obj: res_reg,
+            key: done_key,
+            ic,
+        });
+        self.cur_mut().emit(Instr::JumpIfFalse {
+            cond: done_reg,
+            target: yield_value_pc,
+        });
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst: val_reg,
+            obj: res_reg,
+            key: value_key,
+            ic,
+        });
+        if is_async {
+            self.cur_mut().emit(Instr::Await {
+                dst: val_reg,
+                val: val_reg,
+            });
+        }
+        self.emit_return_completion(val_reg)?;
+        let no_return_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(no_return_jump, no_return_pc);
+        if is_async {
+            self.cur_mut().emit(Instr::Await {
+                dst: received_reg,
+                val: received_reg,
+            });
+        }
+        self.emit_return_completion(received_reg)?;
+
+        // Normal completion: the value of `yield*` is the final inner result value.
+        let done_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(done_jump, done_pc);
+        let ic = self.cur_mut().alloc_ic();
+        self.cur_mut().emit(Instr::GetProp {
+            dst,
+            obj: res_reg,
+            key: value_key,
+            ic,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     fn compile_stmt(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
@@ -3178,12 +3608,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
-                    for i in (idx..self.cur().loops.len()).rev() {
-                        if let Some(ir) = self.cur().loops[i].iter_close {
-                            self.cur_mut().emit(Instr::IterClose { iter: ir });
-                        }
-                    }
-                    self.emit_enclosing_finallies(idx + 1)?;
+                    self.emit_abrupt_cleanup(idx, idx + 1, false)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
@@ -3206,7 +3631,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_enclosing_finallies(idx + 1)?;
+                    self.emit_abrupt_cleanup(idx + 1, idx + 1, false)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
@@ -3227,25 +3652,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 }
-                if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
-                    self.emit_generator_return_exit(dst);
-                } else {
-                    for i in (0..self.cur().loops.len()).rev() {
-                        if let Some(ir) = self.cur().loops[i].iter_close {
-                            self.cur_mut().emit(Instr::IterClose { iter: ir });
-                        }
-                    }
-                    self.emit_active_disposals_above(0);
-                    let fin_start = self.cur().current_pc();
-                    self.emit_enclosing_finallies(0)?;
-                    let fin_end = self.cur().current_pc();
-                    if fin_start < fin_end {
-                        for scope in &mut self.cur_mut().using_scopes {
-                            scope.exclusions.push((fin_start, fin_end));
-                        }
-                    }
-                    self.cur_mut().emit(Instr::Return { val: dst });
-                }
+                self.emit_return_completion(dst)?;
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -4011,29 +4418,41 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_async: is_await,
         });
 
-        let test_pc = self.cur().current_pc();
-        let exit_jump = if is_await {
-            let next_res_reg = self.cur_mut().alloc_reg();
-            let awaited_reg = self.cur_mut().alloc_reg();
+        let next_method_reg = if is_await {
+            let reg = self.cur_mut().alloc_reg();
             let next_key = self.intern_str("next");
-            let ic_next = self.cur_mut().alloc_ic();
-            self.cur_mut().emit(Instr::CallMethod {
-                dst: next_res_reg,
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: reg,
                 obj: iter_reg,
                 key: next_key,
+                ic,
+            });
+            Some(reg)
+        } else {
+            None
+        };
+
+        let test_pc = self.cur().current_pc();
+        let exit_jump = if let Some(next_method_reg) = next_method_reg {
+            let next_res_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: next_res_reg,
+                callee: next_method_reg,
+                this_reg: iter_reg,
                 args_start: 0,
                 argc: 0,
-                ic: ic_next,
             });
             self.cur_mut().emit(Instr::Await {
-                dst: awaited_reg,
+                dst: next_res_reg,
                 val: next_res_reg,
             });
+            self.emit_require_object(next_res_reg, "Iterator result is not an object");
             let done_key = self.intern_str("done");
             let ic_done = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst: done_reg,
-                obj: awaited_reg,
+                obj: next_res_reg,
                 key: done_key,
                 ic: ic_done,
             });
@@ -4045,14 +4464,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let ic_val = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst: item_reg,
-                obj: awaited_reg,
+                obj: next_res_reg,
                 key: val_key,
                 ic: ic_val,
-            });
-            // If sync iterator fell back inside `for await...of`, awaiting the value unwraps promises too.
-            self.cur_mut().emit(Instr::Await {
-                dst: item_reg,
-                val: item_reg,
             });
             ej
         } else {
@@ -4068,7 +4482,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
 
         let body_try_start = self.cur().current_pc();
-        let gen_unwind_pushed = !is_await && self.cur().is_generator;
+        let gen_unwind_pushed = self.cur().is_generator;
         if gen_unwind_pushed {
             let ret_reg = self.cur_mut().alloc_reg();
             self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
@@ -4078,6 +4492,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exit_jumps: Vec::new(),
             });
         }
+        let try_depth = self.cur().try_exclusions.len();
+        self.cur_mut().try_exclusions.push(Vec::new());
         self.bind_for_left(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
@@ -4085,10 +4501,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
-            iter_close: (!is_await).then_some(iter_reg),
+            iter_close: Some(LoopIterClose {
+                iter: iter_reg,
+                is_async: is_await,
+                try_depth,
+                scope_depth: outer_scope_depth,
+            }),
         });
         self.compile_stmt(fof.body(self.ast))?;
         let body_try_end = self.cur().current_pc();
+        let body_exclusions = self.cur_mut().try_exclusions.pop().unwrap();
 
         let gen_unwind = if gen_unwind_pushed {
             self.cur_mut().return_unwind_stack.pop()
@@ -4099,33 +4521,75 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let update_pc = self.cur().current_pc();
         self.cur_mut().emit(Instr::Jump { target: test_pc });
 
-        // Close sync iterator if loop body throws an uncaught exception.
-        if !is_await {
-            let err_reg = self.cur_mut().alloc_reg();
-            let catch_pc = self.cur().current_pc();
+        // Close the iterator if the loop body throws an uncaught exception.
+        let err_reg = self.cur_mut().alloc_reg();
+        let catch_pc = self.cur().current_pc();
+        self.cur_mut().push_handlers_excluding(
+            body_try_start,
+            body_try_end,
+            catch_pc,
+            err_reg,
+            &body_exclusions,
+        );
+        if is_await {
+            // `AsyncIteratorClose` with a throw completion: errors from getting, calling,
+            // or awaiting `return` are ignored in favor of the original exception.
+            let method_reg = self.cur_mut().alloc_reg();
+            let ignored_reg = self.cur_mut().alloc_reg();
+            let close_start = self.cur().current_pc();
+            let return_key = self.intern_str("return");
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: method_reg,
+                obj: iter_reg,
+                key: return_key,
+                ic,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfNullish {
+                val: method_reg,
+                target: 0,
+            });
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: ignored_reg,
+                callee: method_reg,
+                this_reg: iter_reg,
+                args_start: 0,
+                argc: 0,
+            });
+            self.cur_mut().emit(Instr::Await {
+                dst: ignored_reg,
+                val: ignored_reg,
+            });
+            let close_end = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, close_end);
             self.cur_mut().handlers.push(ExceptionHandler {
+                try_start: close_start,
+                try_end: close_end,
+                catch_pc: close_end,
+                catch_reg: ignored_reg,
+            });
+        } else {
+            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+        }
+        self.cur_mut().emit(Instr::Throw { val: err_reg });
+
+        if let Some(unwind) = gen_unwind {
+            let ret_pc = self.cur().current_pc();
+            for jp in unwind.exit_jumps {
+                self.cur_mut().patch_jump(jp, ret_pc);
+            }
+            self.cur_mut().return_handlers.push(ReturnHandler {
                 try_start: body_try_start,
                 try_end: body_try_end,
-                catch_pc,
-                catch_reg: err_reg,
+                handler_pc: ret_pc,
+                ret_reg: unwind.ret_reg,
             });
-            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
-            self.cur_mut().emit(Instr::Throw { val: err_reg });
-
-            if let Some(unwind) = gen_unwind {
-                let ret_pc = self.cur().current_pc();
-                for jp in unwind.exit_jumps {
-                    self.cur_mut().patch_jump(jp, ret_pc);
-                }
-                self.cur_mut().return_handlers.push(ReturnHandler {
-                    try_start: body_try_start,
-                    try_end: body_try_end,
-                    handler_pc: ret_pc,
-                    ret_reg: unwind.ret_reg,
-                });
+            if is_await {
+                self.emit_async_iterator_close(iter_reg);
+            } else {
                 self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
-                self.emit_generator_return_exit(unwind.ret_reg);
             }
+            self.emit_generator_return_exit(unwind.ret_reg);
         }
 
         let loop_end = self.cur().current_pc();
@@ -4319,10 +4783,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         if let Some(stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
+            let scope_depth = self.cur().scope_depth;
             self.cur_mut().finally_stack.push(FinallyEntry {
                 stmts,
                 loop_depth,
                 try_depth,
+                scope_depth,
             });
             if self.cur().is_generator {
                 let ret_reg = self.cur_mut().alloc_reg();
@@ -5870,76 +6336,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::YieldExpression(ye) => {
                 let save = self.cur().next_reg;
                 if ye.delegate(self.ast) {
-                    // `yield* expr`: delegate to inner iterator, forwarding received values.
-                    let src_reg = self.cur_mut().alloc_reg();
-                    let iter_reg = self.cur_mut().alloc_reg();
-                    let sent_reg = self.cur_mut().alloc_reg();
-                    let step_reg = self.cur_mut().alloc_reg();
-                    let done_reg = self.cur_mut().alloc_reg();
-                    let val_reg = self.cur_mut().alloc_reg();
-                    if let Some(arg) = ye.argument(self.ast) {
-                        self.compile_expr_into(arg, src_reg)?;
-                    } else {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: src_reg });
-                    }
-                    let is_async = self.cur().is_async;
-                    self.cur_mut().emit(Instr::GetIterator {
-                        dst: iter_reg,
-                        src: src_reg,
-                        is_async,
-                    });
-                    self.cur_mut().emit(Instr::LoadUndef { dst: sent_reg });
-                    let loop_pc = self.cur().current_pc();
-                    let next_key = self.intern_str("next");
-                    let ic_next = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::CallMethod {
-                        dst: step_reg,
-                        obj: iter_reg,
-                        key: next_key,
-                        args_start: sent_reg,
-                        argc: 1,
-                        ic: ic_next,
-                    });
-                    if is_async {
-                        self.cur_mut().emit(Instr::Await {
-                            dst: step_reg,
-                            val: step_reg,
-                        });
-                    }
-                    let done_key = self.intern_str("done");
-                    let ic_done = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: done_reg,
-                        obj: step_reg,
-                        key: done_key,
-                        ic: ic_done,
-                    });
-                    let val_key = self.intern_str("value");
-                    let ic_val = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: val_reg,
-                        obj: step_reg,
-                        key: val_key,
-                        ic: ic_val,
-                    });
-                    let exit_jp = self.cur_mut().emit(Instr::JumpIfTrue {
-                        cond: done_reg,
-                        target: 0,
-                    });
-                    if is_async {
-                        self.cur_mut().emit(Instr::Await {
-                            dst: val_reg,
-                            val: val_reg,
-                        });
-                    }
-                    self.cur_mut().emit(Instr::Yield {
-                        dst: sent_reg,
-                        val: val_reg,
-                    });
-                    self.cur_mut().emit(Instr::Jump { target: loop_pc });
-                    let end_pc = self.cur().current_pc();
-                    self.cur_mut().patch_jump(exit_jp, end_pc);
-                    self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    self.compile_yield_star(ye.argument(self.ast), dst)?;
                 } else {
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(arg) = ye.argument(self.ast) {

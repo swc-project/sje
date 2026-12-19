@@ -1361,6 +1361,7 @@ pub struct BuiltinPrototypes {
     pub async_iterator_proto: ObjId,
     pub generator_proto: ObjId,
     pub async_generator_proto: ObjId,
+    pub async_from_sync_iterator_proto: ObjId,
     pub promise_proto: ObjId,
     pub regexp_proto: ObjId,
     pub weak_map_proto: ObjId,
@@ -1721,6 +1722,7 @@ impl Heap {
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
         let async_generator_proto = alloc_proto(Some(async_iterator_proto));
+        let async_from_sync_iterator_proto = alloc_proto(Some(async_iterator_proto));
         let promise_proto = alloc_proto(Some(object_proto));
         let regexp_proto = alloc_proto(Some(object_proto));
         let weak_map_proto = alloc_proto(Some(object_proto));
@@ -1828,6 +1830,7 @@ impl Heap {
                 async_iterator_proto,
                 generator_proto,
                 async_generator_proto,
+                async_from_sync_iterator_proto,
                 promise_proto,
                 regexp_proto,
                 weak_map_proto,
@@ -5270,6 +5273,9 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.async_iterator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_from_sync_iterator_proto,
+        ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
@@ -5516,6 +5522,13 @@ impl Heap {
                                     }
                                     ExoticObject::BoundNative { state, .. } => {
                                         worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::AsyncFromSyncIterator {
+                                        iterator,
+                                        next_method,
+                                    } => {
+                                        worklist.push(*iterator);
+                                        worklist.push(*next_method);
                                     }
                                     ExoticObject::BoundFunction(bf) => {
                                         worklist.push(bf.target);
