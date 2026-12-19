@@ -51,6 +51,11 @@ pub(super) fn install(heap: &mut Heap, ns: ObjId) {
             ("toLocaleString", 0, to_json),
             ("toJSON", 0, to_json),
             ("valueOf", 0, value_of),
+            (
+                "toZonedDateTimeISO",
+                1,
+                super::zoned::instant_to_zoned_date_time_iso,
+            ),
         ],
     );
 }
