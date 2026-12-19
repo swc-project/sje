@@ -5843,6 +5843,26 @@ mod tests {
         assert_eq!(out, "true,true,1");
 
         let out = run_js(
+            "const p = new Proxy(Object.freeze([1]), {}); [Object.freeze(p) === p, Object.seal(p) === p, Object.isFrozen(p)].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.defineProperty(a, '0', { get() { return 3; } }); const p = new Proxy(Object.freeze(a), {}); [Object.freeze(p) === p, Object.isFrozen(p), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,3");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 1, writable: false }), Reflect.defineProperty(a, 'x', { value: 2, configurable: false }), Reflect.defineProperty(a, '0', {})].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 5 }), Reflect.defineProperty(a, '0', { writable: true }), Reflect.defineProperty(a, '0', { enumerable: false }), Reflect.defineProperty(a, 'x', { value: 5 }), Reflect.defineProperty(a, '1', { value: 1 }), Reflect.defineProperty(a, 'y', { value: 1 }), a[0], a.x, a.length].join()",
+        );
+        assert_eq!(out, "false,false,false,false,false,false,1,2,1");
+
+        let out = run_js(
             "const m = new Map(); m.a = 1; Object.seal(m); [Object.isExtensible(m), Object.isSealed(m), Object.isFrozen(m), delete m.a, Reflect.set(m, 'b', 1)].join()",
         );
         assert_eq!(out, "false,true,false,false,false");

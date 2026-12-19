@@ -1659,6 +1659,53 @@ impl Heap {
         res
     }
 
+    /// Runs `[[DefineOwnProperty]]` for the key `key`, other than `length`, on the
+    /// frozen array `aid`.
+    ///
+    /// Every own property of a frozen array is non-configurable, and its data
+    /// properties are not writable, so the definition succeeds only when `desc`
+    /// keeps the current property unchanged (`ValidateAndApplyPropertyDescriptor`).
+    fn frozen_array_define_own_property(
+        &mut self,
+        aid: ArrId,
+        key: PropKey,
+        desc: PropertyDescriptor,
+    ) -> bool {
+        // `array_freeze` froze the extra properties object, so it validates the
+        // definition of every property that it holds.
+        if let Some(extra) = self.get_array(aid).extra_props
+            && self.get_own_prop_attrs(extra, key).is_some()
+        {
+            return self
+                .object_define_own_property(
+                    extra,
+                    key,
+                    desc.value,
+                    desc.writable,
+                    desc.get,
+                    desc.set,
+                    desc.enumerable,
+                    desc.configurable,
+                )
+                .is_ok();
+        }
+        let PropKey::Str(s) = key else {
+            return false;
+        };
+        let Some(current) = parse_canonical_array_index(self.get_str(s))
+            .and_then(|idx| self.get_array(aid).elements.get(idx).copied())
+            .filter(|v| !v.is_empty())
+        else {
+            return false;
+        };
+        desc.get.is_none()
+            && desc.set.is_none()
+            && desc.configurable != Some(true)
+            && desc.enumerable != Some(false)
+            && desc.writable != Some(true)
+            && desc.value.is_none_or(|v| self.same_value(v, current))
+    }
+
     /// Runs `[[OwnPropertyKeys]]` on the object `target`.
     fn own_property_keys_val(
         &mut self,
@@ -2259,6 +2306,9 @@ impl Heap {
                 );
             }
             if let Some(aid) = target.as_arr_id() {
+                if self.get_array(aid).frozen && key != PropKey::Str(self.well_known.length) {
+                    return Ok(self.frozen_array_define_own_property(aid, key, desc));
+                }
                 if let PropKey::Str(s) = key {
                     if s == self.well_known.length {
                         let requested_len = match value {
@@ -2293,9 +2343,6 @@ impl Heap {
                     }
                     if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                         let arr = self.get_array(aid);
-                        if arr.frozen {
-                            return Ok(false);
-                        }
                         let exists = idx < arr.elements.len();
                         if !exists && (!arr.length_writable || !arr.extensible) {
                             return Ok(false);
@@ -2367,9 +2414,6 @@ impl Heap {
                         self.get_array_mut(aid).elements[idx] = elem_val;
                         return Ok(true);
                     }
-                }
-                if self.get_array(aid).frozen {
-                    return Ok(false);
                 }
                 let extra = match self.get_array(aid).extra_props {
                     Some(id) => id,
