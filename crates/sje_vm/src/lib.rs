@@ -643,6 +643,29 @@ mod tests {
     }
 
     #[test]
+    fn builtin_property_enumerability() {
+        let desc = |target: &str, key: &str| {
+            run_js(&format!(
+                "const d = Object.getOwnPropertyDescriptor({target}, '{key}'); [d.writable, d.enumerable, d.configurable].join();"
+            ))
+        };
+
+        assert_eq!(desc("Array.prototype", "sort"), "true,false,true");
+
+        assert_eq!(desc("Array", "from"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "parseInt"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "Array"), "true,false,true");
+
+        let out = run_js("Object.keys(Date.prototype).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("globalThis.answer = 42; Object.keys(globalThis).join();");
+        assert_eq!(out, "answer");
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(
@@ -5302,6 +5325,21 @@ mod tests {
             "function makeNull(v) { const o = Object.create(null); o.a = v; o.b = v + 1; return o; }\nconst o1 = makeNull(1);\nconst o2 = makeNull(10);\n[o1.a, o1.b, o2.a, o2.b].join(',');",
         );
         assert_eq!(out, "1,2,10,11");
+
+        let out = run_js(
+            "const ns = {}; Object.defineProperty(ns, 'v', { value: 1, writable: true, enumerable: false, configurable: true });\nfunction readV() { return ns.v; }\nconst a = readV() + readV();\nns.v = 5;\nconst b = readV();\nObject.defineProperty(ns, 'v', { get() { return 9; } });\n[a, b, readV()].join(',');",
+        );
+        assert_eq!(out, "2,5,9");
+
+        let out = run_js(
+            "function readFloor() { return Math.floor; }\nconst f = readFloor();\nMath.floor = 1;\nconst a = readFloor();\ndelete Math.floor;\n[f === readFloor(), a, readFloor()].join(',');",
+        );
+        assert_eq!(out, "false,1,");
+
+        let out = run_js(
+            "const a = { v: 1 }, b = { get v() { return 9; } };\nObject.defineProperty(a, 'v', { enumerable: false });\nfunction readV(o) { return o.v; }\n[readV(a), readV(b)].join(',');",
+        );
+        assert_eq!(out, "1,9");
 
         let out = run_js(
             "var G = 10;\nfunction readG() { return G; }\nconst r1 = readG() + readG();\nG = 25;\nconst r2 = readG() + readG();\nconst t1 = typeof missingGlobalVar;\nlet refErr = 0;\nfunction readMissing() { try { return missingGlobalVar; } catch (e) { refErr++; return -1; } }\nconst m1 = readMissing();\nconst m2 = readMissing();\neval('var missingGlobalVar = 42;');\nconst m3 = readMissing();\nconst t2 = typeof missingGlobalVar;\n[r1, r2, t1, refErr, m1, m2, m3, t2].join(',');",

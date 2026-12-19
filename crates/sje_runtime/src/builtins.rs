@@ -56,6 +56,8 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::builtins_ext::install_extended_builtins(heap);
     crate::temporal::install_temporal(heap);
     crate::annex_b::install_annex_b_builtins(heap);
+    // ECMA-262 defines every property of the built-in objects as non-enumerable.
+    heap.make_all_props_non_enumerable();
 }
 
 #[inline(always)]
