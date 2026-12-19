@@ -14,6 +14,18 @@ use crate::{
     heap::{Heap, JsInvoker, PropKey},
 };
 
+fn validate_buffer_length(len: usize, max_len: Option<usize>) -> JsResult<()> {
+    if max_len.is_some_and(|max| len > max) {
+        return Err(JsError::range_error("byteLength exceeds maxByteLength"));
+    }
+    Ok(())
+}
+
+fn reserve_buffer(data: &mut Vec<u8>, len: usize) -> JsResult<()> {
+    data.try_reserve_exact(len.saturating_sub(data.len()))
+        .map_err(|_| JsError::range_error("Cannot allocate array buffer"))
+}
+
 /// Backing storage of an `ArrayBuffer` or `SharedArrayBuffer`.
 #[derive(Clone, Debug)]
 pub struct ArrayBufferState {
@@ -217,20 +229,19 @@ impl Heap {
         max_byte_length: Option<usize>,
         shared: bool,
     ) -> JsResult<ObjId> {
-        if let Some(max_len) = max_byte_length
-            && byte_len > max_len
-        {
-            return Err(JsError::range_error("byteLength exceeds maxByteLength"));
-        }
+        validate_buffer_length(byte_len, max_byte_length)?;
         let proto = if shared {
             self.protos.shared_array_buffer_proto
         } else {
             self.protos.array_buffer_proto
         };
         self.check_heap_request(byte_len.saturating_add(size_of::<crate::JsObject>()))?;
+        let mut data = Vec::new();
+        reserve_buffer(&mut data, byte_len)?;
         self.charge_buffer_growth(byte_len)?;
+        data.resize(byte_len, 0);
         let state = ArrayBufferState {
-            data: vec![0u8; byte_len],
+            data,
             max_byte_length,
             detached: false,
             shared,
@@ -696,6 +707,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     let ab_tag = JsValue::from_str_id(heap.intern("ArrayBuffer"));
     heap.set_object_symbol_prop(ab_proto, sym_tag, ab_tag);
     let ab_ctor = heap.alloc_object();
+    heap.array_buffer_ctor = Some(ab_ctor);
     heap.set_object_prop(ab_ctor, proto_key, JsValue::from_obj_id(ab_proto));
     let ab_fn = heap.register_native_fn("ArrayBuffer", 1, ab_ctor_fn);
     heap.set_object_prop(ab_ctor, call_key, JsValue::from_native_fn_id(ab_fn));
@@ -709,6 +721,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     let sab_tag = JsValue::from_str_id(heap.intern("SharedArrayBuffer"));
     heap.set_object_symbol_prop(sab_proto, sym_tag, sab_tag);
     let sab_ctor = heap.alloc_object();
+    heap.shared_array_buffer_ctor = Some(sab_ctor);
     heap.set_object_prop(sab_ctor, proto_key, JsValue::from_obj_id(sab_proto));
     let sab_fn = heap.register_native_fn("SharedArrayBuffer", 1, sab_ctor_fn);
     heap.set_object_prop(sab_ctor, call_key, JsValue::from_native_fn_id(sab_fn));
@@ -1072,7 +1085,7 @@ fn parse_byte_len(heap: &mut Heap, invoker: &mut dyn JsInvoker, val: JsValue) ->
         return Err(JsError::range_error("Invalid index or byte length"));
     }
     let t = n.trunc();
-    if t < 0.0 || t > 9_007_199_254_740_991.0 {
+    if t < 0.0 || t > 9_007_199_254_740_991.0 || t > usize::MAX as f64 {
         return Err(JsError::range_error("Invalid index or byte length"));
     }
     Ok(t as usize)
@@ -1094,25 +1107,47 @@ fn parse_max_byte_len(
     Ok(Some(parse_byte_len(heap, invoker, v)?))
 }
 
+impl Heap {
+    /// Resolve the prototype after converting the arguments and before allocating the data block.
+    pub fn construct_array_buffer(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        args: &[JsValue],
+        new_target: Option<JsValue>,
+        shared: bool,
+    ) -> JsResult<JsValue> {
+        let len = parse_byte_len(
+            self,
+            invoker,
+            args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        )?;
+        let max_len = parse_max_byte_len(
+            self,
+            invoker,
+            args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+        )?;
+        let proto = if let Some(target) = new_target {
+            validate_buffer_length(len, max_len)?;
+            self.get_property_invoker(invoker, target, self.well_known.prototype)?
+                .as_obj_id()
+        } else {
+            None
+        };
+        let buffer = self.alloc_array_buffer(len, max_len, shared)?;
+        if let Some(proto) = proto {
+            self.set_object_prototype(buffer, Some(proto));
+        }
+        Ok(JsValue::from_obj_id(buffer))
+    }
+}
+
 fn ab_ctor_fn(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let len = parse_byte_len(
-        heap,
-        invoker,
-        args.first().copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    let max_len = parse_max_byte_len(
-        heap,
-        invoker,
-        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    Ok(JsValue::from_obj_id(
-        heap.alloc_array_buffer(len, max_len, false)?,
-    ))
+    heap.construct_array_buffer(invoker, args, None, false)
 }
 
 fn sab_ctor_fn(
@@ -1121,19 +1156,7 @@ fn sab_ctor_fn(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let len = parse_byte_len(
-        heap,
-        invoker,
-        args.first().copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    let max_len = parse_max_byte_len(
-        heap,
-        invoker,
-        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    Ok(JsValue::from_obj_id(
-        heap.alloc_array_buffer(len, max_len, true)?,
-    ))
+    heap.construct_array_buffer(invoker, args, None, true)
 }
 
 fn ab_is_view(
@@ -1250,10 +1273,13 @@ fn ab_resize(
         return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
     }
     let old_len = ab.data.len();
-    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    let growth = new_len.saturating_sub(old_len);
+    heap.check_heap_request(growth)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        reserve_buffer(&mut ab.data, new_len)?;
         ab.data.resize(new_len, 0);
     }
+    heap.charge_buffer_growth(growth)?;
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1286,10 +1312,13 @@ fn sab_grow(
         ));
     }
     let old_len = ab.data.len();
-    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    let growth = new_len.saturating_sub(old_len);
+    heap.check_heap_request(growth)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        reserve_buffer(&mut ab.data, new_len)?;
         ab.data.resize(new_len, 0);
     }
+    heap.charge_buffer_growth(growth)?;
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1309,7 +1338,7 @@ fn ab_transfer_impl(
         .filter(|v| !v.is_undefined())
         .map(|v| parse_byte_len(heap, invoker, v))
         .transpose()?;
-    let (mut old_data, new_len, new_max) = {
+    let (old_len, new_len, new_max) = {
         let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
             return Err(JsError::type_error("transfer requires an ArrayBuffer"));
         };
@@ -1326,13 +1355,22 @@ fn ab_transfer_impl(
         if new_max.is_some_and(|m| new_len > m) {
             return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
         }
-        ab.detached = true;
-        (std::mem::take(&mut ab.data), new_len, new_max)
+        (ab.data.len(), new_len, new_max)
     };
-    let old_len = old_data.len();
-    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
-    old_data.resize(new_len, 0);
+    let growth = new_len.saturating_sub(old_len);
+    heap.check_heap_request(growth.saturating_add(size_of::<crate::JsObject>()))?;
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) else {
+        unreachable!()
+    };
+    reserve_buffer(&mut ab.data, new_len)?;
+    heap.charge_buffer_growth(growth)?;
     let dst = heap.alloc_array_buffer(0, new_max, false)?;
+    let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) else {
+        unreachable!()
+    };
+    ab.detached = true;
+    let mut old_data = std::mem::take(&mut ab.data);
+    old_data.resize(new_len, 0);
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data = old_data;
     }
@@ -2012,7 +2050,10 @@ fn ta_ctor_dispatch(
 
     // Overload 4: new TypedArray(length)
     let len = parse_byte_len(heap, invoker, first)?;
-    let buf = heap.alloc_array_buffer(len * elem_sz, None, false)?;
+    let byte_len = len
+        .checked_mul(elem_sz)
+        .ok_or_else(|| JsError::range_error("Invalid typed array length"))?;
+    let buf = heap.alloc_array_buffer(byte_len, None, false)?;
     Ok(JsValue::from_obj_id(heap.alloc_typed_array(
         kind,
         buf,

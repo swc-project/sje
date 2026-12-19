@@ -2058,6 +2058,43 @@ mod tests {
     }
 
     #[test]
+    fn array_buffer_allocation() {
+        let out = run_js_err_name("new ArrayBuffer(Number.MAX_SAFE_INTEGER)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name(
+            "new ArrayBuffer(1, { maxByteLength: Number.MAX_SAFE_INTEGER }).resize(Number.MAX_SAFE_INTEGER)",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name(
+            "new SharedArrayBuffer(1, { maxByteLength: Number.MAX_SAFE_INTEGER }).grow(Number.MAX_SAFE_INTEGER)",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("new SharedArrayBuffer(Number.MAX_SAFE_INTEGER)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("new Float64Array({ length: Number.MAX_SAFE_INTEGER })");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "let b = new ArrayBuffer(2); try { b.transfer(Number.MAX_SAFE_INTEGER); } catch (e) { e.name + ':' + b.byteLength; }",
+        );
+        assert_eq!(out, "RangeError:2");
+
+        let out = run_js(
+            "let n = 0; const C = function() {}.bind(null); Object.defineProperty(C, 'prototype', { get() { n++; return {}; } }); Reflect.construct(ArrayBuffer, [1], C); n",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name(
+            "const C = function() {}.bind(null); Object.defineProperty(C, 'prototype', { get() { throw 1; } }); Reflect.construct(ArrayBuffer, [2, { maxByteLength: 1 }], C)",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",

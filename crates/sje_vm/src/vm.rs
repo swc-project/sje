@@ -6026,6 +6026,17 @@ impl JsInvoker for Vm {
             if heap.get_object_prop(oid, no_ctor).as_bool() == Some(true) {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
+            if new_target != target
+                && (Some(oid) == heap.array_buffer_ctor
+                    || Some(oid) == heap.shared_array_buffer_ctor)
+            {
+                return heap.construct_array_buffer(
+                    self,
+                    args,
+                    Some(new_target),
+                    Some(oid) == heap.shared_array_buffer_ctor,
+                );
+            }
             if new_target != target && Some(oid) == heap.object_ctor {
                 let proto_key = heap.well_known.prototype;
                 let proto_obj = heap
