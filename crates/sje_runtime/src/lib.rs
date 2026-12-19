@@ -1421,11 +1421,8 @@ mod tests {
         assert!(!regexp_matches(r"^\p{sc=Deva}$", "u", "\u{0964}"));
 
         assert!(regexp_matches(r"^\p{L}$", "u", "\u{10400}"));
-        assert!(regexp_matches(
-            r"^\p{General_Category=Decimal_Number}$",
-            "u",
-            "٣"
-        ));
+        let matched = regexp_matches(r"^\p{General_Category=Decimal_Number}$", "u", "٣");
+        assert!(matched);
         assert!(!regexp_matches(r"^\p{Lu}$", "u", "a"));
 
         assert!(regexp_matches(r"^\P{ASCII}$", "u", "é"));
@@ -1467,10 +1464,8 @@ mod tests {
     fn regexp_unicode_properties_of_strings() {
         assert_eq!(regexp_match_end(r"\p{RGI_Emoji}", "v", "👨‍👩‍👧x"), 8);
 
-        assert_eq!(
-            regexp_match_end(r"\p{Emoji_Keycap_Sequence}", "v", "#\u{FE0F}\u{20E3}"),
-            3
-        );
+        let end = regexp_match_end(r"\p{Emoji_Keycap_Sequence}", "v", "#\u{FE0F}\u{20E3}");
+        assert_eq!(end, 3);
 
         assert!(regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯🇵"));
         assert!(!regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯"));
@@ -1479,11 +1474,8 @@ mod tests {
 
         assert!(regexp_matches(r"(?<=^[\q{ab|b}]+)c", "v", "abbc"));
 
-        assert!(regexp_matches(
-            r"^[\p{Emoji_Keycap_Sequence}a]$",
-            "v",
-            "#\u{FE0F}\u{20E3}"
-        ));
+        let matched = regexp_matches(r"^[\p{Emoji_Keycap_Sequence}a]$", "v", "#\u{FE0F}\u{20E3}");
+        assert!(matched);
     }
 
     #[test]
