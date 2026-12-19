@@ -19,9 +19,9 @@ use sje_value::{FuncId, JsValue, ObjId, StrId};
 use smallvec::SmallVec;
 
 use crate::packed::{
-    OP_ADD, OP_ADD_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND, OP_BIT_NOT, OP_BIT_OR, OP_BIT_XOR, OP_CALL,
-    OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC,
-    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
+    OP_ADD, OP_ADD_INT_IMM, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND, OP_BIT_NOT, OP_BIT_OR,
+    OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT,
+    OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
     OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
     OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
     OP_GT_JUMP_FALSE_FWD, OP_INC, OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK,
@@ -355,6 +355,30 @@ enum InnerExit {
     GcSafepoint,
     DerivedReturnTypeError,
     DerivedReturnRefError,
+}
+
+#[cold]
+#[inline(never)]
+fn add_upval_int_imm_fast(
+    heap: &mut Heap,
+    closure_id: u32,
+    upval_idx: usize,
+    imm: i32,
+) -> Option<JsValue> {
+    let uid = heap.get_closure(FuncId(closure_id)).upvalues[upval_idx];
+    let cell = heap.upvalues[uid.index()]
+        .as_mut()
+        .expect("valid UpvalueId");
+    let v = cell.value;
+    if v.is_i32()
+        && let Some(sum) = v.as_i32_unchecked().checked_add(imm)
+    {
+        let out = JsValue::from_i32(sum);
+        cell.value = out;
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -2659,10 +2683,10 @@ impl Vm {
                             if let Some(aid) = target.as_arr_id()
                                 && let Some(idx) = k.as_i32()
                                 && idx >= 0
-                                && heap.get_array(aid).extra_props.is_none()
+                                && let arr = heap.get_array_mut(aid)
+                                && arr.extra_props.is_none()
                             {
                                 let i = idx as usize;
-                                let arr = heap.get_array_mut(aid);
                                 if !arr.frozen {
                                     if i < arr.elements.len() {
                                         arr.elements[i] = v;
@@ -2896,6 +2920,21 @@ impl Vm {
                         }
                         OP_SLOW => {
                             break InnerExit::Slow(instr.d());
+                        }
+                        OP_ADD_UPVAL_INT_IMM => {
+                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_ne!(cid, NONE_U32);
+                            if let Some(v) = add_upval_int_imm_fast(
+                                heap,
+                                cid,
+                                instr.d() as usize,
+                                instr.bc_i16() as i32,
+                            ) {
+                                regs[instr.a() as usize] = v;
+                                pc += 2;
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
                         }
                         _ => {
                             cold_path();
@@ -3506,6 +3545,14 @@ impl Vm {
                     None => JsValue::UNDEFINED,
                 };
                 self.regs[base + dst as usize] = val;
+                Ok(())
+            }
+            Instr::GetUpval { dst, idx } => {
+                let cid = self.frames[frame_idx]
+                    .closure_id()
+                    .expect("upvalue access inside closure");
+                let uid = heap.get_closure(cid).upvalues[idx as usize];
+                self.regs[base + dst as usize] = heap.get_upvalue(uid);
                 Ok(())
             }
             Instr::Add { dst, lhs, rhs } => {

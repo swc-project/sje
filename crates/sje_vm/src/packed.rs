@@ -20,7 +20,7 @@ pub(crate) struct PackedInstr(u64);
 
 const _: () = assert!(std::mem::size_of::<PackedInstr>() == 8);
 
-// Dense contiguous fast opcodes (0..=79) for a compact jump table.
+// Dense contiguous fast opcodes (0..=80) for a compact jump table.
 pub(crate) const OP_NOP: u8 = 0;
 pub(crate) const OP_LOAD_CONST: u8 = 1;
 pub(crate) const OP_LOAD_INT: u8 = 2;
@@ -107,6 +107,7 @@ pub(crate) const OP_CALL_METHOD: u8 = 76;
 pub(crate) const OP_CONSTRUCT: u8 = 77;
 pub(crate) const OP_RETURN: u8 = 78;
 pub(crate) const OP_SLOW: u8 = 79;
+pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 80;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -316,6 +317,98 @@ pub(crate) fn lower_function(
             out.push(PackedInstr::new(op, lhs_u8, rhs_u8, 0, target));
             out.push(PackedInstr::nop());
             i += 2;
+            continue;
+        }
+
+        // 3-instruction fusion:
+        //   GetUpval { dst: r0, idx }
+        //   AddIntImm { dst: r1, lhs: r0, imm }
+        //   SetUpval { idx, src: r1 }
+        // -> OP_ADD_UPVAL_INT_IMM (a = r1, bc = imm, d = idx), followed by
+        // normal lowerings of AddIntImm and SetUpval so the slow path can
+        // fall back to GetUpval at `i` and resume cleanly at `i + 1`.
+        if let Instr::GetUpval { dst: r0, idx } = code[i]
+            && i + 2 < len
+            && !is_target[i + 1]
+            && !is_target[i + 2]
+            && let Instr::AddIntImm { dst: r1, lhs, imm } = code[i + 1]
+            && lhs == r0
+            && let Instr::SetUpval { idx: idx2, src } = code[i + 2]
+            && idx2 == idx
+            && src == r1
+            && (idx as usize) < func.upvalues.len()
+            && (r0 as usize) < num_regs
+            && let Some(r1_u8) = fit_reg(r1, num_regs)
+            && (r0 == r1 || dead_query.is_reg_dead_at(func, r0, i + 3))
+        {
+            out.push(PackedInstr::with_bc_i16(
+                OP_ADD_UPVAL_INT_IMM,
+                r1_u8,
+                imm,
+                idx as u32,
+            ));
+            out.push(lower_single(
+                code[i + 1],
+                i + 1,
+                len,
+                num_regs,
+                arity,
+                cur_proto_id,
+                cur_is_simple,
+                ic_count,
+                consts_len,
+                str_len,
+                str_ids,
+                length_key,
+                push_key,
+            ));
+            out.push(lower_single(
+                code[i + 2],
+                i + 2,
+                len,
+                num_regs,
+                arity,
+                cur_proto_id,
+                cur_is_simple,
+                ic_count,
+                consts_len,
+                str_len,
+                str_ids,
+                length_key,
+                push_key,
+            ));
+            i += 3;
+            continue;
+        }
+
+        // Reload forwarding after SetUpval:
+        //   SetUpval { idx, src } (at i - 1)
+        //   GetUpval { dst, idx } (at i, !is_target[i])
+        // -> OP_RETURN(src) + OP_NOP when immediately followed by Return { val: dst },
+        //    OP_NOP when dst == src, or OP_MOVE(dst, src) otherwise.
+        if i > 0
+            && !is_target[i]
+            && let Instr::GetUpval { dst, idx } = code[i]
+            && let Instr::SetUpval { idx: prev_idx, src } = code[i - 1]
+            && prev_idx == idx
+            && let (Some(dst_u8), Some(src_u8)) = (fit_reg(dst, num_regs), fit_reg(src, num_regs))
+        {
+            if i + 1 < len
+                && !is_target[i + 1]
+                && let Instr::Return { val } = code[i + 1]
+                && val == dst
+            {
+                out.push(PackedInstr::new(OP_RETURN, src_u8, 0, 0, 0));
+                out.push(PackedInstr::nop());
+                i += 2;
+                continue;
+            }
+            if dst_u8 == src_u8 {
+                out.push(PackedInstr::nop());
+            } else {
+                out.push(PackedInstr::new(OP_MOVE, dst_u8, src_u8, 0, 0));
+            }
+            i += 1;
             continue;
         }
 
@@ -825,6 +918,11 @@ impl DeadRegQuery {
             gen_id: 0,
             stack: SmallVec::new(),
         }
+    }
+
+    #[inline]
+    fn is_reg_dead_at(&mut self, func: &FunctionProto, reg: u16, start: usize) -> bool {
+        self.is_reg_dead_from(func, reg, start, func.code.len())
     }
 
     /// Conservatively verifies that `reg` is never read along any control-flow path
