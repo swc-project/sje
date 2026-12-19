@@ -7399,7 +7399,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         if argc > 0 && self.is_strict_direct_eval(callee) {
-            self.emit_strict_eval_source(args_start);
+            self.emit_strict_eval_source(callee_reg, args_start);
         }
         self.cur_mut().emit(Instr::Call {
             dst,
@@ -7443,12 +7443,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// code runs it. `eval` compiles its argument as global script code, which is sloppy mode
     /// code unless it starts with a `"use strict"` directive.
     ///
-    /// A source that starts with `#` is left unchanged, because a hashbang comment must stay
-    /// at the start of the source.
-    fn emit_strict_eval_source(&mut self, src: u16) {
+    /// The argument stays unchanged when `callee` is not the intrinsic `%eval%`, because the
+    /// call is then an ordinary call, for example to a function assigned to the global `eval`.
+    /// A source that starts with `#` is also left unchanged, because a hashbang comment must
+    /// stay at the start of the source.
+    fn emit_strict_eval_source(&mut self, callee: u16, src: u16) {
         let save = self.cur().next_reg;
         let cond = self.cur_mut().alloc_reg();
         let tmp = self.cur_mut().alloc_reg();
+        let name = self.intern_str(sje_value::INTRINSIC_EVAL_BINDING);
+        self.cur_mut()
+            .emit(Instr::GetGlobalOrUndef { dst: tmp, name });
+        self.cur_mut().emit(Instr::StrictEq {
+            dst: cond,
+            lhs: callee,
+            rhs: tmp,
+        });
+        let not_eval = self.cur_mut().emit(Instr::JumpIfFalse { cond, target: 0 });
         self.cur_mut().emit(Instr::TypeOf { dst: cond, src });
         self.emit_load_str(tmp, "string");
         self.cur_mut().emit(Instr::StrictEq {
@@ -7477,6 +7488,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             rhs: src,
         });
         let after = self.cur().current_pc();
+        self.cur_mut().patch_jump(not_eval, after);
         self.cur_mut().patch_jump(not_string, after);
         self.cur_mut().patch_jump(hashbang, after);
         self.cur_mut().next_reg = save;

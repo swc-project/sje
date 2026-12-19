@@ -31,6 +31,11 @@ pub fn install_builtins(heap: &mut Heap) {
         ("parseFloat", 1, global_parse_float),
         ("eval", 1, global_eval),
     ]);
+    let eval_key = heap.intern("eval");
+    if let Some(eval) = heap.get_global(eval_key) {
+        let key = heap.intern(sje_value::INTRINSIC_EVAL_BINDING);
+        heap.set_global_by_id(key, eval);
+    }
     let boolean = heap.register_global_fn("Boolean", 1, builtin_boolean);
     heap.native_fn_mut(boolean).is_constructor = true;
 

@@ -1289,6 +1289,10 @@ mod tests {
         let out = run_js("(function () { 'use strict'; return eval(5); })();");
         assert_eq!(out, "5");
 
+        let out =
+            run_js("eval = x => x;\n(function () { 'use strict'; return eval('hello'); })();");
+        assert_eq!(out, "hello");
+
         let out = run_js(
             "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); }\nlog.join(',');",
         );
