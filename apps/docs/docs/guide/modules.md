@@ -1,6 +1,6 @@
 # Modules
 
-SJE runs files with the `.mjs` extension as ES modules. To run a file with a different extension as a module, add `--module`.
+SJE runs `.mjs`, `.ts`, and `.mts` files as ES modules. To run a file with a different extension as a module, add `--module`.
 
 ## Run a module
 
@@ -29,6 +29,44 @@ Without `--module`, SJE reads a `.js` file as a script and reports a `SyntaxErro
 
 Modules can use top-level `await` and `import.meta.url`. Scripts and modules can load modules with dynamic `import()`.
 
+## Run TypeScript
+
+SJE uses SWC Next to remove types from `.ts` and `.mts` modules. You can run a configuration file without Node.js or a separate compilation step.
+
+Save this file as `build.config.ts`.
+
+```ts
+interface Config {
+  target: string;
+  minify: boolean;
+}
+
+export default { target: 'es2022', minify: true } satisfies Config;
+```
+
+Import the configuration from `main.mts`. Include the TypeScript extension in each import path.
+
+```ts
+import config from './build.config.ts';
+
+const target: string = config.target;
+console.log(target, config.minify);
+```
+
+Both runs print `es2022 true`.
+
+```sh
+sje run main.mts
+sje compile main.mts -o main.sjec
+sje run main.sjec
+```
+
+The bytecode contains only the entry module. SJE resolves relative imports from the location of the `.sjec` file. Keep `build.config.ts` beside it.
+
+SJE does not check types. Use `import type` and `export type` for type-only bindings. Ordinary imports still load their dependencies.
+Use `value as T` for type assertions. SJE rejects angle-bracket assertions, enums, namespaces with runtime code, parameter properties, `import =`, `export =`, and decorators.
+SJE also rejects declaration files, `.tsx`, and `.cts` modules.
+
 ## Resolve module specifiers
 
 SJE resolves a specifier that starts with `./` or `../` relative to the importing module.
@@ -52,6 +90,6 @@ console.log(config.name);
 ## Limitations
 
 The VM runs all modules. SJE ignores `--engine` for a module and does not compile it to native code.
-The `compile` and `build` commands accept only scripts.
+The `compile` command accepts JavaScript scripts and TypeScript modules. The `build` command accepts only JavaScript scripts.
 
 When you evaluate code with `sje -e <code> --module`, SJE does not print the result.

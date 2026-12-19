@@ -22,7 +22,7 @@ The VM runs all [ES modules](./modules.md). SJE ignores `--engine` for a module.
 
 ## Save and run bytecode
 
-Use `compile` to save the bytecode of a script. Use the `.sjec` extension so that `run` recognizes the file as bytecode.
+Use `compile` to save the bytecode of a JavaScript script or a [TypeScript module](./modules.md#run-typescript). Use the `.sjec` extension so that `run` recognizes the file as bytecode.
 
 ```sh
 sje compile hello.js -o hello.sjec
@@ -45,7 +45,7 @@ sje run hello.sjec --engine=jit --profile
 
 Look for `compile` when you run source and `load` when you run bytecode.
 With `--engine=jit`, the profile also reports `codegen` time and the number of functions compiled to native code.
-For an ES module, the profile reports only `compile` and `exec` time.
+For an ES module, the profile reports `compile` or `load` time, followed by `exec` time.
 
 ## Build a native executable
 

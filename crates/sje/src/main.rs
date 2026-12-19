@@ -17,6 +17,7 @@ use sje_aot::AotEngine;
 use sje_aot::{Triple, emit_object_bytes, emit_target_object_bytes};
 use sje_compiler::{
     CompiledModule, compile_module_source, compile_source, decode_module, encode_module,
+    is_typescript_path,
 };
 use sje_malloc as _;
 use sje_runtime::Heap;
@@ -174,6 +175,14 @@ fn main() -> ExitCode {
         },
         Some("compile") => match positional.get(1).copied() {
             Some(path) => {
+                if out_path.is_none() && is_typescript_path(path) {
+                    out_path = Some(
+                        Path::new(path)
+                            .with_extension("sjec")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 let output = out_path.unwrap_or_else(|| format!("{path}c"));
                 compile_file(path, &output, profile)
             }
@@ -317,15 +326,40 @@ fn run_source(
     is_module: bool,
 ) -> ExitCode {
     let t0 = Instant::now();
-    if is_module {
-        let module = match compile_module_source(source, filename) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let compile = if is_module {
+        compile_module_source
+    } else {
+        compile_source
+    };
+    let module = match compile(source, filename) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_compiled(
+        module,
+        filename,
+        engine_mode,
+        profile,
+        print_eval,
+        t0,
+        "compile",
+    )
+}
+
+fn run_compiled(
+    module: CompiledModule,
+    filename: &str,
+    engine_mode: EngineMode,
+    profile: bool,
+    print_eval: bool,
+    t0: Instant,
+    frontend_label: &str,
+) -> ExitCode {
+    let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if module.is_es_module() {
         let mut heap = Heap::new();
         let t_exec = Instant::now();
         let mut vm = Vm::new(module, &mut heap);
@@ -334,7 +368,7 @@ fn run_source(
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 if profile {
                     eprintln!(
-                        "[sje profile/esm] compile: {frontend_ms:.3}ms | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
+                        "[sje profile/esm] {frontend_label}: {frontend_ms:.3}ms | exec: {exec_ms:.3}ms | total: {:.3}ms | gc: {}",
                         t0.elapsed().as_secs_f64() * 1000.0,
                         heap.gc_collections
                     );
@@ -347,21 +381,13 @@ fn run_source(
             }
         };
     }
-    let module = match compile_source(source, filename) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
     execute_module(
         module,
         engine_mode,
         profile,
         print_eval,
         t0,
-        "compile",
+        frontend_label,
         frontend_ms,
     )
 }
@@ -384,6 +410,9 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
                 return ExitCode::FAILURE;
             }
         };
+        if module.is_es_module() {
+            return run_compiled(module, path, engine_mode, profile, false, t0, "load");
+        }
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         return execute_module(module, engine_mode, profile, false, t0, "load", load_ms);
     }
@@ -395,7 +424,7 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
             return ExitCode::FAILURE;
         }
     };
-    let is_module = force_module || ext == Some("mjs");
+    let is_module = force_module || ext == Some("mjs") || is_typescript_path(path);
     run_source(&source, path, engine_mode, profile, false, is_module)
 }
 
@@ -408,7 +437,12 @@ fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let module = match compile_source(&source, input) {
+    let compile = if is_typescript_path(input) {
+        compile_module_source
+    } else {
+        compile_source
+    };
+    let module = match compile(&source, input) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -510,4 +544,6 @@ fn print_usage() {
     println!(
         "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--target <triple>] [--runtime-lib <path>] [--linker <cmd>] [--profile]"
     );
+    println!("  sje run <file.ts|file.mts> [--profile]");
+    println!("  sje compile <file.ts|file.mts> [-o <out.sjec>] [--profile]");
 }

@@ -22,6 +22,9 @@ cargo run --release -p sje -- run script.js
 # Run an ES module (.mjs is auto-detected, or pass --module)
 cargo run --release -p sje -- run app.mjs
 
+# Run a TypeScript module (.ts or .mts) with erasable types
+cargo run --release -p sje -- run build.config.ts
+
 # Evaluate inline JavaScript
 cargo run --release -p sje -- -e "1 + 2 * 3"
 

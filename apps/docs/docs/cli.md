@@ -5,11 +5,12 @@
 ## run
 
 ```sh
-sje run <file.js|file.mjs|file.sjec> [--module] [--engine=vm|jit] [--profile]
+sje run <file.js|file.mjs|file.ts|file.mts|file.sjec> [--module] [--engine=vm|jit] [--profile]
 ```
 
 Run a script, an ES module, or a compiled bytecode file. SJE treats files with the `.sjec` extension as bytecode.
-It runs files with the `.mjs` extension, and other files with `--module`, as [ES modules](./guide/modules.md). It reads other files as scripts.
+SJE runs `.mjs`, `.ts`, and `.mts` files as [ES modules](./guide/modules.md). For other source files, use `--module` to select module mode.
+See [Run TypeScript](./guide/modules.md#run-typescript) for the supported syntax.
 You can omit `run` and pass the file path directly.
 
 ## eval
@@ -25,12 +26,12 @@ The aliases are `-e` and `--eval`. Quote the code so your shell passes it as a s
 ## compile
 
 ```sh
-sje compile <file.js> -o <out.sjec> [--profile]
+sje compile <file.js|file.ts|file.mts> [-o <out.sjec>] [--profile]
 ```
 
-Write register bytecode to a file without executing it. The input must be a script, not an ES module.
-Specify the `.sjec` suffix explicitly. If you omit `-o`, SJE appends `c` to the input path, so `hello.js` becomes `hello.jsc`.
-Rename that file to `hello.sjec` before you pass it to `run`.
+Write register bytecode to a file without executing it. The input can be a JavaScript script or a TypeScript module.
+If you omit `-o`, SJE replaces `.ts` or `.mts` with `.sjec`. For JavaScript, SJE appends `c` to the input path, so `hello.js` becomes `hello.jsc`.
+Use the `.sjec` extension for files you pass to `run`.
 
 ## build
 
