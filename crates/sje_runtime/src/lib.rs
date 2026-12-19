@@ -977,6 +977,53 @@ mod tests {
         );
         assert_eq!(heap.get_str(sid), "itemitem");
         assert!(heap.get_string(sid).is_ascii);
+
+        let sid = add_str(&mut heap, JsValue::from_str_id(empty), JsValue::from_i32(0));
+        assert_eq!(heap.get_str(sid), "0");
+        assert!(heap.get_string(sid).is_ascii);
+
+        let sid = add_str(&mut heap, JsValue::from_i32(7), JsValue::from_str_id(utf8));
+        assert_eq!(heap.get_str(sid), "7café");
+        assert!(!heap.get_string(sid).is_ascii);
+
+        let sym = JsValue::from_sym_id(heap.alloc_symbol(Some(prefix)));
+        let sym_err = heap.add_checked(&mut NoopInvoker, JsValue::from_str_id(prefix), sym);
+        assert!(sym_err.is_err());
+
+        struct ValueOfInvoker;
+        impl JsInvoker for ValueOfInvoker {
+            fn invoke(
+                &mut self,
+                _heap: &mut Heap,
+                _callee: JsValue,
+                _this_val: JsValue,
+                _args: &[JsValue],
+            ) -> JsResult<JsValue> {
+                Ok(JsValue::from_i32(99))
+            }
+        }
+        let obj = heap.alloc_object();
+        let k_vo = heap.well_known.value_of;
+        let vo_fn =
+            JsValue::from_native_fn_id(
+                heap.register_native_fn("valueOf", 0, |_, _, _, _| Ok(JsValue::from_i32(99))),
+            );
+        heap.set_object_prop(obj, k_vo, vo_fn);
+        let obj_res = heap
+            .add_checked(
+                &mut ValueOfInvoker,
+                JsValue::from_str_id(prefix),
+                JsValue::from_obj_id(obj),
+            )
+            .unwrap()
+            .as_str_id()
+            .unwrap();
+        assert_eq!(heap.get_str(obj_res), "item99");
+
+        heap.globals_version = u64::MAX;
+        let gk = heap.intern("wrap_test");
+        heap.set_global_by_id(gk, JsValue::from_i32(1));
+        assert_eq!(heap.globals_version, 1);
     }
 
     #[test]

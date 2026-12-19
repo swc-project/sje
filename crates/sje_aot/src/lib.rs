@@ -14,7 +14,8 @@ use sje_vm::Vm;
 
 use crate::{
     codegen::{
-        build_host_isa, compile_to_cranelift, estimate_native_frame_bytes, has_backward_jump,
+        MAX_DIRECT_ARITY, build_host_isa, compile_to_cranelift, estimate_native_frame_bytes,
+        has_backward_jump,
     },
     rt_helpers::{
         AotContext, EXCEPTION_SENTINEL, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES,
@@ -246,11 +247,15 @@ impl AotEngine {
             .iter()
             .enumerate()
             .map(|(idx, id)| match (*id, direct_stack_bytes[idx]) {
-                (Some(fid), Some(stack_bytes)) => NativeFnEntry {
-                    ptr: jit.get_finalized_function(fid),
-                    arity: module.functions[idx].arity,
-                    stack_bytes,
-                },
+                (Some(fid), Some(stack_bytes))
+                    if module.functions[idx].arity <= MAX_DIRECT_ARITY =>
+                {
+                    NativeFnEntry {
+                        ptr: jit.get_finalized_function(fid),
+                        arity: module.functions[idx].arity,
+                        stack_bytes,
+                    }
+                }
                 _ => NativeFnEntry {
                     ptr: std::ptr::null(),
                     arity: module.functions[idx].arity,
@@ -2487,6 +2492,108 @@ mod tests {
             "function f(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x / 2; return s; }\nfunction run() { const keep = { tag: 7 }; const v = f({ valueOf() { const tmp = { a: 1 }; return 4; } }, 3); return v + keep.tag; }\nrun();",
         );
         assert_eq!(out, "13");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn runtime_helper_fast_paths_and_invalidation() {
+        let (vm, aot) = run_both_native(
+            "var g = 10;\nfunction readG() { return g; }\nfunction run() { const a = readG(); const b = readG(); g = 25; return a + ':' + b + ':' + readG(); }\nrun();",
+        );
+        assert_eq!(vm, "10:10:25");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "var g = 10;\nfunction readG() { return g; }\nconst a = readG();\neval('g = 40');\na + ':' + readG();",
+        );
+        assert_eq!(vm, "10:40");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function readMissing() { return laterGlobal; }\nlet first = false;\ntry { readMissing(); } catch (e) { first = e.name === 'ReferenceError'; }\nlaterGlobal = 77;\nfirst + ':' + readMissing();",
+        );
+        assert_eq!(vm, "true:77");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(v) { this.v = v; }\nBox.prototype.get = function() { return this.v; };\nfunction run() { const a = new Box(1); Box.prototype = { get() { return this.v * 10; } }; const b = new Box(2); return a.get() + ':' + b.get(); }\nrun();",
+        );
+        assert_eq!(vm, "1:20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Lazy(a, b, c) { this.a = a; this.b = b; this.c = c; }\nfunction run() { const p = new Lazy(3); return p.a + ':' + p.b + ':' + p.c + ':' + (p instanceof Lazy); }\nrun();",
+        );
+        assert_eq!(vm, "3:undefined:undefined:true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function RetObj(x) { this.x = x; return { x: x + 100 }; }\nfunction RetPrim(x) { this.x = x; return 999; }\nfunction run() { return new RetObj(5).x + ':' + new RetPrim(6).x; }\nrun();",
+        );
+        assert_eq!(vm, "105:6");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot("const arrow = (x) => x;\nnew arrow(1);").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let err = run_native_aot("const n = 42;\nnew n();").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let (vm, aot) = run_both(
+            "function run() { let a = false; let b = false; try { const o = {}; new o(); } catch (e) { a = e.name === 'TypeError'; } try { const n = 42; new n(); } catch (e) { b = e.name === 'TypeError'; } return a + ':' + b; }\nrun();",
+        );
+        assert_eq!(vm, "true:true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with(
+            "function Wide(a, b, c, d, e) { this.sum = a + b + c + d + e; }\nfunction run() { return new Wide(1, 2, 3, 4, 5).sum; }\nrun();",
+            |_, engine| assert!(engine.entry_ptr.is_some()),
+        );
+        assert_eq!(vm, "15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function mk(n) { return { get callMe() { return function(x) { return this.v + x; }; }, v: n }; }\nfunction run() { const o = mk(10); return o.callMe(5); }\nrun();",
+        );
+        assert_eq!(vm, "15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function counter() { let n = 0; return function() { n += 1; return n; }; }\nfunction run() { const inc = counter(); let s = 0; for (let i = 0; i < 10; i++) s = inc(); return s; }\nrun();",
+        );
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function run() { const vo = { valueOf() { return 9; } }; return ('k' + 7) + '|' + (8 + 'm') + '|' + ('a' + 'b') + '|' + ('' + 'z') + '|' + ('z' + '') + '|' + ('v' + vo) + '|' + (vo + 'v'); }\nrun();",
+        );
+        assert_eq!(vm, "k7|8m|ab|z|z|v9|9v");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function run() { try { return 'x' + Symbol('s'); } catch (e) { return e.name; } }\nrun();",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const d = new Point(2, 3); const tags = []; for (let i = 0; i < 40; i++) { p = p.add(d); tags.push('p-' + i + '-' + (i + 'k')); } return p.x + ':' + p.y + ':' + tags[39]; }\nrun();",
+            1,
+        );
+        assert_eq!(out, "81:122:p-39-39k");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
