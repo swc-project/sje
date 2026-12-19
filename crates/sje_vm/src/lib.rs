@@ -1866,6 +1866,25 @@ mod tests {
 
         assert_eq!(run_js("new Uint8Array([1, 2]).toLocaleString()"), "1,2");
 
+        assert_eq!(
+            run_js("new BigInt64Array([1n, -2n]).toLocaleString()"),
+            "1,-2"
+        );
+
+        assert_eq!(run_js("new BigUint64Array([3n]).toLocaleString()"), "3");
+
+        assert_eq!(
+            run_js(
+                "BigInt.prototype.toLocaleString = function () { return 'x' + this; }; new BigInt64Array([1n, 2n]).toLocaleString()"
+            ),
+            "x1,x2"
+        );
+
+        assert_eq!(
+            run_js_err("BigInt.prototype.toLocaleString.call(1)"),
+            "TypeError"
+        );
+
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
     }
 
