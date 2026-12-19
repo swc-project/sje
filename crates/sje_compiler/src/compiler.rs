@@ -923,9 +923,16 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
-    /// Iterator register to close when control leaves the loop early, and whether
-    /// it is an async iterator.
-    iter_close: Option<(u16, bool)>,
+    /// Iterator to close when control leaves the loop early.
+    iter_close: Option<LoopIterClose>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopIterClose {
+    iter: u16,
+    is_async: bool,
+    /// Index in `try_exclusions` of the loop body's exception handler range.
+    try_depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -3096,14 +3103,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Closes the iterators of the loops at `loops[from..]`, innermost first.
+    ///
+    /// The closing code is excluded from the exception handlers inside each closed
+    /// loop, so an error from closing does not close the same iterator again.
     fn emit_loop_iter_closes(&mut self, from: usize) {
         for i in (from..self.cur().loops.len()).rev() {
-            match self.cur().loops[i].iter_close {
-                Some((iter, true)) => self.emit_async_iterator_close(iter),
-                Some((iter, false)) => {
-                    self.cur_mut().emit(Instr::IterClose { iter });
-                }
-                None => {}
+            let Some(close) = self.cur().loops[i].iter_close else {
+                continue;
+            };
+            let close_start = self.cur().current_pc();
+            if close.is_async {
+                self.emit_async_iterator_close(close.iter);
+            } else {
+                self.cur_mut().emit(Instr::IterClose { iter: close.iter });
+            }
+            let close_end = self.cur().current_pc();
+            for ex in &mut self.cur_mut().try_exclusions[close.try_depth..] {
+                ex.push((close_start, close_end));
             }
         }
     }
@@ -4273,6 +4289,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exit_jumps: Vec::new(),
             });
         }
+        let try_depth = self.cur().try_exclusions.len();
+        self.cur_mut().try_exclusions.push(Vec::new());
         self.bind_for_left(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
@@ -4280,10 +4298,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
-            iter_close: Some((iter_reg, is_await)),
+            iter_close: Some(LoopIterClose {
+                iter: iter_reg,
+                is_async: is_await,
+                try_depth,
+            }),
         });
         self.compile_stmt(fof.body(self.ast))?;
         let body_try_end = self.cur().current_pc();
+        let body_exclusions = self.cur_mut().try_exclusions.pop().unwrap();
 
         let gen_unwind = if gen_unwind_pushed {
             self.cur_mut().return_unwind_stack.pop()
@@ -4297,12 +4320,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Close the iterator if the loop body throws an uncaught exception.
         let err_reg = self.cur_mut().alloc_reg();
         let catch_pc = self.cur().current_pc();
-        self.cur_mut().handlers.push(ExceptionHandler {
-            try_start: body_try_start,
-            try_end: body_try_end,
+        self.cur_mut().push_handlers_excluding(
+            body_try_start,
+            body_try_end,
             catch_pc,
-            catch_reg: err_reg,
-        });
+            err_reg,
+            &body_exclusions,
+        );
         if is_await {
             // `AsyncIteratorClose` with a throw completion: errors from getting, calling,
             // or awaiting `return` are ignored in favor of the original exception.

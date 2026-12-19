@@ -1618,6 +1618,16 @@ mod tests {
         assert_eq!(out, "return");
 
         let out = run_js(
+            "let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; throw new Error('x'); } }; } };\n(async () => { try { for await (const x of it) break; } catch (e) { console.log('caught:' + n); } })();",
+        );
+        assert_eq!(out, "caught:1");
+
+        let out = run_js(
+            "let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; throw new Error('x'); } }; } };\n(async () => { try { for await (const x of it) { try { break; } catch (e) { console.log('inner'); } } } catch (e) { console.log('caught:' + n); } })();",
+        );
+        assert_eq!(out, "caught:1");
+
+        let out = run_js(
             "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.resolve(88)).then(r => console.log(r.value + ':' + r.done));",
         );
         assert_eq!(out, "88:true");
