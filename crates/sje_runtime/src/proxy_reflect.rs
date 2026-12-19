@@ -1089,11 +1089,14 @@ impl Heap {
                     keys.push(PropKey::Str(self.well_known.prototype));
                 }
             }
+            let builtin_count = keys.len();
             let Some(extra) = extra else {
                 return Ok(keys);
             };
             for s in self.object_own_all_keys_mut(extra) {
-                if name_first && s == name_key {
+                // `extra_props` can also hold a built-in key, for example the field of
+                // `class C { static length = 7; }`; list each key once.
+                if keys[..builtin_count].contains(&PropKey::Str(s)) {
                     continue;
                 }
                 keys.push(PropKey::Str(s));

@@ -370,6 +370,11 @@ mod tests {
         assert_eq!(out, "length|name|prototype|m");
 
         let out = run_js(
+            "class C { static length = 7; }\n[Reflect.ownKeys(C).join('|'), Object.getOwnPropertyNames(C).join('|')].join(',');",
+        );
+        assert_eq!(out, "length|name|prototype,length|name|prototype");
+
+        let out = run_js(
             "class C { static get name() { return 'g'; } static get x() { return 1; } }\n[C.name, C.x].join(',');",
         );
         assert_eq!(out, "g,1");
