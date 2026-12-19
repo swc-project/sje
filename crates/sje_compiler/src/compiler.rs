@@ -922,7 +922,9 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
-    iter_close: Option<u16>,
+    /// Iterator register to close when control leaves the loop early, and whether
+    /// it is an async iterator.
+    iter_close: Option<(u16, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -3078,11 +3080,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_generator_return_exit(val);
             return Ok(());
         }
-        for i in (0..self.cur().loops.len()).rev() {
-            if let Some(ir) = self.cur().loops[i].iter_close {
-                self.cur_mut().emit(Instr::IterClose { iter: ir });
-            }
-        }
+        self.emit_loop_iter_closes(0);
         self.emit_active_disposals_above(0);
         let fin_start = self.cur().current_pc();
         self.emit_enclosing_finallies(0)?;
@@ -3094,6 +3092,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().emit(Instr::Return { val });
         Ok(())
+    }
+
+    /// Closes the iterators of the loops at `loops[from..]`, innermost first.
+    fn emit_loop_iter_closes(&mut self, from: usize) {
+        for i in (from..self.cur().loops.len()).rev() {
+            match self.cur().loops[i].iter_close {
+                Some((iter, true)) => self.emit_async_iterator_close(iter),
+                Some((iter, false)) => {
+                    self.cur_mut().emit(Instr::IterClose { iter });
+                }
+                None => {}
+            }
+        }
     }
 
     /// Throws a `TypeError` unless the value in `val` is an object.
@@ -3471,11 +3482,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
-                    for i in (idx..self.cur().loops.len()).rev() {
-                        if let Some(ir) = self.cur().loops[i].iter_close {
-                            self.cur_mut().emit(Instr::IterClose { iter: ir });
-                        }
-                    }
+                    self.emit_loop_iter_closes(idx);
                     self.emit_enclosing_finallies(idx + 1)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
@@ -3499,6 +3506,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
                 if let Some(idx) = target_idx {
+                    self.emit_loop_iter_closes(idx + 1);
                     self.emit_enclosing_finallies(idx + 1)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
@@ -4254,7 +4262,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
 
         let body_try_start = self.cur().current_pc();
-        let gen_unwind_pushed = !is_await && self.cur().is_generator;
+        let gen_unwind_pushed = self.cur().is_generator;
         if gen_unwind_pushed {
             let ret_reg = self.cur_mut().alloc_reg();
             self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
@@ -4271,7 +4279,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
-            iter_close: (!is_await).then_some(iter_reg),
+            iter_close: Some((iter_reg, is_await)),
         });
         self.compile_stmt(fof.body(self.ast))?;
         let body_try_end = self.cur().current_pc();
@@ -4285,33 +4293,74 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let update_pc = self.cur().current_pc();
         self.cur_mut().emit(Instr::Jump { target: test_pc });
 
-        // Close sync iterator if loop body throws an uncaught exception.
-        if !is_await {
-            let err_reg = self.cur_mut().alloc_reg();
-            let catch_pc = self.cur().current_pc();
+        // Close the iterator if the loop body throws an uncaught exception.
+        let err_reg = self.cur_mut().alloc_reg();
+        let catch_pc = self.cur().current_pc();
+        self.cur_mut().handlers.push(ExceptionHandler {
+            try_start: body_try_start,
+            try_end: body_try_end,
+            catch_pc,
+            catch_reg: err_reg,
+        });
+        if is_await {
+            // `AsyncIteratorClose` with a throw completion: errors from getting, calling,
+            // or awaiting `return` are ignored in favor of the original exception.
+            let method_reg = self.cur_mut().alloc_reg();
+            let ignored_reg = self.cur_mut().alloc_reg();
+            let close_start = self.cur().current_pc();
+            let return_key = self.intern_str("return");
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::GetProp {
+                dst: method_reg,
+                obj: iter_reg,
+                key: return_key,
+                ic,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfNullish {
+                val: method_reg,
+                target: 0,
+            });
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: ignored_reg,
+                callee: method_reg,
+                this_reg: iter_reg,
+                args_start: 0,
+                argc: 0,
+            });
+            self.cur_mut().emit(Instr::Await {
+                dst: ignored_reg,
+                val: ignored_reg,
+            });
+            let close_end = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, close_end);
             self.cur_mut().handlers.push(ExceptionHandler {
+                try_start: close_start,
+                try_end: close_end,
+                catch_pc: close_end,
+                catch_reg: ignored_reg,
+            });
+        } else {
+            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+        }
+        self.cur_mut().emit(Instr::Throw { val: err_reg });
+
+        if let Some(unwind) = gen_unwind {
+            let ret_pc = self.cur().current_pc();
+            for jp in unwind.exit_jumps {
+                self.cur_mut().patch_jump(jp, ret_pc);
+            }
+            self.cur_mut().return_handlers.push(ReturnHandler {
                 try_start: body_try_start,
                 try_end: body_try_end,
-                catch_pc,
-                catch_reg: err_reg,
+                handler_pc: ret_pc,
+                ret_reg: unwind.ret_reg,
             });
-            self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
-            self.cur_mut().emit(Instr::Throw { val: err_reg });
-
-            if let Some(unwind) = gen_unwind {
-                let ret_pc = self.cur().current_pc();
-                for jp in unwind.exit_jumps {
-                    self.cur_mut().patch_jump(jp, ret_pc);
-                }
-                self.cur_mut().return_handlers.push(ReturnHandler {
-                    try_start: body_try_start,
-                    try_end: body_try_end,
-                    handler_pc: ret_pc,
-                    ret_reg: unwind.ret_reg,
-                });
+            if is_await {
+                self.emit_async_iterator_close(iter_reg);
+            } else {
                 self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
-                self.emit_generator_return_exit(unwind.ret_reg);
             }
+            self.emit_generator_return_exit(unwind.ret_reg);
         }
 
         let loop_end = self.cur().current_pc();
