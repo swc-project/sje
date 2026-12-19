@@ -65,6 +65,282 @@ pub enum VmIc {
     },
 }
 
+/// Maximum number of inline fields handled by [`PureCtorFastPath`], matching
+/// `Heap`'s 4-slot inline object pool.
+pub const MAX_PURE_CTOR_FIELDS: usize = 4;
+
+/// Sentinel in [`PureCtorFastPath::arg_indices`] indicating that the field uses
+/// the corresponding entry from [`PureCtorFastPath::const_values`].
+const PURE_CTOR_CONST_SRC: u16 = u16::MAX;
+
+/// Sentinel in [`PreparedModule::pure_ctor_idx`] indicating that the function
+/// is not a pure field-initializer constructor.
+pub const NO_PURE_CTOR: u16 = u16::MAX;
+
+const MAX_PURE_CTOR_REGS: usize = 32;
+const MAX_PURE_CTOR_CODE_LEN: usize = 32;
+
+/// Cached fast-path descriptor for a pure field-initializer constructor
+/// (`this.k0 = v0; ...; this.k_{m-1} = v_{m-1};` with `1 <= m <= 4` distinct keys).
+///
+/// Hot cache-check and slot-mapping fields are grouped at the start so a cache
+/// hit touches a single cache line.
+#[derive(Clone, Copy, Debug)]
+pub struct PureCtorFastPath {
+    /// `Heap::proto_set_version` when `expected_proto` and `final_shape_id` were
+    /// validated (`0` = uncached).
+    pub proto_set_version: u64,
+    /// Prototype object ID validated for this cached entry.
+    pub expected_proto: ObjId,
+    /// Pre-resolved shape ID obtained by adding `keys[..field_count]` from root shape `0`.
+    pub final_shape_id: u32,
+    /// Parameter index for each field, or `u16::MAX` when initialized from `const_values[i]`.
+    pub arg_indices: [u16; MAX_PURE_CTOR_FIELDS],
+    /// Number of initialized fields (`1..=MAX_PURE_CTOR_FIELDS`).
+    pub field_count: u8,
+    /// `true` when every field `i` reads directly from `args[i]`.
+    pub all_identity_args: bool,
+    /// Distinct property keys in initialization order (`keys[..field_count]`).
+    pub keys: [StrId; MAX_PURE_CTOR_FIELDS],
+    /// Constant primitive values used when `arg_indices[i] == u16::MAX`.
+    pub const_values: [JsValue; MAX_PURE_CTOR_FIELDS],
+}
+
+impl PureCtorFastPath {
+    /// Recognizes a pure field-initializer constructor with `1..=4` distinct static
+    /// string keys, no branches/handlers/upvalues/local cells/rest/`arguments`,
+    /// and a return value guaranteed to yield `this` under `new`.
+    pub fn analyze(
+        proto: &FunctionProto,
+        str_ids: &[StrId],
+        consts: &[JsValue],
+        proto_key: StrId,
+    ) -> Option<Self> {
+        if proto.has_rest
+            || proto.is_arrow
+            || proto.is_generator
+            || proto.is_async
+            || proto.uses_arguments
+            || proto.num_local_cells != 0
+            || !proto.captured_params.is_empty()
+            || !proto.upvalues.is_empty()
+            || !proto.handlers.is_empty()
+            || !proto.return_handlers.is_empty()
+            || proto.code.is_empty()
+            || proto.code.len() > MAX_PURE_CTOR_CODE_LEN
+            || proto.arity > proto.num_regs
+            || (proto.num_regs as usize) > MAX_PURE_CTOR_REGS
+        {
+            return None;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RegState {
+            Unknown,
+            This,
+            Arg(u16),
+            Const(JsValue),
+        }
+
+        let num_regs = proto.num_regs as usize;
+        let arity = proto.arity as usize;
+        let mut regs = [RegState::Unknown; MAX_PURE_CTOR_REGS];
+        for (i, slot) in regs[..arity].iter_mut().enumerate() {
+            *slot = RegState::Arg(i as u16);
+        }
+        for slot in &mut regs[arity..num_regs] {
+            *slot = RegState::Const(JsValue::UNDEFINED);
+        }
+
+        let mut keys = [StrId(0); MAX_PURE_CTOR_FIELDS];
+        let mut arg_indices = [PURE_CTOR_CONST_SRC; MAX_PURE_CTOR_FIELDS];
+        let mut const_values = [JsValue::UNDEFINED; MAX_PURE_CTOR_FIELDS];
+        let mut field_count = 0usize;
+        let mut all_identity_args = true;
+
+        for &instr in &proto.code {
+            match instr {
+                Instr::Nop => {}
+                Instr::LoadThis { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::This;
+                }
+                Instr::Move { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    if d >= num_regs || s >= num_regs {
+                        return None;
+                    }
+                    regs[d] = regs[s];
+                }
+                Instr::LoadUndef { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::UNDEFINED);
+                }
+                Instr::LoadNull { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::NULL);
+                }
+                Instr::LoadTrue { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::TRUE);
+                }
+                Instr::LoadFalse { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::FALSE);
+                }
+                Instr::LoadInt { dst, imm } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::from_i32(imm));
+                }
+                Instr::LoadConst { dst, idx } => {
+                    let d = dst as usize;
+                    let &val = consts.get(idx as usize)?;
+                    if d >= num_regs || val.is_object_like() {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(val);
+                }
+                Instr::SetProp { obj, key, val, .. } => {
+                    let (o, v) = (obj as usize, val as usize);
+                    if o >= num_regs || v >= num_regs || regs[o] != RegState::This {
+                        return None;
+                    }
+                    if field_count >= MAX_PURE_CTOR_FIELDS {
+                        return None;
+                    }
+                    let &key_id = str_ids.get(key as usize)?;
+                    if key_id == proto_key || keys[..field_count].contains(&key_id) {
+                        return None;
+                    }
+                    match regs[v] {
+                        RegState::Arg(arg_idx) => {
+                            if arg_idx as usize != field_count {
+                                all_identity_args = false;
+                            }
+                            keys[field_count] = key_id;
+                            arg_indices[field_count] = arg_idx;
+                        }
+                        RegState::Const(cval) => {
+                            all_identity_args = false;
+                            keys[field_count] = key_id;
+                            arg_indices[field_count] = PURE_CTOR_CONST_SRC;
+                            const_values[field_count] = cval;
+                        }
+                        RegState::This | RegState::Unknown => return None,
+                    }
+                    field_count += 1;
+                }
+                Instr::Return { val } => {
+                    let v = val as usize;
+                    if v >= num_regs || field_count == 0 {
+                        return None;
+                    }
+                    match regs[v] {
+                        RegState::This => {}
+                        RegState::Const(cval) if !cval.is_object_like() => {}
+                        _ => return None,
+                    }
+                    return Some(Self {
+                        proto_set_version: 0,
+                        expected_proto: ObjId(u32::MAX),
+                        final_shape_id: 0,
+                        arg_indices,
+                        field_count: field_count as u8,
+                        all_identity_args,
+                        keys,
+                        const_values,
+                    });
+                }
+                _ => return None,
+            }
+        }
+
+        None
+    }
+
+    /// Validates the prototype chain of `fid` and caches `(proto_set_version,
+    /// proto_obj, final_shape_id)`. Returns `None` if any prototype in the chain
+    /// can intercept setting one of `self.keys`.
+    #[cold]
+    #[inline(never)]
+    pub fn prepare_cache_slow(&mut self, heap: &mut Heap, fid: FuncId) -> Option<(ObjId, u32)> {
+        let proto_obj = heap.closure_prototype(fid);
+        let keys = &self.keys[..self.field_count as usize];
+        if !heap.proto_chain_allows_fast_define(proto_obj, keys) {
+            return None;
+        }
+        let final_shape_id = heap.resolve_shape_chain(keys)?;
+        self.proto_set_version = heap.proto_set_version;
+        self.expected_proto = proto_obj;
+        self.final_shape_id = final_shape_id;
+        Some((proto_obj, final_shape_id))
+    }
+
+    /// Allocates a pre-shaped inline object and populates its fields from `args`
+    /// and/or constant values.
+    #[inline(always)]
+    pub fn alloc_instance(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
+        let count = self.field_count as usize;
+        if self.all_identity_args && args.len() >= count {
+            return heap.alloc_object_with_shape_inline(
+                Some(proto_obj),
+                final_shape_id,
+                &args[..count],
+            );
+        }
+        self.alloc_instance_general(heap, proto_obj, final_shape_id, args)
+    }
+
+    #[inline]
+    fn alloc_instance_general(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
+        let count = self.field_count as usize;
+        let mut vals = [JsValue::UNDEFINED; MAX_PURE_CTOR_FIELDS];
+        let mut i = 0;
+        while i < count {
+            let arg_idx = self.arg_indices[i];
+            vals[i] = if arg_idx == PURE_CTOR_CONST_SRC {
+                self.const_values[i]
+            } else {
+                args.get(arg_idx as usize)
+                    .copied()
+                    .unwrap_or(JsValue::UNDEFINED)
+            };
+            i += 1;
+        }
+        heap.alloc_object_with_shape_inline(Some(proto_obj), final_shape_id, &vals[..count])
+    }
+}
+
 /// Compact per-function metadata cached for fast VM call dispatch.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedFuncMeta {
@@ -74,6 +350,10 @@ pub struct PreparedFuncMeta {
     pub is_simple: bool,
     pub needs_reg_init: bool,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<PreparedFuncMeta>() <= 8);
+};
 
 impl PreparedFuncMeta {
     #[inline]
@@ -113,6 +393,9 @@ pub struct PreparedModule {
     pub(crate) ics: Vec<Vec<ShapeIc>>,
     pub(crate) vm_ics: Vec<Vec<VmIc>>,
     pub(crate) func_meta: Vec<PreparedFuncMeta>,
+    pub(crate) pure_ctor_indices: Vec<u16>,
+    pub(crate) pure_ctors: Vec<PureCtorFastPath>,
+    pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
     pub(crate) global_cache: Vec<(u64, JsValue)>,
     pub(crate) template_cache: Vec<JsValue>,
@@ -149,6 +432,19 @@ impl PreparedModule {
     #[inline]
     pub fn vm_ics(&self, proto_id: usize) -> &[VmIc] {
         &self.vm_ics[proto_id]
+    }
+
+    /// Returns the pure constructor fast-path table index for `proto_id`, or
+    /// [`NO_PURE_CTOR`] if the function is not eligible.
+    #[inline]
+    pub fn pure_ctor_idx(&self, proto_id: usize) -> u16 {
+        self.pure_ctor_indices[proto_id]
+    }
+
+    /// Returns the analyzed pure constructor fast-path descriptors.
+    #[inline]
+    pub fn pure_ctors(&self) -> &[PureCtorFastPath] {
+        &self.pure_ctors
     }
     /// Interns all module strings, lowers per-function 8-byte bytecode, and
     /// materializes constants onto `heap`.
@@ -220,11 +516,40 @@ impl PreparedModule {
             ics,
             vm_ics,
             func_meta,
+            pure_ctor_indices: vec![NO_PURE_CTOR; funcs_len],
+            pure_ctors: Vec::new(),
+            pure_ctors_initialized: false,
             packed_code,
             global_cache,
             template_cache,
             call_key,
             construct_key,
+        }
+    }
+
+    /// Populates [`Self::pure_ctors`] and [`Self::pure_ctor_indices`]
+    /// once per module for AOT constructor fast paths.
+    pub fn init_pure_ctors(&mut self, proto_key: StrId) {
+        if self.pure_ctors_initialized {
+            return;
+        }
+        self.pure_ctors_initialized = true;
+        self.analyze_pure_ctors_from(0, proto_key);
+    }
+
+    fn analyze_pure_ctors_from(&mut self, start_idx: usize, proto_key: StrId) {
+        for idx in start_idx..self.module.functions.len() {
+            if self.pure_ctors.len() >= NO_PURE_CTOR as usize {
+                break;
+            }
+            let proto = &self.module.functions[idx];
+            if let Some(fast) =
+                PureCtorFastPath::analyze(proto, &self.str_ids, &self.consts, proto_key)
+            {
+                let ctor_idx = self.pure_ctors.len() as u16;
+                self.pure_ctors.push(fast);
+                self.pure_ctor_indices[idx] = ctor_idx;
+            }
         }
     }
 }
@@ -597,6 +922,18 @@ impl Vm {
     #[inline]
     pub fn ic_table_ptrs(&mut self) -> Vec<*mut ShapeIc> {
         self.prepared.ics.iter_mut().map(Vec::as_mut_ptr).collect()
+    }
+
+    /// Populates pure constructor fast-path descriptors once per module.
+    #[inline]
+    pub fn init_pure_ctors(&mut self, proto_key: StrId) {
+        self.prepared.init_pure_ctors(proto_key);
+    }
+
+    /// Returns a mutable reference to the pure constructor fast-path descriptor at `ctor_idx`.
+    #[inline]
+    pub fn pure_ctor_mut(&mut self, ctor_idx: usize) -> &mut PureCtorFastPath {
+        &mut self.prepared.pure_ctors[ctor_idx]
     }
 
     #[inline]
@@ -1021,6 +1358,7 @@ impl Vm {
             self.prepared
                 .func_meta
                 .push(PreparedFuncMeta::from_proto(func));
+            self.prepared.pure_ctor_indices.push(NO_PURE_CTOR);
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -1058,6 +1396,10 @@ impl Vm {
         self.prepared.module.strings.extend(module.strings);
         self.prepared.module.constants.extend(module.constants);
         self.prepared.module.functions.extend(module.functions);
+        if self.prepared.pure_ctors_initialized {
+            self.prepared
+                .analyze_pure_ctors_from(fn_off as usize, heap.well_known.proto_key);
+        }
         self.prepared.template_cache.resize(
             self.prepared.module.template_sites.len() + module.template_sites.len(),
             JsValue::EMPTY,

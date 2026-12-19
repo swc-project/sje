@@ -2979,6 +2979,159 @@ mod tests {
         ));
     }
 
+    fn run_aot_inspect_pure_ctor(src: &str, ctor_name: &str) -> (String, bool, bool, Heap) {
+        let module = compile_source(src, "pure_ctor.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        let out = heap.value_to_string(val);
+        let fn_idx = vm
+            .prepared()
+            .module()
+            .functions
+            .iter()
+            .position(|proto| vm.prepared().module().strings[proto.name_str as usize] == ctor_name)
+            .unwrap();
+        let ctor_idx = vm.prepared().pure_ctor_idx(fn_idx);
+        let recognized = ctor_idx != sje_vm::NO_PURE_CTOR;
+        let cached = recognized
+            && vm.prepared().pure_ctors()[ctor_idx as usize].proto_set_version
+                == heap.proto_set_version;
+        (out, recognized, cached, heap)
+    }
+
+    #[test]
+    fn pure_ctor_fast_path_and_invalidation() {
+        let (out, recognized, cached, _) = run_aot_inspect_pure_ctor(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nlet p = new Point(1, 2); const d = new Point(3, 4); for (let i = 0; i < 10; i++) p = p.add(d); [p.x, p.y, p instanceof Point, Object.keys(p).join(':')].join(',');",
+            "Point",
+        );
+        assert_eq!(out, "31,42,true,x:y");
+        assert!(recognized);
+        assert!(cached);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(5); const b = new Point(1, 2, 3, 4); const c = new Point();\n[a.x, String(a.y), b.x, b.y, String(c.x), String(c.y), Object.keys(a).join(':')].join(',');",
+        );
+        assert_eq!(vm, "5,undefined,1,2,undefined,undefined,x:y");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Swap(a, b) { this.first = b; this.second = a; this.tag = 'ok'; this.flag = false; return this; }\nconst s = new Swap(10, 20); const t = new Swap(7);\n[s.first, s.second, s.tag, s.flag, String(t.first), t.second, Object.keys(s).join(':')].join(',');",
+        );
+        assert_eq!(vm, "20,10,ok,false,undefined,7,first:second:tag:flag");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet hits = 0;\nObject.defineProperty(Point.prototype, 'x', { set(v) { hits += v; this._x = v; }, get() { return this._x; }, configurable: true });\nconst p2 = new Point(10, 20);\n[p1.x, p1.y, p2.x, p2.y, hits, p2.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "1,2,10,20,10,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet hits = 0;\nObject.defineProperty(Object.prototype, 'y', { set(v) { hits += v; }, get() { return -7; }, configurable: true });\nconst p2 = new Point(3, 4);\nconst p2y = p2.y;\ndelete Object.prototype.y;\nconst p3 = new Point(5, 6);\n[p1.y, p2.x, p2y, hits, p2.hasOwnProperty('y'), p3.y, p3.hasOwnProperty('y')].join(',');",
+        );
+        assert_eq!(vm, "2,3,-7,4,false,6,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nObject.defineProperty(Point.prototype, 'x', { value: 99, writable: false, configurable: true });\nconst p2 = new Point(10, 20);\n[p1.x, p2.x, p2.y, p1.hasOwnProperty('x'), p2.hasOwnProperty('x'), p2.hasOwnProperty('y')].join(',');",
+        );
+        assert_eq!(vm, "1,99,20,true,false,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4);\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[p1 instanceof Point, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.getPrototypeOf(p2)].join(',');",
+        );
+        assert_eq!(vm, "false,n,true,5,6,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet sets = 0;\nPoint.prototype = new Proxy({}, { set(t, k, v) { sets++; return true; } });\nconst p2 = new Point(3, 4);\n[p1.x, p2.x, p2.y, sets].join(',');",
+        );
+        assert_eq!(vm, "1,3,4,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "class Base { constructor(x, y) { this.x = x; this.y = y; } }\nclass Sub extends Base { constructor(x, y, z) { super(x, y); this.z = z; } }\nclass WithField { k = 9; constructor(x) { this.x = x; } }\nconst s = new Sub(1, 2, 3); const f = new WithField(4);\n[s.x, s.y, s.z, s instanceof Sub, s instanceof Base, f.k, f.x].join(',');",
+        );
+        assert_eq!(vm, "1,2,3,true,true,9,4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function C(x) { this.x = x; }\nC.prototype = { x: 0 };\nObject.setPrototypeOf(C.prototype, { set x(v) { this.seen = v; } });\nnew C(1);\ndelete C.prototype.x;\nconst c = new C(2);\n[String(c.seen), c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "2,false");
+        assert_eq!(vm, aot);
+
+        let (out, recognized, cached, _) = run_aot_inspect_pure_ctor(
+            "function RetObj(x) { this.x = x; return { x: x + 1 }; }\nnew RetObj(5).x;",
+            "RetObj",
+        );
+        assert_eq!(out, "6");
+        assert!(!recognized);
+        assert!(!cached);
+
+        let (out, recognized, _, _) = run_aot_inspect_pure_ctor(
+            "function RetArg(x) { this.x = x; return x; }\nnew RetArg({ n: 8 }).n;",
+            "RetArg",
+        );
+        assert_eq!(out, "8");
+        assert!(!recognized);
+
+        let (out, recognized, _, _) = run_aot_inspect_pure_ctor(
+            "function DupKey(x, y) { this.x = x; this.x = y; }\nnew DupKey(1, 2).x;",
+            "DupKey",
+        );
+        assert_eq!(out, "2");
+        assert!(!recognized);
+
+        let (out, recognized, _, _) = run_aot_inspect_pure_ctor(
+            "function Branch(x, y) { if (x === undefined) x = 7; this.x = x; this.y = y; }\nconst d = new Branch(undefined, 8); d.x + d.y;",
+            "Branch",
+        );
+        assert_eq!(out, "15");
+        assert!(!recognized);
+
+        let (out, recognized, _, _) = run_aot_inspect_pure_ctor(
+            "function Rest(x, ...r) { this.x = x; }\nnew Rest(4, 5, 6).x;",
+            "Rest",
+        );
+        assert_eq!(out, "4");
+        assert!(!recognized);
+
+        let (out, recognized, _, _) = run_aot_inspect_pure_ctor(
+            "function Five(a, b, c, d, e) { this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; }\nconst f = new Five(1, 2, 3, 4, 5); f.a + f.e;",
+            "Five",
+        );
+        assert_eq!(out, "6");
+        assert!(!recognized);
+
+        let (out, recognized, cached, _) = run_aot_inspect_pure_ctor(
+            "function Point(x, y) { this.x = x; this.y = y; }\nObject.defineProperty(Point.prototype, 'other', { get() { return this.x + this.y; } });\nconst p = new Point(3, 4); p.other;",
+            "Point",
+        );
+        assert_eq!(out, "7");
+        assert!(recognized);
+        assert!(cached);
+
+        let (vm, aot) = run_both(
+            "const Dyn = eval('(function Dyn(a, b) { this.a = a; this.b = b; })');\nlet s = 0; for (let i = 0; i < 10; i++) { const o = new Dyn(i, i * 2); s += o.a + o.b; }\ns;",
+        );
+        assert_eq!(vm, "135");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Pair(a, b) { this.a = a; this.b = b; }\nlet last = null;\nfor (let i = 0; i < 500; i++) { last = new Pair({ v: i }, 's' + i); }\nlast.a.v + ':' + last.b;",
+            16,
+        );
+        assert_eq!(out, "499:s499");
+        assert!(heap.gc_collections > 0);
+        assert!(heap.objects_len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
     #[test]
     fn call_method_one_and_array_push_fast_path_parity() {
         let (vm, aot) = run_both_native(

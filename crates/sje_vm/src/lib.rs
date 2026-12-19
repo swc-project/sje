@@ -25,7 +25,7 @@ mod packed;
 mod vm;
 
 pub use loader::{FileSystemLoader, HostModule, MemoryLoader, ModuleLoader, ModuleSource};
-pub use vm::{PreparedFuncMeta, PreparedModule, Vm, VmIc};
+pub use vm::{NO_PURE_CTOR, PreparedFuncMeta, PreparedModule, PureCtorFastPath, Vm, VmIc};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};

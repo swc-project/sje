@@ -14,7 +14,7 @@ use sje_runtime::{
     NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::Vm;
+use sje_vm::{NO_PURE_CTOR, Vm};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
@@ -1909,6 +1909,62 @@ unsafe fn sje_rt_construct_slow(
     }
 }
 
+#[inline]
+unsafe fn try_construct_pure_ctor_fast(
+    ctx: *mut AotContext,
+    fid: FuncId,
+    args_ptr: *const u64,
+    argc: u32,
+) -> Option<u64> {
+    unsafe {
+        let ctor_idx = {
+            let cl = (&*(*ctx).heap).get_closure(fid);
+            if cl.is_arrow
+                || cl.super_ctor.is_some()
+                || cl.field_init.is_some()
+                || cl.bound_this.is_some()
+                || cl.module_exports.is_some()
+                || !cl.upvalues.is_empty()
+            {
+                return None;
+            }
+            let idx = (&*(*ctx).vm).prepared().pure_ctor_idx(cl.proto_id as usize);
+            if idx == NO_PURE_CTOR {
+                return None;
+            }
+            idx
+        };
+        // Poll GC before allocating so the new object never needs a native root
+        // frame; the caller has already rooted `callee` (`fid`) and `args`.
+        if (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold {
+            run_gc_safepoint(ctx);
+        }
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let proto_opt = heap.get_closure(fid).prototype;
+        let fast = vm.pure_ctor_mut(ctor_idx as usize);
+        let (proto_obj, final_shape_id) = if let Some(proto_obj) = proto_opt
+            && fast.proto_set_version == heap.proto_set_version
+            && fast.expected_proto == proto_obj
+        {
+            (proto_obj, fast.final_shape_id)
+        } else {
+            let Some(cached) = fast.prepare_cache_slow(heap, fid) else {
+                // `closure_prototype(fid)` inside `prepare_cache_slow` may have
+                // grown `heap.fast_objects` before prototype validation rejected
+                // the fast path.
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                return None;
+            };
+            cached
+        };
+        let args = args_slice(args_ptr, argc);
+        let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        Some(JsValue::from_obj_id(inst).raw_bits())
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_construct(
     ctx: *mut AotContext,
@@ -1918,31 +1974,34 @@ unsafe extern "C" fn sje_rt_construct(
 ) -> u64 {
     unsafe {
         let callee_val = v(callee);
-        if let Some(fid) = callee_val.as_func_id()
-            && let Some((entry, proto_opt)) = lookup_native_construct_entry(ctx, fid)
-        {
-            let inst = {
-                let heap = (*ctx).heap();
-                let proto_obj = match proto_opt {
-                    Some(p) => p,
-                    None => heap.closure_prototype(fid),
-                };
-                let inst = heap.alloc_object_with_proto(Some(proto_obj));
-                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
-                inst
-            };
-            let inst_val = JsValue::from_obj_id(inst);
-            let raw = with_native_root(ctx, inst_val, || {
-                invoke_native_entry(ctx, entry, fid, inst_val.raw_bits(), args_ptr, argc)
-            });
-            if raw == EXCEPTION_SENTINEL {
-                return EXCEPTION_SENTINEL;
+        if let Some(fid) = callee_val.as_func_id() {
+            if let Some(raw) = try_construct_pure_ctor_fast(ctx, fid, args_ptr, argc) {
+                return raw;
             }
-            return if v(raw).is_object_like() {
-                raw
-            } else {
-                inst_val.raw_bits()
-            };
+            if let Some((entry, proto_opt)) = lookup_native_construct_entry(ctx, fid) {
+                let inst = {
+                    let heap = (*ctx).heap();
+                    let proto_obj = match proto_opt {
+                        Some(p) => p,
+                        None => heap.closure_prototype(fid),
+                    };
+                    let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                    inst
+                };
+                let inst_val = JsValue::from_obj_id(inst);
+                let raw = with_native_root(ctx, inst_val, || {
+                    invoke_native_entry(ctx, entry, fid, inst_val.raw_bits(), args_ptr, argc)
+                });
+                if raw == EXCEPTION_SENTINEL {
+                    return EXCEPTION_SENTINEL;
+                }
+                return if v(raw).is_object_like() {
+                    raw
+                } else {
+                    inst_val.raw_bits()
+                };
+            }
         }
         sje_rt_construct_slow(ctx, callee_val, args_ptr, argc)
     }
