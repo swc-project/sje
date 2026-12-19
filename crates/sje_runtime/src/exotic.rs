@@ -183,6 +183,11 @@ pub enum ExoticObject {
         kind: IterKind,
     },
     IteratorHelper(Box<IteratorHelperState>),
+    /// `CreateAsyncFromSyncIterator` wrapper around a sync iterator record.
+    AsyncFromSyncIterator {
+        iterator: JsValue,
+        next_method: JsValue,
+    },
     /// Bound `resolve` or `reject` closure function created for a `Promise`.
     PromiseResolver {
         promise_id: ObjId,

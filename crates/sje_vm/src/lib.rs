@@ -1502,6 +1502,11 @@ mod tests {
         assert_eq!(out, "1,2");
 
         let out = run_js(
+            "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: Promise.reject('bad'), done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { try { for await (const x of it) {} } catch (e) { console.log(e + ':' + log.join(',')); } })();",
+        );
+        assert_eq!(out, "bad:close");
+
+        let out = run_js(
             "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.resolve(88)).then(r => console.log(r.value + ':' + r.done));",
         );
         assert_eq!(out, "88:true");
