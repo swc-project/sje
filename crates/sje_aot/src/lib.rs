@@ -2515,6 +2515,62 @@ mod tests {
         assert_eq!(vm, "-2147483649");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both_with_instr(
+            "function f(a) { const o = { x: 0 }; a++; return a + o.x; }\nf(2147483647);",
+            |i| matches!(i, Instr::Inc { .. }),
+        );
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a) { const o = { x: 0 }; a--; return a + o.x; }\nf(-2147483648);",
+            |i| matches!(i, Instr::Dec { .. }),
+        );
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a, b) { const o = { x: 0 }; return (a + b) + o.x; }\nf(2147483647, 1);",
+            |i| matches!(i, Instr::Add { .. }),
+        );
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a, b) { const o = { x: 0 }; return (a - b) + o.x; }\nf(-2147483648, 1);",
+            |i| matches!(i, Instr::Sub { .. }),
+        );
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a, b) { const o = { x: 0 }; return Object.is(a * b, -0) && o.x === 0; }\nf(0, -3);",
+            |i| matches!(i, Instr::Mul { .. }),
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a) { const o = { x: 0 }; return (a + 1) + o.x; }\nf(2147483647);",
+            |i| matches!(i, Instr::AddIntImm { .. }),
+        );
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(a) { const o = { x: 0 }; return (a - 1) + o.x; }\nf(-2147483648);",
+            |i| matches!(i, Instr::SubIntImm { .. }),
+        );
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr(
+            "function f(x) { const a = [1, 2, 3]; const s = 'abcd'; let n = 0; for (let i = 0; i < 2; i++) { n += a.length + s.length + x.length; } return n; }\nf({ length: 5 });",
+            |i| matches!(i, Instr::GetProp { .. }),
+        );
+        assert_eq!(vm, "24");
+        assert_eq!(vm, aot);
+
         assert_slow_path_throw_42("const o = { get x() { throw 42; } }; o.x;");
 
         assert_slow_path_type_error("const o = null; o.x;");
