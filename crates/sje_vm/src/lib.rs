@@ -1178,6 +1178,21 @@ mod tests {
         assert_eq!(out, "r,fin,caught:finErr");
 
         let out = run_js(
+            "const log = []; function f() { for (const x of [1]) { try { using r = { [Symbol.dispose]() { log.push('dispose'); } }; return; } finally { log.push('finally'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "dispose,finally");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\nfunction f() { using o = { [Symbol.dispose]() { log.push('outer'); } }; for (const x of it) { using r = { [Symbol.dispose]() { log.push('inner'); } }; try { return; } finally { log.push('fin'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "fin,inner,close,outer");
+
+        let out = run_js(
+            "const log = []; function f() { using o = { [Symbol.dispose]() { log.push('dispose'); throw 'd'; } }; try { return; } finally { log.push('fin'); } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "fin,dispose,caught:d");
+
+        let out = run_js(
             "try { using r = { [Symbol.dispose]() { throw 'dispose'; } }; throw 'body'; } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
         );
         assert_eq!(out, "SuppressedError,dispose,body");

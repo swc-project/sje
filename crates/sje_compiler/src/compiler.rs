@@ -933,6 +933,8 @@ struct LoopIterClose {
     is_async: bool,
     /// Index in `try_exclusions` of the loop body's exception handler range.
     try_depth: usize,
+    /// Scope depth that encloses the loop.
+    scope_depth: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -940,6 +942,8 @@ struct FinallyEntry<B> {
     stmts: SubRange<Stmt<B>>,
     loop_depth: usize,
     try_depth: usize,
+    /// Scope depth that encloses the `try` statement.
+    scope_depth: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -951,8 +955,20 @@ struct UsingResource {
 
 struct UsingScope {
     depth: u32,
+    /// Length of `try_exclusions` when the scope was created. The `try` statements
+    /// at this index or deeper are inside the scope.
+    try_depth: usize,
     resources: Vec<UsingResource>,
     exclusions: Vec<(u32, u32)>,
+}
+
+/// The `using` disposals that `emit_abrupt_cleanup` has emitted so far.
+struct EmittedDisposals {
+    /// The scopes at this depth or deeper are disposed.
+    below: u32,
+    /// For each disposal step, the minimum scope depth that it disposed and the
+    /// pc after its code.
+    steps: Vec<(u32, u32)>,
 }
 
 /// Compiler state that `emit_abrupt_cleanup` removes while it emits cleanup code
@@ -2801,8 +2817,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .last()
             .is_none_or(|scope| scope.depth != depth)
         {
+            let try_depth = cur.try_exclusions.len();
             cur.using_scopes.push(UsingScope {
                 depth,
+                try_depth,
                 resources: Vec::new(),
                 exclusions: Vec::new(),
             });
@@ -2928,6 +2946,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_active_disposals_above(&mut self, min_depth: u32) {
+        self.emit_active_disposals_between(min_depth, u32::MAX);
+    }
+
+    /// Disposes the active `using` scopes whose depth is at least `min_depth` and
+    /// less than `max_depth`, innermost first.
+    fn emit_active_disposals_between(&mut self, min_depth: u32, max_depth: u32) {
         if self.cur().using_scopes.is_empty() {
             return;
         }
@@ -2937,7 +2961,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .iter()
             .enumerate()
             .rev()
-            .filter_map(|(idx, scope)| (scope.depth >= min_depth).then_some(idx))
+            .filter_map(|(idx, scope)| {
+                (scope.depth >= min_depth && scope.depth < max_depth).then_some(idx)
+            })
             .collect();
         for idx in matching_indices {
             let resources: Vec<UsingResource> = self.cur().using_scopes[idx].resources.clone();
@@ -3007,15 +3033,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for scope in &mut cur.using_scopes[idx..] {
                 scope.exclusions.push((disp_start, disp_end));
             }
+            // The `try` statements inside the scope have already been left.
+            let try_depth = cur.using_scopes[idx].try_depth;
+            for ex in &mut cur.try_exclusions[try_depth..] {
+                ex.push((disp_start, disp_end));
+            }
         }
     }
 
     /// Emits the cleanup code for an abrupt completion that leaves the loops at
     /// `loops[loop_from..]` and the `finally` blocks at loop depth `min_loop_depth`
     /// or deeper. The cleanup runs innermost first: the `finally` blocks inside a
-    /// loop run before its iterator is closed. With `dispose`, the active `using`
-    /// disposals run after all loops are left and before the remaining `finally`
-    /// blocks.
+    /// loop run before its iterator is closed. With `dispose`, the cleanup also
+    /// disposes all active `using` scopes, each before the `finally` blocks and
+    /// iterator closings that enclose it.
     fn emit_abrupt_cleanup(
         &mut self,
         loop_from: usize,
@@ -3044,37 +3075,63 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         dispose: bool,
         popped: &mut PoppedCleanup<'a, B>,
     ) -> Result<(), CompileError> {
+        let mut disposals = dispose.then_some(EmittedDisposals {
+            below: u32::MAX,
+            steps: Vec::new(),
+        });
         // Leave each loop with the loop stack of its own nesting level, so that the
         // `finally` blocks compiled here see only the loops that enclose them.
         while self.cur().loops.len() > loop_from {
             let depth = self.cur().loops.len();
-            self.emit_popped_finallies(depth, popped)?;
+            self.emit_popped_finallies(depth, disposals.as_mut(), popped)?;
             let ctx = self.cur_mut().loops.pop().unwrap();
             if let Some(close) = ctx.iter_close {
+                if let Some(disposals) = disposals.as_mut() {
+                    self.emit_disposals_down_to(close.scope_depth + 1, disposals);
+                }
                 self.emit_loop_iter_close(close);
             }
             popped.loops.push(ctx);
         }
-        if !dispose {
-            return self.emit_popped_finallies(min_loop_depth, popped);
-        }
-        self.emit_active_disposals_above(0);
-        let fin_start = self.cur().current_pc();
-        self.emit_popped_finallies(min_loop_depth, popped)?;
-        let fin_end = self.cur().current_pc();
-        if fin_start < fin_end {
-            for scope in &mut self.cur_mut().using_scopes {
-                scope.exclusions.push((fin_start, fin_end));
+        self.emit_popped_finallies(min_loop_depth, disposals.as_mut(), popped)?;
+        let Some(mut disposals) = disposals else {
+            return Ok(());
+        };
+        self.emit_disposals_down_to(0, &mut disposals);
+        // The handlers of a disposed scope must not catch errors from the cleanup
+        // code that follows its disposal.
+        let end = self.cur().current_pc();
+        for (min_depth, after_pc) in disposals.steps {
+            if after_pc < end {
+                for scope in &mut self.cur_mut().using_scopes {
+                    if scope.depth >= min_depth {
+                        scope.exclusions.push((after_pc, end));
+                    }
+                }
             }
         }
         Ok(())
     }
 
+    /// Disposes the active `using` scopes at depth `min_depth` or deeper that
+    /// `disposals` does not already contain.
+    fn emit_disposals_down_to(&mut self, min_depth: u32, disposals: &mut EmittedDisposals) {
+        if min_depth >= disposals.below {
+            return;
+        }
+        self.emit_active_disposals_between(min_depth, disposals.below);
+        disposals.below = min_depth;
+        disposals.steps.push((min_depth, self.cur().current_pc()));
+    }
+
     /// Emits the `finally` blocks at loop depth `min_loop_depth` or deeper,
-    /// innermost first, and moves their entries to `popped`.
+    /// innermost first, and moves their entries to `popped`. With `disposals`, the
+    /// `using` scopes inside each `try` block are disposed before its `finally`
+    /// block.
     fn emit_popped_finallies(
         &mut self,
         min_loop_depth: usize,
+        mut disposals: Option<&mut EmittedDisposals>,
         popped: &mut PoppedCleanup<'a, B>,
     ) -> Result<(), CompileError> {
         while self
@@ -3084,6 +3141,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|top| top.loop_depth >= min_loop_depth)
         {
             let entry = self.cur_mut().finally_stack.pop().unwrap();
+            if let Some(disposals) = disposals.as_deref_mut() {
+                self.emit_disposals_down_to(entry.scope_depth + 1, disposals);
+            }
             if self.cur().is_generator {
                 while let Some(unwind) = self.cur_mut().return_unwind_stack.pop() {
                     let is_finally = unwind.is_finally;
@@ -4337,6 +4397,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 iter: iter_reg,
                 is_async: is_await,
                 try_depth,
+                scope_depth: outer_scope_depth,
             }),
         });
         self.compile_stmt(fof.body(self.ast))?;
@@ -4614,10 +4675,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         if let Some(stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
+            let scope_depth = self.cur().scope_depth;
             self.cur_mut().finally_stack.push(FinallyEntry {
                 stmts,
                 loop_depth,
                 try_depth,
+                scope_depth,
             });
             if self.cur().is_generator {
                 let ret_reg = self.cur_mut().alloc_reg();
