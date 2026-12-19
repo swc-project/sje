@@ -1239,6 +1239,11 @@ pub struct JsSet {
     pub entries: Vec<Option<JsValue>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[SetData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1307,6 +1312,19 @@ pub struct WellKnownSymbols {
     pub async_dispose: SymId,
 }
 
+/// Names of the NativeError constructors (ECMA-262 20.5.5), plus `AggregateError` and
+/// `SuppressedError`, in the order of [`BuiltinPrototypes::native_error_protos`].
+pub const NATIVE_ERROR_NAMES: [&str; 8] = [
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "AggregateError",
+    "SuppressedError",
+];
+
 /// Built-in prototype object handles.
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinPrototypes {
@@ -1337,6 +1355,8 @@ pub struct BuiltinPrototypes {
     pub typed_array_base_proto: ObjId,
     pub typed_array_protos: [ObjId; 12],
     pub date_proto: ObjId,
+    /// Prototypes of the errors named in [`NATIVE_ERROR_NAMES`], in the same order.
+    pub native_error_protos: [ObjId; 8],
 }
 
 /// Flat C-compatible descriptor for an array's element buffer, used by
@@ -1615,6 +1635,8 @@ impl Heap {
         let map_proto = alloc_proto(Some(object_proto));
         let set_proto = alloc_proto(Some(object_proto));
         let error_proto = alloc_proto(Some(object_proto));
+        let native_error_protos =
+            [(); NATIVE_ERROR_NAMES.len()].map(|()| alloc_proto(Some(error_proto)));
         let iterator_proto = alloc_proto(Some(object_proto));
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
@@ -1735,6 +1757,7 @@ impl Heap {
                 typed_array_base_proto,
                 typed_array_protos,
                 date_proto,
+                native_error_protos,
             },
             object_ctor: None,
             global_obj,
@@ -1826,12 +1849,6 @@ impl Heap {
     /// Returns captured console output lines if capture is enabled.
     pub fn captured_output(&self) -> &[String] {
         self.captured_output.as_deref().unwrap_or(&[])
-    }
-
-    /// Looks up an already-interned string without allocating.
-    #[inline]
-    pub(crate) fn lookup_intern(&self, s: &str) -> Option<StrId> {
-        self.intern_map.get(s).copied()
     }
 
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
@@ -3179,7 +3196,7 @@ impl Heap {
         self.errors[id.index()].as_mut().expect("valid ErrId")
     }
 
-    /// Allocates a `SuppressedError` object with `.error`, `.suppressed`, `.name`, and `.message`.
+    /// Allocates a `SuppressedError` object with own `error`, `suppressed`, and `message`.
     pub fn alloc_suppressed_error(
         &mut self,
         error: JsValue,
@@ -3187,19 +3204,64 @@ impl Heap {
         message: Option<String>,
     ) -> JsValue {
         let msg = message.unwrap_or_else(|| "An error was suppressed during disposal".to_owned());
-        let obj = self.alloc_object_with_proto(Some(self.protos.error_proto));
-        self.get_object_mut(obj).is_error = true;
-        let k_name = self.well_known.name;
-        let k_msg = self.well_known.message;
+        let msg = self.alloc_string(msg);
+        let obj = self.alloc_error_object("SuppressedError", Some(msg));
         let k_err = self.intern("error");
         let k_sup = self.intern("suppressed");
-        let name_val = JsValue::from_str_id(self.intern("SuppressedError"));
-        let msg_val = JsValue::from_str_id(self.alloc_string(msg));
-        self.set_object_prop(obj, k_name, name_val);
-        self.set_object_prop(obj, k_msg, msg_val);
-        self.set_object_prop(obj, k_err, error);
-        self.set_object_prop(obj, k_sup, suppressed);
+        self.define_non_enumerable_prop(obj, k_err, error);
+        self.define_non_enumerable_prop(obj, k_sup, suppressed);
         JsValue::from_obj_id(obj)
+    }
+
+    /// Returns the prototype of errors that the constructor named `name` creates, for example
+    /// `%TypeError.prototype%` for `"TypeError"`. Other names use `%Error.prototype%`.
+    pub fn error_proto_for(&self, name: &str) -> ObjId {
+        NATIVE_ERROR_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .map_or(self.protos.error_proto, |i| {
+                self.protos.native_error_protos[i]
+            })
+    }
+
+    /// Allocates an error object (`[[ErrorData]]`) whose prototype is the one of the
+    /// constructor named `name`, with an own non-enumerable `message` when given.
+    pub fn alloc_error_object(&mut self, name: &str, message: Option<StrId>) -> ObjId {
+        let obj = self.alloc_object_with_proto(Some(self.error_proto_for(name)));
+        self.get_object_mut(obj).is_error = true;
+        if let Some(msg) = message {
+            let k_msg = self.well_known.message;
+            self.define_non_enumerable_prop(obj, k_msg, JsValue::from_str_id(msg));
+        }
+        obj
+    }
+
+    /// Converts a native runtime error into the error object that JavaScript code sees.
+    /// The error has an own non-enumerable `stack` string. It is empty because the engine
+    /// does not capture stack frames.
+    pub fn runtime_error_value(&mut self, kind: &str, message: String) -> JsValue {
+        let msg = self.alloc_string(message);
+        let obj = self.alloc_error_object(kind, Some(msg));
+        let k_stack = self.well_known.stack;
+        let empty = JsValue::from_str_id(self.well_known.empty);
+        self.define_non_enumerable_prop(obj, k_stack, empty);
+        JsValue::from_obj_id(obj)
+    }
+
+    /// Defines an own writable, non-enumerable, configurable data property on an object that
+    /// no other object uses as a prototype, such as a newly allocated instance.
+    pub fn define_non_enumerable_prop(&mut self, obj: ObjId, key: StrId, value: JsValue) {
+        let key = PropKey::Str(key);
+        self.force_set_own_raw_value(obj, key, value);
+        self.get_object_mut(obj).attrs_mut().insert(
+            key,
+            PropAttrs {
+                kind: PropKind::Data { writable: true },
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        self.sync_object_view(obj);
     }
 
     /// Allocates a unique `Symbol`.
@@ -5058,6 +5120,9 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        for p in self.protos.native_error_protos {
+            worklist.push(JsValue::from_obj_id(p));
+        }
         if let Some(oid) = self.object_ctor {
             worklist.push(JsValue::from_obj_id(oid));
         }

@@ -44,7 +44,6 @@ pub fn install_builtins(heap: &mut Heap) {
     install_map(heap);
     install_set(heap);
     install_date_and_performance(heap);
-    install_errors(heap);
     install_function_methods(heap);
     install_disposable_stacks(heap);
     crate::promise_iter::install_promise_and_iter_builtins(heap);
@@ -417,17 +416,6 @@ fn install_date_and_performance(heap: &mut Heap) {
     heap.set_global("performance", JsValue::from_obj_id(perf_obj));
 }
 
-fn install_errors(heap: &mut Heap) {
-    heap.register_global_fns(&[
-        ("Error", 1, error_ctor),
-        ("TypeError", 1, type_error_ctor),
-        ("ReferenceError", 1, reference_error_ctor),
-        ("RangeError", 1, range_error_ctor),
-        ("SyntaxError", 1, syntax_error_ctor),
-        ("SuppressedError", 3, suppressed_error_ctor),
-    ]);
-}
-
 fn install_function_methods(heap: &mut Heap) {
     let proto = heap.protos.function_proto;
     let call_id = install_method_on_obj(heap, proto, "call", 1, function_call);
@@ -545,22 +533,6 @@ fn builtin_function_ctor(
     };
     let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     invoker.eval_source(heap, &src)
-}
-
-fn suppressed_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let err = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let suppressed = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let msg = args
-        .get(2)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.value_to_string(v));
-    Ok(heap.alloc_suppressed_error(err, suppressed, msg))
 }
 
 fn disposable_stack_ctor(
@@ -967,6 +939,8 @@ fn install_bigint(heap: &mut Heap) {
     let proto = heap.protos.bigint_proto;
     let to_str = install_method_on_obj(heap, proto, "toString", 0, bigint_to_string);
     let val_of = install_method_on_obj(heap, proto, "valueOf", 0, bigint_value_of);
+    // Not added to `bigint_methods`, so a user override on `BigInt.prototype` stays visible.
+    install_method_on_obj(heap, proto, "toLocaleString", 0, bigint_to_locale_string);
     let k_to_str = heap.intern("toString");
     let k_val_of = heap.intern("valueOf");
     heap.bigint_methods.insert(k_to_str, to_str);
@@ -1233,6 +1207,23 @@ fn bigint_to_string(
         }
     };
     let s = heap.get_bigint(bid).to_str_radix(radix);
+    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// ECMA-262 21.2.3.2 `BigInt.prototype.toLocaleString()` without ECMA-402: the result
+/// is the same as `toString()` with radix 10.
+fn bigint_to_locale_string(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some(bid) = this_val.as_bigint_id() else {
+        return Err(JsError::type_error(
+            "BigInt.prototype.toLocaleString requires a BigInt",
+        ));
+    };
+    let s = heap.get_bigint(bid).to_str_radix(10);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -4902,7 +4893,7 @@ fn object_proto_to_string(
         "[object BigInt]"
     } else if this_val.is_symbol() {
         "[object Symbol]"
-    } else if this_val.is_callable() {
+    } else if heap.is_callable_val(this_val) {
         "[object Function]"
     } else if this_val.is_map() {
         "[object Map]"
@@ -5285,6 +5276,7 @@ fn set_clear(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let set = heap.get_set_mut(sid);
+    set.cleared_slots += set.entries.len();
     set.entries.clear();
     set.index.clear();
     set.len = 0;
@@ -5353,63 +5345,6 @@ fn performance_now(
 ) -> JsResult<JsValue> {
     let ms = heap.start_time.elapsed().as_secs_f64() * 1000.0;
     Ok(JsValue::from_f64(ms))
-}
-
-// --- Errors ---
-
-fn make_error_ctor(heap: &mut Heap, kind: sje_value::StrId, args: &[JsValue]) -> JsValue {
-    let msg = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_js_string(v))
-        .unwrap_or(heap.well_known.empty);
-    JsValue::from_err_id(heap.alloc_error(kind, msg))
-}
-
-fn error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.error, args))
-}
-
-fn type_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.type_error, args))
-}
-
-fn reference_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.reference_error, args))
-}
-
-fn range_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.range_error, args))
-}
-
-fn syntax_error_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(make_error_ctor(heap, heap.well_known.syntax_error, args))
 }
 
 // --- Function.prototype ---
