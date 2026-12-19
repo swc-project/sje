@@ -4944,6 +4944,9 @@ mod tests {
             "let a = []; a['9007199254740990'] = 7; [a.length, a['9007199254740990']].join()",
         );
         assert_eq!(out, "0,7");
+
+        let out = run_js_err_name("let a = []; a[2 ** 31] = 1;");
+        assert_eq!(out, "RangeError");
     }
 
     #[test]

@@ -1163,6 +1163,12 @@ impl JsObject {
     }
 }
 
+/// The largest length that the dense storage of one array can hold.
+///
+/// Arrays store every index up to their length, so a length near `u32::MAX`
+/// would fill many gigabytes. V8 limits its dense element storage similarly.
+pub const MAX_DENSE_ARRAY_LENGTH: usize = 1 << 27;
+
 /// Heap-allocated dense JavaScript array.
 #[derive(Clone, Debug)]
 pub struct JsArray {
@@ -2955,8 +2961,15 @@ impl Heap {
     }
 
     /// Resizes the backing storage after the caller has checked array attributes.
+    ///
+    /// Throws a `RangeError` when `len` exceeds [`MAX_DENSE_ARRAY_LENGTH`].
     #[inline]
     pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        if len > MAX_DENSE_ARRAY_LENGTH {
+            return Err(crate::error::JsError::range_error(
+                "Cannot allocate array storage",
+            ));
+        }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
         self.get_array_mut(id)
             .elements
