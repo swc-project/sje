@@ -11,7 +11,7 @@ use sje_compiler::{
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap,
     IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn, PrivateSlot,
-    PromiseReaction, PromiseStatus, PropKey, ShapeIc, UpvalueId, from_usize_len,
+    PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
@@ -55,6 +55,11 @@ pub enum VmIc {
         proto_oid: ObjId,
         proto_shape: u32,
         proto_slot: u32,
+        /// `0` when the prototype was a fast-shape object. Otherwise the prototype has
+        /// property attributes, and the entry is valid only while
+        /// [`Heap::proto_set_version`] equals this value, because a change to the
+        /// attributes (for example, data to accessor) keeps the shape.
+        attrs_version: u64,
     },
     /// Monomorphic fast-shape transition store cache (adding a new own data property).
     TransitionStore {
@@ -6076,6 +6081,7 @@ impl VmIc {
             proto_oid,
             proto_shape,
             proto_slot,
+            attrs_version,
         } = *self
             && gc_epoch == heap.gc_collections
         {
@@ -6083,7 +6089,10 @@ impl VmIc {
             if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape()
             {
                 let proto = heap.get_object(proto_oid);
-                if proto.shape_id == proto_shape && proto.is_fast_shape() {
+                if proto.shape_id == proto_shape
+                    && (proto.is_fast_shape()
+                        || (attrs_version == heap.proto_set_version && proto.is_slot_backed()))
+                {
                     return Some(proto.get_slot(proto_slot as usize));
                 }
             }
@@ -6107,7 +6116,19 @@ impl VmIc {
         }
         if let Some(proto_oid) = obj.prototype {
             let proto = heap.get_object(proto_oid);
-            if proto.is_fast_shape()
+            let attrs_version = if proto.is_fast_shape() {
+                Some(0)
+            } else if proto.is_slot_backed()
+                && !proto
+                    .attrs()
+                    .and_then(|m| m.get(&PropKey::Str(key_id)))
+                    .is_some_and(|a| matches!(a.kind, PropKind::Accessor { .. }))
+            {
+                Some(heap.proto_set_version)
+            } else {
+                None
+            };
+            if let Some(attrs_version) = attrs_version
                 && let Some(proto_slot) = heap.shapes.lookup_slot(proto.shape_id, key_id)
             {
                 *self = Self::ProtoRead {
@@ -6116,6 +6137,7 @@ impl VmIc {
                     proto_oid,
                     proto_shape: proto.shape_id,
                     proto_slot,
+                    attrs_version,
                 };
             }
         }
@@ -6200,7 +6222,7 @@ impl VmIc {
             }
             depth += 1;
             let proto = heap.get_object(pid);
-            if proto.may_intercept_proto_set() {
+            if proto.may_intercept_proto_set_of(PropKey::Str(key_id)) {
                 return;
             }
             cur = proto.prototype;
