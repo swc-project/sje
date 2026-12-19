@@ -35,11 +35,12 @@ Rename that file to `hello.sjec` before you pass it to `run`.
 ## build
 
 ```sh
-sje build <file.js> -o <out.o> [--profile]
+sje build <file.js> [-o <out>] [--emit=exe|obj] [--runtime-lib <path>] [--linker <cmd>] [--profile]
 ```
 
-Emit a [native object file](./guide/compilation.md#emit-a-native-object-file) with Cranelift. The input must be a script, not an ES module.
-If you omit `-o`, SJE replaces the input extension with `.o`.
+Compile a script ahead of time to a [native executable or object file](./guide/compilation.md#build-a-native-executable) with Cranelift. The input must be a script, not an ES module.
+By default, SJE links an executable. It writes an object file instead when you pass `--emit=obj` or when the output path ends with `.o` or `.obj`.
+If you omit `-o`, SJE removes the input extension for an executable, and replaces it with `.o` for an object file.
 
 ## Options
 
@@ -49,6 +50,9 @@ If you omit `-o`, SJE replaces the input extension with `.o`.
 | `--engine=jit`, `--jit` | Compile functions to machine code in memory before execution, and run the other functions in the VM. Only a binary built with the `jit` feature accepts it. |
 | `--module` | Run the file or the inline code as an ES module. ES modules always run in the VM. |
 | `-o`, `--out` | Set the output path for `compile` or `build`. |
+| `--emit=exe`, `--emit=obj` | Select the output of `build`: a linked executable or a native object file. |
+| `--runtime-lib <path>` | Set the path of the `sje_aot_launcher` static library that `build` links. The default is the `SJE_RUNTIME_LIB` environment variable, or the library next to the `sje` binary. |
+| `--linker <cmd>` | Set the C compiler driver that `build` uses to link. The default is the `CC` environment variable, or `cc`. |
 | `--profile` | Write timing data to standard error. |
 | `-h`, `--help` | Print command usage. |
 | `-v`, `--version` | Print the SJE version. |

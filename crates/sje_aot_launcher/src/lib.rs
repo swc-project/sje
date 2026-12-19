@@ -1,0 +1,41 @@
+//! Program entry point of native executables that `sje build` links.
+//!
+//! `sje build` links the native object file of a script with the static
+//! library of this crate. The library defines the C `main` function, which
+//! runs the `sje_aot_module` descriptor of the object file with
+//! [`run_linked_module`]. The library also contains `sje_aot_rt`, the SJE
+//! runtime, and the global allocator.
+
+use std::{
+    ffi::{c_char, c_int},
+    io::Write,
+};
+
+use sje_aot_rt::{LinkedModule, run_linked_module};
+use sje_malloc as _;
+
+unsafe extern "C" {
+    /// Descriptor that the native object file of the script defines. Its name
+    /// is `sje_aot_rt::LINKED_MODULE_SYMBOL`.
+    static sje_aot_module: LinkedModule;
+}
+
+/// Runs the linked script. Returns `0` on success and `1` when the script
+/// throws an uncaught exception.
+#[unsafe(no_mangle)]
+pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
+    // SAFETY: `sje build` links this library only with an object file that
+    // `sje_aot` emitted for the same target, which defines the descriptor.
+    let result = unsafe { run_linked_module(&sje_aot_module) };
+    let code = match result {
+        Ok(_) => 0,
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    };
+    // The C runtime calls `exit` after `main` returns, which does not flush
+    // the buffer of the standard output of Rust.
+    let _ = std::io::stdout().flush();
+    code
+}

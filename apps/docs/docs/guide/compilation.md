@@ -47,11 +47,23 @@ Look for `compile` when you run source and `load` when you run bytecode.
 With `--engine=jit`, the profile also reports `codegen` time and the number of functions compiled to native code.
 For an ES module, the profile reports only `compile` and `exec` time.
 
-## Emit a native object file
+## Build a native executable
+
+`build` compiles a script ahead of time and links it into an executable.
+Build the `sje_aot_launcher` static library with the same profile as `sje`, because `build` links it into the executable.
+Linking also needs a C compiler. Windows is not supported yet.
+
+```sh
+cargo build --release --locked -p sje -p sje_aot_launcher
+sje build hello.js -o hello
+./hello
+```
+
+The executable prints `42`. It contains native code for the functions that Cranelift supports, the bytecode for the VM, and the SJE runtime.
+It does not generate machine code at run time.
+
+To write only the object file, use the `.o` extension or `--emit=obj`. You can inspect it with tools such as `llvm-objdump -d hello.o`.
 
 ```sh
 sje build hello.js -o hello.o
 ```
-
-The object file contains native code for the host platform. You can inspect it with tools such as `llvm-objdump -d hello.o`.
-It requires linking before use as an executable. The `sje run` command accepts only JavaScript source and SJE bytecode.

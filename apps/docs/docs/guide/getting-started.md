@@ -47,4 +47,4 @@ sje run hello.js
 The script prints `42`. When you run a file, use `console.log` to print a value.
 SJE does not print the last expression automatically.
 
-Next, [compile the same script](./compilation.md) to bytecode or a native object file, or [run an ES module](./modules.md).
+Next, [compile the same script](./compilation.md) to bytecode or a native executable, or [run an ES module](./modules.md).
