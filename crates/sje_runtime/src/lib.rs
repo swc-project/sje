@@ -1380,7 +1380,7 @@ mod tests {
 
         let suppressed_error = heap.intern("SuppressedError");
         let suppressed_error_val = heap.get_global(suppressed_error).unwrap();
-        assert!(suppressed_error_val.is_native_fn());
+        assert!(heap.is_callable_val(suppressed_error_val));
         assert_eq!(
             heap.get_object_prop(heap.global_obj, suppressed_error),
             suppressed_error_val

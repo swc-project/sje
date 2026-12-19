@@ -1733,6 +1733,48 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_regexp_syntax() {
+        let out = run_js("/\u{1F600}(a)\\1/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\u{1F600}(?<n>a)\\k<n>/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\b(\\w+) \\2\\b/.test('the the')");
+        assert_eq!(out, "false");
+
+        let out = run_js("/\\1(b)/.test('b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\12-\\14]/.test('\\x0b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\101\\8/.test('A8')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\c1/.test('\\\\c1')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c1]/.test('\\x11')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c*]/.test('c')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\cJ/.test('\\n')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\k<a>/.test('k<a>')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/(?<a>x)\\k<a>/.test('xx')");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new RegExp('\\\\c1', 'u');");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",
@@ -2159,6 +2201,105 @@ mod tests {
         assert_eq!(out, "6,7");
     }
 
+    /// Runs `expr` with `TA` bound to `%TypedArray%` and `TAP` to `%TypedArray.prototype%`.
+    fn run_typed_array_intrinsic(expr: &str) -> String {
+        run_js(&format!(
+            "const TA = Object.getPrototypeOf(Int8Array); const TAP = TA.prototype; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_intrinsic() {
+        let out = run_typed_array_intrinsic(
+            "[TA.name, TA.length, TAP.constructor === TA, Object.getPrototypeOf(Uint8Array.prototype) === TAP, TAP[Symbol.iterator] === TAP.values].join(',')",
+        );
+        assert_eq!(out, "TypedArray,0,true,true,true");
+
+        assert_eq!(
+            run_js_err("Object.getPrototypeOf(Int8Array)()"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("new (Object.getPrototypeOf(Int8Array))()"),
+            "TypeError"
+        );
+
+        let out = run_typed_array_intrinsic(
+            "['buffer', 'byteLength', 'byteOffset', 'length'].map(k => { const d = Object.getOwnPropertyDescriptor(TAP, k); return [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join(':'); }).join(',')",
+        );
+        assert_eq!(
+            out,
+            "function::false:true:get buffer,function::false:true:get byteLength,function::false:true:get byteOffset,function::false:true:get length"
+        );
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'byteLength').get.call({})",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_typed_array_intrinsic(
+            "const tag = Object.getOwnPropertyDescriptor(TAP, Symbol.toStringTag).get; [tag.call(new Float32Array(1)), tag.call({}), tag.call(1), Object.prototype.toString.call(new BigInt64Array(1))].join(',')",
+        );
+        assert_eq!(out, "Float32Array,,,[object BigInt64Array]");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8); const a = new Uint16Array(b, 2, 2); b.transfer(); [a.byteLength, a.byteOffset, a.length, a.buffer === b].join(',')",
+        );
+        assert_eq!(out, "0,0,0,true");
+
+        let out = run_js(
+            "[Object.getOwnPropertyNames(Uint8ClampedArray.prototype).join(), Object.getOwnPropertySymbols(Uint8ClampedArray.prototype).length, Object.getPrototypeOf(Uint8ClampedArray) === Object.getPrototypeOf(Int8Array)].join('|')",
+        );
+        assert_eq!(out, "BYTES_PER_ELEMENT,constructor|0|true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Int32Array, 'BYTES_PER_ELEMENT'); [Int32Array.name, Int32Array.length, d.value, d.writable, d.enumerable, d.configurable].join(',')",
+        );
+        assert_eq!(out, "Int32Array,3,4,false,false,false");
+
+        let out = run_typed_array_intrinsic(
+            "[TA.from === Int8Array.from, Int16Array.of(1, 2) instanceof Int16Array, Uint8Array.from([3, 4]).join(), TA[Symbol.species] === TA].join(',')",
+        );
+        assert_eq!(out, "true,true,3,4,true");
+
+        assert_eq!(
+            run_js_err("Object.getPrototypeOf(Int8Array).of(1)"),
+            "TypeError"
+        );
+
+        let out = run_js(
+            "class U8 extends Uint8Array {} const r = Uint8Array.of.call(U8, 5, 6); [r instanceof U8, r.join()].join(',')",
+        );
+        assert_eq!(out, "true,5,6");
+
+        let out = run_js("let k = ''; for (const p in new Int8Array(1)) k += p + ';'; k");
+        assert_eq!(out, "0;");
+
+        assert_eq!(run_js("new Uint8Array([1, 2]).toLocaleString()"), "1,2");
+
+        assert_eq!(
+            run_js("new BigInt64Array([1n, -2n]).toLocaleString()"),
+            "1,-2"
+        );
+
+        assert_eq!(run_js("new BigUint64Array([3n]).toLocaleString()"), "3");
+
+        assert_eq!(
+            run_js(
+                "BigInt.prototype.toLocaleString = function () { return 'x' + this; }; new BigInt64Array([1n, 2n]).toLocaleString()"
+            ),
+            "x1,x2"
+        );
+
+        assert_eq!(
+            run_js_err("BigInt.prototype.toLocaleString.call(1)"),
+            "TypeError"
+        );
+
+        assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
+    }
+
     #[test]
     fn complete_es2025_and_es2026_builtins() {
         let out = run_js(
@@ -2400,6 +2541,26 @@ mod tests {
         assert_eq!(out, "1,2");
 
         let out = run_js(
+            "new Set([1, 2]).isDisjointFrom({ size: 3, has(v) { return v === 2; }, keys() { throw new Error('keys'); } });",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "new Set([1, 2, 3]).isDisjointFrom({ size: 1, has() { throw new Error('has'); }, keys() { return [4][Symbol.iterator](); } });",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "new Set([1]).isSupersetOf({ size: 2, has() { return true; }, keys() { throw new Error('keys'); } });",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const s = new Set([1, 3]); s.isDisjointFrom({ size: 2, has(v) { if (v === 1) { s.clear(); s.add(2); } return v === 2; }, keys() { throw new Error('keys'); } });",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js(
             "const s = new Set([1]); [...s.intersection({ size: 1, has(v) { s.delete(v); return true; }, keys() { return [1][Symbol.iterator](); } })].join(',');",
         );
         assert_eq!(out, "1");
@@ -2453,6 +2614,12 @@ mod tests {
 
         let out = run_js("Object.prototype.toString.call(new SuppressedError(1, 2));");
         assert_eq!(out, "[object Error]");
+
+        let out = run_js("Object.prototype.toString.call(AggregateError);");
+        assert_eq!(out, "[object Function]");
+
+        let out = run_js("Object.prototype.toString.call(SuppressedError);");
+        assert_eq!(out, "[object Function]");
 
         let run_err_gc = |to_str: &str| {
             run_js_with_gc(&format!(
@@ -2664,6 +2831,122 @@ mod tests {
             "let caught = ''; try { JSON.parse('{\"a\":0,\"b\":\"abcdefghijklmnopq\"}', function(k, v) { if (k === 'a') { this.b = 'replacement'; for (let i = 0; i < 64; i++) { const junk = 'z'.repeat(24) + i; } throw new Error('stop'); } return v; }); } catch (e) { caught = e.name; } caught;",
         );
         assert_eq!(out, "Error");
+    }
+
+    #[test]
+    fn native_error_constructors_and_prototypes() {
+        let desc = |target: &str, key: &str| {
+            run_js(&format!(
+                "const d = Object.getOwnPropertyDescriptor({target}, '{key}'); [d.writable, d.enumerable, d.configurable].join();"
+            ))
+        };
+
+        let out = run_js("RangeError.prototype !== Error.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(RangeError.prototype) === Error.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(EvalError) === Error;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Error.prototype.constructor === Error;");
+        assert_eq!(out, "true");
+
+        let out = run_js("ReferenceError.prototype.constructor === ReferenceError;");
+        assert_eq!(out, "true");
+
+        let out = run_js("ReferenceError.prototype.name;");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("ReferenceError.prototype.message === '';");
+        assert_eq!(out, "true");
+
+        let out = run_js("Error.isError(TypeError.prototype);");
+        assert_eq!(out, "false");
+
+        let out = run_js("Error.isError(Object.create(RangeError.prototype));");
+        assert_eq!(out, "false");
+
+        let out = run_js("class E extends SyntaxError {}\nError.isError(new E());");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "[Error.length, SyntaxError.length, AggregateError.length, SuppressedError.length].join();",
+        );
+        assert_eq!(out, "1,1,2,3");
+
+        let out = run_js("URIError.name;");
+        assert_eq!(out, "URIError");
+
+        assert_eq!(desc("TypeError", "prototype"), "false,false,false");
+
+        assert_eq!(desc("TypeError", "length"), "false,false,true");
+
+        assert_eq!(desc("TypeError.prototype", "message"), "true,false,true");
+
+        assert_eq!(desc("Error.prototype", "toString"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "TypeError"), "true,false,true");
+
+        let out = run_js("new TypeError('x').constructor === TypeError;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(SyntaxError('x')) === SyntaxError.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const e = new RangeError('m'); [Object.keys(e).length, e.hasOwnProperty('name'), e.hasOwnProperty('message')].join();",
+        );
+        assert_eq!(out, "0,false,true");
+
+        let out = run_js("new TypeError().hasOwnProperty('message');");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const e = new EvalError('m', { cause: 1 }); [e.cause, Object.keys(e).length].join();",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "class E extends TypeError {}\nconst e = new E('x'); [Object.getPrototypeOf(e) === E.prototype, e instanceof TypeError, e.name].join();",
+        );
+        assert_eq!(out, "true,true,TypeError");
+    }
+
+    #[test]
+    fn native_errors_thrown_by_engine() {
+        let out = run_js(
+            "try { null.x; } catch (e) { Object.getPrototypeOf(e) === TypeError.prototype; }",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("try { null.x; } catch (e) { e.constructor.name; }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("try { decodeURI('%'); } catch (e) { e.constructor === URIError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js("try { undefinedBinding; } catch (e) { e instanceof ReferenceError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js("try { null.x; } catch (e) { Object.keys(e).length; }");
+        assert_eq!(out, "0");
+
+        let out = run_js("try { null.x; } catch (e) { typeof e.stack; }");
+        assert_eq!(out, "string");
+
+        let out =
+            run_js("Promise.any([]).catch((e) => console.log(e.constructor === AggregateError));");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; new AggregateError({ [Symbol.iterator]() { log.push('errors'); return [][Symbol.iterator](); } }, { toString() { log.push('message'); return ''; } }); log.join();",
+        );
+        assert_eq!(out, "message,errors");
+
+        let out = run_js("console.log(new TypeError('boom'));");
+        assert_eq!(out, "TypeError: boom");
     }
 
     fn run_esm_with_gc(

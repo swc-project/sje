@@ -4,7 +4,7 @@
 //! - Extended `Array` (`flatMap`, `copyWithin`, `findLast`, `findLastIndex`, `toReversed`, `toSorted`, `toSpliced`, `with`, `Array.fromAsync`)
 //! - Extended `String` (`String.raw`, `isWellFormed`, `toWellFormed`, `normalize`, `localeCompare`, `valueOf`)
 //! - Extended `Number`/`Boolean`, `Map.groupBy`, `Map.prototype.{getOrInsert,getOrInsertComputed}`, ES2025 `Set` methods
-//! - `URIError`, `EvalError`, `Error.isError`, `{ cause }`, global URI functions, `Function.prototype.{bind,toString}`, `JSON.rawJSON`/`JSON.isRawJSON`, reviver/replacer
+//! - `Error` and NativeError constructors with `{ cause }`, `Error.isError`, global URI functions, `Function.prototype.{bind,toString}`, `JSON.rawJSON`/`JSON.isRawJSON`, reviver/replacer
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use crate::{
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
     exotic::{BoundFunctionState, ExoticObject, PromiseReaction},
-    heap::{Heap, JsInvoker, NativeFn},
+    heap::{Heap, JsInvoker, NativeFn, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
 };
 
@@ -2408,6 +2408,69 @@ fn set_is_subset_of(
     ))
 }
 
+/// `GetSetRecord(val)`: returns the size, `has`, and `keys` of a set-like object.
+fn get_set_record(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    val: JsValue,
+) -> JsResult<(f64, JsValue, JsValue)> {
+    if !val.is_object_like() {
+        return Err(JsError::type_error(
+            "Set method argument must be a Set-like object",
+        ));
+    }
+    let k_size = h.intern("size");
+    let raw_size = h.get_property_invoker(inv, val, k_size)?;
+    let num_size = h.to_number_checked(inv, raw_size)?;
+    if num_size.is_nan() {
+        return Err(JsError::type_error("Set-like size must not be NaN"));
+    }
+    let size = num_size.trunc();
+    if size < 0.0 {
+        return Err(JsError::range_error("Set-like size must be non-negative"));
+    }
+    let k_has = h.intern("has");
+    let has_fn = h.get_property_invoker(inv, val, k_has)?;
+    if !h.is_callable_val(has_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a has() method",
+        ));
+    }
+    h.push_gc_root(has_fn);
+    let k_keys = h.intern("keys");
+    let keys_fn = h.get_property_invoker(inv, val, k_keys)?;
+    if !h.is_callable_val(keys_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a keys() method",
+        ));
+    }
+    h.push_gc_root(keys_fn);
+    Ok((size, has_fn, keys_fn))
+}
+
+/// Iterates the `keys()` iterator of a set-like object and returns `true` as soon
+/// as `stop(value)` is `true`, closing the iterator.
+fn set_like_keys_any(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    other: JsValue,
+    keys_fn: JsValue,
+    stop: impl Fn(&Heap, JsValue) -> bool,
+) -> JsResult<bool> {
+    let iter = inv.invoke(h, keys_fn, other, &[])?;
+    h.push_gc_root(iter);
+    loop {
+        let (v, done) = h.iterator_step(inv, iter)?;
+        if done {
+            return Ok(false);
+        }
+        if stop(h, v) {
+            h.iterator_close(inv, iter)?;
+            return Ok(true);
+        }
+    }
+}
+
 fn set_is_superset_of(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -2419,10 +2482,18 @@ fn set_is_superset_of(
             "Set.prototype.isSupersetOf requires a Set",
         ));
     };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    Ok(JsValue::from_bool(
-        other.into_iter().all(|v| set_has_elem(h, sid, v)),
-    ))
+    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root_mark = h.temp_roots_mark();
+    let res = (|| -> JsResult<bool> {
+        let (other_size, _, keys_fn) = get_set_record(h, inv, other)?;
+        if (h.get_set(sid).len as f64) < other_size {
+            return Ok(false);
+        }
+        let missing = set_like_keys_any(h, inv, other, keys_fn, |h, v| !set_has_elem(h, sid, v))?;
+        Ok(!missing)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_bool(res?))
 }
 
 fn set_is_disjoint_from(
@@ -2436,10 +2507,36 @@ fn set_is_disjoint_from(
             "Set.prototype.isDisjointFrom requires a Set",
         ));
     };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    Ok(JsValue::from_bool(
-        other.into_iter().all(|v| !set_has_elem(h, sid, v)),
-    ))
+    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root_mark = h.temp_roots_mark();
+    let res = (|| -> JsResult<bool> {
+        let (other_size, has_fn, keys_fn) = get_set_record(h, inv, other)?;
+        if (h.get_set(sid).len as f64) <= other_size {
+            // `idx` is an index into the spec's `[[SetData]]` list, so elements
+            // that `has()` adds after `clear()` are still visited.
+            let mut idx = h.get_set(sid).cleared_slots;
+            loop {
+                let set = h.get_set(sid);
+                let pos = idx.saturating_sub(set.cleared_slots);
+                let Some(&entry) = set.entries.get(pos) else {
+                    return Ok(true);
+                };
+                idx = set.cleared_slots + pos + 1;
+                if let Some(v) = entry {
+                    let elem_mark = h.push_gc_root(v);
+                    let in_other = inv.invoke(h, has_fn, other, &[v])?;
+                    h.truncate_gc_roots(elem_mark);
+                    if h.to_boolean(in_other) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let shared = set_like_keys_any(h, inv, other, keys_fn, |h, v| set_has_elem(h, sid, v))?;
+        Ok(!shared)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_bool(res?))
 }
 
 // ============================================================================
@@ -2447,49 +2544,7 @@ fn set_is_disjoint_from(
 // ============================================================================
 
 fn install_extended_errors_and_uri(heap: &mut Heap) {
-    let proto_key = heap.well_known.prototype;
-    let err_proto = heap.protos.error_proto;
-    let k_name = heap.well_known.name;
-    let k_msg = heap.well_known.message;
-    let err_name = JsValue::from_str_id(heap.well_known.error);
-    let empty_msg = JsValue::from_str_id(heap.well_known.empty);
-    heap.set_object_prop(err_proto, k_name, err_name);
-    heap.set_object_prop(err_proto, k_msg, empty_msg);
-    install_method(heap, err_proto, "toString", 0, error_proto_to_string);
-
-    // Upgrade Error constructor to support `{ cause }` and `Error.isError`
-    let make_err_ctor = |heap: &mut Heap, name: &'static str| -> ObjId {
-        let state = heap.alloc_object();
-        let k_ename = heap.intern("__err_name__");
-        let nval = JsValue::from_str_id(heap.intern(name));
-        heap.set_object_prop(state, k_ename, nval);
-        let ctor = heap.alloc_exotic_object(
-            Some(heap.protos.function_proto),
-            ExoticObject::BoundNative {
-                func: error_ctor_with_cause,
-                state,
-                is_constructor: true,
-            },
-        );
-        heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(err_proto));
-        ctor
-    };
-
-    for name in [
-        "Error",
-        "TypeError",
-        "ReferenceError",
-        "RangeError",
-        "SyntaxError",
-        "URIError",
-        "EvalError",
-    ] {
-        let ctor = make_err_ctor(heap, name);
-        if name == "Error" {
-            install_method(heap, ctor, "isError", 1, error_is_error);
-        }
-        heap.set_global(name, JsValue::from_obj_id(ctor));
-    }
+    install_error_constructors(heap);
 
     // Global URI functions
     let globals: &[(&str, u16, NativeFn)] = &[
@@ -2554,60 +2609,211 @@ fn error_proto_to_string(
     res
 }
 
-fn error_ctor_with_cause(
+/// Defines a data property with explicit attributes on a built-in object during setup.
+fn define_builtin_prop(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: &str,
+    value: JsValue,
+    writable: bool,
+    enumerable: bool,
+) {
+    let key = PropKey::Str(heap.intern(key));
+    heap.object_define_own_property(
+        obj,
+        key,
+        Some(value),
+        Some(writable),
+        None,
+        None,
+        Some(enumerable),
+        Some(true),
+    )
+    .expect("built-in property is configurable");
+}
+
+/// Creates the constructor `name` (ECMA-262 20.5.1, 20.5.6.1) and its `prototype` object with
+/// the `constructor`, `name`, and `message` properties, and binds it on the global object.
+fn install_error_constructor(
+    heap: &mut Heap,
+    name: &str,
+    length: i32,
+    func: NativeFn,
+    ctor_proto: ObjId,
+) -> ObjId {
+    let state = heap.alloc_object();
+    let k_ename = heap.intern("__err_name__");
+    let name_val = JsValue::from_str_id(heap.intern(name));
+    heap.set_object_prop(state, k_ename, name_val);
+    let ctor = heap.alloc_exotic_object(
+        Some(ctor_proto),
+        ExoticObject::BoundNative {
+            func,
+            state,
+            is_constructor: true,
+        },
+    );
+    let proto = heap.error_proto_for(name);
+    let ctor_val = JsValue::from_obj_id(ctor);
+    define_builtin_prop(
+        heap,
+        ctor,
+        "length",
+        JsValue::from_i32(length),
+        false,
+        false,
+    );
+    define_builtin_prop(heap, ctor, "name", name_val, false, false);
+    let k_proto = PropKey::Str(heap.well_known.prototype);
+    heap.object_define_own_property(
+        ctor,
+        k_proto,
+        Some(JsValue::from_obj_id(proto)),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(false),
+    )
+    .expect("new constructor has no prototype property");
+    let empty = JsValue::from_str_id(heap.well_known.empty);
+    define_builtin_prop(heap, proto, "constructor", ctor_val, true, false);
+    define_builtin_prop(heap, proto, "name", name_val, true, false);
+    define_builtin_prop(heap, proto, "message", empty, true, false);
+
+    heap.set_global(name, ctor_val);
+    let global = heap.global_obj;
+    define_builtin_prop(heap, global, name, ctor_val, true, false);
+    ctor
+}
+
+/// Installs `Error`, the NativeError constructors, `AggregateError`, and `SuppressedError`.
+fn install_error_constructors(heap: &mut Heap) {
+    let function_proto = heap.protos.function_proto;
+    let error = install_error_constructor(heap, "Error", 1, error_ctor, function_proto);
+    let err_proto = heap.protos.error_proto;
+    let to_string = install_method(heap, err_proto, "toString", 0, error_proto_to_string);
+    let to_string = JsValue::from_native_fn_id(to_string);
+    define_builtin_prop(heap, err_proto, "toString", to_string, true, false);
+    let is_error = install_method(heap, error, "isError", 1, error_is_error);
+    let is_error = JsValue::from_native_fn_id(is_error);
+    define_builtin_prop(heap, error, "isError", is_error, true, false);
+
+    for name in crate::heap::NATIVE_ERROR_NAMES {
+        let (length, func): (i32, NativeFn) = match name {
+            "AggregateError" => (2, aggregate_error_ctor),
+            "SuppressedError" => (3, suppressed_error_ctor),
+            _ => (1, error_ctor),
+        };
+        install_error_constructor(heap, name, length, func, error);
+    }
+}
+
+/// Reads the constructor name that `install_error_constructor` stores in the bound state.
+fn error_ctor_name(heap: &mut Heap, state_val: JsValue) -> String {
+    let k_ename = heap.intern("__err_name__");
+    state_val
+        .as_obj_id()
+        .and_then(|oid| heap.get_object_prop(oid, k_ename).as_str_id())
+        .map_or_else(|| "Error".to_owned(), |sid| heap.get_str(sid).to_owned())
+}
+
+/// Runs the common steps of the error constructors on a rooted new error object: defines
+/// `message` when it is not `undefined` and, when `options` is given, `cause` per
+/// InstallErrorCause (ECMA-262 20.5.8.1).
+fn init_error_object(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    obj: ObjId,
+    message: JsValue,
+    options: Option<JsValue>,
+) -> JsResult<()> {
+    if !message.is_undefined() {
+        let msg = heap.to_string_checked(invoker, message)?;
+        let k_msg = heap.well_known.message;
+        heap.define_non_enumerable_prop(obj, k_msg, JsValue::from_str_id(msg));
+    }
+    if let Some(opts) = options
+        && opts.is_object_like()
+    {
+        let k_cause = heap.intern("cause");
+        if heap.has_property_invoker(invoker, opts, JsValue::from_str_id(k_cause))? {
+            let cause = heap.get_property_invoker(invoker, opts, k_cause)?;
+            heap.define_non_enumerable_prop(obj, k_cause, cause);
+        }
+    }
+    Ok(())
+}
+
+/// Allocates the error object for the constructor bound to `state_val` and runs `init` on it
+/// with the object rooted.
+fn construct_error(
+    heap: &mut Heap,
+    state_val: JsValue,
+    args: &[JsValue],
+    init: impl FnOnce(&mut Heap, ObjId) -> JsResult<()>,
+) -> JsResult<JsValue> {
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(state_val);
+    for &arg in args {
+        heap.push_temp_root(arg);
+    }
+    let name = error_ctor_name(heap, state_val);
+    let obj = heap.alloc_error_object(&name, None);
+    heap.push_temp_root(JsValue::from_obj_id(obj));
+    let res = init(heap, obj).map(|()| JsValue::from_obj_id(obj));
+    heap.truncate_temp_roots(root_mark);
+    res
+}
+
+fn arg(args: &[JsValue], i: usize) -> JsValue {
+    args.get(i).copied().unwrap_or(JsValue::UNDEFINED)
+}
+
+/// `Error` and NativeError constructors (`message`, `options`).
+fn error_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     state_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let root_mark = heap.temp_roots_mark();
-    heap.push_temp_root(state_val);
-    let msg_arg = args.first().copied();
-    let opts_arg = args.get(1).copied();
-    if let Some(v) = msg_arg {
-        heap.push_temp_root(v);
-    }
-    if let Some(opts) = opts_arg {
-        heap.push_temp_root(opts);
-    }
-    let res = (|| -> JsResult<JsValue> {
-        let name_val = state_val
-            .as_obj_id()
-            .map(|oid| {
-                let k = heap.intern("__err_name__");
-                heap.get_object_prop(oid, k)
-            })
-            .unwrap_or_else(|| JsValue::from_str_id(heap.well_known.error));
-        let msg = match msg_arg {
-            Some(v) if !v.is_undefined() => {
-                let sid = heap.to_string_checked(invoker, v)?;
-                heap.get_str(sid).to_owned()
-            }
-            _ => String::new(),
-        };
-        let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
-        heap.push_temp_root(JsValue::from_obj_id(obj));
-        heap.get_object_mut(obj).is_error = true;
-        let k_name = heap.well_known.name;
-        let k_msg = heap.well_known.message;
-        let k_is_err = heap.intern("__is_error__");
-        let msg_val = JsValue::from_str_id(heap.alloc_string(msg));
-        heap.set_object_prop(obj, k_name, name_val);
-        heap.set_object_prop(obj, k_msg, msg_val);
-        heap.set_object_prop(obj, k_is_err, JsValue::TRUE);
-        if let Some(opts) = opts_arg
-            && opts.is_object_like()
-        {
-            let k_cause = heap.intern("cause");
-            if heap.has_property_invoker(invoker, opts, JsValue::from_str_id(k_cause))? {
-                let cause = heap.get_property_invoker(invoker, opts, k_cause)?;
-                heap.set_object_prop(obj, k_cause, cause);
-            }
-        }
-        Ok(JsValue::from_obj_id(obj))
-    })();
-    heap.truncate_temp_roots(root_mark);
-    res
+    construct_error(heap, state_val, args, |heap, obj| {
+        init_error_object(heap, invoker, obj, arg(args, 0), args.get(1).copied())
+    })
+}
+
+/// `AggregateError(errors, message, options)` (ECMA-262 20.5.7.1.1).
+fn aggregate_error_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    construct_error(heap, state_val, args, |heap, obj| {
+        init_error_object(heap, invoker, obj, arg(args, 1), args.get(2).copied())?;
+        let errors = heap.collect_iterable(invoker, arg(args, 0))?;
+        let errors = JsValue::from_arr_id(heap.alloc_array(errors));
+        let k_errors = heap.intern("errors");
+        heap.define_non_enumerable_prop(obj, k_errors, errors);
+        Ok(())
+    })
+}
+
+/// `SuppressedError(error, suppressed, message)`.
+fn suppressed_error_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    state_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    construct_error(heap, state_val, args, |heap, obj| {
+        init_error_object(heap, invoker, obj, arg(args, 2), None)?;
+        let k_err = heap.intern("error");
+        let k_sup = heap.intern("suppressed");
+        heap.define_non_enumerable_prop(obj, k_err, arg(args, 0));
+        heap.define_non_enumerable_prop(obj, k_sup, arg(args, 1));
+        Ok(())
+    })
 }
 
 fn error_is_error(
@@ -2617,7 +2823,10 @@ fn error_is_error(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let is_err = val.is_error() || val.as_obj_id().is_some_and(|oid| heap.is_error_object(oid));
+    let is_err = val.is_error()
+        || val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid));
     Ok(JsValue::from_bool(is_err))
 }
 
