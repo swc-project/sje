@@ -388,6 +388,31 @@ mod tests {
     }
 
     #[test]
+    fn accessors() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let state = Rc::new(Cell::new(21));
+        let reader = state.clone();
+        cx.register("read", move || reader.get())?;
+        cx.register("write", move |n: i32| state.set(n))?;
+
+        cx.eval("var obj = Object.defineProperty({}, 'x', {get: read, set: write})")?;
+        let value = cx.eval("obj.x")?;
+        assert_eq!(cx.read::<i32>(&value)?, 21);
+
+        cx.eval("obj.x = 42")?;
+        let value = cx.eval("obj.x")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+
+        cx.eval("class Base {}")?;
+        cx.eval("Object.defineProperty(Base.prototype, 'x', { get: read })")?;
+        let value = cx.eval("new (class extends Base { getX() { return super.x } })().getX()")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+        Ok(())
+    }
+
+    #[test]
     fn objects() -> Result<()> {
         use std::{cell::Cell, rc::Rc};
 
