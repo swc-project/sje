@@ -1164,6 +1164,21 @@ mod tests {
         );
         assert_eq!(out, "14,43");
 
+        let out = run_js_err_name("(function () { 'use strict'; eval('with ({}) {}'); })();");
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js("(function () { eval('with ({}) {}'); return 'ok'; })();");
+        assert_eq!(out, "ok");
+
+        let out = run_js("(function () { 'use strict'; return eval('1 + 1'); })();");
+        assert_eq!(out, "2");
+
+        let out = run_js("(function () { 'use strict'; return eval('#!\\n1'); })();");
+        assert_eq!(out, "1");
+
+        let out = run_js("(function () { 'use strict'; return eval(5); })();");
+        assert_eq!(out, "5");
+
         let out = run_js(
             "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); }\nlog.join(',');",
         );

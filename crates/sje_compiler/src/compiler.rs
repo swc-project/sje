@@ -7084,6 +7084,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_expr_into(e, args_start + i as u16)?;
             }
         }
+        if argc > 0 && self.is_strict_direct_eval(callee) {
+            self.emit_strict_eval_source(args_start);
+        }
         self.cur_mut().emit(Instr::Call {
             dst,
             callee: callee_reg,
@@ -7096,6 +7099,79 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(())
+    }
+
+    /// Whether `callee` makes its call a direct `eval` from strict mode code.
+    fn is_strict_direct_eval(&self, callee: Expr<B>) -> bool {
+        let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee) else {
+            return false;
+        };
+        if self.ast.get_utf8(ident.name(self.ast)) != "eval" {
+            return false;
+        }
+        let SemanticData::Full { semantic, .. } = &self.semantic else {
+            return false;
+        };
+        let Some(reference) = semantic.reference_of(ident.node_id().into_raw()) else {
+            return false;
+        };
+        semantic
+            .scope(semantic.reference(reference).scope)
+            .flags
+            .strict
+            && self
+                .fn_stack
+                .iter()
+                .all(|fb| fb.locals.iter().all(|b| b.name != "eval"))
+    }
+
+    /// Makes the source string in `src` strict mode code before a direct `eval` from strict
+    /// code runs it. `eval` compiles its argument as global script code, which is sloppy mode
+    /// code unless it starts with a `"use strict"` directive.
+    ///
+    /// A source that starts with `#` is left unchanged, because a hashbang comment must stay
+    /// at the start of the source.
+    fn emit_strict_eval_source(&mut self, src: u16) {
+        let save = self.cur().next_reg;
+        let cond = self.cur_mut().alloc_reg();
+        let tmp = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::TypeOf { dst: cond, src });
+        self.emit_load_str(tmp, "string");
+        self.cur_mut().emit(Instr::StrictEq {
+            dst: cond,
+            lhs: cond,
+            rhs: tmp,
+        });
+        let not_string = self.cur_mut().emit(Instr::JumpIfFalse { cond, target: 0 });
+        self.cur_mut().emit(Instr::LoadInt { dst: tmp, imm: 0 });
+        self.cur_mut().emit(Instr::GetElem {
+            dst: cond,
+            obj: src,
+            key: tmp,
+        });
+        self.emit_load_str(tmp, "#");
+        self.cur_mut().emit(Instr::StrictEq {
+            dst: cond,
+            lhs: cond,
+            rhs: tmp,
+        });
+        let hashbang = self.cur_mut().emit(Instr::JumpIfTrue { cond, target: 0 });
+        self.emit_load_str(tmp, "'use strict';");
+        self.cur_mut().emit(Instr::Add {
+            dst: src,
+            lhs: tmp,
+            rhs: src,
+        });
+        let after = self.cur().current_pc();
+        self.cur_mut().patch_jump(not_string, after);
+        self.cur_mut().patch_jump(hashbang, after);
+        self.cur_mut().next_reg = save;
+    }
+
+    fn emit_load_str(&mut self, dst: u16, s: &'a str) {
+        let str_id = self.intern_str(s);
+        let idx = self.add_const(ConstValue::Str(str_id));
+        self.cur_mut().emit(Instr::LoadConst { dst, idx });
     }
 
     fn compile_new(&mut self, new_expr: NewExpression<B>, dst: u16) -> Result<(), CompileError> {
