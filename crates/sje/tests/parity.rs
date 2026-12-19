@@ -281,6 +281,12 @@ fn executable() {
     );
 
     check(
+        "binary_operand_write",
+        "function f(a, b = 0) { return a + a++; }\nfunction g(a) { let n = 1; return [a * (a += 2), n + (n = 5)]; }\nconsole.log(f(1), g(1).join());",
+        "2 3,6\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",

@@ -7141,7 +7141,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let save = self.cur().next_reg;
-        let lhs = self.compile_operand(left_expr)?;
+        let mut lhs = self.compile_operand(left_expr)?;
+        if lhs < save && self.expr_may_write_local_reg(right_expr) {
+            // `lhs` is the live register of a local. Copy its value so that a write to the
+            // local in the right operand, as in `a + a++`, does not change the left operand.
+            let copy = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Move {
+                dst: copy,
+                src: lhs,
+            });
+            lhs = copy;
+        }
         let rhs = self.compile_operand(right_expr)?;
 
         let instr = match op {
@@ -7185,6 +7195,83 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let r = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, r)?;
         Ok(r)
+    }
+
+    /// Returns `false` only when evaluating `expr` cannot write a register-backed local.
+    ///
+    /// The check is conservative: expression kinds that it does not inspect return `true`.
+    /// Nested functions are safe, because a local that a closure references is cell-backed.
+    fn expr_may_write_local_reg(&self, mut expr: Expr<B>) -> bool {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::BigIntLiteral(_)
+                | ExprData::RegExpLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::IdentifierReference(_)
+                | ExprData::Function(_)
+                | ExprData::ArrowFunctionExpression(_) => return false,
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::UnaryExpression(un) => expr = un.argument(self.ast),
+                ExprData::BinaryExpression(bin) => {
+                    if self.expr_may_write_local_reg(bin.left(self.ast)) {
+                        return true;
+                    }
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    if self.expr_may_write_local_reg(log.left(self.ast)) {
+                        return true;
+                    }
+                    expr = log.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    if self.expr_may_write_local_reg(cond.test(self.ast))
+                        || self.expr_may_write_local_reg(cond.consequent(self.ast))
+                    {
+                        return true;
+                    }
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => {
+                                if self.expr_may_write_local_reg(e) {
+                                    return true;
+                                }
+                            }
+                            PropertyKeyData::IdentifierName(_) => return true,
+                        }
+                    }
+                    expr = mem.object(self.ast);
+                }
+                ExprData::CallExpression(call) => {
+                    let callee = call.callee(self.ast);
+                    // A direct `eval` can assign to any local in scope.
+                    if let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+                        && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+                    {
+                        return true;
+                    }
+                    for id in call.arguments(self.ast).iter() {
+                        let arg = self.ast.get_node_in_sub_range(id);
+                        let arg = match self.ast.argument_data(arg) {
+                            ArgumentData::Expr(e) => e,
+                            ArgumentData::SpreadElement(sp) => sp.argument(self.ast),
+                        };
+                        if self.expr_may_write_local_reg(arg) {
+                            return true;
+                        }
+                    }
+                    expr = callee;
+                }
+                _ => return true,
+            }
+        }
     }
 
     fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> CompileResult {

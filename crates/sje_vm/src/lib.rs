@@ -1118,6 +1118,15 @@ mod tests {
 
         let out = run_js("let v; (async function (a, b = 8) { v = b; })(1);\nv;");
         assert_eq!(out, "8");
+
+        let out = run_js("function f(a, b = 0) { return a + a++; }\nf(1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(a) { return a * (a += 2); }\nf(1);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f() { let a = 1; return a + (a = 5); }\nf();");
+        assert_eq!(out, "6");
     }
 
     #[test]
