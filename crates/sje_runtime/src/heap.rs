@@ -427,13 +427,30 @@ const _: () = {
 impl JsObject {
     #[inline(always)]
     fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
+        Self::new_inline_with_shape(
+            prototype,
+            ShapeTable::EMPTY_SHAPE_ID,
+            inline_block,
+            slots_ptr,
+            0,
+        )
+    }
+
+    #[inline(always)]
+    fn new_inline_with_shape(
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        inline_block: u32,
+        slots_ptr: *mut JsValue,
+        slot_len: u8,
+    ) -> Self {
         Self {
             slots_ptr,
             rare: None,
             prototype,
-            shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            shape_id,
             inline_block,
-            slot_len: 0,
+            slot_len,
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
@@ -1697,6 +1714,94 @@ impl Heap {
             self.fast_objects.push(view);
             id
         }
+    }
+
+    /// Allocates a new fast-shape object with `prototype`, pre-resolved
+    /// `shape_id`, and `values` (`<= 4` slots) written directly into its inline
+    /// slot block.
+    #[inline(always)]
+    pub fn alloc_object_with_shape_inline(
+        &mut self,
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        values: &[JsValue],
+    ) -> ObjId {
+        debug_assert!(values.len() <= INLINE_SLOT_CAP);
+        debug_assert_eq!(self.shapes.get(shape_id).keys.len(), values.len());
+        self.alloc_since_gc += 1;
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
+        // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
+        }
+        let obj = JsObject::new_inline_with_shape(
+            prototype,
+            shape_id,
+            block_id,
+            slots_ptr,
+            values.len() as u8,
+        );
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            ObjId(slot)
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            id
+        }
+    }
+
+    /// Returns `true` when defining own data properties `keys` on a fresh
+    /// fast-shape object inheriting from `prototype` cannot be intercepted by
+    /// any prototype accessor, non-writable data property, or exotic object.
+    pub fn proto_chain_allows_fast_define(&self, prototype: ObjId, keys: &[StrId]) -> bool {
+        let mut cur = Some(prototype);
+        let mut depth = 0usize;
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            if depth >= 64 {
+                return false;
+            }
+            depth += 1;
+            let proto = self.get_object(pid);
+            if proto.has_exotic() {
+                return false;
+            }
+            if proto.may_intercept_proto_set() {
+                may_intercept = true;
+            }
+            cur = proto.prototype;
+        }
+        if !may_intercept {
+            return true;
+        }
+        for &key in keys {
+            if let Some((_, attrs, _)) = self.lookup_prop_in_chain(prototype, PropKey::Str(key))
+                && !matches!(attrs.kind, PropKind::Data { writable: true })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes (creating if needed) the shape ID obtained by transitioning
+    /// from the empty root shape through `keys` in order.
+    pub fn resolve_shape_chain(&mut self, keys: &[StrId]) -> Option<u32> {
+        let mut shape_id = ShapeTable::EMPTY_SHAPE_ID;
+        for &key in keys {
+            let (next_shape, _) = self.shapes.transition(shape_id, key)?;
+            shape_id = next_shape;
+        }
+        Some(shape_id)
     }
 
     /// Allocates a new object pre-sized for `cap` properties.

@@ -146,6 +146,8 @@ pub unsafe fn execute_native(
         return vm.run(heap);
     };
 
+    vm.prepared.init_pure_ctors(heap.well_known.proto_key);
+
     let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
     let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
     let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
