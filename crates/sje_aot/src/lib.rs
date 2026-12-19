@@ -3379,6 +3379,97 @@ mod tests {
         assert!(native_roots_unlinked(&mut heap));
     }
 
+    fn inspect_pure_ctor_compile(src: &str, name: &str) -> (bool, usize, usize) {
+        let module = compile_source(src, "pure_ctor_fast.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        let proto = module
+            .functions
+            .iter()
+            .find(|p| module.strings[p.name_str as usize] == name)
+            .unwrap();
+        (
+            codegen::is_pure_ctor_proto(&module, proto),
+            engine.compiled_count,
+            engine.total_count,
+        )
+    }
+
+    #[test]
+    fn pure_ctor_fast_compile_and_fallback_parity() {
+        let (is_pure, compiled, total) = inspect_pure_ctor_compile(
+            "function Point(x, y) { this.x = x; this.y = y; }\nnew Point(1, 2);",
+            "Point",
+        );
+        assert!(is_pure);
+        assert_eq!(compiled, total);
+
+        let (is_pure, compiled, total) = inspect_pure_ctor_compile(
+            "function Tagged(a) { this.a = a; this.k = 'ok'; this.n = 42; this.f = true; return this; }\nnew Tagged(7);",
+            "Tagged",
+        );
+        assert!(is_pure);
+        assert_eq!(compiled, total);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function ProtoKey(x) { this.__proto__ = x; }", "ProtoKey");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function Dup(x, y) { this.x = x; this.x = y; }", "Dup");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function Five(a, b, c, d, e) { this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; }",
+            "Five",
+        );
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function Loopy(x) { for (let i = 0; i < 1; i++) this.x = x; }",
+            "Loopy",
+        );
+        assert!(!is_pure);
+
+        let (is_pure, _, _) =
+            inspect_pure_ctor_compile("function RetObj(x) { this.x = x; return { x }; }", "RetObj");
+        assert!(!is_pure);
+
+        let (is_pure, _, _) = inspect_pure_ctor_compile(
+            "function make() { let k = 1; return function Cap(x) { this.x = x; return k; }; }",
+            "Cap",
+        );
+        assert!(!is_pure);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p = new Point(3, 4); [p.x, p.y, p instanceof Point].join(',');",
+        );
+        assert_eq!(vm, "3,4,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst target = {}; const r = Point.call(target, 7, 8);\nconst holder = { init: Point }; holder.init(11, 12);\n[String(r), target.x, target.y, holder.x, holder.y].join(',');",
+        );
+        assert_eq!(vm, "undefined,7,8,11,12");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) =
+            run_native_aot_err("function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);");
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_native(
+            "function Ctor(x, y) { this.x = x; this.y = y; }\nlet seen = [];\nObject.defineProperty(Ctor.prototype, 'x', { set(v) { seen.push(v); this._x = v * 2; }, get() { return this._x; }, configurable: true });\nconst a = new Ctor(5, 6); const b = new Ctor(9, 10);\n[a.x, a.y, b.x, b.y, seen.join(':'), a.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "10,6,18,10,5:9,false");
+        assert_eq!(vm, aot);
+    }
+
     #[test]
     fn construct_mru_and_global_cache_invalidation() {
         let (vm, aot) = run_both_native(
