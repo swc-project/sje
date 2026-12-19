@@ -2759,7 +2759,10 @@ fn error_is_error(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let is_err = val.is_error() || val.as_obj_id().is_some_and(|oid| heap.is_error_object(oid));
+    let is_err = val.is_error()
+        || val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid));
     Ok(JsValue::from_bool(is_err))
 }
 

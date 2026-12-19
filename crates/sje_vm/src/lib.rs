@@ -2550,6 +2550,15 @@ mod tests {
         let out = run_js("ReferenceError.prototype.message === '';");
         assert_eq!(out, "true");
 
+        let out = run_js("Error.isError(TypeError.prototype);");
+        assert_eq!(out, "false");
+
+        let out = run_js("Error.isError(Object.create(RangeError.prototype));");
+        assert_eq!(out, "false");
+
+        let out = run_js("class E extends SyntaxError {}\nError.isError(new E());");
+        assert_eq!(out, "true");
+
         let out = run_js(
             "[Error.length, SyntaxError.length, AggregateError.length, SuppressedError.length].join();",
         );
