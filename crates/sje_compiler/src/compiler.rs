@@ -7,13 +7,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::{Allocator, Idx, vec::ArenaVec};
 use swc_next_ecma_ast::*;
 use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
-use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks};
+use swc_next_ecma_semantic::{
+    AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks, scope::ScopeKind,
+};
 
 use crate::{
     ir::{
-        CompiledModule, ConstValue, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
-        FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_METHOD,
-        METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
+        CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
+        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
+        METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -35,14 +37,49 @@ impl std::error::Error for CompileError {}
 /// Parses, semantically checks, compiles, and optimizes JavaScript script source code
 /// into a [`CompiledModule`].
 pub fn compile_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
-    compile_with_source_type(source, filename, SourceType::Script)
+    compile_with_source_type(source, filename, SourceType::Script, None)
+}
+
+/// Compiles the source code of a direct eval call (ECMA-262 PerformEval with
+/// `direct = true`) whose call site has the static context `ctx`.
+///
+/// Besides the checks of [`compile_source`], this inherits strict mode from the call site
+/// and applies the early errors that depend on the call site: `arguments` in a class field
+/// initializer, and `var` declarations that conflict with lexical declarations around the
+/// call (EvalDeclarationInstantiation step 3).
+pub fn compile_direct_eval_source(
+    source: &str,
+    filename: &str,
+    ctx: &DirectEvalContext,
+) -> Result<CompiledModule, CompileError> {
+    if ctx.strict {
+        // The parser has no option for strict scripts, so add a directive. It goes on an
+        // existing line to keep line numbers, after a hashbang comment that must stay first.
+        // Directives do not change the completion value of the script.
+        const DIRECTIVE: &str = "'use strict';";
+        let strict_source = if source.starts_with("#!") {
+            match source.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                Some(lt) => {
+                    let after_lt = lt + source[lt..].chars().next().map_or(0, char::len_utf8);
+                    let (head, tail) = source.split_at(after_lt);
+                    format!("{head}{DIRECTIVE}{tail}")
+                }
+                None => format!("{source}\n{DIRECTIVE}"),
+            }
+        } else {
+            format!("{DIRECTIVE}{source}")
+        };
+        compile_with_source_type(&strict_source, filename, SourceType::Script, Some(ctx))
+    } else {
+        compile_with_source_type(source, filename, SourceType::Script, Some(ctx))
+    }
 }
 
 /// Parses, semantically checks, compiles, and optimizes an ECMAScript module
 /// (supporting `import`/`export`, live bindings, `import.meta`, dynamic `import()`,
 /// JSON import attributes, and top-level `await`) into a [`CompiledModule`].
 pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
-    compile_with_source_type(source, filename, SourceType::Module)
+    compile_with_source_type(source, filename, SourceType::Module, None)
 }
 
 /// Maximum retained arena capacity for the thread-local parser allocator.
@@ -119,6 +156,7 @@ fn compile_with_source_type(
     source: &str,
     _filename: &str,
     source_type: SourceType,
+    eval_ctx: Option<&DirectEvalContext>,
 ) -> Result<CompiledModule, CompileError> {
     let mut module = with_parser_allocator(|allocator| {
         let options = Options {
@@ -146,7 +184,11 @@ fn compile_with_source_type(
         // Fast path for clean non-strict JS scripts: single-pass whitelist analyzer
         // that proves no scope-dependent early syntax errors can occur while
         // computing captured variables and immutable top-level functions directly.
-        if !is_module {
+        // Direct eval code with call-site early errors needs the full semantic model.
+        let needs_eval_checks = eval_ctx.is_some_and(|ctx| {
+            ctx.in_class_field_initializer || (!ctx.strict && !ctx.lexical_names.is_empty())
+        });
+        if !is_module && !needs_eval_checks {
             let fast_result: Result<Result<CompiledModule, CompileError>, ()> =
                 parsed.ast.with(|ast| {
                     let fast = fast_analyze_script(allocator, ast)?;
@@ -183,8 +225,14 @@ fn compile_with_source_type(
         }
 
         let semantic = sem_ret.semantic.semantic();
+        // SAFETY: Only handles that `semantic` recorded for this same AST are read through
+        // `raw_ast`, and the AST is not mutated while it is borrowed.
+        let raw_ast = unsafe { parsed.ast.ast() };
+        if let Some(eval_ctx) = eval_ctx {
+            check_direct_eval_early_errors(raw_ast, semantic, eval_ctx)?;
+        }
         parsed.ast.with(|ast| {
-            let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
+            let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
             ctx.compile_program(ast.root_program())?;
             Ok(ctx.finish())
         })
@@ -192,6 +240,64 @@ fn compile_with_source_type(
 
     optimize_module(&mut module);
     Ok(module)
+}
+
+/// Applies the early errors of direct eval code that depend on the call site context `ctx`
+/// (ECMA-262 PerformEval step 11 and EvalDeclarationInstantiation step 3).
+fn check_direct_eval_early_errors(
+    ast: &Ast<'_>,
+    semantic: &Semantic<'_>,
+    ctx: &DirectEvalContext,
+) -> Result<(), CompileError> {
+    // Strict eval code has its own variable environment, so its `var` declarations cannot
+    // conflict with bindings around the call.
+    if !ctx.strict && !semantic.scope(ScopeId::ROOT).flags.strict {
+        for name in &ctx.lexical_names {
+            let Some(sym) = semantic.binding(ScopeId::ROOT, name.as_bytes()) else {
+                continue;
+            };
+            let declares_var = semantic.declarations(sym).any(|decl| {
+                if decl.flags.contains(SymbolFlags::FUNCTION_SCOPED_VAR) {
+                    // Annex B.3.2.3 skips the var binding of a block-level function on a
+                    // conflict instead of throwing. Its node belongs to the lexical function.
+                    semantic.symbol_of(decl.node) == Some(sym)
+                } else {
+                    decl.flags.contains(SymbolFlags::FUNCTION) && decl.scope == ScopeId::ROOT
+                }
+            });
+            if declares_var {
+                return Err(CompileError {
+                    message: format!("SyntaxError: Identifier '{name}' has already been declared"),
+                });
+            }
+        }
+    }
+    // Additional early error rules for eval inside initializer: ContainsArguments.
+    if ctx.in_class_field_initializer {
+        for entry in semantic.iter_references() {
+            let reference = entry.reference;
+            if ast.get_utf8(reference.name) != "arguments" {
+                continue;
+            }
+            let mut scope = Some(reference.scope);
+            let mut in_function = false;
+            while let Some(id) = scope {
+                let s = semantic.scope(id);
+                if s.flags.arguments_barrier {
+                    in_function = true;
+                    break;
+                }
+                scope = s.parent;
+            }
+            if !in_function {
+                return Err(CompileError {
+                    message: "SyntaxError: 'arguments' is not allowed in class field initializer"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Single-pass whitelist analyzer for non-strict JavaScript scripts.
@@ -769,6 +875,13 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                     }
                 }
                 ExprData::CallExpression(call) => {
+                    // A direct eval call records its scope context from the full semantic model.
+                    if let ExprData::IdentifierReference(ident) =
+                        self.ast.expr_data(call.callee(self.ast))
+                        && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+                    {
+                        return Err(());
+                    }
                     let args = call.arguments(self.ast);
                     if args.is_empty() {
                         expr = call.callee(self.ast);
@@ -1027,6 +1140,10 @@ struct FunctionBuilder<'a, B> {
     with_scopes: Vec<u32>,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
+    /// Whether the formal parameters of this function are being compiled.
+    in_formal_params: bool,
+    /// Whether this function evaluates class field initializers.
+    is_field_init: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1080,6 +1197,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             using_scopes: Vec::new(),
             with_scopes: Vec::new(),
             completion_reg: None,
+            in_formal_params: false,
+            is_field_init: false,
         }
     }
 
@@ -1585,6 +1704,8 @@ enum SemanticData<'a, 's> {
     },
     Full {
         semantic: &'s Semantic<'a>,
+        /// Unbranded view of the same AST, used only to read names of `semantic` symbols.
+        raw_ast: &'s Ast<'a>,
         captured: CapturedSymbols,
     },
 }
@@ -1660,7 +1781,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn new(ast: &'a Ast<'a, B>, semantic: &'s Semantic<'a>, is_module: bool) -> Self {
+    fn new(
+        ast: &'a Ast<'a, B>,
+        raw_ast: &'s Ast<'a>,
+        semantic: &'s Semantic<'a>,
+        is_module: bool,
+    ) -> Self {
         let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
         let fn_scope_count = semantic
             .iter_scopes()
@@ -1670,6 +1796,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ast,
             semantic: SemanticData::Full {
                 semantic,
+                raw_ast,
                 captured: captured_symbols,
             },
             strings: Vec::with_capacity(16),
@@ -1709,7 +1836,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SemanticData::Fast { captured, .. } => {
                 !captured.is_empty() && captured.contains(&raw_id)
             }
-            SemanticData::Full { semantic, captured } => {
+            SemanticData::Full {
+                semantic, captured, ..
+            } => {
                 !captured.is_empty()
                     && semantic
                         .symbol_of(raw_id)
@@ -5175,6 +5304,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
     ) -> Result<(), CompileError> {
+        self.cur_mut().in_formal_params = true;
+        let res = self.bind_formal_params_inner(items, rest);
+        self.cur_mut().in_formal_params = false;
+        res
+    }
+
+    fn bind_formal_params_inner(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) -> Result<(), CompileError> {
         for (i, id) in items.iter().enumerate() {
             let item = self.ast.get_node_in_sub_range(id);
             let param_reg = i as u16;
@@ -5520,7 +5660,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
                 let init_id = self.reserve_proto();
                 let init_name = self.intern_str("<field_init>");
-                self.push_builder(init_name, 0, false, false, false);
+                self.push_builder(init_name, 0, false, false, false)
+                    .is_field_init = true;
 
                 let this_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
@@ -5732,7 +5873,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         // Evaluate initializer with `this = dst` via helper closure.
                         let sinit_id = self.reserve_proto();
                         let sname = self.intern_str("<static_field>");
-                        self.push_builder(sname, 0, false, false, false);
+                        self.push_builder(sname, 0, false, false, false)
+                            .is_field_init = true;
                         let r = self.cur_mut().alloc_reg();
                         // Load a computed key inside the helper, so that NamedEvaluation names
                         // the value before its body (for example, class static blocks) runs.
@@ -7580,6 +7722,36 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        // Possible direct eval: the runtime checks that the callee is `%eval%`.
+        if !has_spread
+            && !call.optional(self.ast)
+            && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+            && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+        {
+            let ctx = self.direct_eval_context(ident).encode();
+            let ctx = self.intern_cow(Cow::Owned(ctx));
+            let save = self.cur().next_reg;
+            let callee_reg = self.cur_mut().alloc_reg();
+            self.compile_expr_into(callee, callee_reg)?;
+            let argc = args.len() as u16;
+            let args_start = self.cur_mut().alloc_regs(argc);
+            for (i, id) in args.iter().enumerate() {
+                let arg = self.ast.get_node_in_sub_range(id);
+                if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
+                    self.compile_expr_into(e, args_start + i as u16)?;
+                }
+            }
+            self.cur_mut().emit(Instr::DirectEval {
+                dst,
+                callee: callee_reg,
+                args_start,
+                argc,
+                ctx,
+            });
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
+
         // General call path
         let save = self.cur().next_reg;
         let callee_reg = self.cur_mut().alloc_reg();
@@ -7614,6 +7786,89 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(())
+    }
+
+    /// Computes the static context of a direct eval call whose callee is `ident`.
+    fn direct_eval_context(&self, ident: IdentifierReference<B>) -> DirectEvalContext {
+        let in_class_field_initializer = self
+            .fn_stack
+            .iter()
+            .rev()
+            .find(|b| !b.is_arrow)
+            .is_some_and(|b| b.is_field_init);
+        let mut ctx = DirectEvalContext {
+            in_class_field_initializer,
+            ..DirectEvalContext::default()
+        };
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return ctx;
+        };
+        let Some(ref_id) = semantic.reference_of(ident.node_id().into_raw()) else {
+            return ctx;
+        };
+        let mut scope_id = semantic.reference(ref_id).scope;
+        ctx.strict = semantic.scope(scope_id).flags.strict;
+        if ctx.strict {
+            // Strict eval code has its own variable environment.
+            return ctx;
+        }
+        let in_formal_params = self.cur().in_formal_params;
+        let mut names: Vec<String> = Vec::new();
+        let mut push_names = |scope_id: ScopeId, filter: &dyn Fn(SymbolFlags) -> bool| {
+            for sym_id in semantic.bindings(scope_id) {
+                let symbol = semantic.symbol(sym_id);
+                if filter(symbol.flags)
+                    && let Some(name) = raw_ast.get_wtf8(symbol.name).as_str()
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        };
+        let is_lexical = |flags: SymbolFlags| {
+            flags.intersects(SymbolFlags::BLOCK_SCOPED_VAR | SymbolFlags::CLASS)
+        };
+        // Walk the environments from the call's lexical environment out to its variable
+        // environment (ECMA-262 EvalDeclarationInstantiation step 3.d).
+        loop {
+            let scope = semantic.scope(scope_id);
+            match scope.kind {
+                // Annex B.3.4: a `var` may redeclare a catch parameter.
+                ScopeKind::Block => {
+                    push_names(scope_id, &|flags| !flags.contains(SymbolFlags::CATCH_VAR));
+                }
+                ScopeKind::With | ScopeKind::ClassDecorator => {}
+                ScopeKind::Function if in_formal_params => {
+                    // The parameter environment of a function with parameter expressions
+                    // (FunctionDeclarationInstantiation step 20) holds the parameters and the
+                    // `arguments` object of a non-arrow function.
+                    push_names(scope_id, &|flags| flags.contains(SymbolFlags::PARAMETER));
+                    if scope.flags.arguments_barrier {
+                        names.push("arguments".to_owned());
+                    }
+                    break;
+                }
+                ScopeKind::Function | ScopeKind::FunctionBody | ScopeKind::Global => {
+                    // Top-level lexical declarations of a non-strict function body or a
+                    // script are in an environment inside the variable environment.
+                    push_names(scope_id, &is_lexical);
+                    break;
+                }
+                // A class field initializer is its own variable environment; for other class
+                // elements, the outer environments are not checked.
+                _ => break,
+            }
+            match scope.parent {
+                Some(parent) => scope_id = parent,
+                None => break,
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        ctx.lexical_names = names;
+        ctx
     }
 
     fn compile_new(&mut self, new_expr: NewExpression<B>, dst: u16) -> Result<(), CompileError> {
@@ -8196,8 +8451,10 @@ mod tests {
                     });
                 }
                 let semantic = sem_ret.semantic.semantic();
+                // SAFETY: Only handles from this AST are read, and it is not mutated.
+                let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
-                    let mut ctx = ModuleCompiler::new(ast, semantic, false);
+                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false);
                     ctx.compile_program(ast.root_program())?;
                     Ok(ctx.finish())
                 })
@@ -8330,6 +8587,109 @@ mod tests {
         assert!(is_err("function f() { return super.x; }"));
 
         assert!(is_err("const f = (a, a) => a;"));
+    }
+
+    #[test]
+    fn direct_eval_context() {
+        fn eval_ctx(source: &str) -> DirectEvalContext {
+            let module = compile_source(source, "eval.js").unwrap();
+            let ctx = module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .find_map(|i| match *i {
+                    Instr::DirectEval { ctx, .. } => Some(ctx),
+                    _ => None,
+                })
+                .expect(source);
+            DirectEvalContext::decode(&module.strings[ctx as usize])
+        }
+        fn names(ctx: &DirectEvalContext) -> Vec<&str> {
+            ctx.lexical_names.iter().map(String::as_str).collect()
+        }
+
+        let ctx = eval_ctx("eval('1');");
+        assert!(!ctx.strict && !ctx.in_class_field_initializer);
+        assert!(ctx.lexical_names.is_empty());
+
+        let ctx = eval_ctx("'use strict'; let x; eval('1');");
+        assert!(ctx.strict);
+        assert!(ctx.lexical_names.is_empty());
+
+        let ctx = eval_ctx("let g; function f(a) { var v; let x; { const y = 1; eval('1'); } }");
+        assert_eq!(names(&ctx), ["x", "y"]);
+
+        let ctx = eval_ctx("try { g(); } catch (e) { let x; eval('1'); }");
+        assert_eq!(names(&ctx), ["x"]);
+
+        let ctx = eval_ctx("function f(a, b = eval('1')) { let x; }");
+        assert_eq!(names(&ctx), ["a", "arguments", "b"]);
+
+        let ctx = eval_ctx("const f = (a, b = eval('1')) => { let x; };");
+        assert_eq!(names(&ctx), ["a", "b"]);
+
+        let ctx = eval_ctx("function f(a = 1) { let x; eval('1'); }");
+        assert_eq!(names(&ctx), ["x"]);
+
+        let ctx = eval_ctx("class C { x = () => eval('1'); }");
+        assert!(ctx.strict && ctx.in_class_field_initializer);
+
+        let ctx = eval_ctx("class C { static x = eval('1'); }");
+        assert!(ctx.in_class_field_initializer);
+
+        let ctx = eval_ctx("class C { x = function () { return eval('1'); }; }");
+        assert!(!ctx.in_class_field_initializer);
+    }
+
+    #[test]
+    fn direct_eval_early_errors() {
+        fn is_err(source: &str, ctx: &DirectEvalContext) -> bool {
+            compile_direct_eval_source(source, "eval.js", ctx).is_err()
+        }
+        fn lexical(names: &[&str]) -> DirectEvalContext {
+            DirectEvalContext {
+                lexical_names: names.iter().map(|n| (*n).to_owned()).collect(),
+                ..DirectEvalContext::default()
+            }
+        }
+        let strict = DirectEvalContext {
+            strict: true,
+            ..DirectEvalContext::default()
+        };
+        let field = DirectEvalContext {
+            in_class_field_initializer: true,
+            ..DirectEvalContext::default()
+        };
+
+        assert!(is_err("var x;", &lexical(&["x"])));
+
+        assert!(is_err("{ for (var x of []); }", &lexical(&["x"])));
+
+        assert!(is_err("function x() {}", &lexical(&["x"])));
+
+        assert!(!is_err("{ function x() {} }", &lexical(&["x"])));
+
+        assert!(!is_err("let x;", &lexical(&["x"])));
+
+        assert!(!is_err("var y;", &lexical(&["x"])));
+
+        assert!(!is_err("'use strict'; var x;", &lexical(&["x"])));
+
+        assert!(is_err("var public;", &strict));
+
+        assert!(!is_err("var public;", &DirectEvalContext::default()));
+
+        assert!(!is_err("#!", &strict));
+
+        assert!(!is_err("#!x\nvar y;", &strict));
+
+        assert!(is_err("#!x\nvar public;", &strict));
+
+        assert!(is_err("arguments;", &field));
+
+        assert!(is_err("() => arguments;", &field));
+
+        assert!(!is_err("(function () { return arguments; });", &field));
     }
 
     #[test]

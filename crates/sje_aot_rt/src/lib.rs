@@ -295,6 +295,7 @@ define_runtime_symbols!(
     sje_rt_construct,
     sje_rt_throw,
     sje_rt_gc_safepoint,
+    sje_rt_direct_eval,
 );
 
 #[inline(always)]
@@ -1665,6 +1666,30 @@ unsafe extern "C" fn sje_rt_call(
             return sje_rt_call_closure_vm(ctx, proto_id, fid, effective_this, args_ptr, argc);
         }
         sje_rt_call_slow(ctx, callee_val, args_ptr, argc)
+    }
+}
+
+/// Calls `callee` from a possible direct eval call site whose static context is the module
+/// string `eval_ctx`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_direct_eval(
+    ctx: *mut AotContext,
+    callee: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    eval_ctx: u32,
+) -> u64 {
+    unsafe {
+        let callee_val = v(callee);
+        if !(*(*ctx).heap).is_intrinsic_eval(callee_val) {
+            return sje_rt_call(ctx, callee, args_ptr, argc);
+        }
+        let args = args_slice(args_ptr, argc);
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = vm.call_direct_eval(heap, callee_val, args, eval_ctx);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 

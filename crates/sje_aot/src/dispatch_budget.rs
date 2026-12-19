@@ -50,6 +50,7 @@ fn may_allocate_without_gc_poll(instr: Instr) -> bool {
             | Instr::SetProto { .. }
             | Instr::ArrayPush { .. }
             | Instr::Call { .. }
+            | Instr::DirectEval { .. }
             | Instr::CallMethod { .. }
             | Instr::Construct { .. }
             | Instr::CallSpread { .. }

@@ -1567,6 +1567,8 @@ pub struct Heap {
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
     pub array_species_getter: Option<NativeFnId>,
+    /// Native function of the intrinsic `%eval%`, which a direct eval call must target.
+    pub eval_fn: Option<NativeFnId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
@@ -1852,6 +1854,7 @@ impl Heap {
             shared_array_buffer_ctor: None,
             array_ctor: None,
             array_species_getter: None,
+            eval_fn: None,
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
@@ -3216,6 +3219,12 @@ impl Heap {
         for &(name, arity, func) in fns {
             self.register_global_fn(name, arity, func);
         }
+    }
+
+    /// Returns whether `val` is the intrinsic `%eval%` function.
+    #[inline]
+    pub fn is_intrinsic_eval(&self, val: JsValue) -> bool {
+        self.eval_fn.is_some() && val.as_native_fn_id() == self.eval_fn
     }
 
     #[inline(always)]
