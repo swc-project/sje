@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use swc_next_allocator::{Allocator, Idx};
+use swc_next_allocator::{Allocator, Idx, vec::ArenaVec};
 use swc_next_ecma_ast::*;
 use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
 use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks};
@@ -49,6 +49,10 @@ pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledMod
 /// not permanently pin memory on the thread.
 const MAX_RETAINED_ALLOCATOR_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum bindings in a single scope or top-level functions handled on the
+/// linear fast-analysis path before falling back to full semantic analysis.
+const FAST_ANALYZE_LINEAR_LIMIT: usize = 64;
+
 /// Maximum constant pool size searched linearly before spilling into a hash map.
 const CONST_POOL_LINEAR_THRESHOLD: usize = 16;
 
@@ -57,6 +61,26 @@ const STRING_POOL_LINEAR_THRESHOLD: usize = 24;
 
 /// Maximum entries kept inline before spilling `KnownFunctions` / `ConstGlobals` to hash tables.
 const SMALL_LINEAR_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy)]
+struct FastBinding<'a> {
+    name: &'a str,
+    decl_node: NodeId,
+    fn_depth: u16,
+    scope_depth: u16,
+}
+
+#[derive(Clone, Copy)]
+struct FastTopFn<'a> {
+    name: &'a str,
+    written: bool,
+}
+
+struct FastAnalysis<'a> {
+    fn_scope_count: usize,
+    captured: ArenaVec<'a, NodeId>,
+    top_fns: ArenaVec<'a, FastTopFn<'a>>,
+}
 
 thread_local! {
     static PARSER_ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
@@ -116,6 +140,30 @@ fn compile_with_source_type(
             });
         }
 
+        let is_module = source_type == SourceType::Module;
+
+        // Fast path for clean non-strict JS scripts: single-pass whitelist analyzer
+        // that proves no scope-dependent early syntax errors can occur while
+        // computing captured variables and immutable top-level functions directly.
+        if !is_module {
+            let fast_result: Result<Result<CompiledModule, CompileError>, ()> =
+                parsed.ast.with(|ast| {
+                    let fast = fast_analyze_script(allocator, ast)?;
+                    let semantic = SemanticData::Fast {
+                        captured: &fast.captured,
+                        top_fns: &fast.top_fns,
+                    };
+                    let mut ctx = ModuleCompiler::new_fast(ast, semantic, fast.fn_scope_count);
+                    let res = ctx
+                        .compile_program(ast.root_program())
+                        .map(|()| ctx.finish());
+                    Ok(res)
+                });
+            if let Ok(res) = fast_result {
+                return res;
+            }
+        }
+
         let sem_ret = swc_next_ecma_semantic::analyze(
             &parsed.ast,
             AnalyzeOptions {
@@ -133,7 +181,6 @@ fn compile_with_source_type(
             });
         }
 
-        let is_module = source_type == SourceType::Module;
         let semantic = sem_ret.semantic.semantic();
         parsed.ast.with(|ast| {
             let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
@@ -144,6 +191,701 @@ fn compile_with_source_type(
 
     optimize_module(&mut module);
     Ok(module)
+}
+
+/// Single-pass whitelist analyzer for non-strict JavaScript scripts.
+///
+/// Succeeds (`Ok(FastAnalysis)`) only when the entire AST is guaranteed free of
+/// all ECMAScript early syntax errors checked by `swc_next_ecma_semantic` with
+/// `SyntaxChecks::all()`. Any unrecognized construct, strict directive, `var`,
+/// `using`, `class`, `RegExpLiteral`, `delete`, non-simple parameter, redeclaration,
+/// or TDZ-after-closure declaration returns `Err(())` so compilation falls back to
+/// `swc_next_ecma_semantic::analyze` for exact diagnostics and full semantics.
+fn fast_analyze_script<'a, B: Copy>(
+    allocator: &'a Allocator,
+    ast: &'a Ast<'a, B>,
+) -> Result<FastAnalysis<'a>, ()> {
+    let program = ast.root_program();
+    if !program.directives(ast).is_empty() {
+        return Err(());
+    }
+
+    let body = program.body(ast);
+    let mut analyzer = FastAnalyzer {
+        ast,
+        bindings: ArenaVec::with_capacity_in(16, allocator),
+        top_fns: ArenaVec::new_in(allocator),
+        captured: ArenaVec::new_in(allocator),
+        fn_depth: 0,
+        scope_depth: 0,
+        loop_depth: 0,
+        fn_count: 0,
+        has_outer_locals: false,
+    };
+
+    // Pass 1: Register top-level function declarations so forward writes and
+    // collisions with top-level lexical bindings are detected.
+    for id in body.iter() {
+        let stmt = ast.get_node_in_sub_range(id);
+        if let StmtData::Declaration(decl) = ast.stmt_data(stmt)
+            && let DeclData::Function(func) = ast.decl_data(decl)
+        {
+            if func.r#async(ast) || func.generator(ast) {
+                return Err(());
+            }
+            let Some(ident) = func.id(ast) else {
+                return Err(());
+            };
+            if analyzer.top_fns.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+                return Err(());
+            }
+            let name = ast.get_utf8(ident.name(ast));
+            for b in &analyzer.bindings {
+                if b.name == name {
+                    return Err(());
+                }
+            }
+            analyzer.bindings.push(FastBinding {
+                name,
+                decl_node: ident.node_id().into_raw(),
+                fn_depth: 0,
+                scope_depth: 0,
+            });
+            analyzer.top_fns.push(FastTopFn {
+                name,
+                written: false,
+            });
+        }
+    }
+
+    // Pass 2: Walk every top-level statement.
+    for id in body.iter() {
+        let stmt = ast.get_node_in_sub_range(id);
+        if let StmtData::Declaration(decl) = ast.stmt_data(stmt)
+            && let DeclData::Function(func) = ast.decl_data(decl)
+        {
+            analyzer.visit_function(func, true)?;
+        } else {
+            analyzer.visit_stmt(stmt, 0, 0)?;
+        }
+    }
+
+    Ok(FastAnalysis {
+        fn_scope_count: analyzer.fn_count,
+        captured: analyzer.captured,
+        top_fns: analyzer.top_fns,
+    })
+}
+
+struct FastAnalyzer<'a, B> {
+    ast: &'a Ast<'a, B>,
+    bindings: ArenaVec<'a, FastBinding<'a>>,
+    top_fns: ArenaVec<'a, FastTopFn<'a>>,
+    captured: ArenaVec<'a, NodeId>,
+    fn_depth: u16,
+    scope_depth: u16,
+    loop_depth: u16,
+    fn_count: usize,
+    has_outer_locals: bool,
+}
+
+impl<'a, B: Copy> FastAnalyzer<'a, B> {
+    #[inline]
+    fn mark_captured(&mut self, decl_node: NodeId) -> Result<(), ()> {
+        if self.captured.contains(&decl_node) {
+            return Ok(());
+        }
+        if self.captured.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            return Err(());
+        }
+        self.captured.push(decl_node);
+        Ok(())
+    }
+
+    #[inline]
+    fn record_read_ref(&mut self, name: &'a str) -> Result<(), ()> {
+        for b in self.bindings.iter().rev() {
+            if b.scope_depth == 0 {
+                break;
+            }
+            if b.name == name {
+                if b.fn_depth < self.fn_depth {
+                    let decl_node = b.decl_node;
+                    return self.mark_captured(decl_node);
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn record_write_ref(&mut self, name: &'a str) -> Result<(), ()> {
+        if self.has_outer_locals {
+            for b in self.bindings.iter().rev() {
+                if b.scope_depth == 0 {
+                    break;
+                }
+                if b.name == name {
+                    if b.fn_depth < self.fn_depth {
+                        let decl_node = b.decl_node;
+                        return self.mark_captured(decl_node);
+                    }
+                    return Ok(());
+                }
+            }
+            for tf in &mut self.top_fns {
+                if !tf.written && tf.name == name {
+                    tf.written = true;
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        if !self.top_fns.is_empty() {
+            let mut top_idx = None;
+            for (i, tf) in self.top_fns.iter().enumerate() {
+                if !tf.written && tf.name == name {
+                    top_idx = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = top_idx {
+                for b in self.bindings.iter().rev() {
+                    if b.scope_depth == 0 {
+                        break;
+                    }
+                    if b.name == name {
+                        return Ok(());
+                    }
+                }
+                self.top_fns[i].written = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_simple_binding(
+        &mut self,
+        ident: BindingIdentifier<B>,
+        scope_binding_start: usize,
+        forbid_let_name: bool,
+    ) -> Result<(), ()> {
+        let name = self.ast.get_utf8(ident.name(self.ast));
+        if forbid_let_name && name == "let" {
+            return Err(());
+        }
+        let scope_bindings = &self.bindings[scope_binding_start..];
+        if scope_bindings.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            return Err(());
+        }
+        for b in scope_bindings {
+            if b.name == name {
+                return Err(());
+            }
+        }
+        self.bindings.push(FastBinding {
+            name,
+            decl_node: ident.node_id().into_raw(),
+            fn_depth: self.fn_depth,
+            scope_depth: self.scope_depth,
+        });
+        Ok(())
+    }
+
+    fn visit_var_decl(
+        &mut self,
+        var_decl: VariableDeclaration<B>,
+        scope_binding_start: usize,
+        scope_entry_fn_count: usize,
+    ) -> Result<(), ()> {
+        if !matches!(
+            var_decl.kind(self.ast),
+            VariableKind::Let | VariableKind::Const
+        ) {
+            return Err(());
+        }
+        for id in var_decl.declarators(self.ast).iter() {
+            // Any lexical binding declared after a nested function in a local scope
+            // (including in an earlier declarator's initializer) could be forward-
+            // referenced by that closure (TDZ capture); defer to full semantic.
+            if self.scope_depth > 0 && self.fn_count != scope_entry_fn_count {
+                return Err(());
+            }
+            let decl = self.ast.get_node_in_sub_range(id);
+            let BindingPatternData::BindingIdentifier(ident) =
+                self.ast.binding_pattern_data(decl.id(self.ast))
+            else {
+                return Err(());
+            };
+            self.push_simple_binding(ident, scope_binding_start, true)?;
+            if let Some(init) = decl.init(self.ast) {
+                self.visit_expr(init)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_params(
+        &mut self,
+        params: FormalParameters<B>,
+        scope_binding_start: usize,
+    ) -> Result<(), ()> {
+        if params.rest(self.ast).is_some() {
+            return Err(());
+        }
+        for id in params.items(self.ast).iter() {
+            let item = self.ast.get_node_in_sub_range(id);
+            let FormalParameterItemData::FormalParameter(fp) =
+                self.ast.formal_parameter_item_data(item)
+            else {
+                return Err(());
+            };
+            if fp.initializer(self.ast).is_some() || !fp.decorators(self.ast).is_empty() {
+                return Err(());
+            }
+            let FormalParameterPatternData::BindingIdentifier(ident) =
+                self.ast.formal_parameter_pattern_data(fp.pattern(self.ast))
+            else {
+                return Err(());
+            };
+            self.push_simple_binding(ident, scope_binding_start, false)?;
+        }
+        Ok(())
+    }
+
+    fn visit_function(&mut self, func: Function<B>, is_top_level_decl: bool) -> Result<(), ()> {
+        if func.r#async(self.ast) || func.generator(self.ast) {
+            return Err(());
+        }
+        if !is_top_level_decl && func.id(self.ast).is_some() {
+            return Err(());
+        }
+        let body = func.body(self.ast);
+        if !body.directives(self.ast).is_empty() {
+            return Err(());
+        }
+
+        let saved_fn_depth = self.fn_depth;
+        let saved_scope_depth = self.scope_depth;
+        let saved_loop_depth = self.loop_depth;
+        let saved_has_outer_locals = self.has_outer_locals;
+        let saved_bindings_len = self.bindings.len();
+
+        self.has_outer_locals = self.bindings.last().is_some_and(|b| b.scope_depth > 0);
+        self.fn_count += 1;
+        self.fn_depth += 1;
+        self.scope_depth += 1;
+        self.loop_depth = 0;
+
+        let fn_entry_fn_count = self.fn_count;
+        let res = (|| {
+            self.visit_params(func.params(self.ast), saved_bindings_len)?;
+            for id in body.body(self.ast).iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                self.visit_stmt(stmt, saved_bindings_len, fn_entry_fn_count)?;
+            }
+            Ok(())
+        })();
+
+        self.bindings.truncate(saved_bindings_len);
+        self.fn_depth = saved_fn_depth;
+        self.scope_depth = saved_scope_depth;
+        self.loop_depth = saved_loop_depth;
+        self.has_outer_locals = saved_has_outer_locals;
+        res
+    }
+
+    fn visit_arrow(&mut self, arrow: ArrowFunctionExpression<B>) -> Result<(), ()> {
+        if arrow.r#async(self.ast) {
+            return Err(());
+        }
+
+        let saved_fn_depth = self.fn_depth;
+        let saved_scope_depth = self.scope_depth;
+        let saved_loop_depth = self.loop_depth;
+        let saved_has_outer_locals = self.has_outer_locals;
+        let saved_bindings_len = self.bindings.len();
+
+        self.has_outer_locals = self.bindings.last().is_some_and(|b| b.scope_depth > 0);
+        self.fn_count += 1;
+        self.fn_depth += 1;
+        self.scope_depth += 1;
+        self.loop_depth = 0;
+
+        let fn_entry_fn_count = self.fn_count;
+        let res = (|| {
+            self.visit_params(arrow.params(self.ast), saved_bindings_len)?;
+            match self.ast.arrow_function_body_data(arrow.body(self.ast)) {
+                ArrowFunctionBodyData::FunctionBody(body) => {
+                    if !body.directives(self.ast).is_empty() {
+                        return Err(());
+                    }
+                    for id in body.body(self.ast).iter() {
+                        let stmt = self.ast.get_node_in_sub_range(id);
+                        self.visit_stmt(stmt, saved_bindings_len, fn_entry_fn_count)?;
+                    }
+                    Ok(())
+                }
+                ArrowFunctionBodyData::Expr(expr) => self.visit_expr(expr),
+            }
+        })();
+
+        self.bindings.truncate(saved_bindings_len);
+        self.fn_depth = saved_fn_depth;
+        self.scope_depth = saved_scope_depth;
+        self.loop_depth = saved_loop_depth;
+        self.has_outer_locals = saved_has_outer_locals;
+        res
+    }
+
+    fn visit_stmt(
+        &mut self,
+        mut stmt: Stmt<B>,
+        scope_binding_start: usize,
+        scope_entry_fn_count: usize,
+    ) -> Result<(), ()> {
+        loop {
+            match self.ast.stmt_data(stmt) {
+                StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => return Ok(()),
+                StmtData::ExpressionStatement(es) => {
+                    return self.visit_expr(es.expression(self.ast));
+                }
+                StmtData::Declaration(decl) => match self.ast.decl_data(decl) {
+                    DeclData::VariableDeclaration(vd) => {
+                        return self.visit_var_decl(vd, scope_binding_start, scope_entry_fn_count);
+                    }
+                    _ => return Err(()),
+                },
+                StmtData::BlockStatement(block) => {
+                    let saved_len = self.bindings.len();
+                    let entry_fn_count = self.fn_count;
+                    self.scope_depth += 1;
+                    let mut res = Ok(());
+                    for id in block.body(self.ast).iter() {
+                        let s = self.ast.get_node_in_sub_range(id);
+                        if self.visit_stmt(s, saved_len, entry_fn_count).is_err() {
+                            res = Err(());
+                            break;
+                        }
+                    }
+                    self.bindings.truncate(saved_len);
+                    self.scope_depth -= 1;
+                    return res;
+                }
+                StmtData::IfStatement(ifs) => {
+                    self.visit_expr(ifs.test(self.ast))?;
+                    self.visit_stmt(
+                        ifs.consequent(self.ast),
+                        scope_binding_start,
+                        scope_entry_fn_count,
+                    )?;
+                    if let Some(alt) = ifs.alternate(self.ast) {
+                        stmt = alt;
+                    } else {
+                        return Ok(());
+                    }
+                }
+                StmtData::ForStatement(f) => {
+                    let saved_len = self.bindings.len();
+                    let entry_fn_count = self.fn_count;
+                    self.scope_depth += 1;
+                    let res = (|| {
+                        if let Some(init) = f.init(self.ast) {
+                            match self.ast.for_statement_init_data(init) {
+                                ForStatementInitData::VariableDeclaration(vd) => {
+                                    self.visit_var_decl(vd, saved_len, entry_fn_count)?;
+                                }
+                                ForStatementInitData::Expr(e) => self.visit_expr(e)?,
+                            }
+                        }
+                        if let Some(test) = f.test(self.ast) {
+                            self.visit_expr(test)?;
+                        }
+                        if let Some(update) = f.update(self.ast) {
+                            self.visit_expr(update)?;
+                        }
+                        self.loop_depth += 1;
+                        let body_res = self.visit_stmt(f.body(self.ast), saved_len, entry_fn_count);
+                        self.loop_depth -= 1;
+                        body_res
+                    })();
+                    self.bindings.truncate(saved_len);
+                    self.scope_depth -= 1;
+                    return res;
+                }
+                StmtData::WhileStatement(w) => {
+                    self.visit_expr(w.test(self.ast))?;
+                    self.loop_depth += 1;
+                    let res = self.visit_stmt(
+                        w.body(self.ast),
+                        scope_binding_start,
+                        scope_entry_fn_count,
+                    );
+                    self.loop_depth -= 1;
+                    return res;
+                }
+                StmtData::DoWhileStatement(dw) => {
+                    self.loop_depth += 1;
+                    let res = self.visit_stmt(
+                        dw.body(self.ast),
+                        scope_binding_start,
+                        scope_entry_fn_count,
+                    );
+                    self.loop_depth -= 1;
+                    res?;
+                    return self.visit_expr(dw.test(self.ast));
+                }
+                StmtData::ReturnStatement(ret) => {
+                    if self.fn_depth == 0 {
+                        return Err(());
+                    }
+                    if let Some(arg) = ret.argument(self.ast) {
+                        return self.visit_expr(arg);
+                    }
+                    return Ok(());
+                }
+                StmtData::ThrowStatement(t) => {
+                    return self.visit_expr(t.argument(self.ast));
+                }
+                StmtData::BreakStatement(brk) => {
+                    if brk.label(self.ast).is_some() || self.loop_depth == 0 {
+                        return Err(());
+                    }
+                    return Ok(());
+                }
+                StmtData::ContinueStatement(cont) => {
+                    if cont.label(self.ast).is_some() || self.loop_depth == 0 {
+                        return Err(());
+                    }
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    #[inline]
+    fn visit_member(&mut self, mem: MemberExpression<B>) -> Result<(), ()> {
+        if mem.computed(self.ast) {
+            self.visit_expr(mem.object(self.ast))?;
+            match self.ast.property_key_data(mem.property(self.ast)) {
+                PropertyKeyData::Expr(e) => self.visit_expr(e),
+                PropertyKeyData::IdentifierName(_) => Err(()),
+            }
+        } else {
+            if !matches!(
+                self.ast.property_key_data(mem.property(self.ast)),
+                PropertyKeyData::IdentifierName(_)
+            ) {
+                return Err(());
+            }
+            self.visit_expr(mem.object(self.ast))
+        }
+    }
+
+    #[inline]
+    fn visit_simple_assign_target(&mut self, target: SimpleAssignmentTarget<B>) -> Result<(), ()> {
+        match self.ast.simple_assignment_target_data(target) {
+            SimpleAssignmentTargetData::IdentifierReference(ident) => {
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                self.record_write_ref(name)
+            }
+            SimpleAssignmentTargetData::MemberExpression(mem) => self.visit_member(mem),
+            _ => Err(()),
+        }
+    }
+
+    fn visit_expr(&mut self, mut expr: Expr<B>) -> Result<(), ()> {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::BigIntLiteral(_) => return Ok(()),
+                ExprData::IdentifierReference(ident) => {
+                    if self.has_outer_locals {
+                        let name = self.ast.get_utf8(ident.name(self.ast));
+                        return self.record_read_ref(name);
+                    }
+                    return Ok(());
+                }
+                ExprData::BinaryExpression(bin) => {
+                    self.visit_expr(bin.left(self.ast))?;
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    self.visit_expr(log.left(self.ast))?;
+                    expr = log.right(self.ast);
+                }
+                ExprData::UnaryExpression(un) => {
+                    if un.operator(self.ast) == UnaryOperator::Delete {
+                        return Err(());
+                    }
+                    expr = un.argument(self.ast);
+                }
+                ExprData::UpdateExpression(upd) => {
+                    return self.visit_simple_assign_target(upd.argument(self.ast));
+                }
+                ExprData::AssignmentExpression(assign) => {
+                    let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+                        self.ast.assignment_target_data(assign.left(self.ast))
+                    else {
+                        return Err(());
+                    };
+                    self.visit_simple_assign_target(simple)?;
+                    expr = assign.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    self.visit_expr(cond.test(self.ast))?;
+                    self.visit_expr(cond.consequent(self.ast))?;
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::ParenthesizedExpression(p) => {
+                    expr = p.expression(self.ast);
+                }
+                ExprData::ChainExpression(c) => {
+                    expr = c.expression(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        self.visit_expr(mem.object(self.ast))?;
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => expr = e,
+                            PropertyKeyData::IdentifierName(_) => return Err(()),
+                        }
+                    } else {
+                        if !matches!(
+                            self.ast.property_key_data(mem.property(self.ast)),
+                            PropertyKeyData::IdentifierName(_)
+                        ) {
+                            return Err(());
+                        }
+                        expr = mem.object(self.ast);
+                    }
+                }
+                ExprData::CallExpression(call) => {
+                    let args = call.arguments(self.ast);
+                    if args.is_empty() {
+                        expr = call.callee(self.ast);
+                    } else {
+                        self.visit_expr(call.callee(self.ast))?;
+                        for id in args.iter() {
+                            let arg = self.ast.get_node_in_sub_range(id);
+                            match self.ast.argument_data(arg) {
+                                ArgumentData::Expr(e) => self.visit_expr(e)?,
+                                ArgumentData::SpreadElement(sp) => {
+                                    self.visit_expr(sp.argument(self.ast))?;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                ExprData::NewExpression(new_expr) => {
+                    let args = new_expr.arguments(self.ast);
+                    if args.is_empty() {
+                        expr = new_expr.callee(self.ast);
+                    } else {
+                        self.visit_expr(new_expr.callee(self.ast))?;
+                        for id in args.iter() {
+                            let arg = self.ast.get_node_in_sub_range(id);
+                            match self.ast.argument_data(arg) {
+                                ArgumentData::Expr(e) => self.visit_expr(e)?,
+                                ArgumentData::SpreadElement(sp) => {
+                                    self.visit_expr(sp.argument(self.ast))?;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                ExprData::ArrayExpression(arr) => {
+                    for id in arr.elements(self.ast).iter() {
+                        if let Some(arg) = self.ast.get_node_in_sub_range(id) {
+                            match self.ast.argument_data(arg) {
+                                ArgumentData::Expr(e) => self.visit_expr(e)?,
+                                ArgumentData::SpreadElement(sp) => {
+                                    self.visit_expr(sp.argument(self.ast))?;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                ExprData::ObjectExpression(obj) => {
+                    for id in obj.properties(self.ast).iter() {
+                        let prop = self.ast.get_node_in_sub_range(id);
+                        match self.ast.object_property_kind_data(prop) {
+                            ObjectPropertyKindData::SpreadElement(sp) => {
+                                self.visit_expr(sp.argument(self.ast))?;
+                            }
+                            ObjectPropertyKindData::ObjectProperty(p) => {
+                                if p.computed(self.ast) {
+                                    match self.ast.property_key_data(p.key(self.ast)) {
+                                        PropertyKeyData::Expr(e) => self.visit_expr(e)?,
+                                        PropertyKeyData::IdentifierName(_) => return Err(()),
+                                    }
+                                } else if !p.method(self.ast)
+                                    && !p.shorthand(self.ast)
+                                    && p.kind(self.ast) == PropertyKind::Init
+                                {
+                                    match self.ast.property_key_data(p.key(self.ast)) {
+                                        PropertyKeyData::IdentifierName(ident)
+                                            if self.ast.get_utf8(ident.name(self.ast))
+                                                == "__proto__" =>
+                                        {
+                                            return Err(());
+                                        }
+                                        PropertyKeyData::Expr(e) => {
+                                            if let ExprData::StringLiteral(s) =
+                                                self.ast.expr_data(e)
+                                                && self.ast.get_wtf8(s.value(self.ast)).as_bytes()
+                                                    == b"__proto__"
+                                            {
+                                                return Err(());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                self.visit_expr(p.value(self.ast))?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                ExprData::SequenceExpression(seq) => {
+                    for id in seq.expressions(self.ast).iter() {
+                        let e = self.ast.get_node_in_sub_range(id);
+                        self.visit_expr(e)?;
+                    }
+                    return Ok(());
+                }
+                ExprData::TemplateLiteral(tpl) => {
+                    for id in tpl.expressions(self.ast).iter() {
+                        let e = self.ast.get_node_in_sub_range(id);
+                        self.visit_expr(e)?;
+                    }
+                    return Ok(());
+                }
+                ExprData::TaggedTemplateExpression(tagged) => {
+                    self.visit_expr(tagged.tag(self.ast))?;
+                    for id in tagged.quasi(self.ast).expressions(self.ast).iter() {
+                        let e = self.ast.get_node_in_sub_range(id);
+                        self.visit_expr(e)?;
+                    }
+                    return Ok(());
+                }
+                ExprData::Function(func) => return self.visit_function(func, false),
+                ExprData::ArrowFunctionExpression(arrow) => return self.visit_arrow(arrow),
+                _ => return Err(()),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -631,7 +1373,7 @@ struct KnownFunctionsMaps<'a> {
 /// Top-level immutable function table stored inline for up to
 /// [`SMALL_LINEAR_THRESHOLD`] entries before spilling into hash maps.
 struct KnownFunctions<'a> {
-    inline: [(SymbolId, &'a str, u32); SMALL_LINEAR_THRESHOLD],
+    inline: [(Option<SymbolId>, &'a str, u32); SMALL_LINEAR_THRESHOLD],
     len: usize,
     overflow: Option<Box<KnownFunctionsMaps<'a>>>,
 }
@@ -640,7 +1382,7 @@ impl<'a> KnownFunctions<'a> {
     #[inline]
     fn new() -> Self {
         Self {
-            inline: [(SymbolId::from_usize(0), "", 0); SMALL_LINEAR_THRESHOLD],
+            inline: [(None, "", 0); SMALL_LINEAR_THRESHOLD],
             len: 0,
             overflow: None,
         }
@@ -651,9 +1393,11 @@ impl<'a> KnownFunctions<'a> {
         self.len == 0
     }
 
-    fn insert(&mut self, sym_id: SymbolId, name: &'a str, proto_id: u32) {
+    fn insert(&mut self, sym_id: Option<SymbolId>, name: &'a str, proto_id: u32) {
         if let Some(maps) = self.overflow.as_deref_mut() {
-            maps.by_sym.insert(sym_id, proto_id);
+            if let Some(sid) = sym_id {
+                maps.by_sym.insert(sid, proto_id);
+            }
             maps.by_name.insert(name, proto_id);
             return;
         }
@@ -673,14 +1417,18 @@ impl<'a> KnownFunctions<'a> {
 
     #[cold]
     #[inline(never)]
-    fn spill(&mut self, sym_id: SymbolId, name: &'a str, proto_id: u32) {
+    fn spill(&mut self, sym_id: Option<SymbolId>, name: &'a str, proto_id: u32) {
         let mut by_sym = FxHashMap::with_capacity_and_hasher(self.len + 1, Default::default());
         let mut by_name = FxHashMap::with_capacity_and_hasher(self.len + 1, Default::default());
         for &(s, n, p) in &self.inline[..self.len] {
-            by_sym.insert(s, p);
+            if let Some(sid) = s {
+                by_sym.insert(sid, p);
+            }
             by_name.insert(n, p);
         }
-        by_sym.insert(sym_id, proto_id);
+        if let Some(sid) = sym_id {
+            by_sym.insert(sid, proto_id);
+        }
         by_name.insert(name, proto_id);
         self.overflow = Some(Box::new(KnownFunctionsMaps { by_sym, by_name }));
     }
@@ -691,7 +1439,7 @@ impl<'a> KnownFunctions<'a> {
             maps.by_sym.get(&sym_id).copied()
         } else {
             for &(s, _, proto_id) in self.inline[..self.len].iter().rev() {
-                if s == sym_id {
+                if s == Some(sym_id) {
                     return Some(proto_id);
                 }
             }
@@ -774,9 +1522,20 @@ impl<'a> ConstGlobals<'a> {
     }
 }
 
+enum SemanticData<'a, 's> {
+    Fast {
+        captured: &'s [NodeId],
+        top_fns: &'s [FastTopFn<'a>],
+    },
+    Full {
+        semantic: &'s Semantic<'a>,
+        captured: CapturedSymbols,
+    },
+}
+
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
-    semantic: &'s Semantic<'a>,
+    semantic: SemanticData<'a, 's>,
     strings: Vec<String>,
     string_map: FxHashMap<Cow<'a, str>, u32>,
     constants: Vec<ConstValue>,
@@ -786,8 +1545,6 @@ struct ModuleCompiler<'a, 's, B> {
     fn_stack: Vec<FunctionBuilder<'a, B>>,
     recycled_locals: Vec<LocalBinding<'a>>,
     recycled_loops: Vec<LoopContext<'a>>,
-    /// Symbols that are captured by an inner function and must live in upvalue cells.
-    captured_symbols: CapturedSymbols,
     /// Whether the program contains any hoisting `var` declaration.
     has_any_var: bool,
     /// Number of function scopes in the semantic model (capacity hint).
@@ -815,6 +1572,38 @@ struct ModuleCompiler<'a, 's, B> {
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
+    fn new_fast(
+        ast: &'a Ast<'a, B>,
+        semantic: SemanticData<'a, 's>,
+        fn_scope_count: usize,
+    ) -> Self {
+        Self {
+            ast,
+            semantic,
+            strings: Vec::with_capacity(16),
+            string_map: FxHashMap::default(),
+            constants: Vec::new(),
+            const_map: FxHashMap::default(),
+            functions: Vec::with_capacity(1 + fn_scope_count),
+            template_sites: Vec::new(),
+            fn_stack: Vec::with_capacity((fn_scope_count + 1).min(4)),
+            recycled_locals: Vec::new(),
+            recycled_loops: Vec::new(),
+            has_any_var: false,
+            fn_scope_count,
+            known_functions: KnownFunctions::new(),
+            const_globals: ConstGlobals::new(),
+            private_scopes: Vec::new(),
+            next_private_slot: 1,
+            is_module: false,
+            imported_bindings: FxHashMap::default(),
+            exported_locals: FxHashMap::default(),
+            next_ns_id: 0,
+            next_synth_id: 0,
+            module_deps: Vec::new(),
+        }
+    }
+
     fn new(ast: &'a Ast<'a, B>, semantic: &'s Semantic<'a>, is_module: bool) -> Self {
         let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
         let fn_scope_count = semantic
@@ -823,7 +1612,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .count();
         Self {
             ast,
-            semantic,
+            semantic: SemanticData::Full {
+                semantic,
+                captured: captured_symbols,
+            },
             strings: Vec::with_capacity(16),
             string_map: FxHashMap::default(),
             constants: Vec::new(),
@@ -833,7 +1625,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             fn_stack: Vec::with_capacity((fn_scope_count + 1).min(4)),
             recycled_locals: Vec::new(),
             recycled_loops: Vec::new(),
-            captured_symbols,
             has_any_var,
             fn_scope_count,
             known_functions: KnownFunctions::new(),
@@ -858,11 +1649,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     #[inline]
     fn is_captured(&self, raw_id: NodeId) -> bool {
-        !self.captured_symbols.is_empty()
-            && self
-                .semantic
-                .symbol_of(raw_id)
-                .is_some_and(|s| self.captured_symbols.contains(s))
+        match &self.semantic {
+            SemanticData::Fast { captured, .. } => {
+                !captured.is_empty() && captured.contains(&raw_id)
+            }
+            SemanticData::Full { semantic, captured } => {
+                !captured.is_empty()
+                    && semantic
+                        .symbol_of(raw_id)
+                        .is_some_and(|s| captured.contains(s))
+            }
+        }
     }
 
     fn push_builder(
@@ -1163,16 +1960,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let proto_id = self.reserve_proto();
 
                 // Eligible for CallKnown if script top-level & never written to.
-                if !self.is_module
-                    && let Some(sym_id) = self.semantic.symbol_of(id.node_id().into_raw())
-                {
-                    let never_reassigned = self
-                        .semantic
-                        .uses(sym_id)
-                        .iter()
-                        .all(|&r| !self.semantic.reference(r).flags.is_write());
-                    if never_reassigned && !func.generator(self.ast) && !func.r#async(self.ast) {
-                        self.known_functions.insert(sym_id, name, proto_id);
+                if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
+                    match &self.semantic {
+                        SemanticData::Fast { top_fns, .. } => {
+                            if top_fns.iter().any(|tf| !tf.written && tf.name == name) {
+                                self.known_functions.insert(None, name, proto_id);
+                            }
+                        }
+                        SemanticData::Full { semantic, .. } => {
+                            if let Some(sym_id) = semantic.symbol_of(id.node_id().into_raw()) {
+                                let never_reassigned = semantic
+                                    .uses(sym_id)
+                                    .iter()
+                                    .all(|&r| !semantic.reference(r).flags.is_write());
+                                if never_reassigned {
+                                    self.known_functions.insert(Some(sym_id), name, proto_id);
+                                }
+                            }
+                        }
                     }
                 }
                 hoisted_fns.push((func, proto_id, name, default_export_name));
@@ -5874,15 +6679,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         {
             let name = self.ast.get_utf8(ident.name(self.ast));
             if self.resolve_variable(name).is_none() {
-                let known_proto = self
-                    .semantic
-                    .reference_of(ident.node_id().into_raw())
-                    .and_then(|rid| {
-                        self.semantic
-                            .reference_candidates(rid)
-                            .find_map(|sid| self.known_functions.get_by_sym(sid))
-                    })
-                    .or_else(|| self.known_functions.get_by_name(name));
+                let known_proto = match &self.semantic {
+                    SemanticData::Fast { .. } => self.known_functions.get_by_name(name),
+                    SemanticData::Full { semantic, .. } => semantic
+                        .reference_of(ident.node_id().into_raw())
+                        .and_then(|rid| {
+                            semantic
+                                .reference_candidates(rid)
+                                .find_map(|sid| self.known_functions.get_by_sym(sid))
+                        })
+                        .or_else(|| self.known_functions.get_by_name(name)),
+                };
                 if let Some(proto_id) = known_proto {
                     let save = self.cur().next_reg;
                     let argc = args.len() as u16;
@@ -6556,5 +7363,225 @@ mod tests {
         let overflow = compile(&overflow_capture_src());
         assert!(overflow.functions[1].num_local_cells >= 1);
         assert_eq!(overflow.functions[2].upvalues.len(), 1);
+    }
+
+    #[test]
+    fn fast_analysis_matches_full_semantic_bytecode() {
+        fn compile_full_semantic(source: &str) -> Result<CompiledModule, CompileError> {
+            let mut module = with_parser_allocator(|allocator| {
+                let options = Options {
+                    source_type: SourceType::Script,
+                    lang: Lang::Js,
+                    preserve_parens: false,
+                    comments: CommentMode::None,
+                    decode_jsx_html_entities: false,
+                };
+                let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+                if !parsed.diagnostics.is_empty() {
+                    return Err(CompileError {
+                        message: "SyntaxError".to_owned(),
+                    });
+                }
+                let sem_ret = swc_next_ecma_semantic::analyze(
+                    &parsed.ast,
+                    AnalyzeOptions {
+                        check_syntax: SyntaxChecks::all(),
+                    },
+                );
+                if !sem_ret.diagnostics.is_empty() {
+                    return Err(CompileError {
+                        message: "SyntaxError".to_owned(),
+                    });
+                }
+                let semantic = sem_ret.semantic.semantic();
+                parsed.ast.with(|ast| {
+                    let mut ctx = ModuleCompiler::new(ast, semantic, false);
+                    ctx.compile_program(ast.root_program())?;
+                    Ok(ctx.finish())
+                })
+            })?;
+            optimize_module(&mut module);
+            Ok(module)
+        }
+
+        fn used_fast_path(source: &str) -> bool {
+            with_parser_allocator(|allocator| {
+                let options = Options {
+                    source_type: SourceType::Script,
+                    lang: Lang::Js,
+                    preserve_parens: false,
+                    comments: CommentMode::None,
+                    decode_jsx_html_entities: false,
+                };
+                let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+                parsed.diagnostics.is_empty()
+                    && parsed
+                        .ast
+                        .with(|ast| fast_analyze_script(allocator, ast).is_ok())
+            })
+        }
+
+        fn assert_parity(source: &str, expect_fast: bool) {
+            assert_eq!(used_fast_path(source), expect_fast);
+            let actual = crate::encode_module(&compile_source(source, "parity.js").unwrap());
+            let expected = crate::encode_module(&compile_full_semantic(source).unwrap());
+            assert_eq!(actual, expected);
+        }
+
+        assert_parity(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(10);",
+            true,
+        );
+
+        assert_parity(
+            "function counter() { let c = 0; return function () { c += 1; return c; }; }\nconst next = counter();\nnext();",
+            true,
+        );
+
+        assert_parity(
+            "function outer(a) { let b = a + 1; return () => () => a + b; }\nouter(3)()();",
+            true,
+        );
+
+        assert_parity(
+            "function f(x) { return x + 1; }\nf = (x) => x + 2;\nf(1);",
+            true,
+        );
+
+        assert_parity(
+            "function f(x) { return x + 1; }\nfunction g() { f = (x) => x + 2; }\ng();\nf(1);",
+            true,
+        );
+
+        assert_parity(
+            "function f(x) { return x + 1; }\nfunction g() { let f = 0; f = 2; return f; }\nf(g());",
+            true,
+        );
+
+        assert_parity(
+            "function f(x) { return x + 1; }\n{ let f = 0; f = 2; }\nf(1);",
+            true,
+        );
+
+        assert_parity("{ let x = 1; const g = () => x + 1; g(); }", true);
+
+        assert_parity(
+            "function f() { let g; for (let i = 0; i < 3; i++) { g = () => i; } return g(); }\nf();",
+            true,
+        );
+
+        assert_parity(
+            "function f() { const g = () => x; let x = 1; return g(); }\nf();",
+            false,
+        );
+
+        assert_parity(
+            "function f() { const g = () => x, x = 1; return g(); }\nf();",
+            false,
+        );
+
+        assert_parity("{ const g = () => x; let x = 1; g(); }", false);
+
+        assert_parity("'use strict';\nfunction f(x) { return x; }\nf(1);", false);
+
+        assert_parity("const o = { __proto__: null };\no;", false);
+    }
+
+    #[test]
+    fn fast_analysis_preserves_semantic_syntax_errors() {
+        fn is_err(source: &str) -> bool {
+            compile_source(source, "err.js").is_err()
+        }
+
+        assert!(is_err("let a = 1; let a = 2;"));
+
+        assert!(is_err("function f() {} let f = 1;"));
+
+        assert!(is_err("let f = 1; function f() {}"));
+
+        assert!(is_err("function f(a) { let a = 1; }"));
+
+        assert!(is_err("let let = 1;"));
+
+        assert!(is_err("break;"));
+
+        assert!(is_err("continue;"));
+
+        assert!(is_err(
+            "for (let i = 0; i < 1; i++) { const f = () => { break; }; }"
+        ));
+
+        assert!(is_err(
+            "for (let i = 0; i < 1; i++) { const f = function () { continue; }; }"
+        ));
+
+        assert!(is_err("const o = { __proto__: 1, __proto__: 2 };"));
+
+        assert!(is_err("const o = { '\\u005f_proto__': 1, __proto__: 2 };"));
+
+        assert!(is_err("'use strict'; var eval = 1;"));
+
+        assert!(is_err("function f() { 'use strict'; return 012; }"));
+
+        assert!(is_err("const re = /[/;"));
+
+        assert!(is_err("function f() { return super.x; }"));
+
+        assert!(is_err("const f = (a, a) => a;"));
+    }
+
+    #[test]
+    fn tls_allocator_recovers_after_errors_large_scripts_and_concurrency() {
+        fn large_script(stmts: usize) -> String {
+            let mut src = String::with_capacity(stmts * 32);
+            src.push_str("function run() {\nlet s = 0;\n");
+            for i in 0..stmts {
+                src.push_str(&format!("s = s + {i};\n"));
+            }
+            src.push_str("return s;\n}\nrun();");
+            src
+        }
+
+        for _ in 0..8 {
+            assert!(compile_source("let a = 1; let a = 2;", "dup.js").is_err());
+            assert!(compile_source("function ( {", "parse.js").is_err());
+            let ok = compile_source("function add(a, b) { return a + b; }\nadd(1, 2);", "ok.js")
+                .unwrap();
+            assert_eq!(ok.functions.len(), 2);
+        }
+
+        let big = compile_source(&large_script(12_000), "large.js").unwrap();
+        assert_eq!(big.functions.len(), 2);
+        let retained = PARSER_ALLOC.with(|cell| cell.borrow().allocated_bytes());
+        assert!(retained <= MAX_RETAINED_ALLOCATOR_BYTES);
+
+        let nested = with_parser_allocator(|_| {
+            compile_source(
+                "function outer(x) { return () => x + 1; }\nouter(41)();",
+                "reentrant.js",
+            )
+            .unwrap()
+        });
+        assert_eq!(nested.functions.len(), 3);
+        assert_eq!(nested.functions[1].num_local_cells, 1);
+
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let src = format!(
+                            "function f(n) {{ let s = {i}; return () => s + n + {t}; }}\nf(1)();"
+                        );
+                        let m = compile_source(&src, "thread.js").unwrap();
+                        assert_eq!(m.functions.len(), 3);
+                        assert_eq!(m.functions[1].num_local_cells, 2);
+                        assert_eq!(m.functions[2].upvalues.len(), 2);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

@@ -266,6 +266,37 @@ mod object_tests {
         let do_while = emit("let i = 0; do { const o = { a: i }; i++; } while (i < 10);");
         assert!(has_symbol(&do_while, "sje_rt_gc_safepoint"));
     }
+
+    #[test]
+    fn fused_object_literal_symbols() {
+        let lit1 = emit("function f(a) { return { a: a }; }\nf(1);");
+        assert!(has_symbol(&lit1, "sje_rt_new_object_lit_1"));
+        assert!(!has_symbol(&lit1, "sje_rt_new_object"));
+        assert!(!has_symbol(&lit1, "sje_rt_define_own_prop"));
+
+        let lit2 = emit("function f(a, b) { return { a: a, b: b }; }\nf(1, 2);");
+        assert!(has_symbol(&lit2, "sje_rt_new_object_lit_2"));
+        assert!(!has_symbol(&lit2, "sje_rt_new_object"));
+        assert!(!has_symbol(&lit2, "sje_rt_define_own_prop"));
+
+        let lit3 = emit(
+            "function records(n) { const list = []; for (let i = 0; i < n; i++) list.push({ id: i, name: 'item' + i, score: i % 97 }); return list.length; }\nrecords(10);",
+        );
+        assert!(has_symbol(&lit3, "sje_rt_new_object_lit_3"));
+        assert!(!has_symbol(&lit3, "sje_rt_new_object"));
+        assert!(!has_symbol(&lit3, "sje_rt_define_own_prop"));
+
+        let lit4 =
+            emit("function f(a, b, c, d) { return { a: a, b: b, c: c, d: d }; }\nf(1, 2, 3, 4);");
+        assert!(has_symbol(&lit4, "sje_rt_new_object_lit_4"));
+        assert!(!has_symbol(&lit4, "sje_rt_new_object"));
+        assert!(!has_symbol(&lit4, "sje_rt_define_own_prop"));
+
+        let lit5 = emit("function f(a) { return { a: a, b: 1, c: 2, d: 3, e: 4 }; }\nf(0);");
+        assert!(!has_symbol(&lit5, "sje_rt_new_object_lit_4"));
+        assert!(has_symbol(&lit5, "sje_rt_new_object"));
+        assert!(has_symbol(&lit5, "sje_rt_define_own_prop"));
+    }
 }
 
 #[cfg(all(test, feature = "jit"))]
@@ -3073,6 +3104,102 @@ mod tests {
         assert_eq!(out, "499:s499");
         assert!(heap.gc_collections > 0);
         assert!(heap.objects_len() < 1000);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn fused_object_literal_parity_and_gc() {
+        let (vm, aot) = run_both_native(
+            "function f(a, b, c, d) { const o1 = { a: a }; const o2 = { a: a, b: b }; const o3 = { a: a, b: b, c: c }; const o4 = { a: a, b: b, c: c, d: d }; return [JSON.stringify(o1), JSON.stringify(o2), JSON.stringify(o3), JSON.stringify(o4)].join('|'); }\nf(1, 'two', true, null);",
+        );
+        assert_eq!(
+            vm,
+            "{\"a\":1}|{\"a\":1,\"b\":\"two\"}|{\"a\":1,\"b\":\"two\",\"c\":true}|{\"a\":1,\"b\":\"two\",\"c\":true,\"d\":null}"
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function records(n) { const list = []; for (let i = 0; i < n; i++) list.push({ id: i, name: 'item' + i, score: i % 97 }); let total = 0; for (let i = 0; i < list.length; i++) total += list[i].score; return total + ':' + list[n - 1].name + ':' + Object.keys(list[0]).join(','); }\nrecords(250);",
+        );
+        assert_eq!(vm, "10852:item249:id,name,score");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(x) { const o = { a: x, b: x + 1, c: x + 2, d: x + 3 }; o.e = x + 4; o.b = 99; return JSON.stringify(o); }\nf(10);",
+        );
+        assert_eq!(vm, "{\"a\":10,\"b\":99,\"c\":12,\"d\":13,\"e\":14}");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { return [JSON.stringify({ a: 1, a: 2 }), JSON.stringify({ a: 1, b: 2, a: 3 }), JSON.stringify({ a: 1, b: 2, c: 3, a: 4 })].join('|'); }\nf();",
+        );
+        assert_eq!(vm, "{\"a\":2}|{\"a\":3,\"b\":2}|{\"a\":4,\"b\":2,\"c\":3}");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(k) { return [JSON.stringify({ a: 1, [k]: 2, b: 3 }), JSON.stringify({ [k]: 4, a: 5 })].join('|'); }\nf('mid');",
+        );
+        assert_eq!(vm, "{\"a\":1,\"mid\":2,\"b\":3}|{\"mid\":4,\"a\":5}");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { const o1 = { get x() { return 10; }, x: 20, y: 3 }; const o2 = { a: 4, get b() { return this.a + 5; } }; const o3 = { a: 1, set b(v) { this.a = v; } }; o3.b = 7; return [o1.x, o1.y, o2.b, o3.a].join(','); }\nf();",
+        );
+        assert_eq!(vm, "20,3,9,7");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { const p = { inherited: 42 }; const o1 = { __proto__: p, a: 1 }; const o2 = { a: 2, __proto__: p }; return [o1.a, o1.inherited, o2.a, o2.inherited].join(','); }\nf();",
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { const src = { b: 2, c: 3 }; const o1 = { ...src, a: 1 }; const o2 = { a: 1, ...src }; const o3 = { a: 1, b: 9, ...src }; return [JSON.stringify(o1), JSON.stringify(o2), JSON.stringify(o3)].join('|'); }\nf();",
+        );
+        assert_eq!(
+            vm,
+            "{\"b\":2,\"c\":3,\"a\":1}|{\"a\":1,\"b\":2,\"c\":3}|{\"a\":1,\"b\":2,\"c\":3}"
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(i) { const o = { a: {}, b: { x: i, y: i + 1 }, c: [i, i + 2] }; return JSON.stringify(o); }\nf(5);",
+        );
+        assert_eq!(vm, "{\"a\":{},\"b\":{\"x\":5,\"y\":6},\"c\":[5,7]}");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function f() { return { a: 1, b: missingGlobal, c: 3 }; }\nf(); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (is_err, output) = run_aot_native_err(
+            "function boom() { console.log('boom'); throw new Error('fail'); }\nfunction f() { return { a: 1, b: boom(), c: (console.log('after_c'), 3) }; }\nf(); console.log('after');",
+        );
+        assert!(is_err);
+        assert_eq!(output, vec!["boom".to_owned()]);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function records(n) { const list = []; for (let i = 0; i < n; i++) list.push({ id: i, name: 'item' + i, score: i % 97 }); return list[n - 1].id + ':' + list[n - 1].name + ':' + list[n - 1].score; }\nrecords(120);",
+            1,
+        );
+        assert_eq!(out, "119:item119:22");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function churn(i) { const tmp = []; for (let j = 0; j < 32; j++) tmp.push({ k: j }); return 'c' + i; }\nfunction build(n) { const out = []; for (let i = 0; i < n; i++) { const first = { tag: 't' + i }; out.push({ a: first, b: churn(i), c: { v: i * 2 } }); } return out[n - 1].a.tag + ':' + out[n - 1].b + ':' + out[n - 1].c.v; }\nbuild(25);",
+        );
+        assert_eq!(out, "t24:c24:48");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function build(x) { const o = { a: 's' + 42, b: x + 1, c: { ok: true } }; return o.a + ':' + o.b + ':' + o.c.ok; }\nconst trigger = { valueOf() { const tmp = []; for (let i = 0; i < 64; i++) tmp.push({ k: i }); return eval('9'); } };\nbuild(trigger);",
+        );
+        assert_eq!(out, "s42:10:true");
+        assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
 }

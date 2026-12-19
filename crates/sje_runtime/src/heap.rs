@@ -436,9 +436,9 @@ impl JsObject {
     fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
         Self::new_inline_with_shape(
             prototype,
-            ShapeTable::EMPTY_SHAPE_ID,
             inline_block,
             slots_ptr,
+            ShapeTable::EMPTY_SHAPE_ID,
             0,
         )
     }
@@ -446,9 +446,9 @@ impl JsObject {
     #[inline(always)]
     fn new_inline_with_shape(
         prototype: Option<ObjId>,
-        shape_id: u32,
         inline_block: u32,
         slots_ptr: *mut JsValue,
+        shape_id: u32,
         slot_len: u8,
     ) -> Self {
         Self {
@@ -1798,7 +1798,7 @@ impl Heap {
     ) -> ObjId {
         debug_assert!(values.len() <= INLINE_SLOT_CAP);
         debug_assert_eq!(self.shapes.get(shape_id).keys.len(), values.len());
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
         // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
@@ -1807,10 +1807,56 @@ impl Heap {
         }
         let obj = JsObject::new_inline_with_shape(
             prototype,
-            shape_id,
             block_id,
             slots_ptr,
+            shape_id,
             values.len() as u8,
+        );
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            ObjId(slot)
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            id
+        }
+    }
+
+    /// Allocates a new plain fast-shape object with `N` (`1 <= N <= 4`)
+    /// distinct interned string keys and initial property values in one shot.
+    ///
+    /// Caller must guarantee `1 <= N <= INLINE_SLOT_CAP` and that all `keys`
+    /// are distinct interned `StrId`s.
+    #[inline]
+    pub fn alloc_object_inline_lit<const N: usize>(
+        &mut self,
+        keys: [StrId; N],
+        values: [JsValue; N],
+    ) -> ObjId {
+        debug_assert!((1..=INLINE_SLOT_CAP).contains(&N));
+        let shape_id = self.shapes.resolve_literal_shape(keys);
+        self.charge_alloc::<JsObject>(0);
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `slots_ptr` points to a freshly allocated `INLINE_SLOT_CAP`
+        // slot block and `N <= INLINE_SLOT_CAP`.
+        unsafe {
+            for (i, &val) in values.iter().enumerate() {
+                slots_ptr.add(i).write(val);
+            }
+        }
+        let obj = JsObject::new_inline_with_shape(
+            Some(self.protos.object_proto),
+            block_id,
+            slots_ptr,
+            shape_id,
+            N as u8,
         );
         let view = FastObjectView {
             slots: slots_ptr.cast::<u64>(),
@@ -1873,7 +1919,6 @@ impl Heap {
         }
         Some(shape_id)
     }
-
     /// Allocates a new object pre-sized for `cap` properties.
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
