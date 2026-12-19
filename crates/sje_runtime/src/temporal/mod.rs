@@ -10,12 +10,14 @@ pub mod fields;
 pub mod getters;
 pub mod instant;
 pub mod math;
+pub mod month_day;
 pub mod now;
 pub mod parse;
 pub mod plain_date;
 pub mod plain_date_time;
 pub mod plain_time;
 pub mod tz;
+pub mod year_month;
 
 use sje_value::{JsValue, ObjId};
 
@@ -83,6 +85,8 @@ pub fn install_temporal(heap: &mut Heap) {
     plain_date_time::install(heap, ns);
     plain_date::install(heap, ns);
     plain_time::install(heap, ns);
+    year_month::install(heap, ns);
+    month_day::install(heap, ns);
     duration::install(heap, ns);
     now::install(heap, ns);
     let key = heap.intern("Temporal");

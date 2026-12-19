@@ -52,6 +52,8 @@ pub(super) fn install(heap: &mut Heap, ns: ObjId) {
             ("until", 1, until),
             ("since", 1, since),
             ("equals", 1, equals),
+            ("toPlainYearMonth", 0, to_plain_year_month),
+            ("toPlainMonthDay", 0, to_plain_month_day),
             ("toPlainDateTime", 0, to_plain_date_time),
             ("toString", 0, to_string),
             ("toLocaleString", 0, to_json),
@@ -349,6 +351,30 @@ fn equals(
     let date = this_date(heap, this)?;
     let other = to_date(heap, inv, arg(args, 0), JsValue::UNDEFINED)?;
     Ok(JsValue::from_bool(date == other))
+}
+
+fn to_plain_year_month(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let date = this_date(heap, this)?;
+    let mut f = fields::date_to_fields(date, FieldsType::Date);
+    let result = fields::year_month_from_fields(&mut f, math::Overflow::Constrain)?;
+    Ok(alloc(heap, Temporal::PlainYearMonth(result)))
+}
+
+fn to_plain_month_day(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let date = this_date(heap, this)?;
+    let mut f = fields::date_to_fields(date, FieldsType::Date);
+    let result = fields::month_day_from_fields(&mut f, math::Overflow::Constrain)?;
+    Ok(alloc(heap, Temporal::PlainMonthDay(result)))
 }
 
 fn to_plain_date_time(
