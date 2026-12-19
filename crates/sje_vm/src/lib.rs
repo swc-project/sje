@@ -1219,6 +1219,24 @@ mod tests {
     }
 
     #[test]
+    fn iterator_wrapper_return() {
+        let out = run_js(
+            "let n = 0; const it = Iterator.from({ next() { return { done: true }; }, return() { n++; return {}; } }); it.next(); it.return(); n",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let n = 0; const it = Iterator.from({ return() { return { value: ++n }; } }); it.return(); it.return().value",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name(
+            "const src = {}; const it = Iterator.from(src); it.return(); src.return = () => { throw new RangeError(); }; it.return()",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
     fn iterator_helper_lifecycle() {
         let out = run_js(
             "let n = 0; const it = Iterator.prototype.take.call({ return() { n++; return it.return(); } }, 1); it.return(); n",

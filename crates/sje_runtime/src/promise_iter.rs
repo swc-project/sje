@@ -1646,13 +1646,15 @@ fn builtin_iter_return(
     let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() else {
         return Ok(make_iter_result(heap, val, true));
     };
-    if let IteratorHelperState::Wrap { inner, done } = helper.as_mut() {
-        if !*done {
-            *done = true;
-            let inner = *inner;
-            heap.iterator_close(invoker, inner)?;
+    if let IteratorHelperState::Wrap { inner, .. } = helper.as_ref() {
+        // A wrapper looks up the source's return method on every call, even after exhaustion.
+        let inner = *inner;
+        let key = heap.intern("return");
+        let method = heap.get_property_invoker(invoker, inner, key)?;
+        if method.is_nullish() {
+            return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
         }
-        return Ok(make_iter_result(heap, val, true));
+        return invoker.invoke(heap, method, inner, &[]);
     }
     if helper.resume(GeneratorResumeKind::Return)? {
         let (inner, current) = match **helper {
