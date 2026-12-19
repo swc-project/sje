@@ -505,39 +505,28 @@ fn define_legacy_accessor(
     let mark = h.push_gc_roots(&[this_val, func]);
     let res = (|| -> JsResult<()> {
         let key = h.to_prop_key_invoker(inv, key_val)?;
-        let Some(oid) = this_val.as_obj_id() else {
-            if this_val.is_object_like() {
-                return Err(JsError::type_error(format!(
-                    "{method} is not supported on this kind of object"
-                )));
-            }
+        if !this_val.is_object_like() {
             // ToObject(primitive) creates a new wrapper; defining on it has no visible effect.
             return Ok(());
-        };
-        let (get, set) = if is_setter {
-            (None, Some(func))
-        } else {
-            (Some(func), None)
-        };
-        if h.is_proxy_obj(oid) {
-            let desc = h.alloc_object();
-            let mark = h.push_gc_root(JsValue::from_obj_id(desc));
-            let k_acc = h.intern(if is_setter { "set" } else { "get" });
-            let k_enum = h.intern("enumerable");
-            let k_conf = h.intern("configurable");
-            h.set_object_prop(desc, k_acc, func);
-            h.set_object_prop(desc, k_enum, JsValue::TRUE);
-            h.set_object_prop(desc, k_conf, JsValue::TRUE);
-            let ok = h.proxy_define_property(inv, oid, key, JsValue::from_obj_id(desc));
-            h.truncate_gc_roots(mark);
-            if !ok? {
-                return Err(JsError::type_error(
-                    "'defineProperty' on proxy: trap returned falsish",
-                ));
-            }
-            return Ok(());
         }
-        h.object_define_own_property(oid, key, None, None, get, set, Some(true), Some(true))
+        // DefinePropertyOrThrow through the generic descriptor path, so arrays, functions and
+        // proxies get the same behavior as ordinary objects.
+        let desc = h.alloc_object();
+        let mark = h.push_gc_root(JsValue::from_obj_id(desc));
+        let k_acc = h.intern(if is_setter { "set" } else { "get" });
+        let k_enum = h.intern("enumerable");
+        let k_conf = h.intern("configurable");
+        h.set_object_prop(desc, k_acc, func);
+        h.set_object_prop(desc, k_enum, JsValue::TRUE);
+        h.set_object_prop(desc, k_conf, JsValue::TRUE);
+        let ok = h.define_property_from_desc(inv, this_val, key, JsValue::from_obj_id(desc));
+        h.truncate_gc_roots(mark);
+        if !ok? {
+            return Err(JsError::type_error(format!(
+                "{method}: cannot define property"
+            )));
+        }
+        Ok(())
     })();
     h.truncate_gc_roots(mark);
     res?;

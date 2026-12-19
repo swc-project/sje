@@ -1683,6 +1683,18 @@ mod tests {
         let out = run_js_err_name("const a = {};\nconst b = Object.create(a);\na.__proto__ = b;");
         assert_eq!(out, "TypeError");
 
+        let out = run_js("const a = [];\na.__defineGetter__('x', () => 42);\na.x;");
+        assert_eq!(out, "42");
+
+        let out = run_js(
+            "const a = [];\na.__defineSetter__('y', function (v) { this.z = v; });\na.y = 5;\na.z;",
+        );
+        assert_eq!(out, "5");
+
+        let out =
+            run_js_err_name("const o = Object.freeze({});\no.__defineGetter__('x', () => 1);");
+        assert_eq!(out, "TypeError");
+
         let out = run_js_err_name("Object.prototype.__proto__ = {};");
         assert_eq!(out, "TypeError");
 
