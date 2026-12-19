@@ -5806,6 +5806,108 @@ mod tests {
     }
 
     #[test]
+    fn integrity_levels() {
+        let out = run_js(
+            "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
+        );
+        assert_eq!(out, "true,true,false,false");
+
+        let out = run_js(
+            "const f = function (a) {}; Object.preventExtensions(f); f.x = 1; Object.defineProperty(f, 'length', { value: 5 }); [Object.isExtensible(f), f.x, f.length, f.name].join()",
+        );
+        assert_eq!(out, "false,,5,f");
+
+        let out = run_js(
+            "const f = function () {}; const p = f.prototype; Object.freeze(f); f.prototype = {}; f.name = 'g'; [Object.isFrozen(f), f.prototype === p, f.name, Object.getOwnPropertyDescriptor(f, 'length').configurable].join()",
+        );
+        assert_eq!(out, "true,true,f,false");
+
+        let out = run_js(
+            "class C { static m() {} } Object.seal(C); [Object.isSealed(C), Object.isFrozen(C), delete C.m, Reflect.set(C, 'm', 1), C.m].join()",
+        );
+        assert_eq!(out, "true,false,false,true,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Object.seal(a); a.x = 1; a[0] = 5; [Object.isSealed(a), Object.isFrozen(a), delete a[1], a[0], a.x, Reflect.getOwnPropertyDescriptor(a, '0').configurable].join()",
+        );
+        assert_eq!(out, "true,false,false,5,,false");
+
+        let out = run_js(
+            "const a = Array.prototype.map.call({ length: 2, 0: 'a' }, (x) => x); Object.seal(a); [Object.isSealed(a), 1 in a, Reflect.ownKeys(a).join(' ')].join()",
+        );
+        assert_eq!(out, "true,false,0 length");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); [Object.seal(a) === a, Object.isFrozen(a), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,1");
+
+        let out = run_js(
+            "const p = new Proxy(Object.freeze([1]), {}); [Object.freeze(p) === p, Object.seal(p) === p, Object.isFrozen(p)].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.defineProperty(a, '0', { get() { return 3; } }); const p = new Proxy(Object.freeze(a), {}); [Object.freeze(p) === p, Object.isFrozen(p), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,3");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 1, writable: false }), Reflect.defineProperty(a, 'x', { value: 2, configurable: false }), Reflect.defineProperty(a, '0', {})].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 5 }), Reflect.defineProperty(a, '0', { writable: true }), Reflect.defineProperty(a, '0', { enumerable: false }), Reflect.defineProperty(a, 'x', { value: 5 }), Reflect.defineProperty(a, '1', { value: 1 }), Reflect.defineProperty(a, 'y', { value: 1 }), a[0], a.x, a.length].join()",
+        );
+        assert_eq!(out, "false,false,false,false,false,false,1,2,1");
+
+        let out = run_js(
+            "const m = new Map(); m.a = 1; Object.seal(m); [Object.isExtensible(m), Object.isSealed(m), Object.isFrozen(m), delete m.a, Reflect.set(m, 'b', 1)].join()",
+        );
+        assert_eq!(out, "false,true,false,false,false");
+
+        let out = run_js(
+            "let e; try { null.x; } catch (err) { e = err; } Object.freeze(e); [Object.isFrozen(e), Reflect.set(e, 'message', 'x'), Reflect.ownKeys(e).length > 0].join()",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; Object.preventExtensions(ns); export default [Object.isExtensible(ns), Reflect.defineProperty(ns, 'extra', { value: 1 }), 'extra' in ns].join();",
+            &[("m.mjs", "export const a = 1;")],
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js_err_name("Object.freeze(new Uint8Array(1));");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const ta = new Uint8Array(1); Object.preventExtensions(ta); [Object.isExtensible(ta), Object.isSealed(ta), Object.isFrozen(Object.freeze(new Uint8Array(0)))].join()",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js(
+            "const ta = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 })); [Reflect.preventExtensions(ta), Object.isExtensible(ta)].join()",
+        );
+        assert_eq!(out, "false,true");
+
+        let out = run_js(
+            "const p = new Proxy(function () {}, {}); Object.freeze(p); [Object.isFrozen(p), Object.isExtensible(p)].join()",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js_err_name(
+            "Object.isExtensible(new Proxy({}, { isExtensible() { return false; } }));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "Reflect.preventExtensions(new Proxy({}, { preventExtensions() { return true; } }));",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn array_property_keys() {
         let out = run_js("let a = [1, 2]; a['01'] = 3; [a[1], a['01'], a.length].join()");
         assert_eq!(out, "2,3,2");
