@@ -3458,4 +3458,83 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
+
+    #[test]
+    fn benchmark_fixtures_preserve_aot_fast_paths() {
+        let find_fn = |module: &sje_compiler::CompiledModule, name: &str| -> usize {
+            module
+                .functions
+                .iter()
+                .position(|p| module.strings[p.name_str as usize] == name)
+                .unwrap()
+        };
+
+        let fib_mod = compile_source(
+            include_str!("../../../tasks/benchmark/fixtures/fib.js"),
+            "fib.js",
+        )
+        .unwrap();
+        let fib_id = find_fn(&fib_mod, "fib");
+        assert!(crate::codegen::is_pure_int_eligible(
+            &fib_mod,
+            fib_id as u32,
+            &fib_mod.functions[fib_id]
+        ));
+
+        let loops_mod = compile_source(
+            include_str!("../../../tasks/benchmark/fixtures/loops.js"),
+            "loops.js",
+        )
+        .unwrap();
+        let mix_id = find_fn(&loops_mod, "mix");
+        let sieve_id = find_fn(&loops_mod, "sieve");
+        let mandelbrot_id = find_fn(&loops_mod, "mandelbrot");
+        assert!(crate::codegen::is_pure_int_eligible(
+            &loops_mod,
+            mix_id as u32,
+            &loops_mod.functions[mix_id]
+        ));
+        assert!(crate::codegen::is_i32_array_eligible(
+            &loops_mod,
+            sieve_id as u32,
+            &loops_mod.functions[sieve_id]
+        ));
+        assert!(crate::codegen::is_pure_f64_eligible(
+            &loops_mod,
+            mandelbrot_id as u32,
+            &loops_mod.functions[mandelbrot_id]
+        ));
+
+        let objects_mod = compile_source(
+            include_str!("../../../tasks/benchmark/fixtures/objects.js"),
+            "objects.js",
+        )
+        .unwrap();
+        let point_id = find_fn(&objects_mod, "Point");
+        let records_id = find_fn(&objects_mod, "records");
+        assert!(crate::codegen::is_native_eligible(
+            &objects_mod,
+            &objects_mod.functions[records_id]
+        ));
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(objects_mod, &mut heap);
+        vm.init_pure_ctors(heap.well_known.proto_key);
+        assert_ne!(vm.prepared().pure_ctor_idx(point_id), sje_vm::NO_PURE_CTOR);
+
+        let strings_mod = compile_source(
+            include_str!("../../../tasks/benchmark/fixtures/strings.js"),
+            "strings.js",
+        )
+        .unwrap();
+        let build_id = find_fn(&strings_mod, "build");
+        let search_id = find_fn(&strings_mod, "search");
+        assert!(crate::codegen::is_native_eligible(
+            &strings_mod,
+            &strings_mod.functions[build_id]
+        ));
+        assert!(crate::codegen::is_native_eligible(
+            &strings_mod,
+            &strings_mod.functions[search_id]
+        ));
+    }
 }

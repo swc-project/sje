@@ -6989,4 +6989,78 @@ mod tests {
         let out = run_err("u.until('2020-01-02T00:00[+01:00]', { largestUnit: 'day' })");
         assert_eq!(out, "RangeError");
     }
+
+    #[test]
+    fn discard_context_semantics_and_loop_tail_fusion() {
+        use crate::packed::{OP_ADD_LE_BACK, OP_INC_LT_INT_IMM_BACK};
+
+        let prepare_fn_ops = |src: &str, fn_idx: usize| -> (Vec<u8>, bool) {
+            let module = compile_source(src, "discard_vm.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            vm.init_pure_ctors(heap.well_known.proto_key);
+            let is_pure_ctor = vm.prepared().pure_ctor_idx(fn_idx) != NO_PURE_CTOR;
+            let code = &vm.prepared.packed_code[fn_idx];
+            let ops = code[..code.len() - 1].iter().map(|i| i.op()).collect();
+            (ops, is_pure_ctor)
+        };
+
+        let out = run_js("function f(x) { x = x + 1; return x; }\nf(41);");
+        assert_eq!(out, "42");
+
+        let out = run_js(
+            "function inc(v) { return v * 2 + 1; }\nfunction f(x) { x = inc(x); return x; }\nf(10);",
+        );
+        assert_eq!(out, "21");
+
+        let out = run_js("function f(x) { x = (x = 1, x + 2); return x; }\nf(99);");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f() { let s = 0; for (let i = 0; i < 10; i++) s += i; return s; }\nf();",
+        );
+        assert_eq!(out, "45");
+
+        let out = run_js(
+            "function boom() { throw 'err'; }\nfunction f() { let x = 42; try { x = boom(); } catch (e) {} try { x = +({ valueOf() { throw 'v'; } }); } catch (e) {} try { x += boom(); } catch (e) {} return x; }\nf();",
+        );
+        assert_eq!(out, "42");
+
+        let out = run_js(
+            "function f() { const a = [1, 2]; const o = { x: 0 }; let i = 1; let v = 9; o.x = v; a[i] = false; a[0] = i; return [o.x, a[0], a[1]].join(':'); }\nf();",
+        );
+        assert_eq!(out, "9:1:false");
+
+        let out = run_js(
+            "function f() { let ran = 0; const c = 1; try { c = (ran = 1, 2); } catch (e) { return ran + ':' + e.name; } return 'no'; }\nf();",
+        );
+        assert_eq!(out, "1:TypeError");
+
+        let (ops, is_pure_ctor) =
+            prepare_fn_ops("function Point(x, y) { this.x = x; this.y = y; }", 1);
+        assert!(is_pure_ctor);
+        assert!(!ops.is_empty());
+
+        let (ops, _) = prepare_fn_ops(
+            "function f() { let s = 0; for (let i = 0; i < 10; i++) s += i; return s; }",
+            1,
+        );
+        assert!(ops.contains(&OP_INC_LT_INT_IMM_BACK));
+
+        let (ops, _) = prepare_fn_ops(
+            "function f(n, step) { let s = 0; for (let j = 2; j <= n; j += step) s += j; return s; }",
+            1,
+        );
+        assert!(ops.contains(&OP_ADD_LE_BACK));
+
+        let out = run_js(
+            "function f(start) { let c = 0; for (let i = start; i < 5; i++) c += 1; return c + 100; }\n[f(0), f(4), f(5), f(2.5), f('3')].join(',');",
+        );
+        assert_eq!(out, "105,101,100,103,102");
+
+        let out = run_js(
+            "function f(start, lim, step) { let s = 0; for (let j = start; j <= lim; j += step) s += j; return s + 1000; }\n[f(2, 10, 3), f(10, 5, 2), f(0.5, 2.5, 1), f(2147483640, 2147483647, 5)].join(',');",
+        );
+        assert_eq!(out, "1015,1000,1004.5,4294968285");
+    }
 }

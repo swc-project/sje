@@ -516,7 +516,8 @@ pub(crate) fn lower_function(
             }
         }
 
-        // 2-instruction inc-tail (`Inc + Jump(header)`) fused with `LtJumpFalse` / `LeJumpFalse`.
+        // 2-instruction inc-tail (`Inc + Jump(header)`) fused with
+        // `LtJumpFalse`, `LeJumpFalse`, or `LtIntImmJumpFalse`.
         if let Instr::Inc { reg } = code[i]
             && i + 1 < len
             && !is_target[i + 1]
@@ -563,7 +564,63 @@ pub(crate) fn lower_function(
                     i += 2;
                     continue;
                 }
+                Instr::LtIntImmJumpFalse { lhs, imm, target }
+                    if lhs == reg
+                        && target as usize == exit_pc
+                        && let Some(reg_u8) = fit_reg(reg, num_regs) =>
+                {
+                    out.push(PackedInstr::with_bc_i16(
+                        OP_INC_LT_INT_IMM_BACK,
+                        reg_u8,
+                        imm,
+                        header + 1,
+                    ));
+                    out.push(PackedInstr::nop());
+                    i += 2;
+                    continue;
+                }
                 _ => {}
+            }
+        }
+
+        // 2-instruction add-tail:
+        //   Add { dst: var, lhs, rhs } + Jump { target: header }
+        // fused with loop header `LeJumpFalse { lhs: var, rhs: limit, target: i + 2 }`.
+        if let Instr::Add { dst: var, lhs, rhs } = code[i]
+            && (lhs == var || rhs == var)
+            && i + 1 < len
+            && !is_target[i + 1]
+            && let Instr::Jump { target: header } = code[i + 1]
+            && (header as usize) < i
+            && (header as usize) + 1 < len
+        {
+            let step = if lhs == var { rhs } else { lhs };
+            let exit_pc = i + 2;
+            let header_idx = header as usize;
+            if let Instr::LeJumpFalse {
+                lhs: cmp_lhs,
+                rhs: limit,
+                target,
+            } = code[header_idx]
+                && cmp_lhs == var
+                && limit != var
+                && target as usize == exit_pc
+                && let (Some(var_u8), Some(step_u8), Some(limit_u8)) = (
+                    fit_reg(var, num_regs),
+                    fit_reg(step, num_regs),
+                    fit_reg(limit, num_regs),
+                )
+            {
+                out.push(PackedInstr::new(
+                    OP_ADD_LE_BACK,
+                    var_u8,
+                    step_u8,
+                    limit_u8,
+                    header + 1,
+                ));
+                out.push(PackedInstr::nop());
+                i += 2;
+                continue;
             }
         }
 
