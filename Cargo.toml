@@ -48,6 +48,42 @@ opt-level     = 3
 panic         = "abort"
 strip         = "symbols"
 
+[profile.release.package.cranelift-assembler-x64]
+opt-level = "z"
+
+[profile.release.package.cranelift-object]
+opt-level = "z"
+
+[profile.release.package.cranelift-jit]
+opt-level = "z"
+
+[profile.release.package.cranelift-module]
+opt-level = "z"
+
+[profile.release.package.cranelift-native]
+opt-level = "z"
+
+[profile.release.package.cranelift-control]
+opt-level = "z"
+
+[profile.release.package.object]
+opt-level = "z"
+
+[profile.release.package.gimli]
+opt-level = "z"
+
+[profile.release.package.target-lexicon]
+opt-level = "z"
+
+[profile.release.package.anyhow]
+opt-level = "z"
+
+[profile.release.package.num-bigint]
+opt-level = "z"
+
+[profile.release.package.unicode-normalization]
+opt-level = "z"
+
 [profile.profiling]
 debug    = true
 inherits = "release"
