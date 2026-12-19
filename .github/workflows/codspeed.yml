@@ -66,18 +66,25 @@ jobs:
             node .github/scripts/codspeed-changes.mjs --base HEAD^1
           fi
 
-  benchmarks:
-    name: Measure walltime (${{ matrix.arch }})
+  # Build on a GitHub-hosted runner and measure on a CodSpeed Macro Runner.
+  # The build takes a large part of the time of a Macro Runner, and the
+  # benchmark binaries do not depend on the machine that builds them. Each build
+  # runner uses the same Ubuntu release as the Macro Runner of its architecture,
+  # so the binaries link against a glibc version that the Macro Runner has.
+  build:
+    name: Build walltime benchmarks (${{ matrix.arch }})
     needs: changes
     if: needs.changes.outputs.bench-args != ''
-    runs-on: ${{ matrix.arch == 'x86_64' && 'codspeed-macro-x64-ryzen-9950x-ubuntu-24-04' || 'codspeed-macro-arm64-graviton-ubuntu-22-04' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    # Keep each architecture on its own machine. Results are comparable only
-    # when they come from the same machine.
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, arm64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -95,6 +102,50 @@ jobs:
         env:
           BENCH_ARGS: ${{ needs.changes.outputs.bench-args }}
         run: cargo codspeed build -m walltime -p benchmark $BENCH_ARGS --locked
+      # An artifact does not keep the executable bit of a file, so put the
+      # binaries in a tar archive.
+      - name: Pack walltime benchmarks
+        run: tar -cf codspeed-walltime.tar target/codspeed/walltime
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codspeed-walltime-${{ matrix.arch }}
+          path: codspeed-walltime.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmarks:
+    name: Measure walltime (${{ matrix.arch }})
+    needs: [changes, build]
+    if: needs.changes.outputs.bench-args != ''
+    runs-on: ${{ matrix.arch == 'x86_64' && 'codspeed-macro-x64-ryzen-9950x-ubuntu-24-04' || 'codspeed-macro-arm64-graviton-ubuntu-22-04' }}
+    timeout-minutes: 45
+    # Keep each architecture on its own machine. Results are comparable only
+    # when they come from the same machine.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # `cargo codspeed run` uses `cargo metadata` to find the benchmark
+      # binaries, so this job needs the toolchain. It does not compile, so it
+      # does not use the Rust cache.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache: false
+      # Keep this version equal to the version of `criterion`
+      # (codspeed-criterion-compat) in the root Cargo.toml.
+      - name: Install cargo-codspeed
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-codspeed@6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: codspeed-walltime-${{ matrix.arch }}
+      - name: Unpack walltime benchmarks
+        run: tar -xf codspeed-walltime.tar && rm codspeed-walltime.tar
       - name: Run walltime benchmarks
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         with:
