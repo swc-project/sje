@@ -1775,6 +1775,14 @@ mod tests {
         assert_eq!(out, "1");
     }
 
+    /// Runs `expr` with `src` bound to an endless iterator of `1` and `closed` to the
+    /// number of calls to its `return` method.
+    fn run_closing_iter(expr: &str) -> String {
+        run_js(&format!(
+            "let closed = 0; const src = {{ next() {{ return {{ value: 1, done: false }}; }}, return() {{ closed++; return {{}}; }} }}; {expr}"
+        ))
+    }
+
     #[test]
     fn iterator_includes() {
         let out = run_js("Iterator.from([1, NaN, -0]).includes(NaN)");
@@ -1795,9 +1803,7 @@ mod tests {
         let out = run_js_err_name("[1].values().includes(1, -1)");
         assert_eq!(out, "RangeError");
 
-        let out = run_js(
-            "let closed = 0; const src = { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; [Iterator.prototype.includes.call(src, 1), closed].join()",
-        );
+        let out = run_closing_iter("[Iterator.prototype.includes.call(src, 1), closed].join()");
         assert_eq!(out, "true,1");
     }
 
