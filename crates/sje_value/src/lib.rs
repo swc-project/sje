@@ -243,23 +243,65 @@ mod tests {
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
         assert_eq!(exact_i32_str(i32::MIN), "-2147483648");
 
-        let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
-        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#AbCdEfGhIjKlMnOpQrStUvWxY";
-        for len in [0usize, 1, 15, 16, 31, 32, 63, 64] {
-            simd_str::to_ascii_lowercase_into(&sample[..len], &mut into_buf[..len]);
-            let got: Vec<u8> = into_buf[..len]
+        fn lowercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_lowercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
                 .iter()
                 .map(|b| unsafe { b.assume_init() })
-                .collect();
-            assert_eq!(got, simd_str::to_ascii_lowercase(&sample[..len]));
-
-            simd_str::to_ascii_uppercase_into(&sample[..len], &mut into_buf[..len]);
-            let got: Vec<u8> = into_buf[..len]
-                .iter()
-                .map(|b| unsafe { b.assume_init() })
-                .collect();
-            assert_eq!(got, simd_str::to_ascii_uppercase(&sample[..len]));
+                .collect()
         }
+
+        fn uppercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_uppercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+
+        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#AbCdEfGhIjKlMnOpQrStUvWxY";
+
+        let lo = lowercase_into_bytes(&sample[..0]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..0]));
+        let up = uppercase_into_bytes(&sample[..0]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..0]));
+
+        let lo = lowercase_into_bytes(&sample[..1]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..1]));
+        let up = uppercase_into_bytes(&sample[..1]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..1]));
+
+        let lo = lowercase_into_bytes(&sample[..15]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..15]));
+        let up = uppercase_into_bytes(&sample[..15]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..15]));
+
+        let lo = lowercase_into_bytes(&sample[..16]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..16]));
+        let up = uppercase_into_bytes(&sample[..16]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..16]));
+
+        let lo = lowercase_into_bytes(&sample[..31]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..31]));
+        let up = uppercase_into_bytes(&sample[..31]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..31]));
+
+        let lo = lowercase_into_bytes(&sample[..32]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..32]));
+        let up = uppercase_into_bytes(&sample[..32]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..32]));
+
+        let lo = lowercase_into_bytes(&sample[..63]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..63]));
+        let up = uppercase_into_bytes(&sample[..63]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..63]));
+
+        let lo = lowercase_into_bytes(&sample[..64]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..64]));
+        let up = uppercase_into_bytes(&sample[..64]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..64]));
     }
 
     #[test]
