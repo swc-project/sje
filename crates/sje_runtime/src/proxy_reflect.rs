@@ -1215,12 +1215,20 @@ impl Heap {
             }
         } else if let Some(aid) = target.as_arr_id() {
             let len = self.get_array(aid).elements.len();
+            let extra = self.get_array(aid).extra_props;
             for i in 0..len {
                 let s = self.intern(&i.to_string());
+                // A hole is not an own property unless the extra properties object
+                // holds a property at that index.
+                if self.get_array(aid).elements[i].is_empty()
+                    && !extra.is_some_and(|extra| self.has_own_object_prop(extra, s))
+                {
+                    continue;
+                }
                 keys.push(PropKey::Str(s));
             }
             keys.push(PropKey::Str(self.well_known.length));
-            if let Some(extra) = self.get_array(aid).extra_props {
+            if let Some(extra) = extra {
                 for s in self.object_own_all_keys(extra) {
                     if parse_canonical_array_index(self.get_str(s)).is_some_and(|i| i < len) {
                         continue;
