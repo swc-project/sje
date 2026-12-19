@@ -1219,6 +1219,81 @@ mod tests {
     }
 
     #[test]
+    fn iterator_wrapper_return() {
+        let out = run_js(
+            "let n = 0; const it = Iterator.from({ next() { return { done: true }; }, return() { n++; return {}; } }); it.next(); it.return(); n",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let n = 0; const it = Iterator.from({ return() { return { value: ++n }; } }); it.return(); it.return().value",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name(
+            "const src = {}; const it = Iterator.from(src); it.return(); src.return = () => { throw new RangeError(); }; it.return()",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn flat_map_completion() {
+        fn retains_inner(mapper: &str, finish: &str) -> bool {
+            let src =
+                format!("const it = Iterator.from([1]).flatMap({mapper}); it.next(); {finish}; it");
+            let (value, heap) = eval_source(&src, "test.js").unwrap();
+            let Some(sje_runtime::ExoticObject::IteratorHelper(helper)) =
+                heap.get_object(value.as_obj_id().unwrap()).exotic()
+            else {
+                panic!()
+            };
+            let sje_runtime::IteratorHelperState::FlatMap { current_inner, .. } = helper.as_ref()
+            else {
+                panic!()
+            };
+            current_inner.is_some()
+        }
+
+        let retained = retains_inner("x => [x]", "");
+        assert!(retained);
+
+        let retained = retains_inner("x => [x]", "it.return()");
+        assert!(!retained);
+
+        let retained = retains_inner("x => [x]", "it.next()");
+        assert!(!retained);
+
+        let mapper = "function* () { try { yield 1; } finally { throw 1; } }";
+        let retained = retains_inner(mapper, "try { it.return(); } catch {}");
+        assert!(!retained);
+    }
+
+    #[test]
+    fn iterator_helper_lifecycle() {
+        let out = run_js(
+            "let n = 0; const it = Iterator.prototype.take.call({ return() { n++; return it.return(); } }, 1); it.return(); n",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name("const it = Iterator.from([1]).map(() => it.next()); it.next()");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("const it = Iterator.from([1]).filter(() => it.return()); it.next()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const it = Iterator.from([1, 2]).map(() => { throw 1; }); try { it.next(); } catch {} it.next().done",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name(
+            "const it = Iterator.prototype.drop.call({ next() { return {value: 1}; }, return() { return it.next(); } }, 0); it.next(); it.return()",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",

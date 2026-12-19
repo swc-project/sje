@@ -6,8 +6,8 @@ use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
 use crate::{
     error::{JsError, JsResult},
     exotic::{
-        ExoticObject, GeneratorResumeKind, IterKind, IteratorHelperState, Microtask,
-        PromiseReaction, PromiseState, PromiseStatus,
+        ExoticObject, GeneratorResumeKind, GeneratorStatus, IterKind, IteratorHelperState,
+        Microtask, PromiseReaction, PromiseState, PromiseStatus,
     },
     heap::{Heap, JsInvoker, PropKey, PropKind},
 };
@@ -1293,239 +1293,199 @@ impl Heap {
         oid: ObjId,
         preserve_done_value: bool,
     ) -> JsResult<(JsValue, bool)> {
-        let state = match self.get_object(oid).exotic() {
-            Some(ExoticObject::IteratorHelper(h)) => (**h).clone(),
-            _ => return Ok((JsValue::UNDEFINED, true)),
+        let Some(ExoticObject::IteratorHelper(helper)) = self.get_object_mut(oid).exotic_mut()
+        else {
+            return Ok((JsValue::UNDEFINED, true));
         };
-
-        match state {
-            IteratorHelperState::Wrap { inner, done } => {
-                if done {
-                    return Ok((JsValue::UNDEFINED, true));
-                }
-                let (v, d) = self.iterator_step_inner(invoker, inner, preserve_done_value)?;
-                if d && let Some(ExoticObject::IteratorHelper(h)) =
-                    self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Wrap { done, .. } = h.as_mut()
-                {
-                    *done = true;
-                }
-                Ok((v, d))
+        // Iterator.from wrappers forward next without a generator frame.
+        if let IteratorHelperState::Wrap { inner, done } = helper.as_ref() {
+            if *done {
+                return Ok((JsValue::UNDEFINED, true));
             }
+            let inner = *inner;
+            let result = self.iterator_step_inner(invoker, inner, preserve_done_value)?;
+            if result.1
+                && let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                && let IteratorHelperState::Wrap { done, .. } = h.as_mut()
+            {
+                *done = true;
+            }
+            return Ok(result);
+        }
+        if !helper.resume(GeneratorResumeKind::Next)? {
+            return Ok((JsValue::UNDEFINED, true));
+        }
+        let state = (**helper).clone();
+        let result = self.run_iterator_helper(invoker, oid, state);
+        if let Some(ExoticObject::IteratorHelper(helper)) = self.get_object_mut(oid).exotic_mut() {
+            if matches!(result, Ok((_, false))) {
+                *helper.status_mut() = GeneratorStatus::SuspendedYield;
+            } else {
+                helper.complete();
+            }
+        }
+        result
+    }
+
+    fn run_iterator_helper(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+        state: IteratorHelperState,
+    ) -> JsResult<(JsValue, bool)> {
+        let (inner, callback, counter, filter) = match state {
+            IteratorHelperState::Wrap { .. } => unreachable!(),
             IteratorHelperState::Map {
                 inner,
                 callback,
                 counter,
-                done,
-            } => {
-                if done {
-                    return Ok((JsValue::UNDEFINED, true));
-                }
-                let (v, d) = self.iterator_step(invoker, inner)?;
-                if d {
-                    if let Some(ExoticObject::IteratorHelper(h)) =
-                        self.get_object_mut(oid).exotic_mut()
-                        && let IteratorHelperState::Map { done, .. } = h.as_mut()
-                    {
-                        *done = true;
-                    }
-                    return Ok((JsValue::UNDEFINED, true));
-                }
-                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Map { counter: c, .. } = h.as_mut()
-                {
-                    *c = counter + 1;
-                }
-                let mapped = invoker.invoke(
-                    self,
-                    callback,
-                    JsValue::UNDEFINED,
-                    &[v, JsValue::from_number(counter as f64)],
-                )?;
-                Ok((mapped, false))
-            }
+                ..
+            } => (inner, callback, counter, false),
             IteratorHelperState::Filter {
                 inner,
                 callback,
-                mut counter,
-                done,
-            } => {
-                if done {
-                    return Ok((JsValue::UNDEFINED, true));
-                }
-                loop {
-                    let (v, d) = self.iterator_step(invoker, inner)?;
-                    if d {
-                        if let Some(ExoticObject::IteratorHelper(h)) =
-                            self.get_object_mut(oid).exotic_mut()
-                            && let IteratorHelperState::Filter { done, .. } = h.as_mut()
-                        {
-                            *done = true;
-                        }
-                        return Ok((JsValue::UNDEFINED, true));
-                    }
-                    let idx = counter;
-                    counter += 1;
-                    if let Some(ExoticObject::IteratorHelper(h)) =
-                        self.get_object_mut(oid).exotic_mut()
-                        && let IteratorHelperState::Filter { counter: c, .. } = h.as_mut()
-                    {
-                        *c = counter;
-                    }
-                    let v_mark = self.push_gc_root(v);
-                    let keep_res = invoker.invoke(
-                        self,
-                        callback,
-                        JsValue::UNDEFINED,
-                        &[v, JsValue::from_number(idx as f64)],
-                    );
-                    self.truncate_gc_roots(v_mark);
-                    let keep = keep_res?;
-                    if self.to_boolean(keep) {
-                        return Ok((v, false));
-                    }
-                }
-            }
+                counter,
+                ..
+            } => (inner, callback, counter, true),
             IteratorHelperState::Take {
-                inner,
-                remaining,
-                done,
+                inner, remaining, ..
             } => {
-                if done || remaining == 0 {
-                    if !done {
-                        let _ = self.iterator_close(invoker, inner);
-                        if let Some(ExoticObject::IteratorHelper(h)) =
-                            self.get_object_mut(oid).exotic_mut()
-                            && let IteratorHelperState::Take { done, .. } = h.as_mut()
-                        {
-                            *done = true;
-                        }
-                    }
+                if remaining == 0 {
+                    self.iterator_close(invoker, inner)?;
                     return Ok((JsValue::UNDEFINED, true));
                 }
-                let (v, d) = self.iterator_step(invoker, inner)?;
+                let result = self.iterator_step(invoker, inner)?;
                 if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Take {
-                        remaining: r,
-                        done: dn,
-                        ..
-                    } = h.as_mut()
+                    && let IteratorHelperState::Take { remaining, .. } = h.as_mut()
                 {
-                    if d {
-                        *dn = true;
-                    } else {
-                        *r = remaining - 1;
-                    }
+                    *remaining -= 1;
                 }
-                Ok((v, d))
+                return Ok(result);
             }
             IteratorHelperState::Drop {
-                inner,
-                mut remaining,
-                done,
+                inner, remaining, ..
             } => {
-                if done {
-                    return Ok((JsValue::UNDEFINED, true));
-                }
-                while remaining > 0 {
-                    let (_, d) = self.iterator_step(invoker, inner)?;
-                    remaining -= 1;
-                    if d {
-                        if let Some(ExoticObject::IteratorHelper(h)) =
-                            self.get_object_mut(oid).exotic_mut()
-                            && let IteratorHelperState::Drop {
-                                remaining: r,
-                                done: dn,
-                                ..
-                            } = h.as_mut()
-                        {
-                            *r = 0;
-                            *dn = true;
-                        }
+                for _ in 0..remaining {
+                    if self.iterator_step(invoker, inner)?.1 {
                         return Ok((JsValue::UNDEFINED, true));
                     }
                 }
                 if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Drop { remaining: r, .. } = h.as_mut()
+                    && let IteratorHelperState::Drop { remaining, .. } = h.as_mut()
                 {
-                    *r = 0;
+                    *remaining = 0;
                 }
-                let (v, d) = self.iterator_step(invoker, inner)?;
-                if d && let Some(ExoticObject::IteratorHelper(h)) =
-                    self.get_object_mut(oid).exotic_mut()
-                    && let IteratorHelperState::Drop { done: dn, .. } = h.as_mut()
-                {
-                    *dn = true;
-                }
-                Ok((v, d))
+                return self.iterator_step(invoker, inner);
             }
             IteratorHelperState::FlatMap {
                 inner,
                 callback,
                 mut counter,
                 mut current_inner,
-                done,
-            } => {
+                ..
+            } => loop {
+                if let Some(ci) = current_inner {
+                    let result = self
+                        .iterator_step(invoker, ci)
+                        .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+                    if !result.1 {
+                        return Ok(result);
+                    }
+                }
+                let (value, done) = self.iterator_step(invoker, inner)?;
                 if done {
                     return Ok((JsValue::UNDEFINED, true));
                 }
-                loop {
-                    if let Some(ci) = current_inner {
-                        let (v, d) = self.iterator_step(invoker, ci)?;
-                        if !d {
-                            if let Some(ExoticObject::IteratorHelper(h)) =
-                                self.get_object_mut(oid).exotic_mut()
-                                && let IteratorHelperState::FlatMap {
-                                    counter: c,
-                                    current_inner: slot,
-                                    ..
-                                } = h.as_mut()
-                            {
-                                *c = counter;
-                                *slot = Some(ci);
-                            }
-                            return Ok((v, false));
-                        }
-                    }
-                    let (outer_v, outer_d) = self.iterator_step(invoker, inner)?;
-                    if outer_d {
-                        if let Some(ExoticObject::IteratorHelper(h)) =
-                            self.get_object_mut(oid).exotic_mut()
-                            && let IteratorHelperState::FlatMap {
-                                current_inner: slot,
-                                done: dn,
-                                ..
-                            } = h.as_mut()
-                        {
-                            *slot = None;
-                            *dn = true;
-                        }
-                        return Ok((JsValue::UNDEFINED, true));
-                    }
-                    let idx = counter;
-                    counter += 1;
-                    let mapped = invoker.invoke(
+                let mapped = invoker
+                    .invoke(
                         self,
                         callback,
                         JsValue::UNDEFINED,
-                        &[outer_v, JsValue::from_number(idx as f64)],
-                    )?;
-                    let next_inner = self.get_iterator(invoker, mapped, false)?;
-                    if let Some(ExoticObject::IteratorHelper(h)) =
-                        self.get_object_mut(oid).exotic_mut()
-                        && let IteratorHelperState::FlatMap {
-                            counter: c,
-                            current_inner: slot,
-                            ..
-                        } = h.as_mut()
-                    {
-                        *c = counter;
-                        *slot = Some(next_inner);
-                    }
-                    current_inner = Some(next_inner);
+                        &[value, JsValue::from_number(counter as f64)],
+                    )
+                    .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+                let next = self
+                    .get_iterator(invoker, mapped, false)
+                    .inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+                counter += 1;
+                current_inner = Some(next);
+                // Keep the inner iterator reachable while its next method runs.
+                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::FlatMap {
+                        counter: c,
+                        current_inner: slot,
+                        ..
+                    } = h.as_mut()
+                {
+                    *c = counter;
+                    *slot = current_inner;
                 }
+            },
+        };
+        let mut counter = counter;
+        loop {
+            let (value, done) = self.iterator_step(invoker, inner)?;
+            if done {
+                return Ok((JsValue::UNDEFINED, true));
+            }
+            let mark = self.push_gc_root(value);
+            let result = invoker.invoke(
+                self,
+                callback,
+                JsValue::UNDEFINED,
+                &[value, JsValue::from_number(counter as f64)],
+            );
+            self.truncate_gc_roots(mark);
+            let mapped =
+                result.inspect_err(|err| self.iterator_close_on_error(invoker, inner, err))?;
+            counter += 1;
+            if !filter || self.to_boolean(mapped) {
+                if let Some(ExoticObject::IteratorHelper(h)) = self.get_object_mut(oid).exotic_mut()
+                    && let IteratorHelperState::Map { counter: c, .. }
+                    | IteratorHelperState::Filter { counter: c, .. } = h.as_mut()
+                {
+                    *c = counter;
+                }
+                return Ok((if filter { value } else { mapped }, false));
             }
         }
+    }
+}
+
+impl IteratorHelperState {
+    fn status_mut(&mut self) -> &mut GeneratorStatus {
+        match self {
+            Self::Map { status, .. }
+            | Self::Filter { status, .. }
+            | Self::Take { status, .. }
+            | Self::Drop { status, .. }
+            | Self::FlatMap { status, .. } => status,
+            Self::Wrap { .. } => unreachable!(),
+        }
+    }
+
+    fn complete(&mut self) {
+        *self.status_mut() = GeneratorStatus::Completed;
+        // Keep the inner iterator rooted until all close callbacks have returned.
+        if let Self::FlatMap { current_inner, .. } = self {
+            *current_inner = None;
+        }
+    }
+
+    fn resume(&mut self, kind: GeneratorResumeKind) -> JsResult<bool> {
+        let status = self.status_mut();
+        match *status {
+            GeneratorStatus::Executing => {
+                return Err(JsError::type_error("Iterator helper is already running"));
+            }
+            GeneratorStatus::Completed => return Ok(false),
+            // A return before the first next completes the helper before calling user code.
+            GeneratorStatus::SuspendedStart if kind == GeneratorResumeKind::Return => {
+                *status = GeneratorStatus::Completed
+            }
+            _ => *status = GeneratorStatus::Executing,
+        }
+        Ok(true)
     }
 }
 
@@ -1688,37 +1648,49 @@ fn builtin_iter_return(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = this_val.as_obj_id() {
-        let (ci_to_close, inner_to_close) = match heap.get_object_mut(oid).exotic_mut() {
-            Some(ExoticObject::IteratorHelper(h)) => match h.as_mut() {
-                IteratorHelperState::Map { inner, done, .. }
-                | IteratorHelperState::Filter { inner, done, .. }
-                | IteratorHelperState::Take { inner, done, .. }
-                | IteratorHelperState::Drop { inner, done, .. }
-                | IteratorHelperState::Wrap { inner, done } => {
-                    *done = true;
-                    (None, Some(*inner))
-                }
-                IteratorHelperState::FlatMap {
-                    inner,
-                    current_inner,
-                    done,
-                    ..
-                } => {
-                    *done = true;
-                    (current_inner.take(), Some(*inner))
-                }
-            },
-            _ => (None, None),
-        };
-        if let Some(c) = ci_to_close {
-            let _ = heap.iterator_close(invoker, c);
+    let Some(oid) = this_val.as_obj_id() else {
+        return Ok(make_iter_result(heap, val, true));
+    };
+    let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() else {
+        return Ok(make_iter_result(heap, val, true));
+    };
+    if let IteratorHelperState::Wrap { inner, .. } = helper.as_ref() {
+        // A wrapper looks up the source's return method on every call, even after exhaustion.
+        let inner = *inner;
+        let key = heap.intern("return");
+        let method = heap.get_property_invoker(invoker, inner, key)?;
+        if method.is_nullish() {
+            return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
         }
-        if let Some(inner) = inner_to_close {
-            heap.iterator_close(invoker, inner)?;
-        }
+        return invoker.invoke(heap, method, inner, &[]);
     }
-    Ok(make_iter_result(heap, val, true))
+    if helper.resume(GeneratorResumeKind::Return)? {
+        let (inner, current) = match **helper {
+            IteratorHelperState::Map { inner, .. }
+            | IteratorHelperState::Filter { inner, .. }
+            | IteratorHelperState::Take { inner, .. }
+            | IteratorHelperState::Drop { inner, .. } => (inner, None),
+            IteratorHelperState::FlatMap {
+                inner,
+                current_inner,
+                ..
+            } => (inner, current_inner),
+            IteratorHelperState::Wrap { .. } => unreachable!(),
+        };
+        let result = if let Some(current) = current
+            && let Err(err) = heap.iterator_close(invoker, current)
+        {
+            heap.iterator_close_on_error(invoker, inner, &err);
+            Err(err)
+        } else {
+            heap.iterator_close(invoker, inner)
+        };
+        if let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() {
+            helper.complete();
+        }
+        result?;
+    }
+    Ok(make_iter_result(heap, JsValue::UNDEFINED, true))
 }
 
 fn iterator_from(
@@ -1783,7 +1755,7 @@ fn iter_helper_map(
             inner: this_val,
             callback: cb,
             counter: 0,
-            done: false,
+            status: GeneratorStatus::SuspendedStart,
         })),
     );
     Ok(JsValue::from_obj_id(id))
@@ -1808,7 +1780,7 @@ fn iter_helper_filter(
             inner: this_val,
             callback: cb,
             counter: 0,
-            done: false,
+            status: GeneratorStatus::SuspendedStart,
         })),
     );
     Ok(JsValue::from_obj_id(id))
@@ -1837,7 +1809,7 @@ fn iter_helper_take(
         ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Take {
             inner: this_val,
             remaining,
-            done: false,
+            status: GeneratorStatus::SuspendedStart,
         })),
     );
     Ok(JsValue::from_obj_id(id))
@@ -1866,7 +1838,7 @@ fn iter_helper_drop(
         ExoticObject::IteratorHelper(Box::new(IteratorHelperState::Drop {
             inner: this_val,
             remaining,
-            done: false,
+            status: GeneratorStatus::SuspendedStart,
         })),
     );
     Ok(JsValue::from_obj_id(id))
@@ -1892,7 +1864,7 @@ fn iter_helper_flat_map(
             callback: cb,
             counter: 0,
             current_inner: None,
-            done: false,
+            status: GeneratorStatus::SuspendedStart,
         })),
     );
     Ok(JsValue::from_obj_id(id))
