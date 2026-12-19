@@ -3635,6 +3635,44 @@ impl Heap {
         true
     }
 
+    /// Makes every own property of every live ordinary object non-enumerable.
+    ///
+    /// The built-ins call this once after installation, before any script runs.
+    pub(crate) fn make_all_props_non_enumerable(&mut self) {
+        for idx in 0..self.objects.len() {
+            let Some(obj) = &self.objects[idx] else {
+                continue;
+            };
+            if obj.has_exotic() || obj.is_frozen() {
+                continue;
+            }
+            let oid = ObjId(idx as u32);
+            let keys = self
+                .object_own_all_keys(oid)
+                .into_iter()
+                .map(PropKey::Str)
+                .chain(self.object_own_symbols(oid).into_iter().map(PropKey::Sym));
+            for key in keys.collect::<Vec<_>>() {
+                if self
+                    .get_own_prop_attrs(oid, key)
+                    .is_some_and(|attrs| attrs.enumerable)
+                {
+                    self.object_define_own_property(
+                        oid,
+                        key,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        None,
+                    )
+                    .expect("redefining a built-in property succeeds");
+                }
+            }
+        }
+    }
+
     /// Returns own symbol keys of `obj_id` in insertion order.
     pub fn object_own_symbols(&self, obj_id: ObjId) -> Vec<SymId> {
         self.get_object(obj_id)
