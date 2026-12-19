@@ -23,8 +23,8 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 pub use error::{JsError, JsResult};
 pub use exotic::{
     AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, Microtask, ModuleNamespaceState,
-    PromiseReaction, PromiseState, PromiseStatus,
+    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
+    ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,

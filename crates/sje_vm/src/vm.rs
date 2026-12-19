@@ -6037,6 +6037,22 @@ impl JsInvoker for Vm {
                     Some(oid) == heap.shared_array_buffer_ctor,
                 );
             }
+            if Some(oid) == heap.iterator_ctor {
+                // `Iterator` is abstract: only a subclass `new.target` can construct it.
+                if new_target == target {
+                    return Err(JsError::type_error(
+                        "Iterator is abstract and cannot be constructed directly",
+                    ));
+                }
+                let proto_key = heap.well_known.prototype;
+                let proto_obj = heap
+                    .get_property_invoker(self, new_target, proto_key)?
+                    .as_obj_id()
+                    .unwrap_or(heap.protos.iterator_proto);
+                return Ok(JsValue::from_obj_id(
+                    heap.alloc_object_with_proto(Some(proto_obj)),
+                ));
+            }
             if new_target != target && Some(oid) == heap.object_ctor {
                 let proto_key = heap.well_known.prototype;
                 let proto_obj = heap

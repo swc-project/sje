@@ -1294,6 +1294,47 @@ mod tests {
     }
 
     #[test]
+    fn iterator_constructor_and_prototypes() {
+        let out = run_js("class Sub extends Iterator {}\nnew Sub() instanceof Iterator");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new Iterator()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Object.prototype.toString.call([].values())");
+        assert_eq!(out, "[object Array Iterator]");
+
+        let out =
+            run_js("Object.getPrototypeOf(Iterator.from({ next() {} })) === Iterator.prototype");
+        assert_eq!(out, "false");
+
+        let out = run_js("Iterator.prototype[Symbol.toStringTag]");
+        assert_eq!(out, "Iterator");
+
+        let out = run_js("Object.hasOwn(Iterator.prototype, 'next')");
+        assert_eq!(out, "false");
+    }
+
+    #[test]
+    fn iterator_helper_receivers() {
+        let out = run_js(
+            "Iterator.prototype.toArray.call({ get next() { let c = 2; return () => ({ done: --c < 0, value: c }); } }).join()",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "let closed = false; try { Iterator.prototype.map.call({ return() { closed = true; return {}; } }); } catch {} closed",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("Iterator.prototype.take.call({ next() {} }, NaN)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Iterator.prototype.forEach.call(1, () => {})");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
@@ -1357,7 +1398,7 @@ mod tests {
         assert_eq!(out, "s");
 
         let out = run_js(
-            "const orig = Iterator.prototype.next; Iterator.prototype.next = function() { const r = orig.call(this); return r.done ? r : { value: r.value * 10, done: false }; }; [...[1, 2]].join(',');",
+            "const proto = Object.getPrototypeOf([][Symbol.iterator]()); const orig = proto.next; proto.next = function() { const r = orig.call(this); return r.done ? r : { value: r.value * 10, done: false }; }; [...[1, 2]].join(',');",
         );
         assert_eq!(out, "10,20");
 
