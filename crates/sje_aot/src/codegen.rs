@@ -7164,7 +7164,7 @@ fn lower_function(
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, c, ptr, cnt, eval_ctx]);
                 let res = b.inst_results(call)[0];
-                emit_exc_check(&mut b, res, exc_block);
+                emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::CallMethod {
