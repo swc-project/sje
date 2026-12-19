@@ -103,9 +103,9 @@ fn executable() {
 
     let (vm, native) = run_both(
         "closures",
-        "const add = (a) => (b) => a + b;\nconsole.log([1, 2, 3].map(add(10)).join(','));",
+        "const add = (a) => (b) => a + b;\nfunction counter() { let c = 0; return function () { c += 1; return c; }; }\nconst next = counter();\nconsole.log([1, 2, 3].map(add(10)).join(','), next(), next(), next());",
     );
-    assert_eq!(vm, ("11,12,13\n".to_owned(), true));
+    assert_eq!(vm, ("11,12,13 1 2 3\n".to_owned(), true));
     assert_eq!(native, vm);
 
     let (vm, native) = run_both(

@@ -2700,4 +2700,88 @@ mod tests {
             &escaping.functions[1]
         ));
     }
+
+    fn run_both_native_upvalue(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert!(engine.entry_ptr.is_some());
+            assert!(module.functions.iter().enumerate().any(|(idx, proto)| {
+                !proto.upvalues.is_empty()
+                    && codegen::is_native_eligible(module, proto)
+                    && !engine.native_fns[idx].ptr.is_null()
+            }));
+        })
+    }
+
+    #[test]
+    fn upvalue_closures_native_dispatch() {
+        let counter_src = "function make() { let count = 0; return function () { count += 1; return count; }; }\nconst next = make(); let last = 0; for (let i = 0; i < 50; i++) last = next(); last;";
+        let (vm, aot) = run_both_native_upvalue(counter_src);
+        assert_eq!(vm, "50");
+        assert_eq!(vm, aot);
+        let obj = emit_object_bytes(
+            &compile_source(counter_src, "counter.js").unwrap(),
+            "counter",
+        )
+        .unwrap();
+        assert!(!obj.is_empty());
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function make() { let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6; return function (k) { a += k; f += k; return a + b + c + d + e + f; }; }\nconst fn = make(); [fn(1), fn(2), fn(3)].join(',');",
+        );
+        assert_eq!(vm, "23,27,33");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function outer(a) { return function middle(b) { return function inner(c) { a += c; b += c; return a * 10 + b; }; }; }\nconst f = outer(2)(3); [f(1), f(2)].join(',');",
+        );
+        assert_eq!(vm, "34,56");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function make(init) { let x = init; return function (cb) { x += 1; const r = cb ? cb() : 0; return x + r; }; }\nconst a = make(10); const b = make(100); [a(b), a(b), b()].join(',');",
+        );
+        assert_eq!(vm, "112,114,103");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function make(base) { let n = base; return { step(d) { n += d; return n; } }; }\nconst o = make(5); let s = 0; for (let i = 0; i < 10; i++) s += o.step(2); s;",
+        );
+        assert_eq!(vm, "160");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function makeCtor() { let id = 0; return function Item(v) { id += 1; this.id = id; this.v = v; }; }\nconst Item = makeCtor(); const a = new Item(10); const b = new Item(20); [a.id, a.v, b.id, b.v].join(',');",
+        );
+        assert_eq!(vm, "1,10,2,20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function spawn(k) { let v = k; return function () { return v; }; }\nfunction grow(n) { for (let i = 0; i < n; i++) spawn(i); }\nfunction make() { let acc = 0; return function (n, g) { const before = acc; g(n); acc = before + 1; return acc; }; }\nconst bump = make(); [bump(128, grow), bump(128, grow)].join(',');",
+        );
+        assert_eq!(vm, "1,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native_upvalue(
+            "function makeThrower(tag) { return function () { throw tag; }; }\nfunction makeSafe(x, bad) { return function () { try { bad(); } catch (e) { return x + ':' + e; } }; }\nfunction makeCaller(x, bad) { return function () { bad(); return x; }; }\nconst bad = makeThrower('boom'); const c = makeCaller(7, bad); const s = makeSafe(9, c); [s(), (function () { let v = 41; const f = function () { v += 1; return v; }; return f(); })()].join(',');",
+        );
+        assert_eq!(vm, "9:boom,42");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function make(tag) { return function () { throw new Error(tag); }; }\nconst boom = make('fail'); boom(); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let gc_method_src = "function churn(n) { const arr = []; for (let i = 0; i < n; i++) arr.push({ n: i }); return arr.length; }\nfunction make() { let total = 0; const box = { v: 10 }; return { run(k, f) { delete this.run; const n = f(20); total += box.v + k + n; return total; } }; }\nconst o = make(); o.run(5, churn);";
+        let gc_mod = compile_source(gc_method_src, "gc_method.js").unwrap();
+        let gc_eng = AotEngine::compile(&gc_mod).unwrap();
+        assert!(gc_mod.functions.iter().enumerate().any(|(idx, proto)| {
+            !proto.upvalues.is_empty() && !gc_eng.native_fns[idx].ptr.is_null()
+        }));
+        let (out, mut heap) = run_aot_with_eager_gc(gc_method_src);
+        assert_eq!(out, "35");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
 }

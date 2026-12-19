@@ -26,7 +26,7 @@ pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, Heap, JsArray, JsClosure, JsErrorObj,
     JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
     NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
-    UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::ProxyState;
@@ -438,6 +438,14 @@ mod tests {
             _ => panic!("expected WeakRef"),
         }
         assert!(weak_map_get(&heap, wm, dead_key).is_none());
+
+        let empty_uv = heap.alloc_upvalue(JsValue::EMPTY);
+        let dead_uv = heap.alloc_upvalue(JsValue::from_i32(999));
+        heap.collect_garbage_with_upvalues(&[], &[empty_uv]);
+        let reused_uv = heap.alloc_upvalue(JsValue::from_i32(123));
+        assert_eq!(reused_uv, dead_uv);
+        assert_eq!(heap.get_upvalue(empty_uv), JsValue::EMPTY);
+        assert_eq!(heap.get_upvalue(reused_uv), JsValue::from_i32(123));
     }
 
     fn call_array_join(heap: &mut Heap, elems: Vec<JsValue>, args: &[JsValue]) -> StrId {

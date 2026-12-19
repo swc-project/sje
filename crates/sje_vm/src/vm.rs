@@ -369,15 +369,12 @@ fn add_upval_int_imm_fast(
     imm: i32,
 ) -> Option<JsValue> {
     let uid = heap.get_closure(FuncId(closure_id)).upvalues[upval_idx];
-    let cell = heap.upvalues[uid.index()]
-        .as_mut()
-        .expect("valid UpvalueId");
-    let v = cell.value;
+    let v = heap.get_upvalue(uid);
     if v.is_i32()
         && let Some(sum) = v.as_i32_unchecked().checked_add(imm)
     {
         let out = JsValue::from_i32(sum);
-        cell.value = out;
+        heap.set_upvalue(uid, out);
         Some(out)
     } else {
         None

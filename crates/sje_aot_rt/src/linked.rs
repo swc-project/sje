@@ -19,7 +19,7 @@ pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
 /// the layouts of the shared structures change. Increase `REVISION` for other
 /// changes to the calling convention or to the meaning of a helper.
 pub const AOT_ABI_VERSION: u64 = {
-    const REVISION: &[u8] = b"sje-aot-abi-1";
+    const REVISION: &[u8] = b"sje-aot-abi-2";
 
     let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, REVISION);
     let mut i = 0;
@@ -154,6 +154,7 @@ pub unsafe fn execute_native(
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
     let native_roots_head = heap.native_roots_head();
+    let upvalues_ptr = heap.upvalues_as_mut_ptr();
 
     let mut ctx = AotContext {
         heap: heap as *mut Heap,
@@ -164,6 +165,8 @@ pub unsafe fn execute_native(
         fast_objects_ptr,
         ics_ptrs: ics_ptrs_vec.as_ptr(),
         native_roots_head,
+        upvalues_ptr,
+        closure_upvalues_ptr: std::ptr::null(),
         last_error: None,
         native_fns_ptr: native_fns.as_ptr(),
         native_fns_len: native_fns.len(),

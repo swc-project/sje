@@ -45,6 +45,8 @@ fn may_allocate_without_gc_poll(instr: Instr) -> bool {
             | Instr::Throw { .. }
             | Instr::Nop
             | Instr::SetGlobal { .. }
+            | Instr::GetUpval { .. }
+            | Instr::SetUpval { .. }
             | Instr::SetProto { .. }
             | Instr::ArrayPush { .. }
             | Instr::Call { .. }
@@ -127,7 +129,11 @@ fn compute_helper_dispatch_budget(
                     continue;
                 };
                 let v = proto_id as usize;
-                if v >= n || fn_ids[v].is_none() || argc > module.functions[v].arity {
+                if v >= n
+                    || fn_ids[v].is_none()
+                    || argc > module.functions[v].arity
+                    || !module.functions[v].upvalues.is_empty()
+                {
                     continue;
                 }
                 match state[v] {

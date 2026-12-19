@@ -195,6 +195,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
         | Instr::LoadFalse { dst }
         | Instr::LoadThis { dst }
         | Instr::GetGlobal { dst, .. }
+        | Instr::GetUpval { dst, .. }
         | Instr::NewObject { dst, .. }
         | Instr::MakeClosure { dst, .. } => InstrDef::Reg(dst),
         Instr::Move { dst, src }
@@ -211,7 +212,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, src);
             InstrDef::Reg(dst)
         }
-        Instr::SetGlobal { src, .. } => {
+        Instr::SetGlobal { src, .. } | Instr::SetUpval { src, .. } => {
             slice_insert(uses, src);
             InstrDef::None
         }

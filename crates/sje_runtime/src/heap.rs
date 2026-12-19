@@ -5,8 +5,8 @@ use std::{collections::VecDeque, time::Instant};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sje_value::{
-    ArrId, BigIntId, ErrId, FuncId, JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId,
-    simd_str,
+    ArrId, BigIntId, ErrId, FuncId, JsValue, MapId, NativeFnId, ObjId, SPECIAL_TAG, SetId, StrId,
+    SymId, simd_str,
 };
 use smallvec::SmallVec;
 
@@ -166,11 +166,17 @@ impl UpvalueId {
     }
 }
 
-/// Heap-allocated mutable cell shared by closures capturing the same variable.
-#[derive(Clone, Copy, Debug)]
-pub struct UpvalueCell {
-    pub value: JsValue,
-}
+/// Internal sentinel marking a reclaimed slot in [`Heap::upvalues`].
+///
+/// Uses `SPECIAL_TAG | 5` so [`JsValue::EMPTY`] (`SPECIAL_TAG | 4`) stays valid
+/// as a live value inside an upvalue cell.
+const FREE_UPVALUE: JsValue = JsValue::from_raw_bits(SPECIAL_TAG | 5);
+
+const _: () = {
+    assert!(FREE_UPVALUE.raw_bits() != JsValue::EMPTY.raw_bits());
+    assert!(core::mem::size_of::<JsValue>() == 8);
+    assert!(core::mem::size_of::<UpvalueId>() == 4);
+};
 
 /// Heap-allocated JavaScript string with cached ASCII flag.
 #[derive(Clone, Debug)]
@@ -904,7 +910,7 @@ pub struct Heap {
     pub closures: Vec<Option<JsClosure>>,
     free_closures: Vec<u32>,
 
-    pub upvalues: Vec<Option<UpvalueCell>>,
+    pub upvalues: Vec<JsValue>,
     free_upvalues: Vec<u32>,
 
     pub native_fns: Vec<NativeFnEntry>,
@@ -1962,32 +1968,38 @@ impl Heap {
     /// Allocates a mutable upvalue cell.
     #[inline]
     pub fn alloc_upvalue(&mut self, value: JsValue) -> UpvalueId {
+        debug_assert_ne!(value, FREE_UPVALUE);
         self.alloc_since_gc += 1;
-        let cell = UpvalueCell { value };
         if let Some(slot) = self.free_upvalues.pop() {
-            self.upvalues[slot as usize] = Some(cell);
+            self.upvalues[slot as usize] = value;
             UpvalueId(slot)
         } else {
             let id = UpvalueId(self.upvalues.len() as u32);
-            self.upvalues.push(Some(cell));
+            self.upvalues.push(value);
             id
         }
     }
 
     #[inline(always)]
     pub fn get_upvalue(&self, id: UpvalueId) -> JsValue {
-        self.upvalues[id.index()]
-            .as_ref()
-            .expect("valid UpvalueId")
-            .value
+        let val = self.upvalues[id.index()];
+        debug_assert_ne!(val, FREE_UPVALUE, "valid UpvalueId");
+        val
     }
 
     #[inline(always)]
     pub fn set_upvalue(&mut self, id: UpvalueId, value: JsValue) {
-        self.upvalues[id.index()]
-            .as_mut()
-            .expect("valid UpvalueId")
-            .value = value;
+        debug_assert_ne!(value, FREE_UPVALUE);
+        let slot = &mut self.upvalues[id.index()];
+        debug_assert_ne!(*slot, FREE_UPVALUE, "valid UpvalueId");
+        *slot = value;
+    }
+
+    /// Returns a mutable pointer to the flat 8-byte `JsValue` upvalue slab
+    /// for native AOT codegen.
+    #[inline(always)]
+    pub fn upvalues_as_mut_ptr(&mut self) -> *mut u64 {
+        self.upvalues.as_mut_ptr().cast::<u64>()
     }
 
     /// Registers a native host function and returns its handle.
@@ -3935,10 +3947,11 @@ impl Heap {
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
         for &uid in root_upvalues {
-            if marked.upvals.insert(uid.0)
-                && let Some(cell) = &self.upvalues[uid.index()]
-            {
-                worklist.push(cell.value);
+            if marked.upvals.insert(uid.0) {
+                let val = self.upvalues[uid.index()];
+                if val != FREE_UPVALUE {
+                    worklist.push(val);
+                }
             }
         }
         worklist.extend(self.globals.values().copied());
@@ -4126,10 +4139,11 @@ impl Heap {
                                         worklist.push(g.this_val);
                                         worklist.extend(g.regs.iter().copied());
                                         for &uv in &g.local_cells {
-                                            if marked.upvals.insert(uv.0)
-                                                && let Some(cell) = &self.upvalues[uv.index()]
-                                            {
-                                                worklist.push(cell.value);
+                                            if marked.upvals.insert(uv.0) {
+                                                let val = self.upvalues[uv.index()];
+                                                if val != FREE_UPVALUE {
+                                                    worklist.push(val);
+                                                }
                                             }
                                         }
                                         if let Some(ao) = g.arguments_obj {
@@ -4318,10 +4332,11 @@ impl Heap {
                             worklist.push(JsValue::from_obj_id(me));
                         }
                         for &uid in &cl.upvalues {
-                            if marked.upvals.insert(uid.0)
-                                && let Some(cell) = &self.upvalues[uid.index()]
-                            {
-                                worklist.push(cell.value);
+                            if marked.upvals.insert(uid.0) {
+                                let val = self.upvalues[uid.index()];
+                                if val != FREE_UPVALUE {
+                                    worklist.push(val);
+                                }
                             }
                         }
                     }
@@ -4463,8 +4478,8 @@ impl Heap {
             }
         }
         for (i, slot) in self.upvalues.iter_mut().enumerate() {
-            if slot.is_some() && !marked.upvals.contains(&(i as u32)) {
-                *slot = None;
+            if *slot != FREE_UPVALUE && !marked.upvals.contains(&(i as u32)) {
+                *slot = FREE_UPVALUE;
                 self.free_upvalues.push(i as u32);
                 freed += 1;
             }

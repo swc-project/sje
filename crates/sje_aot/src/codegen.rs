@@ -24,7 +24,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId as ClFuncId, Linkage, Module, ModuleReloc};
 use sje_compiler::{CompiledModule, ConstValue, FunctionProto, Instr};
-use sje_runtime::{FastArrayView, FastObjectView, NativeRootFrame, ShapeIc};
+use sje_runtime::{FastArrayView, FastObjectView, NativeRootFrame, ShapeIc, UpvalueId};
 use sje_value::{
     ARRAY_TAG, BIGINT_TAG, CANONICAL_NAN_BITS, ERROR_TAG, FUNCTION_TAG, INT_TAG, JsValue, MAP_TAG,
     NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
@@ -65,6 +65,12 @@ const _: () = {
     assert!(
         core::mem::offset_of!(AotContext, native_roots_head) == 7 * core::mem::size_of::<usize>()
     );
+    assert!(core::mem::offset_of!(AotContext, upvalues_ptr) == 8 * core::mem::size_of::<usize>());
+    assert!(
+        core::mem::offset_of!(AotContext, closure_upvalues_ptr)
+            == 9 * core::mem::size_of::<usize>()
+    );
+    assert!(core::mem::size_of::<UpvalueId>() == 4);
     assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
     assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
     assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>());
@@ -327,7 +333,6 @@ const _: () = {
 pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> bool {
     if !proto.handlers.is_empty()
         || proto.num_local_cells > 0
-        || !proto.upvalues.is_empty()
         || proto.has_rest
         || proto.uses_arguments
         || proto.is_generator
@@ -340,6 +345,11 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
         match *instr {
             Instr::MakeClosure { proto_id, .. }
                 if !module.functions[proto_id as usize].upvalues.is_empty() =>
+            {
+                return false;
+            }
+            Instr::GetUpval { idx, .. } | Instr::SetUpval { idx, .. }
+                if (idx as usize) >= proto.upvalues.len() =>
             {
                 return false;
             }
@@ -1497,6 +1507,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::LoadFalse { dst } => set(state, dst, KnownVal::OtherPrim),
         Instr::LoadThis { dst }
         | Instr::GetGlobal { dst, .. }
+        | Instr::GetUpval { dst, .. }
         | Instr::NewObject { dst, .. }
         | Instr::GetProp { dst, .. }
         | Instr::GetElem { dst, .. }
@@ -1608,6 +1619,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::In { dst, .. }
         | Instr::InstanceOf { dst, .. } => set(state, dst, KnownVal::OtherPrim),
         Instr::SetGlobal { .. }
+        | Instr::SetUpval { .. }
         | Instr::Jump { .. }
         | Instr::JumpIfFalse { .. }
         | Instr::JumpIfTrue { .. }
@@ -2143,7 +2155,7 @@ fn compile_to_cranelift_inner(
     let mut any_eligible = false;
 
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
-        if !is_native_eligible(compiled, proto) {
+        if (proto_id == 0 && !proto.upvalues.is_empty()) || !is_native_eligible(compiled, proto) {
             continue;
         }
         any_eligible = true;
@@ -4822,6 +4834,8 @@ fn lower_function(
     let fast_arrays_offset = 4 * ptr_bytes;
     let fast_objects_offset = 5 * ptr_bytes;
     let ics_ptrs_offset = 6 * ptr_bytes;
+    let upvalues_ptr_offset = 8 * ptr_bytes;
+    let closure_upvalues_ptr_offset = 9 * ptr_bytes;
 
     // Cache this function's IC table pointer once at function entry (IC slice never moves!).
     let fn_ics_ptr = if !cold_fallback && proto.ic_count > 0 {
@@ -4833,6 +4847,20 @@ fn lower_function(
             MachMemFlags::trusted(),
             ics_table_base,
             (proto_id as i32) * ptr_bytes,
+        ))
+    } else {
+        None
+    };
+
+    // Cache this closure's upvalue ID table pointer once at function entry.
+    // The caller pins a stack copy for the entire activation, so this pointer
+    // stays valid even if nested calls reallocate `Heap::closures`.
+    let fn_closure_upvalues_ptr = if !proto.upvalues.is_empty() {
+        Some(b.ins().load(
+            ptr_ty,
+            MachMemFlags::trusted(),
+            ctx_val,
+            closure_upvalues_ptr_offset,
         ))
     } else {
         None
@@ -5189,6 +5217,73 @@ fn lower_function(
                 let name_v = b.ins().iconst(types::I32, name as i64);
                 let val = b.use_var(vars[src as usize]);
                 b.ins().call(h, &[ctx_val, name_v, val]);
+            }
+            Instr::GetUpval { dst, idx } => {
+                let closure_upvals =
+                    fn_closure_upvalues_ptr.expect("GetUpval requires closure upvalues");
+                let uid32 = b.ins().load(
+                    types::I32,
+                    MachMemFlags::trusted().with_readonly(true),
+                    closure_upvals,
+                    (idx as i32) * 4,
+                );
+                let uid = if ptr_ty == types::I32 {
+                    uid32
+                } else {
+                    b.ins().uextend(ptr_ty, uid32)
+                };
+                let upvals_base = b.ins().load(
+                    ptr_ty,
+                    MachMemFlags::trusted(),
+                    ctx_val,
+                    upvalues_ptr_offset,
+                );
+                let byte_off = b.ins().ishl_imm_s(uid, 3);
+                let slot_addr = b.ins().iadd(upvals_base, byte_off);
+                let val = b
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), slot_addr, 0);
+                b.def_var(vars[dst as usize], val);
+            }
+            Instr::SetUpval { idx, src } => {
+                let closure_upvals =
+                    fn_closure_upvalues_ptr.expect("SetUpval requires closure upvalues");
+                let val = b.use_var(vars[src as usize]);
+                let uid32 = b.ins().load(
+                    types::I32,
+                    MachMemFlags::trusted().with_readonly(true),
+                    closure_upvals,
+                    (idx as i32) * 4,
+                );
+                let uid = if ptr_ty == types::I32 {
+                    uid32
+                } else {
+                    b.ins().uextend(ptr_ty, uid32)
+                };
+                let upvals_base = b.ins().load(
+                    ptr_ty,
+                    MachMemFlags::trusted(),
+                    ctx_val,
+                    upvalues_ptr_offset,
+                );
+                let byte_off = b.ins().ishl_imm_s(uid, 3);
+                let slot_addr = b.ins().iadd(upvals_base, byte_off);
+                b.ins().store(MachMemFlags::trusted(), val, slot_addr, 0);
+                // Forward `SetUpval { idx, src }` directly into an immediately
+                // following non-targeted `GetUpval { dst, idx }` without reloading.
+                if pc + 1 < code_len
+                    && pc_blocks[pc + 1].is_none()
+                    && let Instr::GetUpval { dst, idx: next_idx } = proto.code[pc + 1]
+                    && next_idx == idx
+                {
+                    b.def_var(vars[dst as usize], val);
+                    if !cold_fallback {
+                        known.step(instr, &compiled.constants);
+                        known.step(proto.code[pc + 1], &compiled.constants);
+                    }
+                    pc += 2;
+                    continue;
+                }
             }
             Instr::Add { dst, lhs, rhs } => {
                 let h = refs.helper(b.func, Helper::Add)?;
@@ -6234,8 +6329,10 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
-                let target_arity = compiled.functions[target_proto as usize].arity;
+                let target_fn = &compiled.functions[target_proto as usize];
+                let target_arity = target_fn.arity;
                 if argc <= target_arity
+                    && target_fn.upvalues.is_empty()
                     && let Some(callee_ref) = refs.direct(b.func, target_proto as usize)
                 {
                     let mut call_args = [ctx_val; 2 + MAX_DIRECT_ARITY as usize];
@@ -6354,9 +6451,7 @@ fn lower_function(
                 b.ins().return_(&[res]);
                 terminated = true;
             }
-            Instr::GetUpval { .. }
-            | Instr::SetUpval { .. }
-            | Instr::GetLocalCell { .. }
+            Instr::GetLocalCell { .. }
             | Instr::SetLocalCell { .. }
             | Instr::GetGlobalOrUndef { .. }
             | Instr::ReboxLocalCell { .. }
