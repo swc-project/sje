@@ -1908,12 +1908,9 @@ impl Heap {
                         if !arr.length_writable {
                             return Ok(());
                         }
-                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                        self.resize_array_elements(aid, idx.saturating_add(1))?;
                     }
-                    arr.elements[idx] = value;
-                    if grew {
-                        self.sync_array_view(aid);
-                    }
+                    self.get_array_mut(aid).elements[idx] = value;
                     return Ok(());
                 }
             }
@@ -2096,9 +2093,8 @@ impl Heap {
             if i < arr.elements.len() {
                 arr.elements[i] = value;
             } else if arr.length_writable {
-                arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                arr.elements[i] = value;
-                self.sync_array_view(aid);
+                self.resize_array_elements(aid, i + 1)?;
+                self.get_array_mut(aid).elements[i] = value;
             }
             return Ok(());
         }

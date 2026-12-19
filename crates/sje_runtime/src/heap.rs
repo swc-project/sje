@@ -917,6 +917,7 @@ impl Persistent {
 
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
+    pub(crate) execution: Option<Box<crate::limits::ExecutionState>>,
     pub shapes: ShapeTable,
     pub strings: Vec<Option<JsString>>,
     intern_map: FxHashMap<String, StrId>,
@@ -1159,6 +1160,7 @@ impl Heap {
         };
 
         Self {
+            execution: None,
             shapes: ShapeTable::new(),
             strings,
             intern_map,
@@ -1573,6 +1575,11 @@ impl Heap {
             };
 
             let allocated = strings.len() - start_len;
+            self.charge_heap(
+                allocated
+                    .saturating_mul(size_of::<JsString>())
+                    .saturating_add(copied_bytes),
+            );
             self.alloc_since_gc = self
                 .alloc_since_gc
                 .saturating_add(allocated)
@@ -1669,15 +1676,19 @@ impl Heap {
 
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
     #[inline(always)]
-    pub(crate) fn charge_alloc_bytes(&mut self, byte_len: usize) {
+    pub(crate) fn charge_buffer_growth(&mut self, byte_len: usize) -> JsResult<()> {
+        self.charge_heap(byte_len);
+        self.check_execution()?;
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(byte_len / GC_BYTES_PER_UNIT);
+        Ok(())
     }
 
     /// Charges one allocation plus extra GC pressure proportional to `byte_len`.
     #[inline(always)]
-    fn charge_alloc(&mut self, byte_len: usize) {
+    fn charge_alloc<T>(&mut self, byte_len: usize) {
+        self.charge_heap(size_of::<T>().saturating_add(byte_len));
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(1 + byte_len / GC_BYTES_PER_UNIT);
@@ -1685,7 +1696,7 @@ impl Heap {
 
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
-        self.charge_alloc(js_str.data.len());
+        self.charge_alloc::<JsString>(js_str.data.len());
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -1738,7 +1749,7 @@ impl Heap {
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
         let view = FastObjectView {
@@ -1761,7 +1772,7 @@ impl Heap {
     /// Allocates a new object pre-sized for `cap` properties.
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let obj = if cap <= INLINE_SLOT_CAP {
             let (block_id, slots_ptr) = self.slot_pool.alloc_block();
             JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
@@ -1966,7 +1977,7 @@ impl Heap {
     /// Allocates a dense array from a `Vec<JsValue>`.
     #[inline]
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrId {
-        self.charge_alloc(
+        self.charge_alloc::<JsArray>(
             elements
                 .len()
                 .saturating_mul(core::mem::size_of::<JsValue>()),
@@ -1986,6 +1997,24 @@ impl Heap {
             self.fast_arrays.push(view);
             id
         }
+    }
+
+    /// Checks and charges additional dense elements before growing an array.
+    #[inline]
+    pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
+        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        self.check_execution()
+    }
+
+    /// Resizes the backing storage after the caller has checked array attributes.
+    #[inline]
+    pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
+        self.get_array_mut(id)
+            .elements
+            .resize(len, JsValue::UNDEFINED);
+        self.sync_array_view(id);
+        Ok(())
     }
 
     /// Refreshes `fast_arrays[id]` after any operation that may reallocate or
@@ -2019,6 +2048,7 @@ impl Heap {
             data: arr.elements.as_mut_ptr() as *mut u64,
             len,
         };
+        self.charge_heap(size_of::<JsValue>());
         Some(len)
     }
 
@@ -2035,7 +2065,7 @@ impl Heap {
     /// Allocates a JS closure.
     #[inline]
     pub fn alloc_closure(&mut self, closure: JsClosure) -> FuncId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsClosure>(0);
         if let Some(slot) = self.free_closures.pop() {
             self.closures[slot as usize] = Some(closure);
             FuncId(slot)
@@ -2059,7 +2089,7 @@ impl Heap {
     /// Allocates a mutable upvalue cell.
     #[inline]
     pub fn alloc_upvalue(&mut self, value: JsValue) -> UpvalueId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<UpvalueCell>(0);
         let cell = UpvalueCell { value };
         if let Some(slot) = self.free_upvalues.pop() {
             self.upvalues[slot as usize] = Some(cell);
@@ -2162,7 +2192,7 @@ impl Heap {
 
     /// Allocates an empty `Map`.
     pub fn alloc_map(&mut self) -> MapId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsMap>(0);
         if let Some(slot) = self.free_maps.pop() {
             self.maps[slot as usize] = Some(JsMap::default());
             MapId(slot)
@@ -2185,7 +2215,7 @@ impl Heap {
 
     /// Allocates an empty `Set`.
     pub fn alloc_set(&mut self) -> SetId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsSet>(0);
         if let Some(slot) = self.free_sets.pop() {
             self.sets[slot as usize] = Some(JsSet::default());
             SetId(slot)
@@ -2208,7 +2238,7 @@ impl Heap {
 
     /// Allocates a JavaScript `Error` object.
     pub fn alloc_error(&mut self, name: StrId, message: StrId) -> ErrId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsErrorObj>(0);
         let err = JsErrorObj {
             name,
             message,
@@ -2260,6 +2290,7 @@ impl Heap {
 
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
+        self.charge_heap(size_of::<JsSymbol>());
         let id = SymId(self.symbols.len() as u32);
         self.symbols.push(JsSymbol { description });
         id
@@ -2290,7 +2321,7 @@ impl Heap {
     /// Allocates a heap `BigInt`.
     #[inline]
     pub fn alloc_bigint(&mut self, val: BigInt) -> BigIntId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<BigInt>(0);
         if let Some(slot) = self.free_bigints.pop() {
             self.bigints[slot as usize] = Some(val);
             BigIntId(slot)
@@ -4530,7 +4561,7 @@ impl Heap {
                 });
             }
             for (cb, held) in fired {
-                self.microtasks.push_back(Microtask::Invoke {
+                self.enqueue_microtask(Microtask::Invoke {
                     callee: cb,
                     this_val: JsValue::UNDEFINED,
                     args: vec![held],
