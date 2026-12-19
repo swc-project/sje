@@ -383,6 +383,16 @@ mod tests {
             "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'name'); [JSON.stringify(d.value), d.writable, d.enumerable, d.configurable].join(',');",
         );
         assert_eq!(out, r#""",false,false,true"#);
+
+        let out = run_js(
+            "function f() {}\nlet e; try { Object.defineProperty(f, 'name', { get: 42 }); } catch (err) { e = err; } [e instanceof TypeError, f.name].join(',');",
+        );
+        assert_eq!(out, "true,f");
+
+        let out = run_js(
+            "function f() {}\nlet e; try { Reflect.defineProperty(f, 'name', { set: 42 }); } catch (err) { e = err; } [e instanceof TypeError, f.name].join(',');",
+        );
+        assert_eq!(out, "true,f");
     }
 
     #[test]

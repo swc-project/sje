@@ -1694,7 +1694,13 @@ impl Heap {
             let value = read_opt(self, invoker, "value")?;
             let writable = read_opt(self, invoker, "writable")?.map(|v| self.to_boolean(v));
             let get = read_opt(self, invoker, "get")?;
+            if get.is_some_and(|g| !g.is_undefined() && !self.is_callable_val(g)) {
+                return Err(JsError::type_error("Getter must be a function"));
+            }
             let set = read_opt(self, invoker, "set")?;
+            if set.is_some_and(|s| !s.is_undefined() && !self.is_callable_val(s)) {
+                return Err(JsError::type_error("Setter must be a function"));
+            }
             let enumerable = read_opt(self, invoker, "enumerable")?.map(|v| self.to_boolean(v));
             let configurable = read_opt(self, invoker, "configurable")?.map(|v| self.to_boolean(v));
             let is_accessor = get.is_some() || set.is_some();
