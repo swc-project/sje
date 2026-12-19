@@ -42,6 +42,12 @@ Compile a script ahead of time to a [native executable or object file](./guide/c
 By default, SJE links an executable. It writes an object file instead when you pass `--emit=obj` or when the output path ends with `.o` or `.obj`.
 If you omit `-o`, SJE removes the input extension for an executable, and replaces it with `.o` for an object file.
 
+## Diagnostics
+
+SJE reports one-based lines and UTF-16 columns. An error's `stack` property shows where the program created it. An uncaught exception also prints JavaScript frames, up to 64 per stack.
+
+By default, `compile` and `build` include source filenames and positions in the output. Use `--strip-debug` to omit this information before you distribute a file. Stack traces still show function names. The compiler writes version 2 of `.sjec` with positions and version 1 without them. SJE reads both versions.
+
 ## Options
 
 | Option | Effect |
@@ -54,6 +60,7 @@ If you omit `-o`, SJE removes the input extension for an executable, and replace
 | `--target <triple>` | Generate code for another target of `build`, for example `aarch64-unknown-linux-gnu`. SJE supports `x86_64` and `aarch64` targets. A target with another architecture than the build machine needs a binary built with the `cross-target` feature. |
 | `--runtime-lib <path>` | Set the path of the `sje_aot_launcher` static library that `build` links. The default is the `SJE_RUNTIME_LIB` environment variable, or the library next to the `sje` binary. |
 | `--linker <cmd>` | Set the C compiler driver that `build` uses to link. SJE splits the value at whitespace, so it can include arguments. The default is the `CC` environment variable, or `cc`. |
+| `--strip-debug` | Omit source filenames and positions from the output of `compile` or `build`. |
 | `--profile` | Write timing data to standard error. |
 | `-h`, `--help` | Print command usage. |
 | `-v`, `--version` | Print the SJE version. |

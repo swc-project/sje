@@ -171,3 +171,37 @@ fn missing_runtime_lib() {
     assert!(!build.status.success());
     assert!(!dir.join("main").exists());
 }
+
+#[test]
+fn native_diagnostics() {
+    let dir = work_dir("diagnostics");
+    let script = dir.join("fault.js");
+    let exe = dir.join("fault");
+    fs::write(&script, "function fail() {\n  missing;\n}\nfail();").unwrap();
+    let run = |args: &[&str]| {
+        let status = Command::new(SJE)
+            .arg("build")
+            .arg(&script)
+            .arg("-o")
+            .arg(&exe)
+            .arg("--runtime-lib")
+            .arg(runtime_lib())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = Command::new(&exe).output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    let out = run(&[]);
+    assert!(out.contains("ReferenceError:"));
+    assert!(out.contains("at fail ("));
+    assert!(out.contains("fault.js:2:3)"));
+    assert!(out.contains("fault.js:4:1)"));
+
+    let stripped = run(&["--strip-debug"]);
+    assert!(stripped.contains("at fail\n    at <main>"));
+    assert!(!stripped.contains("fault.js"));
+}

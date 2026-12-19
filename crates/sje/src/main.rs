@@ -54,6 +54,7 @@ fn main() -> ExitCode {
     }
 
     let mut profile = false;
+    let mut strip_debug = false;
     let mut is_module = false;
     let mut engine_mode = EngineMode::Vm;
     let mut positional: Vec<&str> = Vec::new();
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
             "--profile" => {
                 profile = true;
             }
+            "--strip-debug" => strip_debug = true,
             "--module" => {
                 is_module = true;
             }
@@ -175,7 +177,7 @@ fn main() -> ExitCode {
         Some("compile") => match positional.get(1).copied() {
             Some(path) => {
                 let output = out_path.unwrap_or_else(|| format!("{path}c"));
-                compile_file(path, &output, profile)
+                compile_file(path, &output, profile, strip_debug)
             }
             None => {
                 eprintln!("error: missing file path for `sje compile`");
@@ -196,7 +198,7 @@ fn main() -> ExitCode {
                     };
                     output.to_string_lossy().into_owned()
                 });
-                build_native(path, &output, emit, &link_options, profile)
+                build_native(path, &output, emit, &link_options, profile, strip_debug)
             }
             None => {
                 eprintln!("error: missing file path for `sje build`");
@@ -256,7 +258,7 @@ fn execute_vm(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", heap.uncaught_error(err));
             ExitCode::FAILURE
         }
     }
@@ -302,7 +304,7 @@ fn execute_jit(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", heap.uncaught_error(err));
             ExitCode::FAILURE
         }
     }
@@ -342,7 +344,7 @@ fn run_source(
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("{err}");
+                eprintln!("{}", heap.uncaught_error(err));
                 ExitCode::FAILURE
             }
         };
@@ -399,7 +401,14 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
     run_source(&source, path, engine_mode, profile, false, is_module)
 }
 
-fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
+fn prepare_output(mut module: CompiledModule, strip_debug: bool) -> CompiledModule {
+    if strip_debug {
+        module.strip_debug();
+    }
+    module
+}
+
+fn compile_file(input: &str, output: &str, profile: bool, strip_debug: bool) -> ExitCode {
     let t0 = Instant::now();
     let source = match fs::read_to_string(input) {
         Ok(s) => s,
@@ -415,6 +424,7 @@ fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let module = prepare_output(module, strip_debug);
     let bytes = encode_module(&module);
     if let Err(e) = fs::write(output, &bytes) {
         eprintln!("error: failed to write `{output}`: {e}");
@@ -443,6 +453,7 @@ fn build_native(
     emit: EmitKind,
     link_options: &LinkOptions,
     profile: bool,
+    strip_debug: bool,
 ) -> ExitCode {
     let t0 = Instant::now();
     let source = match fs::read_to_string(input) {
@@ -459,6 +470,7 @@ fn build_native(
             return ExitCode::FAILURE;
         }
     };
+    let module = prepare_output(module, strip_debug);
     let obj_name = Path::new(input)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -506,8 +518,8 @@ fn print_usage() {
     println!("  sje run <file.js|file.mjs|file.sjec> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje eval <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje -e <code> [--module] [--engine=vm|jit] [--profile]");
-    println!("  sje compile <file.js> -o <out.sjec> [--profile]");
+    println!("  sje compile <file.js> -o <out.sjec> [--profile] [--strip-debug]");
     println!(
-        "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--target <triple>] [--runtime-lib <path>] [--linker <cmd>] [--profile]"
+        "  sje build <file.js> [-o <out>] [--emit=exe|obj] [--target <triple>] [--runtime-lib <path>] [--linker <cmd>] [--profile] [--strip-debug]"
     );
 }
