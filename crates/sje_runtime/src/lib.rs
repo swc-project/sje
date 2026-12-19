@@ -586,6 +586,64 @@ mod tests {
         );
         assert_eq!(heap.get_str(non_ascii_elem), "hello,café");
         assert!(!heap.get_string(non_ascii_elem).is_ascii);
+
+        let all_empty_strs = call_array_join(
+            &mut heap,
+            vec![empty_str, empty_str, empty_str],
+            &[empty_str],
+        );
+        assert_eq!(all_empty_strs, heap.well_known.empty);
+
+        let all_empty_with_comma =
+            call_array_join(&mut heap, vec![empty_str, empty_str, empty_str], &[]);
+        assert_eq!(heap.get_str(all_empty_with_comma), ",,");
+        assert!(heap.get_string(all_empty_with_comma).is_ascii);
+
+        let str_empty_sep = call_array_join(
+            &mut heap,
+            vec![
+                JsValue::from_str_id(hello),
+                empty_str,
+                JsValue::from_str_id(world),
+            ],
+            &[empty_str],
+        );
+        assert_eq!(heap.get_str(str_empty_sep), "helloworld");
+        assert!(heap.get_string(str_empty_sep).is_ascii);
+
+        let non_ascii_empty_sep = call_array_join(
+            &mut heap,
+            vec![JsValue::from_str_id(cafe), JsValue::from_str_id(world)],
+            &[empty_str],
+        );
+        assert_eq!(heap.get_str(non_ascii_empty_sep), "caféworld");
+        assert!(!heap.get_string(non_ascii_empty_sep).is_ascii);
+
+        let multi_with_empty = call_array_join(
+            &mut heap,
+            vec![
+                JsValue::from_str_id(hello),
+                empty_str,
+                JsValue::from_str_id(cafe),
+            ],
+            &[JsValue::from_str_id(dash)],
+        );
+        assert_eq!(heap.get_str(multi_with_empty), "hello——café");
+        assert!(!heap.get_string(multi_with_empty).is_ascii);
+
+        let mixed_empty_sep = call_array_join(
+            &mut heap,
+            vec![
+                JsValue::from_str_id(hello),
+                JsValue::from_i32(42),
+                JsValue::NULL,
+                JsValue::UNDEFINED,
+                JsValue::TRUE,
+            ],
+            &[empty_str],
+        );
+        assert_eq!(heap.get_str(mixed_empty_sep), "hello42true");
+        assert!(heap.get_string(mixed_empty_sep).is_ascii);
     }
 
     #[test]
@@ -716,6 +774,53 @@ mod tests {
         let custom_res = call_string_split(&mut heap, short, &[comma]).unwrap();
         assert_eq!(strs_of(&heap, &custom_res), vec!["custom"]);
         heap.delete_object_symbol_prop(heap.protos.string_proto, sym_split);
+
+        let all_delims_id = heap.alloc_string(",".repeat(300));
+        let allocs_before = heap.alloc_since_gc;
+        let all_delims_parts = heap.split_string_by_ascii_byte(all_delims_id, b',', usize::MAX);
+        assert_eq!(all_delims_parts.len(), 301);
+        assert!(
+            all_delims_parts
+                .iter()
+                .all(|v| v.as_str_id() == Some(heap.well_known.empty))
+        );
+        assert_eq!(heap.alloc_since_gc, allocs_before);
+
+        let short_many: String = (0..320)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let short_many_id = heap.alloc_string(short_many);
+        let allocs_before = heap.alloc_since_gc;
+        let short_many_parts = heap.split_string_by_ascii_byte(short_many_id, b',', usize::MAX);
+        assert_eq!(short_many_parts.len(), 320);
+        assert_eq!(heap.get_str(short_many_parts[0].as_str_id().unwrap()), "t0");
+        assert_eq!(
+            heap.get_str(short_many_parts[319].as_str_id().unwrap()),
+            "t319"
+        );
+        assert!(
+            heap.get_string(short_many_parts[319].as_str_id().unwrap())
+                .is_ascii
+        );
+        assert_eq!(heap.alloc_since_gc, allocs_before + 320);
+
+        let capped_parts = heap.split_string_by_ascii_byte(short_many_id, b',', 270);
+        assert_eq!(capped_parts.len(), 270);
+        assert_eq!(heap.get_str(capped_parts[269].as_str_id().unwrap()), "t269");
+
+        let no_match_small_lim = heap.split_string_by_ascii_byte(no_match_id, b',', 10);
+        assert_eq!(no_match_small_lim, vec![JsValue::from_str_id(no_match_id)]);
+
+        let _garbage = heap.alloc_string("temporary-for-gc".to_owned());
+        heap.collect_garbage(&[JsValue::from_str_id(short_many_id)]);
+        let after_gc_parts = heap.split_string_by_ascii_byte(short_many_id, b',', usize::MAX);
+        assert_eq!(after_gc_parts.len(), 320);
+        assert_eq!(heap.get_str(after_gc_parts[0].as_str_id().unwrap()), "t0");
+        assert_eq!(
+            heap.get_str(after_gc_parts[319].as_str_id().unwrap()),
+            "t319"
+        );
     }
 
     #[test]

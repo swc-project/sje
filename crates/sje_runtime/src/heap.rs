@@ -1379,11 +1379,8 @@ impl Heap {
                     return vec![JsValue::from_str_id(hay_id)];
                 }
                 let part_count = delim_count.saturating_add(1).min(limit);
-                let reserve = if bytes.len() > part_count.saturating_mul(16) {
-                    part_count.saturating_sub(self.free_strings.len())
-                } else {
-                    0
-                };
+                let max_non_empty = bytes.len().saturating_sub(delim_count).min(part_count);
+                let reserve = max_non_empty.saturating_sub(self.free_strings.len());
                 (part_count, reserve)
             } else {
                 (limit.min(bytes.len() + 1), 0)
@@ -1400,33 +1397,82 @@ impl Heap {
         let mut start = 0usize;
         let mut found_any = false;
 
-        simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
-            found_any = true;
-            let part = &hay[start..pos];
-            let id = if src_is_ascii {
-                self.alloc_str_with_ascii(part, true)
-            } else {
-                self.alloc_str(part)
-            };
-            parts.push(JsValue::from_str_id(id));
-            start = pos + 1;
-            parts.len() < limit
-        });
+        if src_is_ascii && self.free_strings.is_empty() {
+            let empty_val = JsValue::from_str_id(self.well_known.empty);
+            let strings = &mut self.strings;
+            let start_len = strings.len();
 
-        if !found_any {
-            self.strings[hay_id.index()] = Some(hay_js_str);
-            parts.push(JsValue::from_str_id(hay_id));
-            return parts;
-        }
+            simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+                found_any = true;
+                let part = &hay[start..pos];
+                let val = if part.is_empty() {
+                    empty_val
+                } else {
+                    let id = StrId(strings.len() as u32);
+                    strings.push(Some(JsString {
+                        data: part.to_owned(),
+                        is_ascii: true,
+                        interned: false,
+                    }));
+                    JsValue::from_str_id(id)
+                };
+                parts.push(val);
+                start = pos + 1;
+                parts.len() < limit
+            });
 
-        if parts.len() < limit {
-            let tail = &hay[start..];
-            let id = if src_is_ascii {
-                self.alloc_str_with_ascii(tail, true)
-            } else {
-                self.alloc_str(tail)
-            };
-            parts.push(JsValue::from_str_id(id));
+            if !found_any {
+                strings[hay_id.index()] = Some(hay_js_str);
+                parts.push(JsValue::from_str_id(hay_id));
+                return parts;
+            }
+
+            if parts.len() < limit {
+                let tail = &hay[start..];
+                let val = if tail.is_empty() {
+                    empty_val
+                } else {
+                    let id = StrId(strings.len() as u32);
+                    strings.push(Some(JsString {
+                        data: tail.to_owned(),
+                        is_ascii: true,
+                        interned: false,
+                    }));
+                    JsValue::from_str_id(id)
+                };
+                parts.push(val);
+            }
+
+            self.alloc_since_gc += strings.len() - start_len;
+        } else {
+            simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
+                found_any = true;
+                let part = &hay[start..pos];
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(part, true)
+                } else {
+                    self.alloc_str(part)
+                };
+                parts.push(JsValue::from_str_id(id));
+                start = pos + 1;
+                parts.len() < limit
+            });
+
+            if !found_any {
+                self.strings[hay_id.index()] = Some(hay_js_str);
+                parts.push(JsValue::from_str_id(hay_id));
+                return parts;
+            }
+
+            if parts.len() < limit {
+                let tail = &hay[start..];
+                let id = if src_is_ascii {
+                    self.alloc_str_with_ascii(tail, true)
+                } else {
+                    self.alloc_str(tail)
+                };
+                parts.push(JsValue::from_str_id(id));
+            }
         }
 
         self.strings[hay_id.index()] = Some(hay_js_str);
