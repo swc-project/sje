@@ -5226,6 +5226,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.bind_formal_params(items, rest)?;
 
+        if is_generator {
+            // A generator call binds its parameters before it creates the generator object
+            // (EvaluateGeneratorBody and EvaluateAsyncGeneratorBody). This first `Yield`
+            // marks the end of that binding: the VM runs the function up to it at call time
+            // and leaves the generator in the suspended-start state there. The parameter
+            // list cannot contain `yield`, so this is always the first `Yield` of the code.
+            let marker = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Yield {
+                dst: marker,
+                val: marker,
+            });
+            self.cur_mut().next_reg = marker;
+        }
+
         let stmts = body.body(self.ast);
 
         // Hoist inner `var` declarations (shallow/nested in blocks/ifs/loops) initialized to undefined
