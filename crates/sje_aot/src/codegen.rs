@@ -18,7 +18,7 @@ use cranelift_codegen::{
         condcodes::{FloatCC, IntCC},
         types,
     },
-    isa::TargetIsa,
+    isa::{TargetFrontendConfig, TargetIsa},
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -774,17 +774,15 @@ fn build_fast_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
 /// Compiles `scratch.ctx` with the fast-compile ISA and emits its machine code
 /// into `cl_module`, falling back to `cl_module.define_function` if the module
 /// targets a non-host triple.
-fn define_function_fast<M: Module>(
-    cl_module: &mut M,
+fn define_function_fast(
+    cl_module: &mut dyn ClModule,
     func_id: ClFuncId,
     scratch: &mut CompilerScratch,
 ) -> Result<(), String> {
     let is_pic = cl_module.isa().flags().is_pic();
     let fast_isa = build_fast_host_isa(is_pic)?;
     if cl_module.isa().triple() != fast_isa.triple() {
-        return cl_module
-            .define_function(func_id, &mut scratch.ctx)
-            .map_err(|e| e.to_string());
+        return cl_module.define_function(func_id, &mut scratch.ctx);
     }
     let mut ctrl_plane = ControlPlane::default();
     scratch
@@ -804,9 +802,7 @@ fn define_function_fast<M: Module>(
             .iter()
             .map(|r| ModuleReloc::from_mach_reloc(r, &scratch.ctx.func, func_id)),
     );
-    cl_module
-        .define_function_bytes(func_id, alignment, compiled.code_buffer(), &scratch.relocs)
-        .map_err(|e| e.to_string())
+    cl_module.define_function_bytes(func_id, alignment, compiled.code_buffer(), &scratch.relocs)
 }
 
 /// Conservative static value-kind lattice for bytecode registers in
@@ -1323,6 +1319,89 @@ enum Helper {
 
 const HELPER_COUNT: usize = 50;
 
+/// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
+/// compiles once instead of monomorphizing separately for `JITModule` and
+/// `ObjectModule`.
+trait ClModule {
+    fn isa(&self) -> &dyn TargetIsa;
+    fn target_config(&self) -> TargetFrontendConfig;
+    fn make_signature(&self) -> Signature;
+    fn clear_signature(&self, sig: &mut Signature);
+    fn clear_context(&self, ctx: &mut Context);
+    fn declare_function(
+        &mut self,
+        name: &str,
+        linkage: Linkage,
+        signature: &Signature,
+    ) -> Result<ClFuncId, String>;
+    fn declare_anonymous_function(&mut self, signature: &Signature) -> Result<ClFuncId, String>;
+    fn declare_func_in_func(&mut self, func_id: ClFuncId, func: &mut Function) -> FuncRef;
+    fn define_function(&mut self, func_id: ClFuncId, ctx: &mut Context) -> Result<(), String>;
+    fn define_function_bytes(
+        &mut self,
+        func_id: ClFuncId,
+        alignment: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
+    ) -> Result<(), String>;
+}
+
+struct ModuleBridge<'a, M>(&'a mut M);
+
+impl<M: Module> ClModule for ModuleBridge<'_, M> {
+    fn isa(&self) -> &dyn TargetIsa {
+        Module::isa(self.0)
+    }
+
+    fn target_config(&self) -> TargetFrontendConfig {
+        Module::target_config(self.0)
+    }
+
+    fn make_signature(&self) -> Signature {
+        Module::make_signature(self.0)
+    }
+
+    fn clear_signature(&self, sig: &mut Signature) {
+        Module::clear_signature(self.0, sig);
+    }
+
+    fn clear_context(&self, ctx: &mut Context) {
+        Module::clear_context(self.0, ctx);
+    }
+
+    fn declare_function(
+        &mut self,
+        name: &str,
+        linkage: Linkage,
+        signature: &Signature,
+    ) -> Result<ClFuncId, String> {
+        Module::declare_function(self.0, name, linkage, signature).map_err(|e| e.to_string())
+    }
+
+    fn declare_anonymous_function(&mut self, signature: &Signature) -> Result<ClFuncId, String> {
+        Module::declare_anonymous_function(self.0, signature).map_err(|e| e.to_string())
+    }
+
+    fn declare_func_in_func(&mut self, func_id: ClFuncId, func: &mut Function) -> FuncRef {
+        Module::declare_func_in_func(self.0, func_id, func)
+    }
+
+    fn define_function(&mut self, func_id: ClFuncId, ctx: &mut Context) -> Result<(), String> {
+        Module::define_function(self.0, func_id, ctx).map_err(|e| format!("{e:?}"))
+    }
+
+    fn define_function_bytes(
+        &mut self,
+        func_id: ClFuncId,
+        alignment: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
+    ) -> Result<(), String> {
+        Module::define_function_bytes(self.0, func_id, alignment, bytes, relocs)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Lazily declares runtime helper imports in a Cranelift module on first use.
 struct HelperTable {
     ids: [Option<ClFuncId>; HELPER_COUNT],
@@ -1331,7 +1410,7 @@ struct HelperTable {
 }
 
 impl HelperTable {
-    fn new<M: Module>(module: &M, ptr_ty: types::Type) -> Self {
+    fn new(module: &dyn ClModule, ptr_ty: types::Type) -> Self {
         Self {
             ids: [None; HELPER_COUNT],
             ptr_ty,
@@ -1339,9 +1418,9 @@ impl HelperTable {
         }
     }
 
-    fn get_or_declare<M: Module>(
+    fn get_or_declare(
         &mut self,
-        module: &mut M,
+        module: &mut dyn ClModule,
         helper: Helper,
     ) -> Result<ClFuncId, String> {
         let idx = helper as usize;
@@ -1449,9 +1528,7 @@ impl HelperTable {
         if let Some(r) = ret {
             self.sig.returns.push(AbiParam::new(r));
         }
-        let id = module
-            .declare_function(name, Linkage::Import, &self.sig)
-            .map_err(|e| e.to_string())?;
+        let id = module.declare_function(name, Linkage::Import, &self.sig)?;
         self.ids[idx] = Some(id);
         Ok(id)
     }
@@ -1459,19 +1536,19 @@ impl HelperTable {
 
 /// Per-function lazy cache of Cranelift [`FuncRef`] imports for runtime helpers
 /// and direct native callees.
-struct FuncRefs<'a, M: Module> {
+struct FuncRefs<'a> {
     helpers: &'a mut HelperTable,
     fn_ids: &'a [Option<ClFuncId>],
-    cl_module: &'a mut M,
+    cl_module: &'a mut dyn ClModule,
     helper_refs: [Option<FuncRef>; HELPER_COUNT],
     direct_refs: &'a mut Vec<Option<FuncRef>>,
 }
 
-impl<'a, M: Module> FuncRefs<'a, M> {
+impl<'a> FuncRefs<'a> {
     fn new(
         helpers: &'a mut HelperTable,
         fn_ids: &'a [Option<ClFuncId>],
-        cl_module: &'a mut M,
+        cl_module: &'a mut dyn ClModule,
         direct_refs: &'a mut Vec<Option<FuncRef>>,
     ) -> Self {
         direct_refs.clear();
@@ -1533,8 +1610,10 @@ struct CompilerScratch {
 }
 
 impl CompilerScratch {
-    fn new() -> Self {
-        Self {
+    #[cold]
+    #[inline(never)]
+    fn new() -> Box<Self> {
+        Box::new(Self {
             ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
             liveness: LivenessScratch::default(),
@@ -1552,12 +1631,12 @@ impl CompilerScratch {
             i32_block_init: Vec::new(),
             i32_cur_bounds: Vec::new(),
             i32_taken_bounds: Vec::new(),
-        }
+        })
     }
 }
 
 thread_local! {
-    static COMPILER_SCRATCH: RefCell<Option<CompilerScratch>> = const { RefCell::new(None) };
+    static COMPILER_SCRATCH: RefCell<Option<Box<CompilerScratch>>> = const { RefCell::new(None) };
 }
 
 /// RAII checkout guard for [`COMPILER_SCRATCH`].
@@ -1568,7 +1647,7 @@ thread_local! {
 /// with an empty instance; if unwinding from a panic, the buffers are dropped
 /// so the thread-local stays empty and unpoisoned.
 struct CompilerScratchGuard {
-    scratch: Option<CompilerScratch>,
+    scratch: Option<Box<CompilerScratch>>,
     fb_ctx_clean: bool,
 }
 
@@ -1588,7 +1667,7 @@ impl CompilerScratchGuard {
     #[inline]
     fn get_mut(&mut self) -> &mut CompilerScratch {
         self.scratch
-            .as_mut()
+            .as_deref_mut()
             .expect("CompilerScratchGuard is live until drop")
     }
 }
@@ -1636,6 +1715,13 @@ pub fn compile_to_cranelift<M: Module>(
     compiled: &CompiledModule,
     cl_module: &mut M,
 ) -> Result<Vec<Option<ClFuncId>>, String> {
+    compile_to_cranelift_inner(compiled, &mut ModuleBridge(cl_module))
+}
+
+fn compile_to_cranelift_inner(
+    compiled: &CompiledModule,
+    cl_module: &mut dyn ClModule,
+) -> Result<Vec<Option<ClFuncId>>, String> {
     let ptr_ty = cl_module.target_config().pointer_type();
     let mut helpers = HelperTable::new(cl_module, ptr_ty);
 
@@ -1661,13 +1747,9 @@ pub fn compile_to_cranelift<M: Module>(
         sig.returns.push(AbiParam::new(types::I64));
 
         let fid = if proto_id == 0 {
-            cl_module
-                .declare_function("sje_fn_0", Linkage::Export, &sig)
-                .map_err(|e| e.to_string())?
+            cl_module.declare_function("sje_fn_0", Linkage::Export, &sig)?
         } else {
-            cl_module
-                .declare_anonymous_function(&sig)
-                .map_err(|e| e.to_string())?
+            cl_module.declare_anonymous_function(&sig)?
         };
         fn_ids[proto_id] = Some(fid);
 
@@ -1677,9 +1759,7 @@ pub fn compile_to_cranelift<M: Module>(
                 sig.params.push(AbiParam::new(types::I32));
             }
             sig.returns.push(AbiParam::new(types::I64));
-            let ifid = cl_module
-                .declare_anonymous_function(&sig)
-                .map_err(|e| e.to_string())?;
+            let ifid = cl_module.declare_anonymous_function(&sig)?;
             i32_fn_ids[proto_id] = Some(ifid);
         } else if let Some(plan) = analyze_pure_f64_body(compiled, proto_id as u32, proto) {
             cl_module.clear_signature(&mut sig);
@@ -1687,9 +1767,7 @@ pub fn compile_to_cranelift<M: Module>(
                 sig.params.push(AbiParam::new(types::F64));
             }
             sig.returns.push(AbiParam::new(types::F64));
-            let ffid = cl_module
-                .declare_anonymous_function(&sig)
-                .map_err(|e| e.to_string())?;
+            let ffid = cl_module.declare_anonymous_function(&sig)?;
             f64_twins[proto_id] = Some((ffid, plan));
         }
     }
@@ -1729,7 +1807,7 @@ pub fn compile_to_cranelift<M: Module>(
         guard.fb_ctx_clean = true;
         cl_module
             .define_function(cl_ifid, &mut guard.get_mut().ctx)
-            .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e:?}"))?;
+            .map_err(|e| format!("Cranelift i32 codegen failed for fn {proto_id}: {e}"))?;
     }
 
     // Pass 2b: Define unboxed `f64` twin functions.
@@ -1768,7 +1846,7 @@ pub fn compile_to_cranelift<M: Module>(
         guard.fb_ctx_clean = true;
         cl_module
             .define_function(cl_ffid, &mut guard.get_mut().ctx)
-            .map_err(|e| format!("Cranelift f64 codegen failed for fn {proto_id}: {e:?}"))?;
+            .map_err(|e| format!("Cranelift f64 codegen failed for fn {proto_id}: {e}"))?;
     }
 
     // Pass 2c: Define standard NaN-boxed functions (with fast prologue to twin if present).
@@ -1858,7 +1936,7 @@ pub fn compile_to_cranelift<M: Module>(
         } else {
             cl_module
                 .define_function(cl_fid, &mut guard.get_mut().ctx)
-                .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e:?}"))?;
+                .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
         }
     }
 
@@ -2168,10 +2246,10 @@ fn merge_target_bounds(
 /// Lowers a pure numeric function into raw unboxed `i32` Cranelift SSA with
 /// zero NaN-boxing overhead, exact hardware overflow deoptimization, wrapping
 /// bitwise-consumed arithmetic, and dominating-bounds overflow elision.
-fn lower_pure_i32_function<M: Module>(
+fn lower_pure_i32_function(
     proto: &FunctionProto,
     self_ifid: ClFuncId,
-    cl_module: &mut M,
+    cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
 ) {
     let mut b = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.fb_ctx);
@@ -2813,7 +2891,7 @@ pub(crate) fn lower_pure_i32_ir(compiled: &CompiledModule, proto_id: usize) -> S
     let ifid = obj.declare_function("twin", Linkage::Local, &sig).unwrap();
     let mut scratch = CompilerScratch::new();
     scratch.ctx.func.signature = sig;
-    lower_pure_i32_function(proto, ifid, &mut obj, &mut scratch);
+    lower_pure_i32_function(proto, ifid, &mut ModuleBridge(&mut obj), &mut scratch);
     scratch.ctx.func.display().to_string()
 }
 
@@ -2832,12 +2910,12 @@ fn has_loop_or_self_call(proto_id: u32, proto: &FunctionProto) -> bool {
 /// are `i32`, and falls back to the VM interpreter via `sje_rt_call_known` on
 /// non-`i32` arguments or arithmetic deoptimization.
 #[allow(clippy::too_many_arguments)]
-fn lower_pure_i32_wrapper<M: Module>(
+fn lower_pure_i32_wrapper(
     proto_id: u32,
     proto: &FunctionProto,
     i32_twin: ClFuncId,
     helpers: &mut HelperTable,
-    cl_module: &mut M,
+    cl_module: &mut dyn ClModule,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ptr_ty: types::Type,
@@ -2912,12 +2990,12 @@ fn lower_pure_i32_wrapper<M: Module>(
 /// numeric (or unconditionally when `arity == 0`), and falls back to the VM
 /// interpreter via `sje_rt_call_known` on non-numeric arguments.
 #[allow(clippy::too_many_arguments)]
-fn lower_pure_f64_wrapper<M: Module>(
+fn lower_pure_f64_wrapper(
     proto_id: u32,
     proto: &FunctionProto,
     f64_twin: ClFuncId,
     helpers: &mut HelperTable,
-    cl_module: &mut M,
+    cl_module: &mut dyn ClModule,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ptr_ty: types::Type,
@@ -2999,11 +3077,11 @@ fn lower_pure_f64_wrapper<M: Module>(
 
 /// Lowers a pure numeric/boolean looping function into raw unboxed `f64`/`i8`
 /// Cranelift SSA with zero NaN-boxing, zero tag checks, and zero deopt blocks.
-fn lower_pure_f64_function<M: Module>(
+fn lower_pure_f64_function(
     compiled: &CompiledModule,
     proto: &FunctionProto,
     plan: &PureF64Plan,
-    cl_module: &mut M,
+    cl_module: &dyn ClModule,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
 ) {
@@ -3433,7 +3511,7 @@ pub(crate) fn needs_root_frame(compiled: &CompiledModule, proto: &FunctionProto)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_function<M: Module>(
+fn lower_function(
     compiled: &CompiledModule,
     proto_id: u32,
     proto: &FunctionProto,
@@ -3441,7 +3519,7 @@ fn lower_function<M: Module>(
     i32_twin: Option<ClFuncId>,
     one_shot_entry: bool,
     helpers: &mut HelperTable,
-    cl_module: &mut M,
+    cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
     ptr_ty: types::Type,
 ) -> Result<(), String> {
