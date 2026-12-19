@@ -1789,6 +1789,86 @@ mod tests {
         assert_eq!(out, "6,7");
     }
 
+    /// Runs `expr` with `TA` bound to `%TypedArray%` and `TAP` to `%TypedArray.prototype%`.
+    fn run_typed_array_intrinsic(expr: &str) -> String {
+        run_js(&format!(
+            "const TA = Object.getPrototypeOf(Int8Array); const TAP = TA.prototype; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_intrinsic() {
+        let out = run_typed_array_intrinsic(
+            "[TA.name, TA.length, TAP.constructor === TA, Object.getPrototypeOf(Uint8Array.prototype) === TAP, TAP[Symbol.iterator] === TAP.values].join(',')",
+        );
+        assert_eq!(out, "TypedArray,0,true,true,true");
+
+        assert_eq!(
+            run_js_err("Object.getPrototypeOf(Int8Array)()"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("new (Object.getPrototypeOf(Int8Array))()"),
+            "TypeError"
+        );
+
+        let out = run_typed_array_intrinsic(
+            "['buffer', 'byteLength', 'byteOffset', 'length'].map(k => { const d = Object.getOwnPropertyDescriptor(TAP, k); return [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join(':'); }).join(',')",
+        );
+        assert_eq!(
+            out,
+            "function::false:true:get buffer,function::false:true:get byteLength,function::false:true:get byteOffset,function::false:true:get length"
+        );
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'byteLength').get.call({})",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_typed_array_intrinsic(
+            "const tag = Object.getOwnPropertyDescriptor(TAP, Symbol.toStringTag).get; [tag.call(new Float32Array(1)), tag.call({}), tag.call(1), Object.prototype.toString.call(new BigInt64Array(1))].join(',')",
+        );
+        assert_eq!(out, "Float32Array,,,[object BigInt64Array]");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8); const a = new Uint16Array(b, 2, 2); b.transfer(); [a.byteLength, a.byteOffset, a.length, a.buffer === b].join(',')",
+        );
+        assert_eq!(out, "0,0,0,true");
+
+        let out = run_js(
+            "[Object.getOwnPropertyNames(Uint8ClampedArray.prototype).join(), Object.getOwnPropertySymbols(Uint8ClampedArray.prototype).length, Object.getPrototypeOf(Uint8ClampedArray) === Object.getPrototypeOf(Int8Array)].join('|')",
+        );
+        assert_eq!(out, "BYTES_PER_ELEMENT,constructor|0|true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Int32Array, 'BYTES_PER_ELEMENT'); [Int32Array.name, Int32Array.length, d.value, d.writable, d.enumerable, d.configurable].join(',')",
+        );
+        assert_eq!(out, "Int32Array,3,4,false,false,false");
+
+        let out = run_typed_array_intrinsic(
+            "[TA.from === Int8Array.from, Int16Array.of(1, 2) instanceof Int16Array, Uint8Array.from([3, 4]).join(), TA[Symbol.species] === TA].join(',')",
+        );
+        assert_eq!(out, "true,true,3,4,true");
+
+        assert_eq!(
+            run_js_err("Object.getPrototypeOf(Int8Array).of(1)"),
+            "TypeError"
+        );
+
+        let out = run_js(
+            "class U8 extends Uint8Array {} const r = Uint8Array.of.call(U8, 5, 6); [r instanceof U8, r.join()].join(',')",
+        );
+        assert_eq!(out, "true,5,6");
+
+        let out = run_js("let k = ''; for (const p in new Int8Array(1)) k += p + ';'; k");
+        assert_eq!(out, "0;");
+
+        assert_eq!(run_js("new Uint8Array([1, 2]).toLocaleString()"), "1,2");
+
+        assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
+    }
+
     #[test]
     fn complete_es2025_and_es2026_builtins() {
         let out = run_js(
