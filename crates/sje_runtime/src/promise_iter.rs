@@ -341,7 +341,7 @@ impl Heap {
             match then_res {
                 Ok(then_fn) if self.is_callable_val(then_fn) => {
                     let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
-                    self.microtasks.push_back(Microtask::Invoke {
+                    self.enqueue_microtask(Microtask::Invoke {
                         callee: then_fn,
                         this_val: value,
                         args: vec![res_fn, rej_fn],
@@ -375,7 +375,7 @@ impl Heap {
             std::mem::take(&mut p.reactions)
         };
         for reaction in reactions {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -396,7 +396,7 @@ impl Heap {
             std::mem::take(&mut p.reactions)
         };
         for reaction in reactions {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -418,7 +418,7 @@ impl Heap {
             false
         };
         if !is_pending {
-            self.microtasks.push_back(Microtask::PromiseReaction {
+            self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
                 reaction,
             });
@@ -467,6 +467,11 @@ impl Heap {
         }
     }
 
+    pub(crate) fn enqueue_microtask(&mut self, task: Microtask) {
+        self.charge_heap(size_of::<Microtask>());
+        self.microtasks.push_back(task);
+    }
+
     /// Returns `true` if queued microtasks or pending `Atomics.waitAsync` waiters
     /// require checkpoint processing.
     #[inline]
@@ -476,6 +481,7 @@ impl Heap {
 
     /// Drains all queued microtasks in strict FIFO order.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
+        self.check_execution()?;
         self.sweep_expired_atomic_waiters();
         loop {
             let Some(task) = self.microtasks.pop_front() else {
@@ -485,12 +491,14 @@ impl Heap {
                 }
                 continue;
             };
+            self.before_microtask()?;
             let root_mark = self.root_microtask(&task);
             let res = self.run_microtask(invoker, task);
             self.truncate_gc_roots(root_mark);
+            self.check_execution()?;
             res?;
         }
-        Ok(())
+        self.check_execution()
     }
 
     fn root_microtask(&mut self, task: &Microtask) -> usize {
@@ -1903,6 +1911,7 @@ fn iter_helper_to_array(
             if done {
                 break;
             }
+            heap.charge_array_growth(1)?;
             heap.get_array_mut(out_id).elements.push(v);
         }
         Ok(())
@@ -2918,7 +2927,7 @@ fn builtin_queue_microtask(
             "queueMicrotask callback is not a function",
         ));
     }
-    heap.microtasks.push_back(Microtask::Invoke {
+    heap.enqueue_microtask(Microtask::Invoke {
         callee: cb,
         this_val: JsValue::UNDEFINED,
         args: Vec::new(),
