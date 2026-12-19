@@ -20,9 +20,11 @@
 //! assert_eq!(heap.termination_reason(), Some(TerminationReason::Instructions));
 //! ```
 
+mod loader;
 mod packed;
 mod vm;
 
+pub use loader::{FileSystemLoader, HostModule, MemoryLoader, ModuleLoader, ModuleSource};
 pub use vm::{NO_PURE_CTOR, PreparedFuncMeta, PreparedModule, PureCtorFastPath, Vm, VmIc};
 
 use sje_compiler::compile_source;
@@ -2546,6 +2548,193 @@ mod tests {
 
     fn run_esm(entry_src: &str, modules: &[(&str, &str)]) -> String {
         run_esm_with_gc(entry_src, modules, None)
+    }
+
+    fn loaded_entry(src: &str, loader: impl ModuleLoader + 'static) -> (Vm, Heap) {
+        let entry = sje_compiler::compile_module_source(src, "app/main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = 1;
+        let vm = Vm::with_module_loader(entry, &mut heap, loader);
+        (vm, heap)
+    }
+
+    fn run_loaded(src: &str, loader: impl ModuleLoader + 'static) -> JsResult<String> {
+        let (mut vm, mut heap) = loaded_entry(src, loader);
+        let ns = vm.run_module(&mut heap, "app/main.js")?;
+        let key = heap.intern("default");
+        let value = heap.get_object_prop(ns, key);
+        Ok(heap.value_to_string(value))
+    }
+
+    #[test]
+    fn module_sources() {
+        let mut modules = MemoryLoader::default();
+        let src = "import {answer} from 'host'; export default answer();";
+        let compiled = sje_compiler::compile_module_source(src, "app/lib.js").unwrap();
+        let bytes = sje_compiler::encode_module(&compiled);
+        let decoded = sje_compiler::decode_module(&bytes).unwrap();
+        modules.insert("app/lib.js", ModuleSource::Compiled(decoded));
+        modules.insert(
+            "host",
+            ModuleSource::Host(|heap| {
+                let id =
+                    heap.register_native_fn("answer", 0, |_, _, _, _| Ok(JsValue::from_i32(42)));
+                Ok(vec![("answer".into(), JsValue::from_native_fn_id(id))])
+            }),
+        );
+        let out = run_loaded("import n from './lib'; export default n;", modules).unwrap();
+        assert_eq!(out, "42");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("app/data", ModuleSource::Source(r#"{"x":7}"#.into()));
+        let src = "import data from './data' with { type: 'json' }; export default data.x;";
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "7");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("cfg", ModuleSource::Json(r#"{"x":8}"#.into()));
+        let out = run_loaded("export default (await import('cfg')).default.x;", modules).unwrap();
+        assert_eq!(out, "8");
+
+        let mut modules = MemoryLoader::default();
+        let src = "import {f} from '../main.js'; export default f();";
+        modules.insert("app/lib/dep.mjs", ModuleSource::Source(src.into()));
+        let src = "export function f() { return 9; } export {default} from './lib/dep';";
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "9");
+    }
+
+    #[test]
+    fn module_cycles() {
+        let src = "export function f() { return 9; } export {default} from './dep';";
+        let dep = "import {f} from './main'; export default f();";
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("app/dep.js", ModuleSource::Source(dep.into()));
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "9");
+
+        let dep = "import {f} from './entry'; export default f();";
+        let out = run_esm(src, &[("dep.js", dep)]);
+        assert_eq!(out, "9");
+    }
+
+    #[test]
+    fn module_identity() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default, Clone)]
+        struct Loader(Arc<Mutex<Vec<String>>>);
+
+        impl ModuleLoader for Loader {
+            fn resolve(&self, spec: &str, from: Option<&str>) -> JsResult<String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} -> {spec}", from.unwrap_or("root")));
+                let key = match (from, spec) {
+                    (None, "app/main.js") => "mem:main",
+                    (Some("mem:main"), "lib") => "mem:lib",
+                    (Some("mem:lib"), "./data" | "alias") => "mem:data",
+                    _ => return Err(JsError::type_error("Denied")),
+                };
+                Ok(key.into())
+            }
+
+            fn load(&self, key: &str) -> JsResult<ModuleSource> {
+                self.0.lock().unwrap().push(key.to_owned());
+                let src = match key {
+                    "mem:lib" => {
+                        "import * as ns from './data'; export async function check() { return ns === await import('alias') && ns.url; }"
+                    }
+                    "mem:data" => "export const url = import.meta.url;",
+                    _ => return Err(JsError::error("Unexpected key")),
+                };
+                Ok(ModuleSource::Source(src.into()))
+            }
+        }
+
+        let loader = Loader::default();
+        let src = "import {check} from 'lib'; export default await check();";
+        let out = run_loaded(src, loader.clone()).unwrap();
+        assert_eq!(out, "mem:data");
+        assert_eq!(
+            *loader.0.lock().unwrap(),
+            [
+                "root -> app/main.js",
+                "mem:main -> lib",
+                "mem:lib",
+                "mem:lib -> ./data",
+                "mem:data",
+                "mem:lib -> alias",
+            ]
+        );
+
+        let err = run_loaded("import 'blocked';", Loader::default()).unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let src = "export default await import('blocked').catch(e => e.name);";
+        let out = run_loaded(src, Loader::default()).unwrap();
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn module_load_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct RetryLoader(AtomicBool);
+
+        impl ModuleLoader for RetryLoader {
+            fn resolve(&self, spec: &str, _: Option<&str>) -> JsResult<String> {
+                Ok(spec.to_owned())
+            }
+
+            fn load(&self, key: &str) -> JsResult<ModuleSource> {
+                let src = match key {
+                    "outer" => "export {default} from 'inner';",
+                    "inner" if self.0.swap(true, Ordering::Relaxed) => "export default 12;",
+                    _ => return Err(JsError::type_error("Unavailable")),
+                };
+                Ok(ModuleSource::Source(src.into()))
+            }
+        }
+
+        let src = "import value from 'outer'; export default value;";
+        let (mut vm, mut heap) = loaded_entry(src, RetryLoader::default());
+        let err = vm.run_module(&mut heap, "app/main.js").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let ns = vm.run_module(&mut heap, "app/main.js").unwrap();
+        let key = heap.intern("default");
+        assert_eq!(heap.get_object_prop(ns, key).as_i32(), Some(12));
+
+        let src = "export default await import('outer').catch(e => e.name);";
+        let out = run_loaded(src, RetryLoader::default()).unwrap();
+        assert_eq!(out, "TypeError");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("bad", ModuleSource::Json("{".into()));
+        let err = run_loaded("import 'bad';", modules).unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "SyntaxError",
+                ..
+            }
+        ));
     }
 
     fn run_esm_star_barrel(count: usize, entry_src: &str) -> String {
