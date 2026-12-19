@@ -7,7 +7,9 @@
 
 pub mod duration;
 pub mod fields;
+pub mod instant;
 pub mod math;
+pub mod now;
 pub mod parse;
 pub mod tz;
 
@@ -73,7 +75,9 @@ impl Temporal {
 pub fn install_temporal(heap: &mut Heap) {
     let ns = heap.alloc_object();
     define_to_string_tag(heap, ns, "Temporal");
+    instant::install(heap, ns);
     duration::install(heap, ns);
+    now::install(heap, ns);
     let key = heap.intern("Temporal");
     heap.set_global_by_id(key, JsValue::from_obj_id(ns));
     let global = heap.global_obj;
@@ -110,7 +114,7 @@ pub(crate) fn define_hidden(heap: &mut Heap, obj: ObjId, key: sje_value::StrId, 
     define_property(heap, obj, PropKey::Str(key), value, true, true);
 }
 
-fn define_to_string_tag(heap: &mut Heap, obj: ObjId, tag: &str) {
+pub(crate) fn define_to_string_tag(heap: &mut Heap, obj: ObjId, tag: &str) {
     let sym = heap.well_known_symbols.to_string_tag;
     let value = JsValue::from_str_id(heap.intern(tag));
     define_property(heap, obj, PropKey::Sym(sym), value, false, true);
@@ -481,6 +485,95 @@ pub fn validate_unit(value: UnitOption, group: UnitGroup, extra: &[UnitOption]) 
         }
     }
     Err(JsError::range_error("invalid unit for this operation"))
+}
+
+/// The result of `GetDifferenceSettings`.
+#[derive(Clone, Copy, Debug)]
+pub struct DifferenceSettings {
+    pub smallest: Unit,
+    pub largest: Unit,
+    pub mode: RoundingMode,
+    pub increment: i64,
+}
+
+/// `GetDifferenceSettings`.
+#[allow(clippy::too_many_arguments)]
+pub fn get_difference_settings(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    options: Options,
+    since: bool,
+    group: UnitGroup,
+    disallowed: &[Unit],
+    fallback_smallest: Unit,
+    smallest_largest_default: Unit,
+) -> JsResult<DifferenceSettings> {
+    let largest = get_unit_option(heap, inv, options, "largestUnit")?;
+    let increment = get_rounding_increment(heap, inv, options)?;
+    let mode = get_rounding_mode(heap, inv, options, RoundingMode::Trunc)?;
+    let smallest = get_unit_option(heap, inv, options, "smallestUnit")?;
+    validate_unit(largest, group, &[UnitOption::Auto])?;
+    if let UnitOption::Unit(u) = largest
+        && disallowed.contains(&u)
+    {
+        return Err(JsError::range_error("largestUnit is not allowed here"));
+    }
+    validate_unit(smallest, group, &[])?;
+    let smallest = match smallest {
+        UnitOption::Unit(u) => u,
+        _ => fallback_smallest,
+    };
+    if disallowed.contains(&smallest) {
+        return Err(JsError::range_error("smallestUnit is not allowed here"));
+    }
+    let default_largest = smallest_largest_default.larger(smallest);
+    let largest = match largest {
+        UnitOption::Unit(u) => u,
+        _ => default_largest,
+    };
+    if largest.larger(smallest) != largest {
+        return Err(JsError::range_error(
+            "largestUnit is smaller than smallestUnit",
+        ));
+    }
+    if let Some(max) = smallest.max_increment() {
+        validate_rounding_increment(increment, max as i64, false)?;
+    }
+    Ok(DifferenceSettings {
+        smallest,
+        largest,
+        mode: if since { mode.negate() } else { mode },
+        increment,
+    })
+}
+
+/// Converts a string argument of a `round` or `total` method into an
+/// options object with the string as the value of `key`.
+pub fn string_or_options(heap: &mut Heap, v: JsValue, key: &str) -> JsResult<Options> {
+    if v.is_undefined() {
+        return Err(JsError::type_error("options argument is required"));
+    }
+    if v.is_string() {
+        let obj = heap.alloc_object_with_proto(None);
+        let k = heap.intern(key);
+        heap.set_object_prop(obj, k, v);
+        return Ok(Some(JsValue::from_obj_id(obj)));
+    }
+    get_options_object(v)
+}
+
+/// Reads a required unit option (`GetTemporalUnitValuedOption` with a
+/// default of required).
+pub fn get_required_unit_option(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    options: Options,
+    key: &str,
+) -> JsResult<UnitOption> {
+    match get_unit_option(heap, inv, options, key)? {
+        UnitOption::Unset => Err(JsError::range_error(format!("{key} is required"))),
+        other => Ok(other),
+    }
 }
 
 /// `GetTemporalFractionalSecondDigitsOption`: `None` is `auto`.

@@ -7,11 +7,11 @@ use super::math::{
     RoundingMode, Time, Unit,
 };
 use super::{
-    Kind, Options, RelativeTo, Temporal, UnitGroup, UnitOption, alloc, arg, brand_error,
+    Kind, RelativeTo, Temporal, UnitGroup, UnitOption, alloc, arg, brand_error,
     get_fractional_second_digits, get_options_object, get_prop, get_relative_to,
-    get_rounding_increment, get_rounding_mode, get_unit_option, install_constructor,
-    seconds_precision, string_value, to_integer_if_integral, validate_rounding_increment,
-    validate_unit,
+    get_required_unit_option, get_rounding_increment, get_rounding_mode, get_unit_option,
+    install_constructor, seconds_precision, string_or_options, string_value,
+    to_integer_if_integral, validate_rounding_increment, validate_unit,
 };
 use crate::error::{JsError, JsResult};
 use crate::heap::{Heap, JsInvoker};
@@ -339,20 +339,6 @@ fn subtract(
     add_durations(heap, inv, this, arg(args, 0), true)
 }
 
-/// Converts a string argument of `round`/`total` into an options object.
-fn string_or_options(heap: &mut Heap, v: JsValue, key: &str) -> JsResult<Options> {
-    if v.is_undefined() {
-        return Err(JsError::type_error("options argument is required"));
-    }
-    if v.is_string() {
-        let obj = heap.alloc_object_with_proto(None);
-        let k = heap.intern(key);
-        heap.set_object_prop(obj, k, v);
-        return Ok(Some(JsValue::from_obj_id(obj)));
-    }
-    get_options_object(v)
-}
-
 /// The plain-date target of relative rounding of `f` from `date`.
 fn plain_relative_target(
     f: &DurationFields,
@@ -471,10 +457,9 @@ fn total(
     let f = this_duration(heap, this)?;
     let options = string_or_options(heap, arg(args, 0), "unit")?;
     let relative = get_relative_to(heap, inv, options)?;
-    let unit = match get_unit_option(heap, inv, options, "unit")? {
+    let unit = match get_required_unit_option(heap, inv, options, "unit")? {
         UnitOption::Unit(u) => u,
-        UnitOption::Unset => return Err(JsError::range_error("unit is required")),
-        UnitOption::Auto => return Err(JsError::range_error("invalid unit")),
+        _ => return Err(JsError::range_error("invalid unit")),
     };
     let total = match relative {
         RelativeTo::Zoned(ns, tz) => {
