@@ -19,6 +19,8 @@ pub type AddEntry<'a> =
 
 pub use crate::exotic::IteratorRecord;
 
+mod includes;
+
 /// Creates an `{ value, done }` IteratorResult object.
 fn to_length_f64(n: f64) -> u64 {
     const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
@@ -1947,6 +1949,7 @@ fn install_iterator_builtins(heap: &mut Heap) {
         ("toArray", 0, iter_helper_to_array),
         ("forEach", 1, iter_helper_for_each),
         ("some", 1, iter_helper_some),
+        ("includes", 1, includes::iter_helper_includes),
         ("every", 1, iter_helper_every),
         ("find", 1, iter_helper_find),
     ];

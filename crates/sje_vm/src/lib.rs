@@ -1578,6 +1578,30 @@ mod tests {
     }
 
     #[test]
+    fn iterator_includes() {
+        let out =
+            run_js("[Iterator.from([1, NaN, -0]).includes(NaN), [1].values().includes(2)].join()");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("[1, 2, 1].values().includes(1, 1)");
+        assert_eq!(out, "true");
+
+        let out = run_js("[1, 2].values().includes(1, Infinity)");
+        assert_eq!(out, "false");
+
+        let out = run_js_err_name("[1].values().includes(1, '1')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("[1].values().includes(1, -1)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "let closed = 0; const src = { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; [Iterator.prototype.includes.call(src, 1), closed].join()",
+        );
+        assert_eq!(out, "true,1");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
