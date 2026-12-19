@@ -692,6 +692,11 @@ mod tests {
             ),
             "45"
         );
+
+        let out = run_js(
+            "var v = 'bad';\nconst k = { toString() { v = 'ok'; return 'p'; } };\nconst o = { [k]: v };\no.p;",
+        );
+        assert_eq!(out, "ok");
     }
 
     #[test]
