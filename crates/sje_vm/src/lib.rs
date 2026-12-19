@@ -1016,6 +1016,51 @@ mod tests {
 
         let out = run_js_err_name("({} = null);");
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function f({ a, ...rest }) { return JSON.stringify(rest); }\nf({ a: 1, b: 2, c: 3 });",
+        );
+        assert_eq!(out, r#"{"b":2,"c":3}"#);
+
+        let out =
+            run_js("var rest; ({ x: rest, ...rest } = { x: 1, y: 2 });\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"y":2}"#);
+
+        let out = run_js(
+            "let k = 'b'; let { [k]: b, ...rest } = { a: 1, b: 2 };\n[b, JSON.stringify(rest)].join(',');",
+        );
+        assert_eq!(out, r#"2,{"a":1}"#);
+
+        let out = run_js(
+            "let { 1: one, ...rest } = { 1: 'x', 2: 'y' };\n[one, JSON.stringify(rest)].join(',');",
+        );
+        assert_eq!(out, r#"x,{"2":"y"}"#);
+
+        let out = run_js(
+            "let n = 0; let { a, ...rest } = { get a() { n++; }, b: 1 };\n[n, rest.b].join(',');",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "let o = {}; Object.defineProperty(o, 'h', { value: 1 }); let { ...rest } = o;\n'h' in rest;",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js("let s = Symbol(); let { ...rest } = { [s]: 1 };\nrest[s];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let { ...rest } = 'ab';\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"0":"a","1":"b"}"#);
+
+        let out = run_js("let { 0: a, ...rest } = [5, 6];\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"1":6}"#);
+
+        let out =
+            run_js("let { x, ...rest } = new Proxy({ x: 1, y: 2 }, {});\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"y":2}"#);
+
+        let out = run_js_err_name("let { ...rest } = null;");
+        assert_eq!(out, "TypeError");
     }
 
     #[test]

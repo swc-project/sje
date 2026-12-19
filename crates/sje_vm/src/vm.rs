@@ -4686,6 +4686,31 @@ impl Vm {
                     Ok(None)
                 }
             }
+            Instr::ObjectRest { dst, src, excluded } => {
+                let src_val = self.regs[base + src as usize];
+                let excluded_keys: Vec<sje_runtime::PropKey> =
+                    match self.regs[base + excluded as usize].as_arr_id() {
+                        Some(aid) => heap
+                            .get_array(aid)
+                            .elements
+                            .clone()
+                            .into_iter()
+                            .filter_map(|k| {
+                                if let Some(sym) = k.as_sym_id() {
+                                    Some(sje_runtime::PropKey::Sym(sym))
+                                } else {
+                                    k.as_str_id()
+                                        .map(|s| sje_runtime::PropKey::Str(heap.intern_str_id(s)))
+                                }
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                let oid = heap.alloc_object_with_capacity(0);
+                self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+                heap.copy_data_properties_excluding(self, oid, src_val, &excluded_keys)
+                    .map(|()| None)
+            }
             Instr::DefineDataProp { obj, key, val } => {
                 let target = self.regs[base + obj as usize];
                 let k = self.regs[base + key as usize];

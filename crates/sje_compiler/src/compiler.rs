@@ -3691,21 +3691,43 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let after_check = self.cur().current_pc();
                 self.cur_mut().patch_jump(coercible, after_check);
                 let save_outer = self.cur().next_reg;
+                let rest = obj_pat.rest(self.ast);
+                // With a rest element, collect the property keys that the pattern reads so
+                // that the rest object excludes them.
+                let excluded_reg = if rest.is_some() {
+                    let reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::NewArray {
+                        dst: reg,
+                        start: 0,
+                        count: 0,
+                    });
+                    Some(reg)
+                } else {
+                    None
+                };
                 for id in obj_pat.properties(self.ast).iter() {
                     let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
                     let item_reg = self.cur_mut().alloc_reg();
-                    if prop.computed(self.ast) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::GetElem {
-                            dst: item_reg,
-                            obj: val_reg,
-                            key: key_reg,
-                        });
-                    } else if let Some(key_str) = self.static_property_key_name(prop.key(self.ast))
-                    {
+                    let static_key = if prop.computed(self.ast) {
+                        None
+                    } else {
+                        self.static_property_key_name(prop.key(self.ast))
+                    };
+                    if let Some(key_str) = static_key {
                         let key_id = self.intern_cow(key_str);
+                        if let Some(excluded) = excluded_reg {
+                            let key_reg = self.cur_mut().alloc_reg();
+                            let cid = self.add_const(ConstValue::Str(key_id));
+                            self.cur_mut().emit(Instr::LoadConst {
+                                dst: key_reg,
+                                idx: cid,
+                            });
+                            self.cur_mut().emit(Instr::ArrayPush {
+                                arr: excluded,
+                                val: key_reg,
+                            });
+                        }
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: item_reg,
@@ -3716,6 +3738,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
+                        if let Some(excluded) = excluded_reg {
+                            // Convert the key once, so the rest object excludes the same key
+                            // that the property read used.
+                            self.cur_mut().emit(Instr::ToPropKey {
+                                dst: key_reg,
+                                src: key_reg,
+                            });
+                            self.cur_mut().emit(Instr::ArrayPush {
+                                arr: excluded,
+                                val: key_reg,
+                            });
+                        }
                         self.cur_mut().emit(Instr::GetElem {
                             dst: item_reg,
                             obj: val_reg,
@@ -3734,6 +3768,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if !declare {
                         self.cur_mut().next_reg = save;
                     }
+                }
+                if let (Some(rest), Some(excluded)) = (rest, excluded_reg) {
+                    let rest_reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::ObjectRest {
+                        dst: rest_reg,
+                        src: val_reg,
+                        excluded,
+                    });
+                    self.bind_pattern_with_kind(
+                        rest.argument(self.ast),
+                        rest_reg,
+                        is_global_top,
+                        declare,
+                        is_var,
+                    )?;
                 }
                 if !declare {
                     self.cur_mut().next_reg = save_outer;
