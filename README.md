@@ -49,8 +49,10 @@ SJE focuses on the ECMAScript language specification. Host Web APIs (`fetch`, DO
 ## Testing
 
 ```bash
-cargo test --workspace --locked
+cargo test --workspace --all-features --locked
 ```
+
+`--all-features` also runs the tests of the optional `jit` and `cross-target` features. The `sje build` tests link executables, so they need a C compiler.
 
 ## License
 
