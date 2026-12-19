@@ -1,7 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
-use sje_value::{ArrId, JsValue, ObjId, StrId, format_js_number};
+use sje_value::{ArrId, FuncId, JsValue, ObjId, StrId, format_js_number};
 
 use crate::{
     error::{JsError, JsResult},
@@ -183,7 +183,7 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key
-                && s == self.well_known.prototype
+                && self.is_builtin_closure_prototype(fid, s)
                 && !self.get_closure(fid).prototype_writable
             {
                 let proto = JsValue::from_obj_id(self.closure_prototype(fid));
@@ -438,7 +438,7 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key {
-                if s == self.well_known.prototype {
+                if self.is_builtin_closure_prototype(fid, s) {
                     return Some(PropAttrs {
                         kind: PropKind::Data {
                             writable: self.get_closure(fid).prototype_writable,
@@ -496,6 +496,16 @@ impl Heap {
             return self.get_own_prop_attrs(extra, key);
         }
         None
+    }
+
+    /// Returns whether `key` names the built-in `prototype` own property of the
+    /// closure `fid`, which is backed by the closure's prototype slot. Arrow functions
+    /// have no `prototype` property, so on them `key` is an ordinary property.
+    ///
+    /// Methods, accessors, and async functions also have no `prototype` property, but
+    /// a closure does not record these kinds, so they still report one.
+    pub(crate) fn is_builtin_closure_prototype(&self, fid: FuncId, key: StrId) -> bool {
+        key == self.well_known.prototype && !self.get_closure(fid).is_arrow
     }
 
     /// Returns whether `key` names the built-in `name` own property of the closure or
@@ -833,7 +843,7 @@ impl Heap {
         }
         if let Some(fid) = receiver.as_func_id() {
             if let PropKey::Str(s) = key {
-                if s == self.well_known.prototype {
+                if self.is_builtin_closure_prototype(fid, s) {
                     if !self.get_closure(fid).prototype_writable {
                         return Ok(false);
                     }
@@ -1098,7 +1108,7 @@ impl Heap {
                     keys.push(PropKey::Str(name_key));
                 }
                 if let Some(fid) = target.as_func_id()
-                    && !self.get_closure(fid).is_arrow
+                    && self.is_builtin_closure_prototype(fid, self.well_known.prototype)
                 {
                     keys.push(PropKey::Str(self.well_known.prototype));
                 }
@@ -1419,7 +1429,7 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key {
-                if s == self.well_known.prototype {
+                if self.is_builtin_closure_prototype(fid, s) {
                     let proto = self.closure_prototype(fid);
                     let writable = self.get_closure(fid).prototype_writable;
                     return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
@@ -1643,7 +1653,7 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if key == self.well_known.length
-                || key == self.well_known.prototype
+                || self.is_builtin_closure_prototype(fid, key)
                 || self.is_builtin_fn_name(target, key)
             {
                 return Ok(true);
@@ -1877,7 +1887,7 @@ impl Heap {
             }
             if let Some(fid) = target.as_func_id() {
                 if let PropKey::Str(s) = key {
-                    if s == self.well_known.prototype {
+                    if self.is_builtin_closure_prototype(fid, s) {
                         if is_accessor || enumerable == Some(true) || configurable == Some(true) {
                             return Ok(false);
                         }

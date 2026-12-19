@@ -427,6 +427,29 @@ mod tests {
     }
 
     #[test]
+    fn function_prototype_property() {
+        let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'prototype'); [f.hasOwnProperty('prototype'), d.value === f.prototype, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "true,true,true,false,false");
+
+        let out = run_js(
+            "const a = () => {};\n[a.hasOwnProperty('prototype'), Object.getOwnPropertyDescriptor(a, 'prototype'), 'prototype' in a, a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "false,,false,,length|name");
+
+        let out = run_js(
+            "const a = () => {};\na.prototype = 1; const d = Object.getOwnPropertyDescriptor(a, 'prototype'); [a.prototype, d.writable, d.enumerable, d.configurable, delete a.prototype, a.hasOwnProperty('prototype')].join(',');",
+        );
+        assert_eq!(out, "1,true,true,true,true,false");
+
+        let out = run_js(
+            "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "2,length|name|prototype");
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(

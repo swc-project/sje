@@ -1565,7 +1565,7 @@ impl Heap {
         }
 
         if let Some(fid) = target.as_func_id() {
-            if key == self.well_known.prototype {
+            if self.is_builtin_closure_prototype(fid, key) {
                 let proto = self.closure_prototype(fid);
                 return Ok(JsValue::from_obj_id(proto));
             }
@@ -1933,7 +1933,7 @@ impl Heap {
 
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(key) = pkey
-                && key == self.well_known.prototype
+                && self.is_builtin_closure_prototype(fid, key)
             {
                 if !self.get_closure(fid).prototype_writable {
                     return Ok(());
@@ -2340,7 +2340,7 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             if key_id == self.well_known.name
                 || key_id == self.well_known.length
-                || key_id == self.well_known.prototype
+                || self.is_builtin_closure_prototype(fid, key_id)
                 || self.function_methods.contains_key(&key_id)
             {
                 return Ok(true);
