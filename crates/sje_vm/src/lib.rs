@@ -1364,6 +1364,12 @@ mod tests {
 
     #[test]
     fn annex_b_regexp_syntax() {
+        let out = run_js("/\u{1F600}(a)\\1/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\u{1F600}(?<n>a)\\k<n>/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
         let out = run_js("/\\b(\\w+) \\2\\b/.test('the the')");
         assert_eq!(out, "false");
 

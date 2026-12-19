@@ -673,12 +673,14 @@ fn scan_capture_groups(units: &[u32], unicode_sets: bool) -> (usize, bool) {
     let mut has_named = false;
     let mut class_depth = 0usize;
     let mut i = 0;
-    while let Some(c) = at(i) {
-        match c {
-            '\\' => i += 1,
-            '[' if class_depth == 0 || unicode_sets => class_depth += 1,
-            ']' if class_depth > 0 => class_depth -= 1,
-            '(' if class_depth == 0 => {
+    // Without `u` or `v`, `units` holds UTF-16 code units, so a lone surrogate is not a
+    // `char`. Treat it as an ordinary character instead of the end of the pattern.
+    while i < units.len() {
+        match at(i) {
+            Some('\\') => i += 1,
+            Some('[') if class_depth == 0 || unicode_sets => class_depth += 1,
+            Some(']') if class_depth > 0 => class_depth -= 1,
+            Some('(') if class_depth == 0 => {
                 if at(i + 1) != Some('?') {
                     count += 1;
                 } else if at(i + 2) == Some('<') && !matches!(at(i + 3), Some('=' | '!')) {
