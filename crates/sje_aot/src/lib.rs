@@ -265,6 +265,24 @@ mod object_tests {
 
         let do_while = emit("let i = 0; do { const o = { a: i }; i++; } while (i < 10);");
         assert!(has_symbol(&do_while, "sje_rt_gc_safepoint"));
+
+        let push_loop = emit(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push({ v: i }); return a.length; }\nfill(4);",
+        );
+        assert!(has_symbol(&push_loop, "sje_rt_array_push_one"));
+        assert!(has_symbol(&push_loop, "sje_rt_call_method_1"));
+        assert!(!has_symbol(&push_loop, "sje_rt_call_method"));
+
+        let method1 =
+            emit("function step(p, d) { return p.add(d); }\nstep({ add(x) { return x; } }, 1);");
+        assert!(has_symbol(&method1, "sje_rt_call_method_1"));
+        assert!(!has_symbol(&method1, "sje_rt_call_method"));
+
+        let method2 = emit(
+            "function step(p, a, b) { return p.add(a, b); }\nstep({ add(x, y) { return x + y; } }, 1, 2);",
+        );
+        assert!(has_symbol(&method2, "sje_rt_call_method"));
+        assert!(!has_symbol(&method2, "sje_rt_call_method_1"));
     }
 }
 
@@ -2844,5 +2862,106 @@ mod tests {
             1,
             &escaping.functions[1]
         ));
+    }
+
+    #[test]
+    fn call_method_one_and_array_push_fast_path_parity() {
+        let (vm, aot) = run_both_native(
+            "function fill(n) { const a = []; let r = 0; for (let i = 0; i < n; i++) r = a.push({ v: i }); return [r, a.length, a[0].v, a[n - 1].v].join(','); }\nfill(25);",
+        );
+        assert_eq!(vm, "25,25,0,24");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nconst a = []; const o = { out: 0, push(x) { this.out = x * 2; return 100 + x; } };\n[doPush(a, 7), doPush(a, 9), a.join(':'), doPush(o, 6), o.out].join(',');",
+        );
+        assert_eq!(vm, "1,2,7:9,106,12");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nArray.prototype.push = function(x) { this.last = x; return 200 + x; };\nconst protoObj = Object.create(Array.prototype); const arr = [1];\n[doPush(protoObj, 5), protoObj.last, doPush(arr, 8), arr.length].join(',');",
+        );
+        assert_eq!(vm, aot);
+        assert!(vm.starts_with("205,5,"));
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nconst arr = [1]; arr.push = function(x) { return 300 + x; };\nconst obj = { push(x) { return 400 + x; } };\n[doPush(arr, 2), arr.length, doPush(obj, 3)].join(',');",
+        );
+        assert_eq!(vm, aot);
+        assert!(vm.ends_with(",403"));
+
+        let (vm, aot) = run_both(
+            "function tryPush(a) { try { return a.push(9); } catch (e) { return e.name; } }\nfunction tryFrozenLocal() { const a = [1]; Object.freeze(a); try { return a.push(2); } catch (e) { return e.name; } }\nconst nw = [1]; Reflect.defineProperty(nw, 'length', { writable: false });\n[tryPush(Object.freeze([1])), tryFrozenLocal(), tryPush(nw), tryPush(Object.seal([1]))].join(',');",
+        );
+        assert_eq!(vm, aot);
+        assert!(vm.starts_with("TypeError,TypeError,TypeError,"));
+
+        let (vm, aot) = run_both_native(
+            "function pushTag(a) { return [a.push(10), a.push(20), a.length, a.tag].join(','); }\nconst a = [1]; a.tag = 'ok';\npushTag(a);",
+        );
+        assert_eq!(vm, "2,3,3,ok");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function pushSetter(a, x) { return a.push(x); }\nvar seen = 0; const a = [1]; a.tag = 1; Reflect.defineProperty(Array.prototype, '1', { set(v) { seen = v * 3; }, configurable: true });\n[pushSetter(a, 7), a.length, seen].join(',');",
+        );
+        assert_eq!(vm, "2,2,21");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function pushReadonlyIdx(a) { try { return a.push(7); } catch (e) { return e.name; } }\nconst a = [1]; a.tag = 1; Reflect.defineProperty(Array.prototype, '1', { value: 0, writable: false, configurable: true });\npushReadonlyIdx(a);",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + ':' + p.y; }\nwalk(100);",
+        );
+        assert_eq!(vm, "100:200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function callArities(o, x) { return [o.a0(x), o.a1(x), o.a2(x), o.a3(x), o.a4(x), o.zero(), o.two(x, 10)].join(','); }\nconst o = { k: 5, a0() { return this.k; }, a1(a) { return this.k + a; }, a2(a, b) { return this.k + a + (b === undefined ? 1 : 0); }, a3(a, b, c) { return a + (b === undefined ? 2 : 0) + (c === undefined ? 4 : 0); }, a4(a, b, c, d) { return a + (d === undefined ? 8 : 0); }, zero() { return 77; }, two(a, b) { return a * b; } };\n[callArities(o, 3), callArities(o, 4)].join('|');",
+        );
+        assert_eq!(vm, "5,8,9,9,11,77,30|5,9,10,10,12,77,40");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function callGet(o, x) { return o.m(x); }\nvar gets = 0; const o = { get m() { gets++; return function(v) { return v + gets; }; } };\n[callGet(o, 10), callGet(o, 20), gets].join(',');",
+        );
+        assert_eq!(vm, "11,22,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function findAll(text, n) { let c = 0; for (let i = 0; i < n; i++) { if (text.indexOf('t-' + i) >= 0) c++; } return c; }\nconst parts = []; for (let i = 0; i < 20; i++) parts.push('t-' + i);\nfindAll(parts.join(','), 25);",
+        );
+        assert_eq!(vm, "20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function run(o) { try { return o.boom(42); } catch (e) { return e.message; } }\nrun({ boom(v) { throw new Error('err:' + v); } });",
+        );
+        assert_eq!(vm, "err:42");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function run(o) { return o.boom(1); }\nrun({ boom() { throw new Error('stop'); } }); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (vm, aot) = run_both_native(
+            "const a = []; a.push(11); const o = { add(x) { return x + 1; } }; [a[0], o.add(41)].join(',');",
+        );
+        assert_eq!(vm, "11,42");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "var gcSum = 0;\nReflect.defineProperty(Array.prototype, '0', { set(v) { const junk = { a: v, b: 'g-' + v.k }; gcSum += junk.a.k; }, configurable: true });\nfunction run(n) { const keep = { tag: 'alive', n: 99 }; const a = []; a.tag = 1; for (let i = 0; i < n; i++) { a.length = 0; a.push({ k: i + 1 }); } return keep.tag + ':' + keep.n + ':' + gcSum; }\nrun(20);",
+            1,
+        );
+        assert_eq!(out, "alive:99:210");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 }

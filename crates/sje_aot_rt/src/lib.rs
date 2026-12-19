@@ -27,6 +27,14 @@ pub const MAX_DIRECT_ARITY: u16 = 4;
 /// stored in [`AotContext::last_error`].
 pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 
+/// Sentinel returned by `sje_rt_array_push_one` when the fast path cannot
+/// handle the push and the caller must spill GC roots and fall back to
+/// `sje_rt_call_method_1`.
+///
+/// A successful push returns `box_usize(len)` with `len >= 1`, which is either
+/// an `INT_TAG`-tagged `i32 >= 1` or an IEEE-754 `f64 >= 2^31`, never `0u64`.
+pub const ARRAY_PUSH_MISS_SENTINEL: u64 = 0;
+
 /// Maximum conservative native stack bytes allowed for helper-dispatched calls
 /// before falling back to [`Vm`] so deep or wide-frame JavaScript recursion
 /// uses the VM's heap-backed stack without exhausting the host thread stack.
@@ -231,6 +239,7 @@ define_runtime_symbols!(
     sje_rt_new_object,
     sje_rt_new_array,
     sje_rt_array_push,
+    sje_rt_array_push_one,
     sje_rt_local_buf_grow,
     sje_rt_local_buf_free,
     sje_rt_array_spread,
@@ -248,6 +257,7 @@ define_runtime_symbols!(
     sje_rt_make_closure,
     sje_rt_call,
     sje_rt_call_method,
+    sje_rt_call_method_1,
     sje_rt_call_known,
     sje_rt_call_spread,
     sje_rt_construct,
@@ -1297,6 +1307,52 @@ unsafe fn invoke_native_entry(
     raw
 }
 
+/// Register-passed 1-argument specialization of [`invoke_native_entry`].
+#[inline]
+unsafe fn invoke_native_entry_1(
+    ctx: *mut AotContext,
+    entry: NativeFnEntry,
+    this_val: u64,
+    arg0: u64,
+) -> u64 {
+    if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
+        unsafe { run_gc_safepoint(ctx) };
+    }
+    let stack_bytes = unsafe { (*ctx).native_stack_bytes };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
+    let undef = JsValue::UNDEFINED.raw_bits();
+    let raw = match entry.arity {
+        0 => {
+            let f: extern "C" fn(*mut AotContext, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val)
+        }
+        1 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg0)
+        }
+        2 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg0, undef)
+        }
+        3 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg0, undef, undef)
+        }
+        4 => {
+            let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(entry.ptr) };
+            f(ctx, this_val, arg0, undef, undef, undef)
+        }
+        _ => unreachable!("validated by lookup_native_entry"),
+    };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes };
+    raw
+}
+
 #[inline(never)]
 unsafe fn sje_rt_call_closure_vm(
     ctx: *mut AotContext,
@@ -1443,6 +1499,86 @@ unsafe fn sje_rt_call_method_slow(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_array_push_one(ctx: *mut AotContext, obj: u64, val: u64) -> u64 {
+    unsafe {
+        if let Some(aid) = v(obj).as_arr_id()
+            && let Some(len) = (*ctx).heap().array_push_one_fast(aid, v(val))
+        {
+            let boxed = box_usize(len);
+            debug_assert_ne!(boxed, ARRAY_PUSH_MISS_SENTINEL);
+            return boxed;
+        }
+        ARRAY_PUSH_MISS_SENTINEL
+    }
+}
+
+#[inline(never)]
+unsafe fn sje_rt_call_method_dispatch_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    method: JsValue,
+    arg0: u64,
+) -> u64 {
+    unsafe { sje_rt_call_method_dispatch(ctx, obj, method, &arg0, 1, false) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn sje_rt_call_method_slow_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    arg0: u64,
+    proto_id: u32,
+    ic_idx: u32,
+) -> u64 {
+    unsafe { sje_rt_call_method_slow(ctx, obj, key_idx, &arg0, 1, proto_id, ic_idx) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_call_method_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    arg0: u64,
+    packed_ic: u64,
+) -> u64 {
+    unsafe {
+        let proto_id = (packed_ic >> 32) as u32;
+        let ic_idx = packed_ic as u32;
+        let recv = v(obj);
+        let heap = (*ctx).heap();
+        if let Some(oid) = recv.as_obj_id() {
+            let vm = (*ctx).vm();
+            debug_assert!((proto_id as usize) < vm.prepared.vm_ics.len());
+            debug_assert!((ic_idx as usize) < vm.prepared.vm_ics[proto_id as usize].len());
+            if let Some(method) = vm
+                .prepared
+                .vm_ics
+                .get_unchecked(proto_id as usize)
+                .get_unchecked(ic_idx as usize)
+                .get_prop_fast(heap, oid)
+            {
+                if let Some(fid) = method.as_func_id()
+                    && let Some(entry) = lookup_native_entry(ctx, fid)
+                {
+                    return invoke_native_entry_1(ctx, entry, obj, arg0);
+                }
+                return sje_rt_call_method_dispatch_1(ctx, obj, method, arg0);
+            }
+        } else if let Some(aid) = recv.as_arr_id() {
+            let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
+            if key == heap.well_known.push
+                && let Some(len) = heap.array_push_one_fast(aid, v(arg0))
+            {
+                return box_usize(len);
+            }
+        }
+        sje_rt_call_method_slow_1(ctx, obj, key_idx, arg0, proto_id, ic_idx)
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_method(
     ctx: *mut AotContext,
     obj: u64,
@@ -1457,8 +1593,14 @@ unsafe extern "C" fn sje_rt_call_method(
         let heap = (*ctx).heap();
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
-            if let Some(method) =
-                vm.prepared.vm_ics[proto_id as usize][ic_idx as usize].get_prop_fast(heap, oid)
+            debug_assert!((proto_id as usize) < vm.prepared.vm_ics.len());
+            debug_assert!((ic_idx as usize) < vm.prepared.vm_ics[proto_id as usize].len());
+            if let Some(method) = vm
+                .prepared
+                .vm_ics
+                .get_unchecked(proto_id as usize)
+                .get_unchecked(ic_idx as usize)
+                .get_prop_fast(heap, oid)
             {
                 if let Some(fid) = method.as_func_id()
                     && let Some(entry) = lookup_native_entry(ctx, fid)
