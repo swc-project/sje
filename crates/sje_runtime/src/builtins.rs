@@ -52,6 +52,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::weak::install_weak_builtins(heap);
     crate::binary::install_binary_builtins(heap);
     crate::builtins_ext::install_extended_builtins(heap);
+    crate::annex_b::install_annex_b_builtins(heap);
 }
 
 #[inline(always)]
@@ -2109,34 +2110,55 @@ fn string_to_upper_case(
 
 fn string_trim(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim().to_owned();
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    trim_this_string(heap, invoker, this_val, str::trim)
 }
 
 fn string_trim_start(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim_start().to_owned();
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    trim_this_string(heap, invoker, this_val, str::trim_start)
 }
 
 fn string_trim_end(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim_end().to_owned();
+    trim_this_string(heap, invoker, this_val, str::trim_end)
+}
+
+/// Applies `trim` to `ToString(RequireObjectCoercible(this))`.
+///
+/// Object receivers go through their user-defined `toString` / `valueOf`, so that
+/// `trimLeft` / `trimRight` (the same function objects as `trimStart` / `trimEnd`)
+/// keep generic receiver behavior. A primitive string receiver needs no conversion,
+/// and an untrimmed string is returned without a copy.
+fn trim_this_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    trim: fn(&str) -> &str,
+) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
+    let sid = heap.to_string_checked(invoker, this_val)?;
+    let s = heap.get_str(sid);
+    let trimmed = trim(s);
+    if trimmed.len() == s.len() {
+        return Ok(JsValue::from_str_id(sid));
+    }
+    let out = trimmed.to_owned();
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
 }
 
@@ -4678,7 +4700,7 @@ fn object_is(
     Ok(JsValue::from_bool(heap.same_value(a, b)))
 }
 
-fn object_get_prototype_of(
+pub(crate) fn object_get_prototype_of(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
@@ -4735,22 +4757,25 @@ fn object_set_prototype_of(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            if !heap.proxy_set_prototype_of(invoker, oid, proto)? {
-                return Err(JsError::type_error(
-                    "'setPrototypeOf' on proxy: trap returned falsish",
-                ));
-            }
-            return Ok(target);
-        }
-        if !heap.get_object(oid).is_extensible() {
-            return Err(JsError::type_error(
-                "Cannot set prototype of non-extensible object",
-            ));
-        }
-        heap.set_object_prototype(oid, proto.as_obj_id());
+    let proto = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.setPrototypeOf called on null or undefined",
+        ));
+    }
+    if !proto.is_null() && !proto.is_object_like() {
+        return Err(JsError::type_error(
+            "Object prototype may only be an Object or null",
+        ));
+    }
+    if let Some(oid) = target.as_obj_id()
+        && !heap.set_prototype_of_val(invoker, target, proto)?
+    {
+        return Err(JsError::type_error(if heap.is_proxy_obj(oid) {
+            "'setPrototypeOf' on proxy: trap returned falsish"
+        } else {
+            "Cannot set the prototype of this object"
+        }));
     }
     Ok(target)
 }
