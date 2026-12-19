@@ -229,7 +229,7 @@ fn string_substr(
     let (start, length) = res?;
 
     let js = h.get_string(sid);
-    let is_ascii = js.is_ascii;
+    let is_ascii = js.is_ascii();
     let size = js.utf16_len() as f64;
     let start = integer_or_infinity(start);
     let start = if start < 0.0 {
