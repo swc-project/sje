@@ -277,6 +277,89 @@ mod tests {
 
     use super::*;
 
+    fn run_limited(
+        src: &str,
+        limits: sje_runtime::ExecutionLimits,
+        native: bool,
+    ) -> (JsResult<JsValue>, JsResult<JsValue>) {
+        use sje_aot_rt::{LinkedModule, run_linked_module_with_limits};
+
+        let module = compile_source(src, "limit.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.entry_ptr.is_some(), native);
+        let bytes = encode_module(&module);
+        let descriptor = LinkedModule {
+            abi_version: AOT_ABI_VERSION,
+            bytecode_ptr: bytes.as_ptr(),
+            bytecode_len: bytes.len(),
+            native_fns_ptr: engine.native_fns.as_ptr(),
+            native_fns_len: engine.native_fns.len(),
+            entry: engine.entry_ptr.unwrap_or(std::ptr::null()),
+        };
+        // SAFETY: The bytecode, function table and entry all come from the
+        // same module. The JIT keeps the host code alive through both calls.
+        let linked = unsafe { run_linked_module_with_limits(&descriptor, limits.clone()) };
+        let mut heap = Heap::with_limits(limits);
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        let jit = engine.execute(&mut vm, &mut heap);
+        assert!(heap.captured_output().is_empty());
+        (jit, linked.map(|(value, _)| value))
+    }
+
+    #[test]
+    fn execution_limits() {
+        use sje_runtime::{CancellationToken, ExecutionLimits};
+
+        fn assert_kind(result: JsResult<JsValue>, expected: &str) {
+            assert!(matches!(result, Err(JsError::Runtime { kind, .. }) if kind == expected));
+        }
+
+        let limits = ExecutionLimits {
+            instructions: Some(100),
+            ..Default::default()
+        };
+        let (jit, linked) = run_limited("console.log(1)", limits.clone(), true);
+        assert_kind(jit, "UnsupportedExecutionLimits");
+        assert_kind(linked, "UnsupportedExecutionLimits");
+
+        let src = "try { for (;;) {} } catch { console.log(1) }";
+        let (jit, linked) = run_limited(src, limits, false);
+        assert_kind(jit, "TerminationError");
+        assert_kind(linked, "TerminationError");
+
+        let limits = ExecutionLimits {
+            cancellation: Some(CancellationToken::default()),
+            ..Default::default()
+        };
+        let (jit, linked) = run_limited("42", limits, true);
+        assert_kind(jit, "UnsupportedExecutionLimits");
+        assert_kind(linked, "UnsupportedExecutionLimits");
+
+        let token = CancellationToken::default();
+        token.cancel();
+        let limits = ExecutionLimits {
+            cancellation: Some(token),
+            ..Default::default()
+        };
+        let (jit, linked) = run_limited("console.log(1)", limits, true);
+        assert_kind(jit, "TerminationError");
+        assert_kind(linked, "TerminationError");
+
+        let limits = ExecutionLimits {
+            microtasks: Some(0),
+            ..Default::default()
+        };
+        let src = "try { queueMicrotask(() => console.log(1)) } catch {}";
+        let (jit, linked) = run_limited(src, limits, false);
+        assert_kind(jit, "TerminationError");
+        assert_kind(linked, "TerminationError");
+
+        let (jit, linked) = run_limited("40 + 2", ExecutionLimits::default(), true);
+        assert_eq!(jit.unwrap().as_i32(), Some(42));
+        assert_eq!(linked.unwrap().as_i32(), Some(42));
+    }
+
     fn run_both_with(
         src: &str,
         check_aot: impl FnOnce(&CompiledModule, &AotEngine),

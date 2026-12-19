@@ -1069,6 +1069,7 @@ fn array_flat_map(
                                 continue;
                             }
                             let el = h.get_element_invoker(inv, mapped, sub_key)?;
+                            h.charge_array_growth(1)?;
                             h.get_array_mut(out_id).elements.push(el);
                         }
                         Ok(())
@@ -1085,6 +1086,7 @@ fn array_flat_map(
                     }
                 }
             } else {
+                h.charge_array_growth(1)?;
                 h.get_array_mut(out_id).elements.push(mapped);
             }
         }
@@ -1581,6 +1583,7 @@ fn array_from_async_on_item(
     let resolved_item = args.first().copied().unwrap_or(JsValue::UNDEFINED);
 
     if map_fn.is_undefined() {
+        heap.charge_array_growth(1)?;
         heap.get_array_mut(out_arr).elements.push(resolved_item);
         heap.set_object_prop(state, k_idx, JsValue::from_number((idx + 1) as f64));
         array_from_async_next(heap, invoker, state);
@@ -1652,6 +1655,7 @@ fn array_from_async_on_mapped(
     };
     let idx = heap.to_number(heap.get_object_prop(state, k_idx)) as usize;
     let final_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.charge_array_growth(1)?;
     heap.get_array_mut(out_arr).elements.push(final_val);
     heap.set_object_prop(state, k_idx, JsValue::from_number((idx + 1) as f64));
     array_from_async_next(heap, invoker, state);
@@ -2086,6 +2090,7 @@ fn map_group_by(
                     h.get_map(mid).entries[slot].and_then(|(_, v)| v.as_arr_id())
                 });
                 if let Some(aid) = existing_aid {
+                    h.charge_array_growth(1)?;
                     h.get_array_mut(aid).elements.push(item);
                     h.sync_array_view(aid);
                 } else {
@@ -2095,6 +2100,7 @@ fn map_group_by(
                     map.entries.push(Some((key, JsValue::from_arr_id(aid))));
                     map.index.insert(ck, slot);
                     map.len += 1;
+                    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
                 }
                 Ok(())
             })();
@@ -2133,6 +2139,7 @@ fn map_get_or_insert(
     map.entries.push(Some((key, default_val)));
     map.index.insert(ck, slot);
     map.len += 1;
+    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
     Ok(default_val)
 }
 
@@ -2170,6 +2177,7 @@ fn map_get_or_insert_computed(
         map.entries.push(Some((key, computed)));
         map.index.insert(ck, slot);
         map.len += 1;
+        h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
     }
     Ok(computed)
 }
@@ -2221,6 +2229,7 @@ fn set_insert_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
         s.entries.push(Some(v));
         s.index.insert(ck, slot);
         s.len += 1;
+        h.charge_heap(size_of::<Option<JsValue>>());
     }
 }
 
@@ -3164,7 +3173,8 @@ enum JsonReplacer {
     AllowList(Vec<String>),
 }
 
-fn json_stringify_full(
+/// Invokes the original JSON.stringify implementation even if a script replaced it.
+pub fn json_stringify_full(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,

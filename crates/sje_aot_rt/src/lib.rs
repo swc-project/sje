@@ -18,6 +18,7 @@ use sje_vm::Vm;
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
+    run_linked_module_with_limits,
 };
 
 /// Maximum fixed parameter count for direct-register native ABI.

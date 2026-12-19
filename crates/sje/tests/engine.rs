@@ -94,3 +94,35 @@ fn engine() {
     assert!(!unknown.status.success());
     assert_eq!(stdout(&unknown), "");
 }
+
+fn run_file(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new(SJE)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    stdout(&output)
+}
+
+#[test]
+fn dynamic_imports() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dynamic_imports");
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("dep.mjs"), "export const x = 42;").unwrap();
+    std::fs::write(
+        app.join("main.js"),
+        "import('./dep.mjs').then(m => console.log(m.x));",
+    )
+    .unwrap();
+
+    let output = run_file(&root, &["run", "app/main.js"]);
+    assert_eq!(output, "42\n");
+
+    let output = run_file(&app, &["run", "main.js"]);
+    assert_eq!(output, "42\n");
+
+    let output = run_file(&root, &["--module", "run", "app/main.js"]);
+    assert_eq!(output, "42\n");
+}
