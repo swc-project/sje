@@ -4598,7 +4598,6 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
 /// Conservative upper bound on the native host stack bytes consumed by one
 /// activation of `proto` (its `args_slot`, optional `RootFrame`, Cranelift
 /// register spills, and helper-dispatch trampoline frame).
-#[cfg(feature = "jit")]
 pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
     const FIXED_OVERHEAD_BYTES: u32 = 1024;
     let args_slot_bytes = max_stack_args(proto).saturating_mul(8);

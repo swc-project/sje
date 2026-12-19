@@ -1,7 +1,7 @@
 //! Native stack and GC-poll budgets of helper-dispatched native calls.
 
 use cranelift_module::FuncId as ClFuncId;
-use sje_aot_rt::{MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
+use sje_aot_rt::{MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
 use sje_compiler::{CompiledModule, FunctionProto, Instr};
 
 use crate::codegen::{estimate_native_frame_bytes, has_backward_jump};
@@ -69,7 +69,7 @@ fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
 /// direct native recursion cycle, exceeds `MAX_NATIVE_STACK_BYTES`, or can
 /// execute more than `MAX_HELPER_UNPOLLED_ALLOC_OPS` allocation-capable
 /// instructions without polling GC.
-pub(crate) fn compute_helper_dispatch_budget(
+fn compute_helper_dispatch_budget(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
 ) -> Vec<Option<u32>> {
@@ -199,6 +199,38 @@ pub(crate) fn compute_helper_dispatch_budget(
         .map(|s| match s {
             HelperDispatchState::Done(Some((bytes, _))) => Some(bytes),
             _ => None,
+        })
+        .collect()
+}
+
+/// Entry of the native function table of a module, before the code has an
+/// address.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeFnPlan {
+    /// Function that helper dispatch can call directly, with the native stack
+    /// bytes that the call can use, or `None` when calls must go to the VM.
+    pub direct: Option<(ClFuncId, u32)>,
+    /// Declared fixed parameter count of the function.
+    pub arity: u16,
+}
+
+/// Plans the native function table of `module`, which helper dispatch reads
+/// to call compiled functions directly.
+pub(crate) fn plan_native_fns(
+    module: &CompiledModule,
+    fn_ids: &[Option<ClFuncId>],
+) -> Vec<NativeFnPlan> {
+    let stack_bytes = compute_helper_dispatch_budget(module, fn_ids);
+    fn_ids
+        .iter()
+        .zip(&stack_bytes)
+        .zip(&module.functions)
+        .map(|((id, bytes), proto)| NativeFnPlan {
+            direct: match (*id, *bytes) {
+                (Some(fid), Some(bytes)) if proto.arity <= MAX_DIRECT_ARITY => Some((fid, bytes)),
+                _ => None,
+            },
+            arity: proto.arity,
         })
         .collect()
 }
