@@ -1326,6 +1326,40 @@ mod tests {
             ),
             "true,0"
         );
+
+        assert_eq!(
+            run_js("('é' + 'ab'.repeat(1000)).replace(/b/gu, 'c') === 'é' + 'ac'.repeat(1000)"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("('é' + 'ab'.repeat(1000)).match(/b/gu).length"),
+            "1000"
+        );
+
+        assert_eq!(
+            run_js("[...('é' + 'ab'.repeat(1000)).matchAll(/b/gu)].length"),
+            "1000"
+        );
+
+        assert_eq!(
+            run_js("('é' + 'ab'.repeat(1000)).split(/b/u).length"),
+            "1001"
+        );
+
+        assert_eq!(
+            run_js(
+                "('éab😀ab').replace(/b/gu, (m, off) => (/x/u.exec('😀x') ? `${m}${off}` : ''))"
+            ),
+            "éab2😀ab6"
+        );
+
+        let (gc_out, gc_count) = run_js_gc(
+            "const re = /b/g; re.lastIndex = { valueOf() { let s = ''; for (let i = 0; i < 8; i++) s = 'é' + i; return 2; } }; re.exec('é' + 'ab'.repeat(10)).index",
+            1,
+        );
+        assert_eq!(gc_out, "2");
+        assert!(gc_count > 0);
     }
 
     #[test]

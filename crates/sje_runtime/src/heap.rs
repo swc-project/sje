@@ -891,6 +891,8 @@ pub struct Heap {
     pub strings: Vec<Option<JsString>>,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
+    /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
+    pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
 
     objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
@@ -1129,6 +1131,7 @@ impl Heap {
             strings,
             intern_map,
             free_strings: Vec::new(),
+            regexp_input_cache: crate::regexp::RegExpInputCache::default(),
             objects,
             fast_objects,
             free_objects: Vec::new(),
@@ -4500,6 +4503,7 @@ impl Heap {
                 freed += 1;
             }
         }
+        self.regexp_input_cache.invalidate_dead(&self.strings);
         for (i, slot) in self.bigints.iter_mut().enumerate() {
             if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;

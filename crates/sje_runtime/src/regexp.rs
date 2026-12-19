@@ -2,9 +2,9 @@
 //! all modern flags (`d/g/i/m/s/u/v/y`), lookbehind, named/duplicate capture
 //! groups, inline modifiers (`(?i:...)`), Unicode property escapes, and `RegExp.escape`.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
-use sje_value::{JsValue, ObjId, simd_str};
+use sje_value::{JsValue, ObjId, StrId, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
@@ -177,40 +177,241 @@ pub struct RegExpState {
     pub compiled: Arc<CompiledRegExp>,
 }
 
-/// Cached ASCII/UTF-16 view of a JS string for zero-overhead ASCII slicing and safe UTF-16 slicing.
+#[derive(Debug)]
+struct CachedUtf16 {
+    str_id: StrId,
+    units: Vec<u16>,
+    has_surrogates: bool,
+}
+
+#[derive(Debug)]
+struct CachedUnicode {
+    str_id: StrId,
+    table: Vec<(u32, char)>,
+}
+
+/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, char)` table for one non-ASCII string.
+#[derive(Debug, Default)]
+pub(crate) struct RegExpInputCache {
+    utf16: Option<CachedUtf16>,
+    unicode: Option<CachedUnicode>,
+}
+
+impl RegExpInputCache {
+    /// Clears cached entries whose backing `StrId` slot was swept by GC.
+    #[inline]
+    pub(crate) fn invalidate_dead(&mut self, strings: &[Option<crate::heap::JsString>]) {
+        if let Some(entry) = &self.utf16
+            && strings
+                .get(entry.str_id.index())
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            self.utf16 = None;
+        }
+        if let Some(entry) = &self.unicode
+            && strings
+                .get(entry.str_id.index())
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            self.unicode = None;
+        }
+    }
+}
+
+#[inline]
+fn ascii_prefix_len(bytes: &[u8]) -> usize {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0;
+    for &chunk in bytes.as_chunks::<8>().0 {
+        if (u64::from_ne_bytes(chunk) & HIGH_BITS) != 0 {
+            while i < bytes.len() && bytes[i] < 0x80 {
+                i += 1;
+            }
+            return i;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+fn build_utf16_units(raw: &str) -> (Vec<u16>, bool) {
+    let bytes = raw.as_bytes();
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut has_surrogates = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let run = ascii_prefix_len(&bytes[i..]);
+        if run > 0 {
+            units.extend(bytes[i..i + run].iter().map(|&b| b as u16));
+            i += run;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if encoded.len() == 2 {
+            has_surrogates = true;
+        }
+        units.extend_from_slice(encoded);
+        i += ch.len_utf8();
+    }
+    (units, has_surrogates)
+}
+
+fn build_unicode_table(raw: &str) -> Vec<(u32, char)> {
+    let bytes = raw.as_bytes();
+    assert!(bytes.len() <= u32::MAX as usize);
+    let mut table = Vec::with_capacity(bytes.len());
+    let mut u16_pos = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let run = ascii_prefix_len(&bytes[i..]);
+        if run > 0 {
+            let base = u16_pos;
+            table.extend(
+                bytes[i..i + run]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &b)| ((base + k) as u32, b as char)),
+            );
+            u16_pos += run;
+            i += run;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        table.push((u16_pos as u32, ch));
+        u16_pos += ch.len_utf16();
+        i += ch.len_utf8();
+    }
+    table
+}
+
+/// Ensures the required non-ASCII lookup table for `input_sid` is cached on `heap`.
+fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool) {
+    if heap.get_string(input_sid).is_ascii {
+        return;
+    }
+    let has_surrogates = if let Some(entry) = &heap.regexp_input_cache.utf16
+        && entry.str_id == input_sid
+    {
+        entry.has_surrogates
+    } else {
+        let (units, has_surrogates) = build_utf16_units(heap.get_str(input_sid));
+        heap.regexp_input_cache.utf16 = Some(CachedUtf16 {
+            str_id: input_sid,
+            units,
+            has_surrogates,
+        });
+        has_surrogates
+    };
+    if need_unicode && has_surrogates {
+        if heap
+            .regexp_input_cache
+            .unicode
+            .as_ref()
+            .is_some_and(|entry| entry.str_id == input_sid)
+        {
+            return;
+        }
+        let table = build_unicode_table(heap.get_str(input_sid));
+        heap.regexp_input_cache.unicode = Some(CachedUnicode {
+            str_id: input_sid,
+            table,
+        });
+    }
+}
+
+/// Returns a zero-copy `Utf16Input` borrowing from `heap`.
+/// Callers must call [`ensure_heap_input_cache`] for `(input_sid, need_unicode)`
+/// with no intervening JavaScript execution or GC.
+#[inline]
+fn borrow_heap_input(heap: &Heap, input_sid: StrId, need_unicode: bool) -> Utf16Input<'_> {
+    let js_str = heap.get_string(input_sid);
+    let raw = js_str.as_str();
+    if js_str.is_ascii {
+        return Utf16Input {
+            raw,
+            is_ascii: true,
+            units: None,
+            unicode: None,
+            u16_len: raw.len(),
+        };
+    }
+    let utf16 = heap
+        .regexp_input_cache
+        .utf16
+        .as_ref()
+        .filter(|entry| entry.str_id == input_sid)
+        .expect("utf16 cache populated");
+    let unicode = if need_unicode && utf16.has_surrogates {
+        let entry = heap
+            .regexp_input_cache
+            .unicode
+            .as_ref()
+            .filter(|entry| entry.str_id == input_sid)
+            .expect("unicode cache populated");
+        Some(entry.table.as_slice())
+    } else {
+        None
+    };
+    Utf16Input {
+        raw,
+        is_ascii: false,
+        units: Some(utf16.units.as_slice()),
+        unicode,
+        u16_len: utf16.units.len(),
+    }
+}
+
+#[inline]
+fn alloc_heap_input_slice(
+    heap: &mut Heap,
+    input_sid: StrId,
+    need_unicode: bool,
+    start: usize,
+    end: usize,
+) -> StrId {
+    if start >= end {
+        return heap.well_known.empty;
+    }
+    let (sliced, is_ascii) = {
+        let input = borrow_heap_input(heap, input_sid, need_unicode);
+        (input.slice(start, end), input.is_ascii)
+    };
+    if is_ascii {
+        heap.alloc_string_with_ascii(sliced, true)
+    } else {
+        heap.alloc_string(sliced)
+    }
+}
+
+/// Borrowed ASCII / UTF-16 / Unicode view of a JS string for zero-copy matching and slicing.
+#[derive(Clone, Copy)]
 struct Utf16Input<'a> {
     raw: &'a str,
     is_ascii: bool,
-    units: Option<Vec<u16>>,
+    units: Option<&'a [u16]>,
+    unicode: Option<&'a [(u32, char)]>,
+    u16_len: usize,
 }
 
 impl<'a> Utf16Input<'a> {
-    #[inline]
-    fn new(raw: &'a str) -> Self {
-        let is_ascii = simd_str::is_ascii(raw.as_bytes());
-        let units = if is_ascii {
-            None
-        } else {
-            Some(raw.encode_utf16().collect())
-        };
-        Self {
-            raw,
-            is_ascii,
-            units,
-        }
-    }
-
     #[inline(always)]
     fn len(&self) -> usize {
-        match &self.units {
-            None => self.raw.len(),
-            Some(u) => u.len(),
-        }
+        self.u16_len
     }
 
     #[inline]
     fn slice(&self, start: usize, end: usize) -> String {
-        match &self.units {
+        if start >= end {
+            return String::new();
+        }
+        match self.units {
             None => self.raw[start..end].to_owned(),
             Some(u) => String::from_utf16_lossy(&u[start..end]),
         }
@@ -235,7 +436,10 @@ impl ReplaceOutput {
 
     #[inline]
     fn push_input_slice(&mut self, input: &Utf16Input<'_>, start: usize, end: usize) {
-        match (self, &input.units) {
+        if start >= end {
+            return;
+        }
+        match (self, input.units) {
             (Self::Ascii(out), None) => out.push_str(&input.raw[start..end]),
             (Self::Utf16(out), Some(u)) => out.extend_from_slice(&u[start..end]),
             (Self::Utf16(out), None) => out.extend(input.raw[start..end].encode_utf16()),
@@ -300,28 +504,45 @@ impl CompiledRegExp {
 
     /// Executes the compiled RegExp on `input` starting at UTF-16 code-unit offset `start_u16`.
     pub fn exec_at(&self, input: &str, start_u16: usize) -> Option<RegExpMatch> {
-        let u16_input = Utf16Input::new(input);
+        let is_ascii = simd_str::is_ascii(input.as_bytes());
+        let need_unicode = self.flags.unicode || self.flags.unicode_sets;
+        let units_buf;
+        let unicode_buf;
+        let u16_input = if is_ascii {
+            Utf16Input {
+                raw: input,
+                is_ascii: true,
+                units: None,
+                unicode: None,
+                u16_len: input.len(),
+            }
+        } else {
+            let (units, has_surrogates) = build_utf16_units(input);
+            units_buf = units;
+            let unicode = if need_unicode && has_surrogates {
+                unicode_buf = build_unicode_table(input);
+                Some(unicode_buf.as_slice())
+            } else {
+                None
+            };
+            Utf16Input {
+                raw: input,
+                is_ascii: false,
+                units: Some(&units_buf),
+                unicode,
+                u16_len: units_buf.len(),
+            }
+        };
         self.exec_at_input(&u16_input, start_u16)
     }
 
     fn exec_at_input(&self, input: &Utf16Input<'_>, start_u16: usize) -> Option<RegExpMatch> {
-        let unicode_buf;
         let (chars, u16_len) = if input.is_ascii {
             (InputChars::Ascii(input.raw.as_bytes()), input.raw.len())
-        } else if self.flags.unicode || self.flags.unicode_sets {
-            let mut u16_pos = 0usize;
-            unicode_buf = input
-                .raw
-                .chars()
-                .map(|c| {
-                    let off = u16_pos;
-                    u16_pos += c.len_utf16();
-                    (off, c)
-                })
-                .collect::<Vec<(usize, char)>>();
-            (InputChars::Unicode(&unicode_buf), u16_pos)
+        } else if let Some(uni) = input.unicode {
+            (InputChars::Unicode(uni), input.u16_len)
         } else {
-            let units = input.units.as_deref().unwrap();
+            let units = input.units.expect("utf16 units populated");
             (InputChars::Utf16(units), units.len())
         };
         if start_u16 > u16_len {
@@ -1075,7 +1296,7 @@ impl Parser {
 enum InputChars<'a> {
     Ascii(&'a [u8]),
     Utf16(&'a [u16]),
-    Unicode(&'a [(usize, char)]),
+    Unicode(&'a [(u32, char)]),
 }
 
 impl<'a> InputChars<'a> {
@@ -1101,7 +1322,7 @@ impl<'a> InputChars<'a> {
     fn u16_at(self, idx: usize) -> usize {
         match self {
             Self::Ascii(_) | Self::Utf16(_) => idx,
-            Self::Unicode(v) => v[idx].0,
+            Self::Unicode(v) => v[idx].0 as usize,
         }
     }
 
@@ -1111,7 +1332,7 @@ impl<'a> InputChars<'a> {
             Self::Ascii(b) => u16_off.min(b.len()),
             Self::Utf16(u) => u16_off.min(u.len()),
             Self::Unicode(v) => v
-                .binary_search_by_key(&u16_off, |&(u, _)| u)
+                .binary_search_by_key(&(u16_off as u32), |&(u, _)| u)
                 .unwrap_or_else(|i| i),
         }
     }
@@ -2725,19 +2946,39 @@ fn regexp_to_string(
 fn build_match_array(
     heap: &mut Heap,
     compiled: &CompiledRegExp,
-    input: &Utf16Input<'_>,
-    input_sid: sje_value::StrId,
+    input_sid: StrId,
     m: &RegExpMatch,
 ) -> JsValue {
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     let mut elems = Vec::with_capacity(m.captures.len());
     for cap in &m.captures {
         if let Some((su, eu)) = *cap {
-            let sid = heap.alloc_string(input.slice(su, eu));
+            let sid = alloc_heap_input_slice(heap, input_sid, full_unicode, su, eu);
             elems.push(JsValue::from_str_id(sid));
         } else {
             elems.push(JsValue::UNDEFINED);
         }
     }
+    let groups_val = if compiled.named_groups.is_empty() {
+        JsValue::UNDEFINED
+    } else {
+        let gobj = heap.alloc_object_with_proto(None);
+        for (name, ids) in &compiled.named_groups {
+            let matched_val = ids
+                .iter()
+                .find_map(|&id| {
+                    m.captures
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .and_then(|_| elems.get(id).copied())
+                })
+                .unwrap_or(JsValue::UNDEFINED);
+            let kn = heap.intern(name);
+            heap.set_object_prop(gobj, kn, matched_val);
+        }
+        JsValue::from_obj_id(gobj)
+    };
     let arr_id = heap.alloc_array(elems);
     let extra = heap.alloc_object_with_capacity(4);
     let (m_start, _) = m.captures[0].unwrap_or((0, 0));
@@ -2746,22 +2987,6 @@ fn build_match_array(
     let k_groups = heap.intern("groups");
     heap.set_object_prop(extra, k_index, JsValue::from_number(m_start as f64));
     heap.set_object_prop(extra, k_input, JsValue::from_str_id(input_sid));
-
-    let groups_val = if compiled.named_groups.is_empty() {
-        JsValue::UNDEFINED
-    } else {
-        let gobj = heap.alloc_object_with_proto(None);
-        for (name, ids) in &compiled.named_groups {
-            let matched_val = ids
-                .iter()
-                .find_map(|&id| m.captures.get(id).copied().flatten())
-                .map(|(su, eu)| JsValue::from_str_id(heap.alloc_string(input.slice(su, eu))))
-                .unwrap_or(JsValue::UNDEFINED);
-            let kn = heap.intern(name);
-            heap.set_object_prop(gobj, kn, matched_val);
-        }
-        JsValue::from_obj_id(gobj)
-    };
     heap.set_object_prop(extra, k_groups, groups_val);
 
     if compiled.flags.has_indices {
@@ -2819,46 +3044,50 @@ fn to_length(n: f64) -> u64 {
     }
 }
 
-fn regexp_exec_internal(
+fn regexp_exec_match(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     re_oid: ObjId,
     compiled: &CompiledRegExp,
-    input: &Utf16Input<'_>,
-    input_sid: sje_value::StrId,
-) -> JsResult<Option<(RegExpMatch, JsValue)>> {
+    input_sid: StrId,
+) -> JsResult<Option<RegExpMatch>> {
     let stateful = compiled.flags.global || compiled.flags.sticky;
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     let k_last = heap.intern("lastIndex");
-    let start_u16 = if stateful {
+    let start_u64 = if stateful {
         let li = heap.get_object_prop(re_oid, k_last);
         let root_len = heap.temp_roots.len();
+        heap.temp_roots.push(JsValue::from_obj_id(re_oid));
         heap.temp_roots.push(JsValue::from_str_id(input_sid));
         let num_res = heap.to_number_checked(invoker, li);
         heap.temp_roots.truncate(root_len);
-        let len = to_length(num_res?);
-        if len > input.len() as u64 {
-            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
-            return Ok(None);
-        }
-        len as usize
+        to_length(num_res?)
     } else {
         0
     };
-    let Some(m) = compiled.exec_at_input(input, start_u16) else {
+    ensure_heap_input_cache(heap, input_sid, full_unicode);
+    let matched = {
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        if stateful && start_u64 > u16_input.len() as u64 {
+            None
+        } else {
+            compiled.exec_at_input(&u16_input, start_u64 as usize)
+        }
+    };
+    let Some(m) = matched else {
         if stateful {
             heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
         }
         return Ok(None);
     };
     if stateful {
-        let end_u16 = m.captures[0].map(|(_, e)| e).unwrap_or(start_u16);
+        let end_u16 = m.captures[0].map(|(_, e)| e).unwrap_or(start_u64 as usize);
         heap.set_object_prop(re_oid, k_last, JsValue::from_number(end_u16 as f64));
     }
-    let arr = build_match_array(heap, compiled, input, input_sid, &m);
-    Ok(Some((m, arr)))
+    Ok(Some(m))
 }
 
-fn regexp_exec(
+pub(crate) fn regexp_exec(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
@@ -2875,33 +3104,51 @@ fn regexp_exec(
         ));
     };
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let input_sid = heap.to_string_checked(invoker, arg)?;
-    let input = heap.get_str(input_sid).to_owned();
-    let u16_input = Utf16Input::new(&input);
-    match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)? {
-        Some((_, arr)) => Ok(arr),
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(this_val);
+    let sid_res = heap.to_string_checked(invoker, arg);
+    heap.temp_roots.truncate(root_len);
+    let input_sid = sid_res?;
+    match regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+        Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
         None => Ok(JsValue::NULL),
     }
 }
 
-fn regexp_test(
+pub(crate) fn regexp_test(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let res = regexp_exec(heap, invoker, this_val, args)?;
-    Ok(JsValue::from_bool(!res.is_null()))
+    let Some(re_oid) = this_val.as_obj_id() else {
+        return Err(JsError::type_error(
+            "RegExp.prototype.test called on non-RegExp",
+        ));
+    };
+    let Some(compiled) = heap.as_regexp(this_val) else {
+        return Err(JsError::type_error(
+            "RegExp.prototype.test called on non-RegExp",
+        ));
+    };
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(this_val);
+    let sid_res = heap.to_string_checked(invoker, arg);
+    heap.temp_roots.truncate(root_len);
+    let input_sid = sid_res?;
+    let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?.is_some();
+    Ok(JsValue::from_bool(matched))
 }
 
 fn advance_string_index(input: &Utf16Input<'_>, index: usize, unicode: bool) -> usize {
-    if !unicode {
+    if !unicode || input.is_ascii {
         return index + 1;
     }
     if index + 1 >= input.len() {
         return index + 1;
     }
-    if let Some(ref units) = input.units {
+    if let Some(units) = input.units {
         let first = units[index];
         let second = units[index + 1];
         if (0xD800..=0xDBFF).contains(&first) && (0xDC00..=0xDFFF).contains(&second) {
@@ -2927,30 +3174,39 @@ pub fn regexp_sym_match(
             "RegExp @@match requires a RegExp receiver",
         ));
     };
-    let input_sid =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let input = heap.get_str(input_sid).to_owned();
-    let u16_input = Utf16Input::new(&input);
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(this_val);
+    let sid_res =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    heap.temp_roots.truncate(root_len);
+    let input_sid = sid_res?;
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     if !compiled.flags.global {
-        return match regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
-        {
-            Some((_, arr)) => Ok(arr),
+        return match regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+            Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
             None => Ok(JsValue::NULL),
         };
     }
     let k_last = heap.intern("lastIndex");
     heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+    ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut results = Vec::new();
-    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    while let Some((m, _)) =
-        regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
-    {
+    while let Some(m) = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
         let (su, eu) = m.captures[0].unwrap_or((0, 0));
-        let matched = JsValue::from_str_id(heap.alloc_string(u16_input.slice(su, eu)));
+        let matched = JsValue::from_str_id(alloc_heap_input_slice(
+            heap,
+            input_sid,
+            full_unicode,
+            su,
+            eu,
+        ));
         results.push(matched);
         if su == eu {
             let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-            let next = advance_string_index(&u16_input, cur, full_unicode);
+            let next = {
+                let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+                advance_string_index(&u16_input, cur, full_unicode)
+            };
             heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
         }
     }
@@ -2972,32 +3228,44 @@ pub fn regexp_sym_match_all(
             "RegExp @@matchAll requires a RegExp receiver",
         ));
     };
-    let input_sid =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let input = heap.get_str(input_sid).to_owned();
-    let u16_input = Utf16Input::new(&input);
+    let root_len = heap.temp_roots.len();
+    heap.temp_roots.push(this_val);
+    let sid_res =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    heap.temp_roots.truncate(root_len);
+    let input_sid = sid_res?;
     let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
     let k_last = heap.intern("lastIndex");
     if let Some(src_oid) = this_val.as_obj_id() {
         let li = heap.get_object_prop(src_oid, k_last);
         heap.set_object_prop(clone_oid, k_last, li);
     }
-    let mut matches = Vec::new();
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    while let Some((m, arr)) =
-        regexp_exec_internal(heap, invoker, clone_oid, &compiled, &u16_input, input_sid)?
-    {
-        matches.push(arr);
-        if !compiled.flags.global {
-            break;
+    let mut matches = Vec::new();
+    let loop_root_len = heap.temp_roots.len();
+    heap.temp_roots.push(JsValue::from_str_id(input_sid));
+    heap.temp_roots.push(JsValue::from_obj_id(clone_oid));
+    let loop_res = (|| -> JsResult<()> {
+        while let Some(m) = regexp_exec_match(heap, invoker, clone_oid, &compiled, input_sid)? {
+            let arr = build_match_array(heap, &compiled, input_sid, &m);
+            matches.push(arr);
+            if !compiled.flags.global {
+                break;
+            }
+            let (su, eu) = m.captures[0].unwrap_or((0, 0));
+            if su == eu {
+                let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
+                let next = {
+                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+                    advance_string_index(&u16_input, cur, full_unicode)
+                };
+                heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
+            }
         }
-        let (su, eu) = m.captures[0].unwrap_or((0, 0));
-        if su == eu {
-            let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
-            let next = advance_string_index(&u16_input, cur, full_unicode);
-            heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
-        }
-    }
+        Ok(())
+    })();
+    heap.temp_roots.truncate(loop_root_len);
+    loop_res?;
     let arr_id = heap.alloc_array(matches);
     let it = heap.alloc_array_iterator(
         JsValue::from_arr_id(arr_id),
@@ -3019,8 +3287,10 @@ pub fn regexp_sym_search(
     };
     let input_sid =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let input = heap.get_str(input_sid).to_owned();
-    match compiled.exec_at(&input, 0) {
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    ensure_heap_input_cache(heap, input_sid, full_unicode);
+    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+    match compiled.exec_at_input(&u16_input, 0) {
         Some(m) => {
             let su = m.captures[0].map(|(s, _)| s).unwrap_or(0);
             Ok(JsValue::from_number(su as f64))
@@ -3045,14 +3315,14 @@ pub fn regexp_sym_replace(
             "RegExp @@replace requires a RegExp receiver",
         ));
     };
-    let input_sid =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(JsValue::from_str_id(input_sid));
+    heap.temp_roots.push(this_val);
+    heap.temp_roots.push(repl_val);
     let res = (|| -> JsResult<JsValue> {
-        let input = heap.get_str(input_sid).to_owned();
-        let u16_input = Utf16Input::new(&input);
-        let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+        let input_sid =
+            heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+        heap.temp_roots.push(JsValue::from_str_id(input_sid));
         let is_fn = heap.is_callable_val(repl_val);
         let repl_str = if is_fn {
             String::new()
@@ -3068,9 +3338,7 @@ pub fn regexp_sym_replace(
 
         let mut matches = Vec::new();
         let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-        while let Some((m, _)) =
-            regexp_exec_internal(heap, invoker, re_oid, &compiled, &u16_input, input_sid)?
-        {
+        while let Some(m) = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
             let (su, eu) = m.captures[0].unwrap_or((0, 0));
             matches.push(m);
             if !compiled.flags.global {
@@ -3078,7 +3346,10 @@ pub fn regexp_sym_replace(
             }
             if su == eu {
                 let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-                let next = advance_string_index(&u16_input, cur, full_unicode);
+                let next = {
+                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+                    advance_string_index(&u16_input, cur, full_unicode)
+                };
                 heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
             }
         }
@@ -3087,21 +3358,33 @@ pub fn regexp_sym_replace(
             return Ok(JsValue::from_str_id(input_sid));
         }
 
-        let mut out = ReplaceOutput::for_input(&u16_input);
+        ensure_heap_input_cache(heap, input_sid, full_unicode);
+        let mut out = {
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+            ReplaceOutput::for_input(&u16_input)
+        };
         let mut last_end = 0usize;
-        for m in matches {
-            let (su, eu) = m.captures[0].unwrap_or((0, 0));
-            if su < last_end {
-                continue;
-            }
-            out.push_input_slice(&u16_input, last_end, su);
-            if is_fn {
+        if is_fn {
+            for m in matches {
+                let (su, eu) = m.captures[0].unwrap_or((0, 0));
+                if su < last_end {
+                    continue;
+                }
+                ensure_heap_input_cache(heap, input_sid, full_unicode);
+                {
+                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+                    out.push_input_slice(&u16_input, last_end, su);
+                }
                 let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
                 for cap in &m.captures {
                     if let Some((cs, ce)) = *cap {
-                        cb_args.push(JsValue::from_str_id(
-                            heap.alloc_string(u16_input.slice(cs, ce)),
-                        ));
+                        cb_args.push(JsValue::from_str_id(alloc_heap_input_slice(
+                            heap,
+                            input_sid,
+                            full_unicode,
+                            cs,
+                            ce,
+                        )));
                     } else {
                         cb_args.push(JsValue::UNDEFINED);
                     }
@@ -3113,9 +3396,12 @@ pub fn regexp_sym_replace(
                     for (name, ids) in &compiled.named_groups {
                         let mv = ids
                             .iter()
-                            .find_map(|&id| m.captures.get(id).copied().flatten())
-                            .map(|(cs, ce)| {
-                                JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce)))
+                            .find_map(|&id| {
+                                m.captures
+                                    .get(id)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|_| cb_args.get(id).copied())
                             })
                             .unwrap_or(JsValue::UNDEFINED);
                         let kn = heap.intern(name);
@@ -3126,7 +3412,19 @@ pub fn regexp_sym_replace(
                 let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
                 let rsid = heap.to_string_checked(invoker, r)?;
                 out.push_str(heap.get_str(rsid));
-            } else {
+                last_end = eu;
+            }
+            ensure_heap_input_cache(heap, input_sid, full_unicode);
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+            out.push_input_slice(&u16_input, last_end, u16_input.len());
+        } else {
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+            for m in matches {
+                let (su, eu) = m.captures[0].unwrap_or((0, 0));
+                if su < last_end {
+                    continue;
+                }
+                out.push_input_slice(&u16_input, last_end, su);
                 expand_replacement_template(
                     &repl_str,
                     &u16_input,
@@ -3136,10 +3434,10 @@ pub fn regexp_sym_replace(
                     &compiled.named_groups,
                     &mut out,
                 );
+                last_end = eu;
             }
-            last_end = eu;
+            out.push_input_slice(&u16_input, last_end, u16_input.len());
         }
-        out.push_input_slice(&u16_input, last_end, u16_input.len());
         Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
     })();
     heap.temp_roots.truncate(root_len);
@@ -3233,11 +3531,16 @@ pub fn regexp_sym_split(
             "RegExp @@split requires a RegExp receiver",
         ));
     };
-    let input_sid =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let input = heap.get_str(input_sid).to_owned();
-    let u16_input = Utf16Input::new(&input);
-    let limit = match args.get(1).copied() {
+    let limit_arg = args.get(1).copied();
+    let root_len = heap.temp_roots.len();
+    if let Some(v) = limit_arg {
+        heap.temp_roots.push(v);
+    }
+    let sid_res =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    heap.temp_roots.truncate(root_len);
+    let input_sid = sid_res?;
+    let limit = match limit_arg {
         None => u32::MAX as usize,
         Some(v) if v.is_undefined() => u32::MAX as usize,
         Some(v) => heap.to_uint32_val(v) as usize,
@@ -3246,12 +3549,22 @@ pub fn regexp_sym_split(
         return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
     }
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    let input_len = u16_input.len();
-    let mut non_sticky = (*compiled).clone();
-    non_sticky.flags.sticky = false;
+    ensure_heap_input_cache(heap, input_sid, full_unicode);
+    let input_len = borrow_heap_input(heap, input_sid, full_unicode).len();
+    let non_sticky: Cow<'_, CompiledRegExp> = if compiled.flags.sticky {
+        let mut cloned = (*compiled).clone();
+        cloned.flags.sticky = false;
+        Cow::Owned(cloned)
+    } else {
+        Cow::Borrowed(&compiled)
+    };
 
     if input_len == 0 {
-        let parts = if non_sticky.exec_at_input(&u16_input, 0).is_some() {
+        let matched = {
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+            non_sticky.exec_at_input(&u16_input, 0).is_some()
+        };
+        let parts = if matched {
             Vec::new()
         } else {
             vec![JsValue::from_str_id(heap.well_known.empty)]
@@ -3264,7 +3577,10 @@ pub fn regexp_sym_split(
     let mut search_from = 0usize;
 
     while search_from < input_len {
-        let Some(m) = non_sticky.exec_at_input(&u16_input, search_from) else {
+        let Some(m) = ({
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+            non_sticky.exec_at_input(&u16_input, search_from)
+        }) else {
             break;
         };
         let (su, eu) = m.captures[0].unwrap_or((search_from, search_from));
@@ -3273,17 +3589,30 @@ pub fn regexp_sym_split(
         }
         if su == eu && eu == last_end {
             // Advance by one code unit / code point to avoid empty split at `last_end`.
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
             search_from = advance_string_index(&u16_input, search_from, full_unicode);
             continue;
         }
-        let seg = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, su)));
+        let seg = JsValue::from_str_id(alloc_heap_input_slice(
+            heap,
+            input_sid,
+            full_unicode,
+            last_end,
+            su,
+        ));
         parts.push(seg);
         if parts.len() >= limit {
             return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
         }
         for cap in m.captures.iter().skip(1) {
             let v = match *cap {
-                Some((cs, ce)) => JsValue::from_str_id(heap.alloc_string(u16_input.slice(cs, ce))),
+                Some((cs, ce)) => JsValue::from_str_id(alloc_heap_input_slice(
+                    heap,
+                    input_sid,
+                    full_unicode,
+                    cs,
+                    ce,
+                )),
                 None => JsValue::UNDEFINED,
             };
             parts.push(v);
@@ -3294,10 +3623,17 @@ pub fn regexp_sym_split(
         last_end = eu;
         search_from = eu;
         if su == eu {
+            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
             search_from = advance_string_index(&u16_input, search_from, full_unicode);
         }
     }
-    let tail = JsValue::from_str_id(heap.alloc_string(u16_input.slice(last_end, input_len)));
+    let tail = JsValue::from_str_id(alloc_heap_input_slice(
+        heap,
+        input_sid,
+        full_unicode,
+        last_end,
+        input_len,
+    ));
     parts.push(tail);
     Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
 }
