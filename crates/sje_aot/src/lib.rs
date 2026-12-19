@@ -2192,7 +2192,9 @@ mod tests {
         assert!(fib_ir.contains("iconst.i64 -1"));
         assert!(!fib_ir.contains("-0x8000_0000_0000_0000"));
         assert!(fib_ir.contains("icmp slt"));
-        assert_eq!(fib_ir.matches("call fn").count(), 3);
+        assert!(!fib_ir.contains("ssub_overflow"));
+        assert_eq!(fib_ir.matches("call fn").count(), 4);
+        assert_eq!(fib_ir.matches("sadd_overflow").count(), 3);
 
         let (vm, aot) = run_both_pure_i32("function id(x) { return x; }\nid(-1);");
         assert_eq!(vm, "-1");
@@ -2227,6 +2229,12 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n[fib(0), fib(1), fib(2), fib(3), fib(4), fib(5)].join(',');",
+        );
+        assert_eq!(vm, "0,1,1,2,3,5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
             "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(25);",
         );
         assert_eq!(vm, "75025");
@@ -2254,6 +2262,42 @@ mod tests {
             "function tree(n, v) { if (n < 2) return v; return tree(n - 1, v) + tree(n - 2, v); }\ntree(6, 500000000);",
         );
         assert_eq!(vm, "6500000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function leftOvf(n, a, b) { if (n < 2) return a; return leftOvf(n - 1, a, b) + leftOvf(n - 2, 1, 1); }\nleftOvf(4, 2147483647, 1);",
+        );
+        assert_eq!(vm, "2147483651");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function rightOvf(n, a, b) { if (n < 2) return a; return rightOvf(n - 1, 1, 1) + rightOvf(n - 2, b, b); }\nrightOvf(4, 1, 2147483647);",
+        );
+        assert_eq!(vm, "2147483651");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function rightOvf(n, a, b) { if (n < 2) return a; return rightOvf(n - 1, 1, 1) + rightOvf(n - 2, b, b); }\nrightOvf(5, 1, 2147483647);",
+        );
+        assert_eq!(vm, "2147483654");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function subTree(n, v) { if (n < 2) return v; return subTree(n - 1, v) - subTree(n - 2, -v); }\nsubTree(3, -1073741825);",
+        );
+        assert_eq!(vm, "-3221225475");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function mulTree(n, a, b) { if (n < 2) return a; return mulTree(n - 1, b, b) * mulTree(n - 2, b, b); }\nmulTree(3, 1, 65536);",
+        );
+        assert_eq!(vm, "281474976710656");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function negMulTree(n, a, b) { if (n < 2) return a; return negMulTree(n - 1, a, b) * negMulTree(n - 2, b, b); }\n[Object.is(negMulTree(2, 0, -1), -0), Object.is(negMulTree(3, 0, -1), 0)].join(',');",
+        );
+        assert_eq!(vm, "true,true");
         assert_eq!(vm, aot);
     }
 
