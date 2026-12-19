@@ -1,4 +1,24 @@
 //! Register bytecode VM for SJE.
+//!
+//! Use [`Heap::with_limits`] to bound VM execution. Host termination bypasses
+//! JavaScript catch handlers. Discard the VM and heap after termination.
+//! The budgets apply to the VM. Generated native code has no instruction
+//! or cancellation checkpoints.
+//!
+//! ```
+//! use sje_compiler::compile_source;
+//! use sje_runtime::{ExecutionLimits, Heap, TerminationReason};
+//! use sje_vm::Vm;
+//!
+//! let mut heap = Heap::with_limits(ExecutionLimits {
+//!     instructions: Some(1000),
+//!     ..Default::default()
+//! });
+//! let module = compile_source("while (true) {}", "plugin.js").unwrap();
+//! let mut vm = Vm::new(module, &mut heap);
+//! assert!(vm.run(&mut heap).is_err());
+//! assert_eq!(heap.termination_reason(), Some(TerminationReason::Instructions));
+//! ```
 
 mod packed;
 mod vm;
@@ -15,6 +35,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
     let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
+    vm.set_script_referrer(filename);
     let val = vm.run(&mut heap)?;
     Ok((val, heap))
 }
@@ -22,6 +43,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sje_runtime::{CancellationToken, ExecutionLimits, TerminationReason};
 
     fn run_js(src: &str) -> String {
         let module = compile_source(src, "test.js").unwrap();
@@ -70,6 +92,207 @@ mod tests {
             heap.value_to_string(val)
         };
         (out, heap.gc_collections)
+    }
+
+    fn limited_vm(src: &str, limits: ExecutionLimits) -> (Vm, Heap) {
+        let module = compile_source(src, "limit.js").unwrap();
+        let mut heap = Heap::with_limits(limits);
+        heap.enable_output_capture();
+        (Vm::new(module, &mut heap), heap)
+    }
+
+    fn terminated(src: &str, limits: ExecutionLimits) -> TerminationReason {
+        let (mut vm, mut heap) = limited_vm(src, limits);
+        assert!(vm.run(&mut heap).is_err());
+        assert!(heap.captured_output().is_empty());
+        heap.termination_reason().unwrap()
+    }
+
+    #[test]
+    fn instruction_budget() {
+        let limits = ExecutionLimits {
+            instructions: Some(200),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let reason = stop("try { for (;;) {} } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("eval('while (true) {}')");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("Promise.resolve().then(() => { for (;;) {} })");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("(async () => { for (;;) {} })()");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let module = sje_compiler::compile_module_source("for (;;) {}", "entry.mjs").unwrap();
+        let mut heap = Heap::with_limits(limits);
+        let mut vm = Vm::new(module, &mut heap);
+        assert!(vm.run_module(&mut heap, "entry.mjs").is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Instructions)
+        );
+    }
+
+    #[test]
+    fn execution_boundaries() {
+        let limits = ExecutionLimits {
+            instructions: Some(0),
+            ..Default::default()
+        };
+        let reason = terminated("console.log(1)", limits);
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let limits = ExecutionLimits {
+            call_depth: Some(0),
+            ..Default::default()
+        };
+        let reason = terminated("1", limits);
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let limits = ExecutionLimits {
+            call_depth: Some(1),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm("try { throw 1 } catch (e) { e + 1 }", limits);
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(2));
+        assert_eq!(heap.termination_reason(), None);
+    }
+
+    #[test]
+    fn cancellation() {
+        use std::sync::{OnceLock, mpsc};
+        use std::time::Duration;
+
+        static STARTED: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+        let token = CancellationToken::default();
+        let limits = ExecutionLimits {
+            cancellation: Some(token.clone()),
+            ..Default::default()
+        };
+        let src = "try { started(); for (;;) {} } catch { console.log(1) }";
+        let (mut vm, mut heap) = limited_vm(src, limits);
+        let (tx, rx) = mpsc::channel();
+        STARTED.set(tx).unwrap();
+        let started = heap.register_native_fn("started", 0, |_, _, _, _| {
+            STARTED.get().unwrap().send(()).unwrap();
+            Ok(JsValue::UNDEFINED)
+        });
+        heap.set_global("started", JsValue::from_native_fn_id(started));
+        let worker = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            token.cancel();
+        });
+        let result = vm.run(&mut heap);
+        worker.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Cancelled)
+        );
+        assert!(heap.captured_output().is_empty());
+    }
+
+    #[test]
+    fn call_depth() {
+        let limits = ExecutionLimits {
+            call_depth: Some(4),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let reason = stop("function f() { f() } try { f() } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let reason = stop("function f(...a) { f(...a) } f(1)");
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let reason = stop("function* g() { yield g().next() } g().next()");
+        assert_eq!(reason, TerminationReason::CallDepth);
+    }
+
+    #[test]
+    fn microtask_budget() {
+        let limits = ExecutionLimits {
+            microtasks: Some(2),
+            ..Default::default()
+        };
+        let src = "function f() { console.log(1); queueMicrotask(f) } queueMicrotask(f)";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Microtasks)
+        );
+        assert_eq!(heap.captured_output(), ["1", "1"]);
+        assert!(heap.drain_microtasks(&mut vm).is_err());
+        assert_eq!(heap.captured_output(), ["1", "1"]);
+
+        let reason = terminated("function f() { Promise.resolve().then(f) } f()", limits);
+        assert_eq!(reason, TerminationReason::Microtasks);
+    }
+
+    #[test]
+    fn heap_budget() {
+        let limits = ExecutionLimits {
+            heap_bytes: Some(4096),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let src = "for (let i = 0; i < 1000; i++) { ({ i }) }";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        heap.gc_threshold = 1;
+        assert!(vm.run(&mut heap).is_err());
+        assert!(heap.gc_collections > 0);
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::HeapBytes)
+        );
+
+        let reason = stop("try { new Uint8Array(65536) } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("new ArrayBuffer(0, {maxByteLength: 65536}).resize(65536)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("'x'.repeat(65536)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("let a = []; for (let i = 0; i < 1000; i++) a.push(i)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("const a = []; a[65536] = 1");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("function f() {} for (let i = 0; i < 500; i++) queueMicrotask(f)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, i)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+    }
+
+    #[test]
+    fn execution_after_termination() {
+        let limits = ExecutionLimits {
+            microtasks: Some(1),
+            ..Default::default()
+        };
+        let src = "console.log('run'); queueMicrotask(() => console.log(1))";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        assert!(vm.run(&mut heap).is_ok());
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Microtasks)
+        );
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(heap.captured_output(), ["run", "1", "run"]);
+
+        let (mut vm, mut heap) = limited_vm("40 + 2", limits);
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(42));
+        assert_eq!(heap.termination_reason(), None);
     }
 
     #[test]
@@ -2339,6 +2562,20 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         run_esm(entry_src, &refs)
+    }
+
+    #[test]
+    fn script_imports() {
+        let source = "import('../dep').then(m => console.log(m.x));";
+        let module = compile_source(source, "main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.set_script_referrer("main.js");
+        vm.register_virtual_module("../dep.mjs", "export const x = 42;");
+        vm.register_virtual_module("dep.mjs", "export const x = 0;");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(heap.captured_output(), &["42"]);
     }
 
     #[test]

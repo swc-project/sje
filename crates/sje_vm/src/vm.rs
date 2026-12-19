@@ -767,6 +767,7 @@ enum ModuleEvalState {
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
     pub prepared: PreparedModule,
+    script_referrer: Option<String>,
     regs: Vec<JsValue>,
     regs_top: usize,
     frames: Vec<CallFrame>,
@@ -788,6 +789,7 @@ impl Vm {
         regs.resize(INITIAL_REGS_LEN, JsValue::UNDEFINED);
         Self {
             prepared,
+            script_referrer: None,
             regs,
             regs_top: 0,
             frames: Vec::with_capacity(128),
@@ -904,6 +906,7 @@ impl Vm {
                 )
             })
             .collect();
+        heap.check_execution()?;
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
@@ -957,7 +960,10 @@ impl Vm {
                 return Some(key.as_str());
             }
         }
-        self.module_stack.last().map(String::as_str)
+        self.module_stack
+            .last()
+            .map(String::as_str)
+            .or(self.script_referrer.as_deref())
     }
 
     fn resolve_module_key(&self, spec: &str) -> String {
@@ -1043,6 +1049,7 @@ impl Vm {
         linked: &mut Vec<LinkedModule>,
         newly_cached: &mut Vec<(String, ObjId)>,
     ) -> JsResult<ObjId> {
+        heap.check_execution()?;
         if let Some(&ns) = self.module_cache.get(key) {
             return Ok(ns);
         }
@@ -1121,6 +1128,7 @@ impl Vm {
     }
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        heap.check_execution()?;
         let (eval_fn, deps) = match self.module_states.get(key) {
             Some(
                 ModuleEvalState::Evaluated
@@ -1204,6 +1212,7 @@ impl Vm {
         if result.is_err() {
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) | FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => {
                 Ok(v)
@@ -1302,6 +1311,11 @@ impl Vm {
         fn_off
     }
 
+    /// Sets the referrer for dynamic imports in the prepared script and its callbacks.
+    pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
+        self.script_referrer = Some(referrer.into());
+    }
+
     /// Executes the module's top-level entry (`functions[0]`) and returns its completion value.
     pub fn run(&mut self, heap: &mut Heap) -> JsResult<JsValue> {
         let global_this = JsValue::from_obj_id(heap.global_obj);
@@ -1322,14 +1336,17 @@ impl Vm {
         args: &[JsValue],
         construct_obj: Option<ObjId>,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
             (p.is_generator, p.is_async)
         };
         if is_gen {
-            return Ok(JsValue::from_obj_id(self.create_generator_object(
+            let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            )));
+            );
+            heap.check_execution()?;
+            return Ok(JsValue::from_obj_id(generator));
         }
         if is_async {
             return self.start_async_function(heap, proto_id, closure_id, this_val, args);
@@ -1349,6 +1366,7 @@ impl Vm {
             // Unwind any remaining frames belonging to this invocation.
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) => Ok(v),
             FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => Ok(v),
@@ -1367,14 +1385,17 @@ impl Vm {
         construct_obj: Option<ObjId>,
         new_target: JsValue,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
             (p.is_generator, p.is_async)
         };
         if is_gen {
-            return Ok(JsValue::from_obj_id(self.create_generator_object(
+            let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            )));
+            );
+            heap.check_execution()?;
+            return Ok(JsValue::from_obj_id(generator));
         }
         if is_async {
             return self.start_async_function(heap, proto_id, closure_id, this_val, args);
@@ -1396,6 +1417,7 @@ impl Vm {
             // Unwind any remaining frames belonging to this invocation.
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) => Ok(v),
             FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => Ok(v),
@@ -1485,6 +1507,7 @@ impl Vm {
         let result_promise = heap.alloc_promise();
         Self::set_gen_pending_promise(heap, gen_obj, Some(result_promise));
         self.drive_async_frame(heap, gen_obj, result_promise, None)?;
+        heap.check_execution()?;
         Ok(JsValue::from_obj_id(result_promise))
     }
 
@@ -1494,6 +1517,7 @@ impl Vm {
         gen_obj: ObjId,
         resume_val: Option<(JsValue, bool)>,
     ) -> JsResult<Option<JsError>> {
+        heap.before_push_frame(self.frames.len())?;
         let (
             proto_id,
             closure_id,
@@ -1586,6 +1610,7 @@ impl Vm {
         handler_pc: usize,
         ret_reg: u16,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         let (proto_id, closure_id, this_val, mut regs, local_cells, arguments_obj) = {
             let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) else {
                 return Err(JsError::type_error("Incompatible generator receiver"));
@@ -1707,6 +1732,7 @@ impl Vm {
             Err(e) => {
                 self.unwind_frames_to(entry_depth);
                 Self::mark_gen_completed(heap, gen_obj);
+                heap.check_execution()?;
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_promise, ev);
             }
@@ -1820,6 +1846,7 @@ impl Vm {
                 self.unwind_frames_to(entry_depth);
                 Self::pop_async_gen_request(heap, gen_obj);
                 Self::mark_gen_completed(heap, gen_obj);
+                heap.check_execution()?;
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(promise_id, ev);
             }
@@ -1929,6 +1956,7 @@ impl Vm {
         ret_dst: Option<usize>,
         construct_obj: Option<ObjId>,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         if self.frames.len() >= 10_000 {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
@@ -2060,6 +2088,7 @@ impl Vm {
         construct_obj: Option<ObjId>,
         module_exports: Option<ObjId>,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         if self.frames.len() >= 10_000 {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
@@ -2343,6 +2372,7 @@ impl Vm {
                 let mut regs: &mut [JsValue; REG_WINDOW] = reg_window(regs_vec, base);
 
                 loop {
+                    heap.before_instruction()?;
                     let instr = code[pc];
                     pc += 1;
 
@@ -2931,6 +2961,7 @@ impl Vm {
                         OP_ARRAY_PUSH => {
                             if let Some(aid) = regs[instr.a() as usize].as_arr_id() {
                                 let v = regs[instr.b() as usize];
+                                heap.charge_array_growth(1)?;
                                 heap.get_array_mut(aid).elements.push(v);
                                 heap.sync_array_view(aid);
                             }
@@ -3010,9 +3041,8 @@ impl Vm {
                                     if i < arr.elements.len() {
                                         arr.elements[i] = v;
                                     } else if arr.length_writable {
-                                        arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                                        arr.elements[i] = v;
-                                        heap.sync_array_view(aid);
+                                        heap.resize_array_elements(aid, i + 1)?;
+                                        heap.get_array_mut(aid).elements[i] = v;
                                     }
                                 }
                             } else {
@@ -3033,6 +3063,7 @@ impl Vm {
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = instr.c() as usize;
                                 let num_regs = instr.d() as usize;
+                                heap.before_push_frame(frames.len())?;
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
                                     regs_top,
@@ -3067,6 +3098,7 @@ impl Vm {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
+                                heap.before_push_frame(frames.len())?;
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
                                     regs_top,
@@ -3120,6 +3152,7 @@ impl Vm {
                                     let caller_args_start = base + instr.c() as usize;
                                     let ret_dst = (base + instr.a() as usize) as u32;
                                     let copy_n = (instr.d() as usize).min(meta.arity as usize);
+                                    heap.before_push_frame(frames.len())?;
                                     let (new_base, new_regs) = push_simple_regs(
                                         regs_vec,
                                         regs_top,
@@ -3852,6 +3885,7 @@ impl Vm {
             Instr::ArrayPush { arr, val } => {
                 if let Some(aid) = self.regs[base + arr as usize].as_arr_id() {
                     let v = self.regs[base + val as usize];
+                    heap.charge_array_growth(1)?;
                     heap.get_array_mut(aid).elements.push(v);
                     heap.sync_array_view(aid);
                 }
@@ -5158,6 +5192,9 @@ impl Vm {
     }
 
     fn handle_exception(&mut self, heap: &mut Heap, err: &JsError, min_depth: usize) -> bool {
+        if heap.termination_reason().is_some() {
+            return false;
+        }
         let thrown = match err {
             JsError::Thrown(v) => *v,
             JsError::Runtime { kind, message } => {
@@ -5327,7 +5364,7 @@ impl Vm {
         if let Some(soid) = super_target.as_obj_id() {
             if let Some((_, attrs, raw)) = heap.lookup_prop_in_chain(soid, pkey) {
                 if let sje_runtime::PropKind::Accessor { get, .. } = attrs.kind {
-                    if get.is_callable() {
+                    if heap.is_callable_val(get) {
                         return self.invoke(heap, get, receiver, &[]);
                     }
                     return Ok(JsValue::UNDEFINED);
@@ -5400,14 +5437,15 @@ fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
         Some(idx) => &referrer[..idx],
         None => "",
     };
-    let is_abs = base_dir.starts_with('/');
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in spec.split('/') {
+    let is_abs = referrer.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in base_dir.split('/').chain(spec.split('/')) {
         match seg {
             "" | "." => {}
-            ".." => {
+            ".." if !parts.is_empty() && parts.last() != Some(&"..") => {
                 parts.pop();
             }
+            ".." if is_abs => {}
             other => parts.push(other),
         }
     }
@@ -5420,6 +5458,7 @@ fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
 
 impl JsInvoker for Vm {
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
@@ -5434,6 +5473,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let status = match heap.get_object(gen_obj).exotic() {
             Some(ExoticObject::Generator(g)) if !g.is_async => g.status,
             _ => return Err(JsError::type_error("Incompatible generator receiver")),
@@ -5515,6 +5555,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_throw: bool,
     ) -> JsResult<()> {
+        heap.check_execution()?;
         let (is_gen, status) = match heap.get_object(gen_obj).exotic() {
             Some(ExoticObject::Generator(g)) => (g.is_generator, g.status),
             _ => return Ok(()),
@@ -5537,6 +5578,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let step_promise = heap.alloc_promise();
         let should_drain = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => {
@@ -5579,6 +5621,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_rejected: bool,
     ) -> JsResult<()> {
+        heap.check_execution()?;
         let resume = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) => {
                 let r = g.awaiting_return_resume;
@@ -5618,6 +5661,7 @@ impl JsInvoker for Vm {
         this_val: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         if let Some(fid) = callee.as_func_id() {
             let cl = heap.get_closure(fid);
             let proto_id = cl.proto_id;
@@ -5673,6 +5717,7 @@ impl JsInvoker for Vm {
         args: &[JsValue],
         new_target: JsValue,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         if let Some(fid) = target.as_func_id() {
             let (cl_proto, is_arrow, has_super) = {
                 let cl = heap.get_closure(fid);
