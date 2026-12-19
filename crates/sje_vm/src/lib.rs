@@ -2087,6 +2087,11 @@ mod tests {
             "let n = 0; const C = function() {}.bind(null); Object.defineProperty(C, 'prototype', { get() { n++; return {}; } }); Reflect.construct(ArrayBuffer, [1], C); n",
         );
         assert_eq!(out, "1");
+
+        let out = run_js_err_name(
+            "const C = function() {}.bind(null); Object.defineProperty(C, 'prototype', { get() { throw 1; } }); Reflect.construct(ArrayBuffer, [2, { maxByteLength: 1 }], C)",
+        );
+        assert_eq!(out, "RangeError");
     }
 
     #[test]

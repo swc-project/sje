@@ -14,6 +14,13 @@ use crate::{
     heap::{Heap, JsInvoker, PropKey},
 };
 
+fn validate_buffer_length(len: usize, max_len: Option<usize>) -> JsResult<()> {
+    if max_len.is_some_and(|max| len > max) {
+        return Err(JsError::range_error("byteLength exceeds maxByteLength"));
+    }
+    Ok(())
+}
+
 fn reserve_buffer(data: &mut Vec<u8>, len: usize) -> JsResult<()> {
     data.try_reserve_exact(len.saturating_sub(data.len()))
         .map_err(|_| JsError::range_error("Cannot allocate array buffer"))
@@ -222,11 +229,7 @@ impl Heap {
         max_byte_length: Option<usize>,
         shared: bool,
     ) -> JsResult<ObjId> {
-        if let Some(max_len) = max_byte_length
-            && byte_len > max_len
-        {
-            return Err(JsError::range_error("byteLength exceeds maxByteLength"));
-        }
+        validate_buffer_length(byte_len, max_byte_length)?;
         let proto = if shared {
             self.protos.shared_array_buffer_proto
         } else {
@@ -1124,6 +1127,7 @@ impl Heap {
             args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
         )?;
         let proto = if let Some(target) = new_target {
+            validate_buffer_length(len, max_len)?;
             self.get_property_invoker(invoker, target, self.well_known.prototype)?
                 .as_obj_id()
         } else {
