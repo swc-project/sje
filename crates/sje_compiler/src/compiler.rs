@@ -5964,7 +5964,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
             }
 
-            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg)?;
+            let has_init = fp.initializer(self.ast).is_some();
+            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init)?;
         }
 
         if let Some(rest_param) = rest {
@@ -5972,7 +5973,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return Err(CompileFailure::Bail);
             }
             let rest_reg = items.len() as u16;
-            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg)?;
+            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg, false)?;
         }
         Ok(())
     }
@@ -5981,6 +5982,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         pat: FormalParameterPattern<B>,
         param_reg: u16,
+        has_init: bool,
     ) -> CompileResult {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
@@ -5997,7 +5999,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if captured {
                     let slot = self.cur().num_local_cells;
                     self.cur_mut().num_local_cells += 1;
-                    self.cur_mut().captured_params.push((param_reg, slot));
+                    if has_init {
+                        // The cell must hold the value after the default initializer runs,
+                        // not the argument copied at frame entry.
+                        self.cur_mut().emit(Instr::SetLocalCell {
+                            slot,
+                            src: param_reg,
+                        });
+                    } else {
+                        self.cur_mut().captured_params.push((param_reg, slot));
+                    }
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
@@ -7216,7 +7227,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let save = self.cur().next_reg;
-        let lhs = self.compile_operand(left_expr)?;
+        let mut lhs = self.compile_operand(left_expr)?;
+        if lhs < save && self.expr_may_write_local_reg(right_expr) {
+            // `lhs` is the live register of a local. Copy its value so that a write to the
+            // local in the right operand, as in `a + a++`, does not change the left operand.
+            let copy = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Move {
+                dst: copy,
+                src: lhs,
+            });
+            lhs = copy;
+        }
         let rhs = self.compile_operand(right_expr)?;
 
         let instr = match op {
@@ -7253,13 +7274,93 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
-            if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name) {
+            // A `with` object inside the binding's scope can shadow the local.
+            if self.cur().inner_with_count(name) == 0
+                && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+            {
                 return Ok(r);
             }
         }
         let r = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, r)?;
         Ok(r)
+    }
+
+    /// Returns `false` only when evaluating `expr` cannot write a register-backed local.
+    ///
+    /// The check is conservative: expression kinds that it does not inspect return `true`.
+    /// Nested functions are safe, because a local that a closure references is cell-backed.
+    fn expr_may_write_local_reg(&self, mut expr: Expr<B>) -> bool {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::BigIntLiteral(_)
+                | ExprData::RegExpLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::IdentifierReference(_)
+                | ExprData::Function(_)
+                | ExprData::ArrowFunctionExpression(_) => return false,
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::UnaryExpression(un) => expr = un.argument(self.ast),
+                ExprData::BinaryExpression(bin) => {
+                    if self.expr_may_write_local_reg(bin.left(self.ast)) {
+                        return true;
+                    }
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    if self.expr_may_write_local_reg(log.left(self.ast)) {
+                        return true;
+                    }
+                    expr = log.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    if self.expr_may_write_local_reg(cond.test(self.ast))
+                        || self.expr_may_write_local_reg(cond.consequent(self.ast))
+                    {
+                        return true;
+                    }
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => {
+                                if self.expr_may_write_local_reg(e) {
+                                    return true;
+                                }
+                            }
+                            PropertyKeyData::IdentifierName(_) => return true,
+                        }
+                    }
+                    expr = mem.object(self.ast);
+                }
+                ExprData::CallExpression(call) => {
+                    let callee = call.callee(self.ast);
+                    // A direct `eval` can assign to any local in scope.
+                    if let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+                        && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+                    {
+                        return true;
+                    }
+                    for id in call.arguments(self.ast).iter() {
+                        let arg = self.ast.get_node_in_sub_range(id);
+                        let arg = match self.ast.argument_data(arg) {
+                            ArgumentData::Expr(e) => e,
+                            ArgumentData::SpreadElement(sp) => sp.argument(self.ast),
+                        };
+                        if self.expr_may_write_local_reg(arg) {
+                            return true;
+                        }
+                    }
+                    expr = callee;
+                }
+                _ => return true,
+            }
+        }
     }
 
     fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> CompileResult {
@@ -7447,8 +7548,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 let save = self.cur().next_reg;
+                // Use the live register of a local only when the right operand cannot write
+                // it. Otherwise `a += (a = 2)` would add to the new value of `a`.
                 let lhs = if self.cur().inner_with_count(name) == 0
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+                    && !self.expr_may_write_local_reg(right)
                 {
                     r
                 } else {
@@ -8277,7 +8381,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
             let save = self.cur().next_reg;
-            let obj_reg = self.compile_operand(mem.object(self.ast))?;
+            let mut obj_reg = self.compile_operand(mem.object(self.ast))?;
+            if obj_reg < save
+                && args.iter().any(|id| {
+                    match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
+                        ArgumentData::Expr(e) => self.expr_may_write_local_reg(e),
+                        ArgumentData::SpreadElement(_) => true,
+                    }
+                })
+            {
+                // `obj_reg` is the live register of a local. Copy its value so that a write to
+                // the local in an argument, as in `a.concat(a = [2])`, does not change the
+                // receiver.
+                let copy = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::Move {
+                    dst: copy,
+                    src: obj_reg,
+                });
+                obj_reg = copy;
+            }
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
             for (i, id) in args.iter().enumerate() {
@@ -8842,7 +8964,11 @@ impl ScopeFnCache {
                 return cached;
             }
             let scope = semantic.scope(scope_id);
-            if scope.kind.is_hoist_target()
+            // The separate body scope of a function with parameter expressions
+            // (`ScopeKind::FunctionBody`) is compiled into the same function as its
+            // parameters, so a body reference to a parameter is not a capture.
+            if (scope.kind.is_hoist_target()
+                && scope.kind != swc_next_ecma_semantic::scope::ScopeKind::FunctionBody)
                 || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
             {
                 return scope_id;

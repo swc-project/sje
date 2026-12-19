@@ -281,6 +281,36 @@ fn executable() {
     );
 
     check(
+        "default_parameters",
+        "function f(a, b = 23) { return b; }\nfunction g(a, b = 23) { return () => b; }\nconsole.log(f(1), g(1)(), g(1, 2)());",
+        "23 23 2\n",
+    );
+
+    check(
+        "binary_operand_write",
+        "function f(a, b = 0) { return a + a++; }\nfunction g(a) { let n = 1; return [a * (a += 2), n + (n = 5)]; }\nconsole.log(f(1), g(1).join());",
+        "2 3,6\n",
+    );
+
+    check(
+        "compound_assignment_operand_write",
+        "function f(a, b = 0) { return a += (a = 2); }\nfunction g() { let n = 1; n *= (n = 5); return n; }\nconsole.log(f(1), g());",
+        "3 5\n",
+    );
+
+    check(
+        "method_receiver_operand_write",
+        "function f(a, b = 0) { return a.concat(a = [2]).join(); }\nconsole.log(f([1]));",
+        "1,2\n",
+    );
+
+    check(
+        "with_shadows_register_local",
+        "function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nconsole.log(f(1));",
+        "2\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",
