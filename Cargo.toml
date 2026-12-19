@@ -11,12 +11,12 @@ license     = "Apache-2.0"
 repository  = "https://github.com/swc-project/sje"
 
 [workspace.dependencies]
-cranelift-codegen      = "0.138.2"
+cranelift-codegen      = { version = "0.138.2", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend     = "0.138.2"
 cranelift-jit          = "0.138.2"
 cranelift-module       = "0.138.2"
 cranelift-native       = "0.138.2"
-cranelift-object       = "0.138.2"
+cranelift-object       = { version = "0.138.2", default-features = false }
 # The CodSpeed compatibility layer of Criterion.rs. Keep its version equal to
 # the version of cargo-codspeed in .github/workflows/codspeed.yml.
 criterion              = { package = "codspeed-criterion-compat", version = "6.1.0" }
@@ -47,6 +47,42 @@ lto           = "fat"
 opt-level     = 3
 panic         = "abort"
 strip         = "symbols"
+
+[profile.release.package.cranelift-assembler-x64]
+opt-level = "z"
+
+[profile.release.package.cranelift-object]
+opt-level = "z"
+
+[profile.release.package.cranelift-jit]
+opt-level = "z"
+
+[profile.release.package.cranelift-module]
+opt-level = "z"
+
+[profile.release.package.cranelift-native]
+opt-level = "z"
+
+[profile.release.package.cranelift-control]
+opt-level = "z"
+
+[profile.release.package.object]
+opt-level = "z"
+
+[profile.release.package.gimli]
+opt-level = "z"
+
+[profile.release.package.target-lexicon]
+opt-level = "z"
+
+[profile.release.package.anyhow]
+opt-level = "z"
+
+[profile.release.package.num-bigint]
+opt-level = "z"
+
+[profile.release.package.unicode-normalization]
+opt-level = "z"
 
 [profile.profiling]
 debug    = true
