@@ -2845,4 +2845,181 @@ mod tests {
             &escaping.functions[1]
         ));
     }
+
+    #[test]
+    fn i32_array_guarded_loop_bounds_and_overflow_parity() {
+        let guarded_stats = |src: &str| {
+            let module = compile_source(src, "i32_arr_guard.js").unwrap();
+            codegen::i32_array_guarded_stats(&module, 1, &module.functions[1])
+        };
+
+        let sieve = "function sieve(n) { const flags = []; for (let i = 0; i <= n; i++) flags.push(true); let count = 0; for (let i = 2; i <= n; i++) { if (flags[i]) { count++; for (let j = i * 2; j <= n; j += i) flags[j] = false; } } return count; }";
+        assert_eq!(guarded_stats(sieve), (3, 2));
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(-1);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(0);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(1);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(2);"));
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(100);"));
+        assert_eq!(vm, "25");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{sieve}\nsieve(1000);"));
+        assert_eq!(vm, "168");
+        assert_eq!(vm, aot);
+
+        let short_le = "function f(n) { const a = []; for (let i = 0; i < 3; i++) a.push(i + 1); let s = 0; for (let i = 0; i <= n; i++) s += a[i]; return s; }";
+        assert_eq!(guarded_stats(short_le), (2, 1));
+
+        let (vm, aot) = run_both_i32_array(&format!("{short_le}\nf(-1);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{short_le}\nf(2);"));
+        assert_eq!(vm, "6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{short_le}\nString(f(5));"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let neg_start = "function f(start, n) { const a = []; for (let i = 0; i <= 3; i++) a.push(i + 1); let s = 0; for (let i = start; i <= n; i++) s += a[i]; return s; }";
+        let (vm, aot) = run_both_i32_array(&format!("{neg_start}\nf(0, 3);"));
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{neg_start}\nString(f(-1, 2));"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let dyn_step = "function f(n, step) { const a = []; for (let i = 0; i < 6; i++) a.push(i + 1); let s = 0; let k = 0; for (let j = 0; j <= n; j += step) { s += a[j]; k++; if (k > 10) break; } return s; }";
+        assert_eq!(guarded_stats(dyn_step), (2, 1));
+
+        let (vm, aot) = run_both_i32_array(&format!("{dyn_step}\nf(5, 2);"));
+        assert_eq!(vm, "9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{dyn_step}\nf(0, 2147483647);"));
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{dyn_step}\nf(1, 2147483647);"));
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{dyn_step}\nf(5, 0);"));
+        assert_eq!(vm, "11");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{dyn_step}\nString(f(5, -1));"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let max_limit = "function f(n) { const a = []; for (let i = 0; i < 2; i++) a.push(i); let c = 0; for (let i = 2147483645; i <= n; i++) c++; return c + a[1]; }";
+        let (vm, aot) = run_both_i32_array(&format!("{max_limit}\nf(2147483647);"));
+        assert_eq!(vm, "4");
+        assert_eq!(vm, aot);
+
+        let acc_ovf = "function f(n, init) { const a = []; for (let i = 0; i <= n; i++) a.push(true); let c = init; for (let i = 0; i <= n; i++) { if (a[i]) c++; } return c; }";
+        let (vm, aot) = run_both_i32_array(&format!("{acc_ovf}\nf(3, 10);"));
+        assert_eq!(vm, "14");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{acc_ovf}\nf(3, 2147483646);"));
+        assert_eq!(vm, "2147483650");
+        assert_eq!(vm, aot);
+
+        let post_inc_read = "function f(n) { const a = []; for (let i = 0; i < 3; i++) a.push(i + 10); let s = 0; for (let i = 0; i < n; ) { i++; s += a[i]; } return s; }";
+        let (vm, aot) = run_both_i32_array(&format!("{post_inc_read}\nString(f(3));"));
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(&format!("{post_inc_read}\nf(2);"));
+        assert_eq!(vm, "23");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn pure_f64_i32_counter_parity() {
+        let i32_regs = |src: &str| {
+            let module = compile_source(src, "pure_f64_i32.js").unwrap();
+            codegen::pure_f64_i32_reg_count(&module, 1, &module.functions[1])
+        };
+
+        let mandelbrot = "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }";
+        assert_eq!(i32_regs(mandelbrot), 1);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(64);"));
+        assert_eq!(vm, aot);
+
+        let bounded_le = "function f(x) { let s = 0.5; for (let i = 0; i <= 50; i++) s = s + x + i * 0.25; return s; }";
+        assert_eq!(i32_regs(bounded_le), 1);
+        let (vm, aot) = run_both_native(&format!("{bounded_le}\nf(1.5);"));
+        assert_eq!(vm, aot);
+
+        let bounded_large =
+            "function f(x) { let s = 0.5; for (let i = 0; i < 40000; i++) s = s + x; return s; }";
+        assert_eq!(i32_regs(bounded_large), 1);
+        let (vm, aot) = run_both_native(&format!("{bounded_large}\nf(0.25);"));
+        assert_eq!(vm, aot);
+
+        let bounded_dec =
+            "function f(x) { let s = 0.5; for (let i = 50; i > 0; i--) s = s + x / i; return s; }";
+        assert_eq!(i32_regs(bounded_dec), 1);
+        let (vm, aot) = run_both_native(&format!("{bounded_dec}\nf(2);"));
+        assert_eq!(vm, aot);
+
+        let neg_counter = "function f(x) { let s = 0.5; for (let i = -20; i < 10; i++) s = s + i * x; return s; }";
+        assert_eq!(i32_regs(neg_counter), 1);
+        let (vm, aot) = run_both_native(&format!("{neg_counter}\nf(0.5);"));
+        assert_eq!(vm, aot);
+
+        let neg_zero_use = "function f(x) { let r = 0.5; for (let i = 0; i < 1; i++) r = -i + x * 0.0; return r; }";
+        assert_eq!(i32_regs(neg_zero_use), 1);
+        let (vm, aot) = run_both_native(&format!("{neg_zero_use}\nObject.is(f(0), -0);"));
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let neg_zero_direct =
+            "function f() { let r = 0.5; for (let i = 0; i < 1; i++) r = -i; return r; }";
+        assert_eq!(i32_regs(neg_zero_direct), 1);
+        let (vm, aot) = run_both_native(&format!("{neg_zero_direct}\nObject.is(f(), -0);"));
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let unbounded_param =
+            "function f(n) { let s = 0.5; for (let i = 0; i < n; i++) s = s + 0.5; return s; }";
+        assert_eq!(i32_regs(unbounded_param), 0);
+        let (vm, aot) = run_both_native(&format!("{unbounded_param}\nf(10);"));
+        assert_eq!(vm, aot);
+
+        let overflow_max = "function f() { let s = 0.5; let i = 2147483645; for (; i <= 2147483647; i++) s = s + 0.5; return i; }";
+        assert_eq!(i32_regs(overflow_max), 0);
+        let (vm, aot) = run_both_native(&format!("{overflow_max}\nf();"));
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let underflow_min = "function f() { let s = 0.5; let i = -2147483646; for (; i >= -2147483648; i--) s = s + 0.5; return i; }";
+        assert_eq!(i32_regs(underflow_min), 0);
+        let (vm, aot) = run_both_native(&format!("{underflow_min}\nf();"));
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let nested_unbounded = "function f(x) { let s = 0.5; for (let i = 0; i < 10; i++) { while (x > 0) { i++; x = x - 1; } s = s + i; } return s; }";
+        assert_eq!(i32_regs(nested_unbounded), 0);
+        let (vm, aot) = run_both_native(&format!("{nested_unbounded}\nf(3);"));
+        assert_eq!(vm, aot);
+    }
 }

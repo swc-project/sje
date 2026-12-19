@@ -508,6 +508,7 @@ pub(crate) fn has_backward_jump(proto: &FunctionProto) -> bool {
 enum PureF64RegTy {
     Invalid,
     F64,
+    I32,
     Bool,
 }
 
@@ -515,7 +516,675 @@ struct PureF64Plan {
     entry_states: Vec<Option<Vec<PureF64RegTy>>>,
     is_target: Vec<bool>,
     reg_uses_f64: Vec<bool>,
+    reg_uses_i32: Vec<bool>,
     reg_uses_bool: Vec<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureF64CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl PureF64CmpOp {
+    #[inline]
+    fn negate(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
+}
+
+#[inline]
+fn refine_opt_i32_cmp(
+    ranges: &mut [Option<I32Range>],
+    op: PureF64CmpOp,
+    lhs: u16,
+    rhs: u16,
+) -> bool {
+    let (Some(a), Some(b)) = (ranges[lhs as usize], ranges[rhs as usize]) else {
+        return true;
+    };
+    let mut pair = [a, b];
+    let feasible = match op {
+        PureF64CmpOp::Lt => refine_lt(&mut pair, 0, 1),
+        PureF64CmpOp::Le => refine_le(&mut pair, 0, 1),
+        PureF64CmpOp::Gt => refine_gt(&mut pair, 0, 1),
+        PureF64CmpOp::Ge => refine_ge(&mut pair, 0, 1),
+    };
+    if feasible {
+        if lhs == rhs {
+            // `lhs` and `rhs` alias; only valid if comparison allows equality.
+            return matches!(op, PureF64CmpOp::Le | PureF64CmpOp::Ge);
+        }
+        ranges[lhs as usize] = Some(pair[0]);
+        ranges[rhs as usize] = Some(pair[1]);
+    }
+    feasible
+}
+
+#[inline]
+fn refine_opt_i32_lt_imm(ranges: &mut [Option<I32Range>], lhs: u16, imm: i16) -> bool {
+    let Some(a) = ranges[lhs as usize] else {
+        return true;
+    };
+    let new_max = a.max.min(i32::from(imm) - 1);
+    if a.min > new_max {
+        return false;
+    }
+    ranges[lhs as usize] = Some(I32Range {
+        min: a.min,
+        max: new_max,
+    });
+    true
+}
+
+#[inline]
+fn refine_opt_i32_ge_imm(ranges: &mut [Option<I32Range>], lhs: u16, imm: i16) -> bool {
+    let Some(a) = ranges[lhs as usize] else {
+        return true;
+    };
+    let new_min = a.min.max(i32::from(imm));
+    if new_min > a.max {
+        return false;
+    }
+    ranges[lhs as usize] = Some(I32Range {
+        min: new_min,
+        max: a.max,
+    });
+    true
+}
+
+/// Promotes integer-only loop counter registers in a validated `pure_f64`
+/// function from `F64` to unboxed `I32` when every definition is an integer
+/// constant or `Inc`/`Dec` and forward widening range analysis proves that no
+/// `Inc`/`Dec` can ever overflow or underflow `i32`.
+fn promote_pure_f64_i32_counters(
+    compiled: &CompiledModule,
+    proto: &FunctionProto,
+    entry_states: &mut [Option<Vec<PureF64RegTy>>],
+    is_target: &[bool],
+    reg_uses_f64: &mut [bool],
+    reg_uses_i32: &mut [bool],
+    reg_uses_bool: &[bool],
+) {
+    let code_len = proto.code.len();
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
+
+    let mut cand = vec![false; num_regs];
+    for r in arity..num_regs {
+        cand[r] = !reg_uses_bool[r];
+    }
+    let mut has_inc_or_dec = vec![false; num_regs];
+
+    for (start_pc, entry) in entry_states.iter().enumerate() {
+        if entry.is_none() {
+            continue;
+        }
+        let mut pc = start_pc;
+        loop {
+            if pc >= code_len || (pc > start_pc && is_target[pc]) {
+                break;
+            }
+            match proto.code[pc] {
+                Instr::LoadInt { .. } => {}
+                Instr::LoadConst { dst, idx } => {
+                    if !matches!(compiled.constants[idx as usize], ConstValue::Int(_)) {
+                        cand[dst as usize] = false;
+                    }
+                }
+                Instr::Inc { reg } | Instr::Dec { reg } => {
+                    has_inc_or_dec[reg as usize] = true;
+                }
+                Instr::LoadTrue { dst }
+                | Instr::LoadFalse { dst }
+                | Instr::Move { dst, .. }
+                | Instr::Add { dst, .. }
+                | Instr::Sub { dst, .. }
+                | Instr::Mul { dst, .. }
+                | Instr::Div { dst, .. }
+                | Instr::AddIntImm { dst, .. }
+                | Instr::SubIntImm { dst, .. }
+                | Instr::Neg { dst, .. }
+                | Instr::Not { dst, .. }
+                | Instr::Lt { dst, .. }
+                | Instr::Le { dst, .. }
+                | Instr::Gt { dst, .. }
+                | Instr::Ge { dst, .. }
+                | Instr::StrictEq { dst, .. }
+                | Instr::StrictNe { dst, .. } => {
+                    cand[dst as usize] = false;
+                }
+                Instr::Jump { .. } | Instr::Return { .. } => break,
+                Instr::JumpIfFalse { .. }
+                | Instr::JumpIfTrue { .. }
+                | Instr::LtJumpFalse { .. }
+                | Instr::LeJumpFalse { .. }
+                | Instr::LtIntImmJumpFalse { .. }
+                | Instr::Nop => {}
+                _ => unreachable!("excluded by analyze_pure_f64_body"),
+            }
+            pc += 1;
+        }
+    }
+
+    let mut any_cand = false;
+    for r in 0..num_regs {
+        cand[r] &= has_inc_or_dec[r];
+        any_cand |= cand[r];
+    }
+    if !any_cand {
+        return;
+    }
+
+    let mut target_slot = vec![u32::MAX; code_len];
+    let mut target_count = 0usize;
+    for pc in 0..code_len {
+        if is_target[pc] && entry_states[pc].is_some() {
+            target_slot[pc] = target_count as u32;
+            target_count += 1;
+        }
+    }
+
+    let mut entry_ranges: Vec<Option<I32Range>> = vec![None; target_count * num_regs];
+    let mut block_reached = vec![false; target_count];
+    block_reached[target_slot[0] as usize] = true;
+    let mut worklist = vec![0usize];
+    let mut ranges = vec![None; num_regs];
+    let mut taken = vec![None; num_regs];
+
+    let merge_ranges = |from_pc: usize,
+                        target_pc: usize,
+                        state: &[Option<I32Range>],
+                        target_slot: &[u32],
+                        entry_ranges: &mut [Option<I32Range>],
+                        block_reached: &mut [bool],
+                        worklist: &mut Vec<usize>| {
+        let slot = target_slot[target_pc];
+        if slot == u32::MAX {
+            return;
+        }
+        let slot = slot as usize;
+        let base = slot * num_regs;
+        let dst_slice = &mut entry_ranges[base..base + num_regs];
+        if !block_reached[slot] {
+            dst_slice.copy_from_slice(state);
+            block_reached[slot] = true;
+            worklist.push(target_pc);
+            return;
+        }
+        let widen = target_pc <= from_pc;
+        let mut changed = false;
+        for (dst, &src) in dst_slice.iter_mut().zip(state.iter()) {
+            let merged = match (*dst, src) {
+                (None, _) | (_, None) => None,
+                (Some(a), Some(b)) => {
+                    let mut lo = a.min.min(b.min);
+                    let mut hi = a.max.max(b.max);
+                    if widen {
+                        if b.min < a.min {
+                            lo = i32::MIN;
+                        }
+                        if b.max > a.max {
+                            hi = i32::MAX;
+                        }
+                    }
+                    Some(I32Range { min: lo, max: hi })
+                }
+            };
+            if merged != *dst {
+                *dst = merged;
+                changed = true;
+            }
+        }
+        if changed {
+            worklist.push(target_pc);
+        }
+    };
+
+    let clear_cmp_if_written = |last_cmp: &mut Option<(PureF64CmpOp, u16, u16, u16)>, reg: u16| {
+        if let Some((_, cond, lhs, rhs)) = *last_cmp
+            && (reg == cond || reg == lhs || reg == rhs)
+        {
+            *last_cmp = None;
+        }
+    };
+
+    while let Some(start_pc) = worklist.pop() {
+        let slot = target_slot[start_pc] as usize;
+        let base = slot * num_regs;
+        ranges.copy_from_slice(&entry_ranges[base..base + num_regs]);
+        let mut last_cmp: Option<(PureF64CmpOp, u16, u16, u16)> = None;
+        let mut pc = start_pc;
+        loop {
+            if pc >= code_len {
+                break;
+            }
+            if pc > start_pc && is_target[pc] {
+                merge_ranges(
+                    pc - 1,
+                    pc,
+                    &ranges,
+                    &target_slot,
+                    &mut entry_ranges,
+                    &mut block_reached,
+                    &mut worklist,
+                );
+                break;
+            }
+            match proto.code[pc] {
+                Instr::LoadInt { dst, imm } => {
+                    ranges[dst as usize] = Some(I32Range::constant(imm));
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::LoadConst { dst, idx } => {
+                    ranges[dst as usize] = match compiled.constants[idx as usize] {
+                        ConstValue::Int(i) => Some(I32Range::constant(i)),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Move { dst, src } => {
+                    ranges[dst as usize] = ranges[src as usize];
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Inc { reg } => {
+                    ranges[reg as usize] = match ranges[reg as usize] {
+                        Some(r) if r.max < i32::MAX => Some(I32Range {
+                            min: r.min + 1,
+                            max: r.max + 1,
+                        }),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, reg);
+                }
+                Instr::Dec { reg } => {
+                    ranges[reg as usize] = match ranges[reg as usize] {
+                        Some(r) if r.min > i32::MIN => Some(I32Range {
+                            min: r.min - 1,
+                            max: r.max - 1,
+                        }),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, reg);
+                }
+                Instr::Lt { dst, lhs, rhs } => {
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Lt, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Le { dst, lhs, rhs } => {
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Le, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Gt { dst, lhs, rhs } => {
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Gt, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Ge { dst, lhs, rhs } => {
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Ge, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::LoadTrue { dst }
+                | Instr::LoadFalse { dst }
+                | Instr::Add { dst, .. }
+                | Instr::Sub { dst, .. }
+                | Instr::Mul { dst, .. }
+                | Instr::Div { dst, .. }
+                | Instr::AddIntImm { dst, .. }
+                | Instr::SubIntImm { dst, .. }
+                | Instr::Neg { dst, .. }
+                | Instr::Not { dst, .. }
+                | Instr::StrictEq { dst, .. }
+                | Instr::StrictNe { dst, .. } => {
+                    ranges[dst as usize] = None;
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Jump { target } => {
+                    merge_ranges(
+                        pc,
+                        target as usize,
+                        &ranges,
+                        &target_slot,
+                        &mut entry_ranges,
+                        &mut block_reached,
+                        &mut worklist,
+                    );
+                    break;
+                }
+                Instr::JumpIfFalse { cond, target } => {
+                    if let Some((op, cmp_cond, lhs, rhs)) = last_cmp
+                        && cmp_cond == cond
+                    {
+                        taken.copy_from_slice(&ranges);
+                        if refine_opt_i32_cmp(&mut taken, op.negate(), lhs, rhs) {
+                            merge_ranges(
+                                pc,
+                                target as usize,
+                                &taken,
+                                &target_slot,
+                                &mut entry_ranges,
+                                &mut block_reached,
+                                &mut worklist,
+                            );
+                        }
+                        if !refine_opt_i32_cmp(&mut ranges, op, lhs, rhs) {
+                            break;
+                        }
+                    } else {
+                        merge_ranges(
+                            pc,
+                            target as usize,
+                            &ranges,
+                            &target_slot,
+                            &mut entry_ranges,
+                            &mut block_reached,
+                            &mut worklist,
+                        );
+                    }
+                }
+                Instr::JumpIfTrue { cond, target } => {
+                    if let Some((op, cmp_cond, lhs, rhs)) = last_cmp
+                        && cmp_cond == cond
+                    {
+                        taken.copy_from_slice(&ranges);
+                        if refine_opt_i32_cmp(&mut taken, op, lhs, rhs) {
+                            merge_ranges(
+                                pc,
+                                target as usize,
+                                &taken,
+                                &target_slot,
+                                &mut entry_ranges,
+                                &mut block_reached,
+                                &mut worklist,
+                            );
+                        }
+                        if !refine_opt_i32_cmp(&mut ranges, op.negate(), lhs, rhs) {
+                            break;
+                        }
+                    } else {
+                        merge_ranges(
+                            pc,
+                            target as usize,
+                            &ranges,
+                            &target_slot,
+                            &mut entry_ranges,
+                            &mut block_reached,
+                            &mut worklist,
+                        );
+                    }
+                }
+                Instr::LtJumpFalse { lhs, rhs, target } => {
+                    taken.copy_from_slice(&ranges);
+                    if refine_opt_i32_cmp(&mut taken, PureF64CmpOp::Ge, lhs, rhs) {
+                        merge_ranges(
+                            pc,
+                            target as usize,
+                            &taken,
+                            &target_slot,
+                            &mut entry_ranges,
+                            &mut block_reached,
+                            &mut worklist,
+                        );
+                    }
+                    if !refine_opt_i32_cmp(&mut ranges, PureF64CmpOp::Lt, lhs, rhs) {
+                        break;
+                    }
+                }
+                Instr::LeJumpFalse { lhs, rhs, target } => {
+                    taken.copy_from_slice(&ranges);
+                    if refine_opt_i32_cmp(&mut taken, PureF64CmpOp::Gt, lhs, rhs) {
+                        merge_ranges(
+                            pc,
+                            target as usize,
+                            &taken,
+                            &target_slot,
+                            &mut entry_ranges,
+                            &mut block_reached,
+                            &mut worklist,
+                        );
+                    }
+                    if !refine_opt_i32_cmp(&mut ranges, PureF64CmpOp::Le, lhs, rhs) {
+                        break;
+                    }
+                }
+                Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                    taken.copy_from_slice(&ranges);
+                    if refine_opt_i32_ge_imm(&mut taken, lhs, imm) {
+                        merge_ranges(
+                            pc,
+                            target as usize,
+                            &taken,
+                            &target_slot,
+                            &mut entry_ranges,
+                            &mut block_reached,
+                            &mut worklist,
+                        );
+                    }
+                    if !refine_opt_i32_lt_imm(&mut ranges, lhs, imm) {
+                        break;
+                    }
+                }
+                Instr::Return { .. } => break,
+                Instr::Nop => {}
+                _ => unreachable!("excluded by analyze_pure_f64_body"),
+            }
+            pc += 1;
+        }
+    }
+
+    // Verify every reachable read and Inc/Dec of each candidate register has a
+    // proven non-overflowing i32 range at the fixed point.
+    for (start_pc, &slot) in target_slot.iter().enumerate() {
+        if slot == u32::MAX || !block_reached[slot as usize] {
+            continue;
+        }
+        let base = (slot as usize) * num_regs;
+        ranges.copy_from_slice(&entry_ranges[base..base + num_regs]);
+        let mut last_cmp: Option<(PureF64CmpOp, u16, u16, u16)> = None;
+        let mut pc = start_pc;
+        let check_read = |reg: u16, ranges: &[Option<I32Range>], cand: &mut [bool]| {
+            if cand[reg as usize] && ranges[reg as usize].is_none() {
+                cand[reg as usize] = false;
+            }
+        };
+        loop {
+            if pc >= code_len || (pc > start_pc && is_target[pc]) {
+                break;
+            }
+            match proto.code[pc] {
+                Instr::LoadInt { dst, imm } => {
+                    ranges[dst as usize] = Some(I32Range::constant(imm));
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::LoadConst { dst, idx } => {
+                    ranges[dst as usize] = match compiled.constants[idx as usize] {
+                        ConstValue::Int(i) => Some(I32Range::constant(i)),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Move { dst, src } => {
+                    check_read(src, &ranges, &mut cand);
+                    ranges[dst as usize] = ranges[src as usize];
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Inc { reg } => {
+                    if cand[reg as usize]
+                        && !matches!(ranges[reg as usize], Some(r) if r.max < i32::MAX)
+                    {
+                        cand[reg as usize] = false;
+                    }
+                    ranges[reg as usize] = match ranges[reg as usize] {
+                        Some(r) if r.max < i32::MAX => Some(I32Range {
+                            min: r.min + 1,
+                            max: r.max + 1,
+                        }),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, reg);
+                }
+                Instr::Dec { reg } => {
+                    if cand[reg as usize]
+                        && !matches!(ranges[reg as usize], Some(r) if r.min > i32::MIN)
+                    {
+                        cand[reg as usize] = false;
+                    }
+                    ranges[reg as usize] = match ranges[reg as usize] {
+                        Some(r) if r.min > i32::MIN => Some(I32Range {
+                            min: r.min - 1,
+                            max: r.max - 1,
+                        }),
+                        _ => None,
+                    };
+                    clear_cmp_if_written(&mut last_cmp, reg);
+                }
+                Instr::Add { dst, lhs, rhs }
+                | Instr::Sub { dst, lhs, rhs }
+                | Instr::Mul { dst, lhs, rhs }
+                | Instr::Div { dst, lhs, rhs }
+                | Instr::StrictEq { dst, lhs, rhs }
+                | Instr::StrictNe { dst, lhs, rhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::AddIntImm { dst, lhs, .. }
+                | Instr::SubIntImm { dst, lhs, .. }
+                | Instr::Neg { dst, src: lhs }
+                | Instr::Not { dst, src: lhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Lt { dst, lhs, rhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Lt, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Le { dst, lhs, rhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Le, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Gt { dst, lhs, rhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Gt, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::Ge { dst, lhs, rhs } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    ranges[dst as usize] = None;
+                    last_cmp = if dst != lhs && dst != rhs {
+                        Some((PureF64CmpOp::Ge, dst, lhs, rhs))
+                    } else {
+                        None
+                    };
+                }
+                Instr::LoadTrue { dst } | Instr::LoadFalse { dst } => {
+                    ranges[dst as usize] = None;
+                    clear_cmp_if_written(&mut last_cmp, dst);
+                }
+                Instr::Jump { .. } => break,
+                Instr::JumpIfFalse { cond, .. } => {
+                    check_read(cond, &ranges, &mut cand);
+                    if let Some((op, cmp_cond, lhs, rhs)) = last_cmp
+                        && cmp_cond == cond
+                        && !refine_opt_i32_cmp(&mut ranges, op, lhs, rhs)
+                    {
+                        break;
+                    }
+                }
+                Instr::JumpIfTrue { cond, .. } => {
+                    check_read(cond, &ranges, &mut cand);
+                    if let Some((op, cmp_cond, lhs, rhs)) = last_cmp
+                        && cmp_cond == cond
+                        && !refine_opt_i32_cmp(&mut ranges, op.negate(), lhs, rhs)
+                    {
+                        break;
+                    }
+                }
+                Instr::LtJumpFalse { lhs, rhs, .. } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    if !refine_opt_i32_cmp(&mut ranges, PureF64CmpOp::Lt, lhs, rhs) {
+                        break;
+                    }
+                }
+                Instr::LeJumpFalse { lhs, rhs, .. } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    check_read(rhs, &ranges, &mut cand);
+                    if !refine_opt_i32_cmp(&mut ranges, PureF64CmpOp::Le, lhs, rhs) {
+                        break;
+                    }
+                }
+                Instr::LtIntImmJumpFalse { lhs, imm, .. } => {
+                    check_read(lhs, &ranges, &mut cand);
+                    if !refine_opt_i32_lt_imm(&mut ranges, lhs, imm) {
+                        break;
+                    }
+                }
+                Instr::Return { val } => {
+                    check_read(val, &ranges, &mut cand);
+                    break;
+                }
+                Instr::Nop => {}
+                _ => unreachable!("excluded by analyze_pure_f64_body"),
+            }
+            pc += 1;
+        }
+    }
+
+    for r in 0..num_regs {
+        if !cand[r] {
+            continue;
+        }
+        reg_uses_i32[r] = true;
+        reg_uses_f64[r] = false;
+        for state in entry_states.iter_mut().flatten() {
+            if state[r] == PureF64RegTy::F64 {
+                state[r] = PureF64RegTy::I32;
+            }
+        }
+    }
 }
 
 /// Analyzes whether `proto`'s bytecode body is a pure numeric/boolean looping
@@ -628,7 +1297,7 @@ fn analyze_pure_f64_body(
                     PureF64RegTy::Bool => {
                         set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
                     }
-                    PureF64RegTy::Invalid => return None,
+                    PureF64RegTy::Invalid | PureF64RegTy::I32 => return None,
                 },
                 Instr::Add { dst, lhs, rhs }
                 | Instr::Sub { dst, lhs, rhs }
@@ -722,10 +1391,22 @@ fn analyze_pure_f64_body(
         }
     }
 
+    let mut reg_uses_i32 = vec![false; num_regs];
+    promote_pure_f64_i32_counters(
+        compiled,
+        proto,
+        &mut entry_states,
+        &is_target,
+        &mut reg_uses_f64,
+        &mut reg_uses_i32,
+        &reg_uses_bool,
+    );
+
     Some(PureF64Plan {
         entry_states,
         is_target,
         reg_uses_f64,
+        reg_uses_i32,
         reg_uses_bool,
     })
 }
@@ -736,6 +1417,20 @@ pub fn is_pure_f64_eligible(module: &CompiledModule, proto_id: u32, proto: &Func
     is_native_eligible(module, proto)
         && !is_pure_int_body(proto_id, proto)
         && analyze_pure_f64_body(module, proto_id, proto).is_some()
+}
+
+#[cfg(all(test, feature = "jit"))]
+pub(crate) fn pure_f64_i32_reg_count(
+    module: &CompiledModule,
+    proto_id: u32,
+    proto: &FunctionProto,
+) -> usize {
+    if !is_native_eligible(module, proto) || is_pure_int_body(proto_id, proto) {
+        return 0;
+    }
+    analyze_pure_f64_body(module, proto_id, proto)
+        .map(|plan| plan.reg_uses_i32.iter().filter(|&&b| b).count())
+        .unwrap_or(0)
 }
 
 /// Returns `true` if `proto` is a pure integer-only function (no side effects,
@@ -765,6 +1460,39 @@ enum I32ArrRegTy {
     LocalArr(u8),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum I32LoopCmp {
+    Lt(u16),
+    Le(u16),
+    LtImm(i16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum I32LoopStep {
+    Const(i32),
+    Reg(u16),
+}
+
+struct GuardedI32Loop {
+    hdr_pc: usize,
+    exit_pc: usize,
+    iv_reg: u16,
+    cmp: I32LoopCmp,
+    step: I32LoopStep,
+    /// Bitmask of local array slots (`1u8 << slot`) that have no `push` inside
+    /// `(hdr_pc, exit_pc)` and are indexed by `iv_reg` (or an alias) before the
+    /// induction variable update.
+    guarded_arr_mask: u8,
+    /// Loop-invariant bitmask of local array slots already guarded by an
+    /// enclosing guarded loop with a matching or tighter limit on the same slot.
+    inherited_arr_mask: u8,
+    /// Secondary counters `(inc_pc, reg)` modified only by a single non-looping
+    /// `Inc { reg }` in `(hdr_pc, exit_pc)`.
+    guarded_inc_pcs: Vec<(usize, u16)>,
+    /// Registers written anywhere inside `(hdr_pc, exit_pc)`.
+    written_regs: Vec<bool>,
+}
+
 struct I32ArrayPlan {
     entry_states: Vec<Option<Vec<I32ArrRegTy>>>,
     is_target: Vec<bool>,
@@ -773,6 +1501,404 @@ struct I32ArrayPlan {
     elem_kinds: [LocalElemKind; MAX_LOCAL_ARRAYS],
     num_arrays: usize,
     has_push: bool,
+    guarded_loops: Vec<GuardedI32Loop>,
+    hdr_to_loop: Vec<Option<usize>>,
+    update_to_loop: Vec<Option<usize>>,
+    acc_inc_pcs: Vec<bool>,
+    unchecked_elem_pcs: Vec<bool>,
+}
+
+#[inline]
+fn i32_array_written_reg(instr: Instr) -> Option<u16> {
+    match instr {
+        Instr::LoadInt { dst, .. }
+        | Instr::LoadConst { dst, .. }
+        | Instr::LoadTrue { dst }
+        | Instr::LoadFalse { dst }
+        | Instr::NewArray { dst, .. }
+        | Instr::Move { dst, .. }
+        | Instr::Add { dst, .. }
+        | Instr::Sub { dst, .. }
+        | Instr::Mul { dst, .. }
+        | Instr::Rem { dst, .. }
+        | Instr::BitAnd { dst, .. }
+        | Instr::BitOr { dst, .. }
+        | Instr::BitXor { dst, .. }
+        | Instr::Shl { dst, .. }
+        | Instr::Shr { dst, .. }
+        | Instr::AddIntImm { dst, .. }
+        | Instr::SubIntImm { dst, .. }
+        | Instr::Neg { dst, .. }
+        | Instr::BitNot { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::Lt { dst, .. }
+        | Instr::Le { dst, .. }
+        | Instr::Gt { dst, .. }
+        | Instr::Ge { dst, .. }
+        | Instr::StrictEq { dst, .. }
+        | Instr::StrictNe { dst, .. }
+        | Instr::GetProp { dst, .. }
+        | Instr::CallMethod { dst, .. }
+        | Instr::GetElem { dst, .. } => Some(dst),
+        Instr::Inc { reg } | Instr::Dec { reg } => Some(reg),
+        _ => None,
+    }
+}
+
+struct GuardedI32LoopPlan {
+    guarded_loops: Vec<GuardedI32Loop>,
+    hdr_to_loop: Vec<Option<usize>>,
+    update_to_loop: Vec<Option<usize>>,
+    acc_inc_pcs: Vec<bool>,
+    unchecked_elem_pcs: Vec<bool>,
+}
+
+/// Detects single-entry counting loops in a validated `i32` + local-array
+/// function whose induction variable update and read-only-length array
+/// accesses can be protected by a single entry guard emitted after the initial
+/// header check passes.
+fn detect_guarded_i32_loops(
+    proto: &FunctionProto,
+    entry_states: &[Option<Vec<I32ArrRegTy>>],
+    is_target: &[bool],
+    pc_arr_slot: &[u8],
+) -> GuardedI32LoopPlan {
+    let code_len = proto.code.len();
+    let num_regs = proto.num_regs as usize;
+    let mut guarded_loops: Vec<GuardedI32Loop> = Vec::new();
+    let mut hdr_to_loop: Vec<Option<usize>> = vec![None; code_len];
+    let mut update_to_loop: Vec<Option<usize>> = vec![None; code_len];
+    let mut acc_inc_pcs: Vec<bool> = vec![false; code_len];
+    let mut unchecked_elem_pcs: Vec<bool> = vec![false; code_len];
+    let mut write_counts = vec![0u32; num_regs];
+    let mut single_inc_pc = vec![usize::MAX; num_regs];
+    let mut is_iv_alias = vec![false; num_regs];
+    let mut elem_pcs_for_loop: Vec<usize> = Vec::new();
+
+    for hdr_pc in 0..code_len {
+        let Some(ref hdr_state) = entry_states[hdr_pc] else {
+            continue;
+        };
+        if !is_target[hdr_pc] {
+            continue;
+        }
+        let (iv_reg, cmp, exit_pc) = match proto.code[hdr_pc] {
+            Instr::LtJumpFalse { lhs, rhs, target } => (lhs, I32LoopCmp::Lt(rhs), target as usize),
+            Instr::LeJumpFalse { lhs, rhs, target } => (lhs, I32LoopCmp::Le(rhs), target as usize),
+            Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                (lhs, I32LoopCmp::LtImm(imm), target as usize)
+            }
+            _ => continue,
+        };
+        if exit_pc <= hdr_pc + 1 || exit_pc >= code_len || is_target[hdr_pc + 1] {
+            continue;
+        }
+        let limit_reg = match cmp {
+            I32LoopCmp::Lt(r) | I32LoopCmp::Le(r) => {
+                if r == iv_reg {
+                    continue;
+                }
+                Some(r)
+            }
+            I32LoopCmp::LtImm(_) => None,
+        };
+
+        // Ensure proper nesting with previously accepted loops.
+        let mut properly_nested = true;
+        for prev in &guarded_loops {
+            let disjoint = exit_pc <= prev.hdr_pc || hdr_pc >= prev.exit_pc;
+            let inside_prev = hdr_pc > prev.hdr_pc && exit_pc <= prev.exit_pc;
+            if !disjoint && !inside_prev {
+                properly_nested = false;
+                break;
+            }
+        }
+        if !properly_nested {
+            continue;
+        }
+
+        // Verify single-entry loop and presence of at least one backedge to `hdr_pc`.
+        let mut has_backedge = false;
+        let mut single_entry = true;
+        for (pc, &instr) in proto.code.iter().enumerate() {
+            let Some(t) = instr_jump_target(instr) else {
+                continue;
+            };
+            let t = t as usize;
+            if pc > hdr_pc && pc < exit_pc {
+                if t == hdr_pc {
+                    has_backedge = true;
+                }
+            } else if t > hdr_pc && t < exit_pc {
+                single_entry = false;
+                break;
+            }
+        }
+        if !has_backedge || !single_entry {
+            continue;
+        }
+
+        // Scan `(hdr_pc, exit_pc)` for writes to `iv_reg`, `limit_reg`, and other regs.
+        let mut written_regs = vec![false; num_regs];
+        write_counts.fill(0);
+        single_inc_pc.fill(usize::MAX);
+        // `(arith_pc, write_pc, step)`: for direct updates `arith_pc == write_pc`;
+        // for `Add { dst: tmp, lhs: iv, rhs: step }; Move { dst: iv, src: tmp }`,
+        // `arith_pc == write_pc - 1`.
+        let mut iv_update: Option<(usize, usize, I32LoopStep)> = None;
+        let mut iv_ok = true;
+        let mut pushed_arr_mask: u8 = 0;
+
+        for pc in (hdr_pc + 1)..exit_pc {
+            let instr = proto.code[pc];
+            if let Instr::CallMethod { .. } = instr {
+                let slot = pc_arr_slot[pc];
+                if (slot as usize) < MAX_LOCAL_ARRAYS {
+                    pushed_arr_mask |= 1u8 << slot;
+                } else {
+                    pushed_arr_mask = u8::MAX;
+                }
+            }
+            if let Some(dst) = i32_array_written_reg(instr) {
+                let idx = dst as usize;
+                written_regs[idx] = true;
+                write_counts[idx] = write_counts[idx].saturating_add(1);
+                if matches!(instr, Instr::Inc { reg } if reg == dst) {
+                    single_inc_pc[idx] = pc;
+                }
+                if dst == iv_reg {
+                    if iv_update.is_some() {
+                        iv_ok = false;
+                        break;
+                    }
+                    let parsed = match instr {
+                        Instr::Inc { reg } if reg == iv_reg => Some((pc, I32LoopStep::Const(1))),
+                        Instr::AddIntImm { dst, lhs, imm }
+                            if dst == iv_reg && lhs == iv_reg && imm > 0 =>
+                        {
+                            Some((pc, I32LoopStep::Const(i32::from(imm))))
+                        }
+                        Instr::Add { dst, lhs, rhs }
+                            if dst == iv_reg && lhs == iv_reg && rhs != iv_reg =>
+                        {
+                            Some((pc, I32LoopStep::Reg(rhs)))
+                        }
+                        Instr::Add { dst, lhs, rhs }
+                            if dst == iv_reg && rhs == iv_reg && lhs != iv_reg =>
+                        {
+                            Some((pc, I32LoopStep::Reg(lhs)))
+                        }
+                        Instr::Move { dst, src: tmp }
+                            if dst == iv_reg
+                                && tmp != iv_reg
+                                && pc > hdr_pc + 1
+                                && !is_target[pc] =>
+                        {
+                            match proto.code[pc - 1] {
+                                Instr::AddIntImm {
+                                    dst: t, lhs, imm, ..
+                                } if t == tmp && lhs == iv_reg && imm > 0 => {
+                                    Some((pc - 1, I32LoopStep::Const(i32::from(imm))))
+                                }
+                                Instr::Add { dst: t, lhs, rhs }
+                                    if t == tmp && lhs == iv_reg && rhs != iv_reg =>
+                                {
+                                    Some((pc - 1, I32LoopStep::Reg(rhs)))
+                                }
+                                Instr::Add { dst: t, lhs, rhs }
+                                    if t == tmp && rhs == iv_reg && lhs != iv_reg =>
+                                {
+                                    Some((pc - 1, I32LoopStep::Reg(lhs)))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match parsed {
+                        Some((arith_pc, s)) => iv_update = Some((arith_pc, pc, s)),
+                        None => {
+                            iv_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !iv_ok {
+            continue;
+        }
+        let Some((arith_pc, write_pc, step)) = iv_update else {
+            continue;
+        };
+        if let Some(lim) = limit_reg
+            && written_regs[lim as usize]
+        {
+            continue;
+        }
+        let step_reg = match step {
+            I32LoopStep::Reg(r) => {
+                if written_regs[r as usize] || hdr_state[r as usize] != I32ArrRegTy::I32 {
+                    continue;
+                }
+                Some(r)
+            }
+            I32LoopStep::Const(k) => {
+                // Reject `LtImm(imm)` with constant step that can overflow statically.
+                if let I32LoopCmp::LtImm(imm) = cmp
+                    && i64::from(i32::from(imm) - 1) + i64::from(k) > i64::from(i32::MAX)
+                {
+                    continue;
+                }
+                None
+            }
+        };
+
+        // Ensure nothing in `(arith_pc, exit_pc)` jumps back into `(hdr_pc, write_pc]`,
+        // so the induction-variable update executes at most once per header check
+        // and every PC in `(hdr_pc, write_pc)` sees the pre-update `iv_reg` value.
+        let mut update_is_tail = true;
+        for &instr in &proto.code[(arith_pc + 1)..exit_pc] {
+            if let Some(t) = instr_jump_target(instr) {
+                let t = t as usize;
+                if t > hdr_pc && t <= write_pc {
+                    update_is_tail = false;
+                    break;
+                }
+            }
+        }
+        if !update_is_tail {
+            continue;
+        }
+
+        // Identify local arrays indexed by `iv_reg` (or a basic-block `Move`
+        // alias of `iv_reg`) in `(hdr_pc, write_pc)` that never grow inside
+        // `(hdr_pc, exit_pc)`.
+        let allow_non_neg_guards = !matches!(cmp, I32LoopCmp::LtImm(imm) if imm <= 0);
+        let mut guarded_arr_mask: u8 = 0;
+        elem_pcs_for_loop.clear();
+        if allow_non_neg_guards {
+            is_iv_alias.fill(false);
+            is_iv_alias[iv_reg as usize] = true;
+            for pc in (hdr_pc + 1)..write_pc {
+                if is_target[pc] {
+                    is_iv_alias.fill(false);
+                    is_iv_alias[iv_reg as usize] = true;
+                }
+                let instr = proto.code[pc];
+                match instr {
+                    Instr::GetElem { key, .. } | Instr::SetElem { key, .. }
+                        if is_iv_alias[key as usize] =>
+                    {
+                        let slot = pc_arr_slot[pc];
+                        if (slot as usize) < MAX_LOCAL_ARRAYS {
+                            let bit = 1u8 << slot;
+                            if (pushed_arr_mask & bit) == 0 {
+                                guarded_arr_mask |= bit;
+                                elem_pcs_for_loop.push(pc);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                match instr {
+                    Instr::Move { dst, src } => {
+                        is_iv_alias[dst as usize] = is_iv_alias[src as usize];
+                    }
+                    _ => {
+                        if let Some(dst) = i32_array_written_reg(instr) {
+                            is_iv_alias[dst as usize] = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Identify secondary counters incremented at most once per loop iteration.
+        let mut guarded_inc_pcs: Vec<(usize, u16)> = Vec::new();
+        if allow_non_neg_guards {
+            for r in 0..num_regs {
+                let reg = r as u16;
+                if reg == iv_reg
+                    || Some(reg) == limit_reg
+                    || Some(reg) == step_reg
+                    || hdr_state[r] != I32ArrRegTy::I32
+                    || write_counts[r] != 1
+                    || single_inc_pc[r] == usize::MAX
+                {
+                    continue;
+                }
+                let inc_pc = single_inc_pc[r];
+                if acc_inc_pcs[inc_pc] {
+                    continue;
+                }
+                // Verify `inc_pc` cannot be re-entered without going through `hdr_pc`.
+                let mut at_most_once = true;
+                for &instr in &proto.code[inc_pc..exit_pc] {
+                    if let Some(t) = instr_jump_target(instr) {
+                        let t = t as usize;
+                        if t > hdr_pc && t <= inc_pc {
+                            at_most_once = false;
+                            break;
+                        }
+                    }
+                }
+                if at_most_once {
+                    guarded_inc_pcs.push((inc_pc, reg));
+                }
+            }
+        }
+
+        // Check if any enclosing guarded loop already guarantees the array length
+        // bound for the same slot and a matching or tighter limit.
+        let mut inherited_arr_mask: u8 = 0;
+        if guarded_arr_mask != 0 {
+            for prev in &guarded_loops {
+                if !(hdr_pc > prev.hdr_pc && exit_pc <= prev.exit_pc) {
+                    continue;
+                }
+                let limit_covered = match (prev.cmp, cmp) {
+                    (a, b) if a == b => true,
+                    (I32LoopCmp::Le(r1), I32LoopCmp::Lt(r2)) if r1 == r2 => true,
+                    (I32LoopCmp::LtImm(i1), I32LoopCmp::LtImm(i2)) if i1 >= i2 => true,
+                    _ => false,
+                };
+                if limit_covered {
+                    inherited_arr_mask |= guarded_arr_mask & prev.guarded_arr_mask;
+                }
+            }
+        }
+
+        let loop_idx = guarded_loops.len();
+        hdr_to_loop[hdr_pc] = Some(loop_idx);
+        update_to_loop[arith_pc] = Some(loop_idx);
+        for &(inc_pc, _) in &guarded_inc_pcs {
+            acc_inc_pcs[inc_pc] = true;
+        }
+        for &pc in &elem_pcs_for_loop {
+            unchecked_elem_pcs[pc] = true;
+        }
+
+        guarded_loops.push(GuardedI32Loop {
+            hdr_pc,
+            exit_pc,
+            iv_reg,
+            cmp,
+            step,
+            guarded_arr_mask,
+            inherited_arr_mask,
+            guarded_inc_pcs,
+            written_regs,
+        });
+    }
+
+    GuardedI32LoopPlan {
+        guarded_loops,
+        hdr_to_loop,
+        update_to_loop,
+        acc_inc_pcs,
+        unchecked_elem_pcs,
+    }
 }
 
 /// Analyzes whether `proto` is an integer/boolean looping function with
@@ -836,6 +1962,7 @@ fn analyze_i32_array_body(
     }
 
     let mut entry_states: Vec<Option<Vec<I32ArrRegTy>>> = vec![None; code_len];
+    let mut pc_arr_slot: Vec<u8> = vec![u8::MAX; code_len];
     let mut init_state = vec![I32ArrRegTy::Invalid; num_regs];
     let mut reg_uses_i32 = vec![false; num_regs];
     let mut reg_uses_bool = vec![false; num_regs];
@@ -1020,6 +2147,7 @@ fn analyze_i32_array_body(
                     let I32ArrRegTy::LocalArr(slot) = *state.get(obj as usize)? else {
                         return None;
                     };
+                    pc_arr_slot[pc] = slot;
                     let val_ty = *state.get(args_start as usize)?;
                     unify_elem(&mut elem_kinds, slot as usize, val_ty)?;
                     has_push = true;
@@ -1029,6 +2157,7 @@ fn analyze_i32_array_body(
                     let I32ArrRegTy::LocalArr(slot) = *state.get(obj as usize)? else {
                         return None;
                     };
+                    pc_arr_slot[pc] = slot;
                     if *state.get(key as usize)? != I32ArrRegTy::I32 {
                         return None;
                     }
@@ -1042,6 +2171,7 @@ fn analyze_i32_array_body(
                     let I32ArrRegTy::LocalArr(slot) = *state.get(obj as usize)? else {
                         return None;
                     };
+                    pc_arr_slot[pc] = slot;
                     if *state.get(key as usize)? != I32ArrRegTy::I32 {
                         return None;
                     }
@@ -1089,6 +2219,14 @@ fn analyze_i32_array_body(
         }
     }
 
+    let GuardedI32LoopPlan {
+        guarded_loops,
+        hdr_to_loop,
+        update_to_loop,
+        acc_inc_pcs,
+        unchecked_elem_pcs,
+    } = detect_guarded_i32_loops(proto, &entry_states, &is_target, &pc_arr_slot);
+
     Some(I32ArrayPlan {
         entry_states,
         is_target,
@@ -1097,6 +2235,11 @@ fn analyze_i32_array_body(
         elem_kinds,
         num_arrays,
         has_push,
+        guarded_loops,
+        hdr_to_loop,
+        update_to_loop,
+        acc_inc_pcs,
+        unchecked_elem_pcs,
     })
 }
 
@@ -1110,6 +2253,23 @@ pub fn is_i32_array_eligible(
     is_native_eligible(module, proto)
         && !is_pure_int_body(proto_id, proto)
         && analyze_i32_array_body(module, proto_id, proto).is_some()
+}
+
+#[cfg(all(test, feature = "jit"))]
+pub(crate) fn i32_array_guarded_stats(
+    module: &CompiledModule,
+    proto_id: u32,
+    proto: &FunctionProto,
+) -> (usize, usize) {
+    if !is_native_eligible(module, proto) || is_pure_int_body(proto_id, proto) {
+        return (0, 0);
+    }
+    analyze_i32_array_body(module, proto_id, proto)
+        .map(|plan| {
+            let unchecked_elems = plan.unchecked_elem_pcs.iter().filter(|&&b| b).count();
+            (plan.guarded_loops.len(), unchecked_elems)
+        })
+        .unwrap_or((0, 0))
 }
 
 #[derive(Clone, Copy)]
@@ -3872,8 +5032,9 @@ fn lower_pure_f64_wrapper(
     Ok(())
 }
 
-/// Lowers a pure numeric/boolean looping function into raw unboxed `f64`/`i8`
-/// Cranelift SSA with zero NaN-boxing, zero tag checks, and zero deopt blocks.
+/// Lowers a pure numeric/boolean looping function into raw unboxed
+/// `f64`/`i32`/`i8` Cranelift SSA with zero NaN-boxing, zero tag checks, and
+/// zero deopt blocks.
 fn lower_pure_f64_function(
     compiled: &CompiledModule,
     proto: &FunctionProto,
@@ -3896,6 +5057,7 @@ fn lower_pure_f64_function(
     b.switch_to_block(entry_block);
 
     let zero_f64 = b.ins().f64const(0.0);
+    let zero_i32 = b.ins().iconst(types::I32, 0);
     let zero_i8 = b.ins().iconst(types::I8, 0);
     let mut entry_params = [zero_f64; MAX_DIRECT_ARITY as usize];
     if proto.arity > 0 {
@@ -3906,6 +5068,7 @@ fn lower_pure_f64_function(
     let num_regs = proto.num_regs as usize;
     let arity = proto.arity as usize;
     let mut f64_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
+    let mut i32_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
     let mut bool_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
     for r in 0..num_regs {
         let fv = if plan.reg_uses_f64[r] {
@@ -3918,6 +5081,15 @@ fn lower_pure_f64_function(
         };
         f64_vars.push(fv);
 
+        let iv = if plan.reg_uses_i32[r] {
+            let var = b.declare_var(types::I32);
+            b.def_var(var, zero_i32);
+            Some(var)
+        } else {
+            None
+        };
+        i32_vars.push(iv);
+
         let bv = if plan.reg_uses_bool[r] {
             let var = b.declare_var(types::I8);
             b.def_var(var, zero_i8);
@@ -3929,12 +5101,59 @@ fn lower_pure_f64_function(
     }
     b.ins().jump(pc_blocks[0].unwrap(), &[]);
 
+    let read_f64 = |b: &mut FunctionBuilder<'_>, state: &[PureF64RegTy], reg: u16| -> Value {
+        match state[reg as usize] {
+            PureF64RegTy::F64 => b.use_var(f64_vars[reg as usize].unwrap()),
+            PureF64RegTy::I32 => {
+                let iv = b.use_var(i32_vars[reg as usize].unwrap());
+                b.ins().fcvt_from_sint(types::F64, iv)
+            }
+            _ => unreachable!("excluded by analyze_pure_f64_body"),
+        }
+    };
+
+    let emit_num_cmp = |b: &mut FunctionBuilder<'_>,
+                        state: &[PureF64RegTy],
+                        local_i32_const: &[Option<i32>],
+                        lhs: u16,
+                        rhs: u16,
+                        icc: IntCC,
+                        swapped_icc: IntCC,
+                        fcc: FloatCC|
+     -> Value {
+        match (state[lhs as usize], state[rhs as usize]) {
+            (PureF64RegTy::I32, PureF64RegTy::I32) => {
+                let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                b.ins().icmp(icc, a, c)
+            }
+            (PureF64RegTy::I32, PureF64RegTy::F64) if local_i32_const[rhs as usize].is_some() => {
+                let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                let imm = local_i32_const[rhs as usize].unwrap();
+                b.ins().icmp_imm_s(icc, a, i64::from(imm))
+            }
+            (PureF64RegTy::F64, PureF64RegTy::I32) if local_i32_const[lhs as usize].is_some() => {
+                let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                let imm = local_i32_const[lhs as usize].unwrap();
+                b.ins().icmp_imm_s(swapped_icc, c, i64::from(imm))
+            }
+            _ => {
+                let a = read_f64(b, state, lhs);
+                let c = read_f64(b, state, rhs);
+                b.ins().fcmp(fcc, a, c)
+            }
+        }
+    };
+
+    let mut local_i32_const: Vec<Option<i32>> = vec![None; num_regs];
+
     for start_pc in 0..proto.code.len() {
         let Some(ref entry_state) = plan.entry_states[start_pc] else {
             continue;
         };
         b.switch_to_block(pc_blocks[start_pc].unwrap());
         let mut state = entry_state.clone();
+        local_i32_const.fill(None);
         let mut pc = start_pc;
 
         loop {
@@ -3944,25 +5163,41 @@ fn lower_pure_f64_function(
             }
             match proto.code[pc] {
                 Instr::LoadInt { dst, imm } => {
-                    let v = b.ins().f64const(f64::from(imm));
-                    b.def_var(f64_vars[dst as usize].unwrap(), v);
-                    state[dst as usize] = PureF64RegTy::F64;
+                    if plan.reg_uses_i32[dst as usize] {
+                        let v = b.ins().iconst(types::I32, i64::from(imm));
+                        b.def_var(i32_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::I32;
+                    } else {
+                        let v = b.ins().f64const(f64::from(imm));
+                        b.def_var(f64_vars[dst as usize].unwrap(), v);
+                        state[dst as usize] = PureF64RegTy::F64;
+                    }
+                    local_i32_const[dst as usize] = Some(imm);
                 }
                 Instr::LoadConst { dst, idx } => match compiled.constants[idx as usize] {
                     ConstValue::Int(i) => {
-                        let v = b.ins().f64const(f64::from(i));
-                        b.def_var(f64_vars[dst as usize].unwrap(), v);
-                        state[dst as usize] = PureF64RegTy::F64;
+                        if plan.reg_uses_i32[dst as usize] {
+                            let v = b.ins().iconst(types::I32, i64::from(i));
+                            b.def_var(i32_vars[dst as usize].unwrap(), v);
+                            state[dst as usize] = PureF64RegTy::I32;
+                        } else {
+                            let v = b.ins().f64const(f64::from(i));
+                            b.def_var(f64_vars[dst as usize].unwrap(), v);
+                            state[dst as usize] = PureF64RegTy::F64;
+                        }
+                        local_i32_const[dst as usize] = Some(i);
                     }
                     ConstValue::Float(f) => {
                         let v = b.ins().f64const(f);
                         b.def_var(f64_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = PureF64RegTy::F64;
+                        local_i32_const[dst as usize] = None;
                     }
                     ConstValue::Bool(val) => {
                         let v = b.ins().iconst(types::I8, i64::from(val));
                         b.def_var(bool_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = PureF64RegTy::Bool;
+                        local_i32_const[dst as usize] = None;
                     }
                     _ => unreachable!("excluded by analyze_pure_f64_body"),
                 },
@@ -3970,91 +5205,120 @@ fn lower_pure_f64_function(
                     let v = b.ins().iconst(types::I8, 1);
                     b.def_var(bool_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::LoadFalse { dst } => {
                     let v = b.ins().iconst(types::I8, 0);
                     b.def_var(bool_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Move { dst, src } => match state[src as usize] {
-                    PureF64RegTy::F64 => {
-                        let v = b.use_var(f64_vars[src as usize].unwrap());
+                    PureF64RegTy::F64 | PureF64RegTy::I32 => {
+                        let v = read_f64(&mut b, &state, src);
                         b.def_var(f64_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = PureF64RegTy::F64;
+                        local_i32_const[dst as usize] = local_i32_const[src as usize];
                     }
                     PureF64RegTy::Bool => {
                         let v = b.use_var(bool_vars[src as usize].unwrap());
                         b.def_var(bool_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = PureF64RegTy::Bool;
+                        local_i32_const[dst as usize] = None;
                     }
                     PureF64RegTy::Invalid => unreachable!("excluded by analyze_pure_f64_body"),
                 },
                 Instr::Add { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
+                    let c = read_f64(&mut b, &state, rhs);
                     let r = b.ins().fadd(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Sub { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
+                    let c = read_f64(&mut b, &state, rhs);
                     let r = b.ins().fsub(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Mul { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
+                    let c = read_f64(&mut b, &state, rhs);
                     let r = b.ins().fmul(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Div { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
+                    let c = read_f64(&mut b, &state, rhs);
                     let r = b.ins().fdiv(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::AddIntImm { dst, lhs, imm } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
                     let c = b.ins().f64const(f64::from(imm));
                     let r = b.ins().fadd(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::SubIntImm { dst, lhs, imm } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                    let a = read_f64(&mut b, &state, lhs);
                     let c = b.ins().f64const(f64::from(imm));
                     let r = b.ins().fsub(a, c);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Inc { reg } => {
-                    let a = b.use_var(f64_vars[reg as usize].unwrap());
-                    let one = b.ins().f64const(1.0);
-                    let r = b.ins().fadd(a, one);
-                    b.def_var(f64_vars[reg as usize].unwrap(), r);
-                    state[reg as usize] = PureF64RegTy::F64;
+                    if state[reg as usize] == PureF64RegTy::I32 {
+                        let a = b.use_var(i32_vars[reg as usize].unwrap());
+                        let r = b.ins().iadd_imm_s(a, 1);
+                        b.def_var(i32_vars[reg as usize].unwrap(), r);
+                    } else {
+                        let a = b.use_var(f64_vars[reg as usize].unwrap());
+                        let one = b.ins().f64const(1.0);
+                        let r = b.ins().fadd(a, one);
+                        b.def_var(f64_vars[reg as usize].unwrap(), r);
+                        state[reg as usize] = PureF64RegTy::F64;
+                    }
+                    local_i32_const[reg as usize] = None;
                 }
                 Instr::Dec { reg } => {
-                    let a = b.use_var(f64_vars[reg as usize].unwrap());
-                    let one = b.ins().f64const(1.0);
-                    let r = b.ins().fsub(a, one);
-                    b.def_var(f64_vars[reg as usize].unwrap(), r);
-                    state[reg as usize] = PureF64RegTy::F64;
+                    if state[reg as usize] == PureF64RegTy::I32 {
+                        let a = b.use_var(i32_vars[reg as usize].unwrap());
+                        let r = b.ins().iadd_imm_s(a, -1);
+                        b.def_var(i32_vars[reg as usize].unwrap(), r);
+                    } else {
+                        let a = b.use_var(f64_vars[reg as usize].unwrap());
+                        let one = b.ins().f64const(1.0);
+                        let r = b.ins().fsub(a, one);
+                        b.def_var(f64_vars[reg as usize].unwrap(), r);
+                        state[reg as usize] = PureF64RegTy::F64;
+                    }
+                    local_i32_const[reg as usize] = None;
                 }
                 Instr::Neg { dst, src } => {
-                    let a = b.use_var(f64_vars[src as usize].unwrap());
+                    let a = read_f64(&mut b, &state, src);
                     let r = b.ins().fneg(a);
                     b.def_var(f64_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::F64;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Not { dst, src } => {
                     let r = match state[src as usize] {
                         PureF64RegTy::Bool => {
                             let v = b.use_var(bool_vars[src as usize].unwrap());
+                            b.ins().icmp_imm_s(IntCC::Equal, v, 0)
+                        }
+                        PureF64RegTy::I32 => {
+                            let v = b.use_var(i32_vars[src as usize].unwrap());
                             b.ins().icmp_imm_s(IntCC::Equal, v, 0)
                         }
                         PureF64RegTy::F64 => {
@@ -4066,72 +5330,127 @@ fn lower_pure_f64_function(
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Lt { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let r = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    let r = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedLessThan,
+                        IntCC::SignedGreaterThan,
+                        FloatCC::LessThan,
+                    );
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Le { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let r = b.ins().fcmp(FloatCC::LessThanOrEqual, a, c);
+                    let r = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedLessThanOrEqual,
+                        IntCC::SignedGreaterThanOrEqual,
+                        FloatCC::LessThanOrEqual,
+                    );
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Gt { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let r = b.ins().fcmp(FloatCC::GreaterThan, a, c);
+                    let r = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedGreaterThan,
+                        IntCC::SignedLessThan,
+                        FloatCC::GreaterThan,
+                    );
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Ge { dst, lhs, rhs } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let r = b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, c);
+                    let r = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedGreaterThanOrEqual,
+                        IntCC::SignedLessThanOrEqual,
+                        FloatCC::GreaterThanOrEqual,
+                    );
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::StrictEq { dst, lhs, rhs } => {
                     let r = match (state[lhs as usize], state[rhs as usize]) {
-                        (PureF64RegTy::F64, PureF64RegTy::F64) => {
-                            let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                            let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                            b.ins().fcmp(FloatCC::Equal, a, c)
-                        }
+                        (
+                            PureF64RegTy::F64 | PureF64RegTy::I32,
+                            PureF64RegTy::F64 | PureF64RegTy::I32,
+                        ) => emit_num_cmp(
+                            &mut b,
+                            &state,
+                            &local_i32_const,
+                            lhs,
+                            rhs,
+                            IntCC::Equal,
+                            IntCC::Equal,
+                            FloatCC::Equal,
+                        ),
                         (PureF64RegTy::Bool, PureF64RegTy::Bool) => {
                             let a = b.use_var(bool_vars[lhs as usize].unwrap());
                             let c = b.use_var(bool_vars[rhs as usize].unwrap());
                             b.ins().icmp(IntCC::Equal, a, c)
                         }
-                        (PureF64RegTy::F64, PureF64RegTy::Bool)
-                        | (PureF64RegTy::Bool, PureF64RegTy::F64) => b.ins().iconst(types::I8, 0),
+                        (PureF64RegTy::F64 | PureF64RegTy::I32, PureF64RegTy::Bool)
+                        | (PureF64RegTy::Bool, PureF64RegTy::F64 | PureF64RegTy::I32) => {
+                            b.ins().iconst(types::I8, 0)
+                        }
                         _ => unreachable!("excluded by analyze_pure_f64_body"),
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::StrictNe { dst, lhs, rhs } => {
                     let r = match (state[lhs as usize], state[rhs as usize]) {
-                        (PureF64RegTy::F64, PureF64RegTy::F64) => {
-                            let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                            let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                            b.ins().fcmp(FloatCC::NotEqual, a, c)
-                        }
+                        (
+                            PureF64RegTy::F64 | PureF64RegTy::I32,
+                            PureF64RegTy::F64 | PureF64RegTy::I32,
+                        ) => emit_num_cmp(
+                            &mut b,
+                            &state,
+                            &local_i32_const,
+                            lhs,
+                            rhs,
+                            IntCC::NotEqual,
+                            IntCC::NotEqual,
+                            FloatCC::NotEqual,
+                        ),
                         (PureF64RegTy::Bool, PureF64RegTy::Bool) => {
                             let a = b.use_var(bool_vars[lhs as usize].unwrap());
                             let c = b.use_var(bool_vars[rhs as usize].unwrap());
                             b.ins().icmp(IntCC::NotEqual, a, c)
                         }
-                        (PureF64RegTy::F64, PureF64RegTy::Bool)
-                        | (PureF64RegTy::Bool, PureF64RegTy::F64) => b.ins().iconst(types::I8, 1),
+                        (PureF64RegTy::F64 | PureF64RegTy::I32, PureF64RegTy::Bool)
+                        | (PureF64RegTy::Bool, PureF64RegTy::F64 | PureF64RegTy::I32) => {
+                            b.ins().iconst(types::I8, 1)
+                        }
                         _ => unreachable!("excluded by analyze_pure_f64_body"),
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = PureF64RegTy::Bool;
+                    local_i32_const[dst as usize] = None;
                 }
                 Instr::Jump { target } => {
                     b.ins().jump(pc_blocks[target as usize].unwrap(), &[]);
@@ -4140,6 +5459,10 @@ fn lower_pure_f64_function(
                 Instr::JumpIfFalse { cond, target } => {
                     let truthy = match state[cond as usize] {
                         PureF64RegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
+                        PureF64RegTy::I32 => {
+                            let v = b.use_var(i32_vars[cond as usize].unwrap());
+                            b.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+                        }
                         PureF64RegTy::F64 => {
                             let v = b.use_var(f64_vars[cond as usize].unwrap());
                             let zero = b.ins().f64const(0.0);
@@ -4161,6 +5484,10 @@ fn lower_pure_f64_function(
                 Instr::JumpIfTrue { cond, target } => {
                     let truthy = match state[cond as usize] {
                         PureF64RegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
+                        PureF64RegTy::I32 => {
+                            let v = b.use_var(i32_vars[cond as usize].unwrap());
+                            b.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+                        }
                         PureF64RegTy::F64 => {
                             let v = b.use_var(f64_vars[cond as usize].unwrap());
                             let zero = b.ins().f64const(0.0);
@@ -4180,9 +5507,16 @@ fn lower_pure_f64_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LtJumpFalse { lhs, rhs, target } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let cond = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    let cond = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedLessThan,
+                        IntCC::SignedGreaterThan,
+                        FloatCC::LessThan,
+                    );
                     let tgt = pc_blocks[target as usize].unwrap();
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
@@ -4195,9 +5529,16 @@ fn lower_pure_f64_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LeJumpFalse { lhs, rhs, target } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.use_var(f64_vars[rhs as usize].unwrap());
-                    let cond = b.ins().fcmp(FloatCC::LessThanOrEqual, a, c);
+                    let cond = emit_num_cmp(
+                        &mut b,
+                        &state,
+                        &local_i32_const,
+                        lhs,
+                        rhs,
+                        IntCC::SignedLessThanOrEqual,
+                        IntCC::SignedGreaterThanOrEqual,
+                        FloatCC::LessThanOrEqual,
+                    );
                     let tgt = pc_blocks[target as usize].unwrap();
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
@@ -4210,9 +5551,14 @@ fn lower_pure_f64_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LtIntImmJumpFalse { lhs, imm, target } => {
-                    let a = b.use_var(f64_vars[lhs as usize].unwrap());
-                    let c = b.ins().f64const(f64::from(imm));
-                    let cond = b.ins().fcmp(FloatCC::LessThan, a, c);
+                    let cond = if state[lhs as usize] == PureF64RegTy::I32 {
+                        let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                        b.ins().icmp_imm_s(IntCC::SignedLessThan, a, i64::from(imm))
+                    } else {
+                        let a = b.use_var(f64_vars[lhs as usize].unwrap());
+                        let c = b.ins().f64const(f64::from(imm));
+                        b.ins().fcmp(FloatCC::LessThan, a, c)
+                    };
                     let tgt = pc_blocks[target as usize].unwrap();
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
@@ -4225,7 +5571,7 @@ fn lower_pure_f64_function(
                     b.switch_to_block(fall);
                 }
                 Instr::Return { val } => {
-                    let v = b.use_var(f64_vars[val as usize].unwrap());
+                    let v = read_f64(&mut b, &state, val);
                     b.ins().return_(&[v]);
                     break;
                 }
@@ -4242,7 +5588,8 @@ fn lower_pure_f64_function(
 
 /// Lowers an `i32` + non-escaping local dense-array looping function into raw
 /// unboxed `i32`/`i8` Cranelift SSA with register-resident `(data, len, cap)`
-/// buffers and clean deoptimization fallback on overflow or out-of-bounds access.
+/// buffers, range-driven overflow/bounds elimination, and clean deoptimization
+/// fallback on overflow or out-of-bounds access.
 #[allow(clippy::too_many_arguments)]
 fn lower_i32_array_function(
     compiled: &CompiledModule,
@@ -4256,6 +5603,9 @@ fn lower_i32_array_function(
 ) -> Result<(), String> {
     let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let ptr_bytes = ptr_ty.bytes() as i32;
+    let code_len = proto.code.len();
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
 
     let (grow_fn, free_fn, grow_slot) = if plan.has_push {
         let grow_id = helpers.get_or_declare(cl_module, Helper::LocalBufGrow)?;
@@ -4273,12 +5623,56 @@ fn lower_i32_array_function(
     };
 
     let entry_block = b.create_block();
-    let mut pc_blocks: Vec<Option<Block>> = vec![None; proto.code.len()];
+    let mut pc_blocks: Vec<Option<Block>> = vec![None; code_len];
+    let mut target_slot: Vec<u32> = vec![u32::MAX; code_len];
+    let mut target_count = 0usize;
     for (pc, state) in plan.entry_states.iter().enumerate() {
         if state.is_some() {
             pc_blocks[pc] = Some(b.create_block());
+            target_slot[pc] = target_count as u32;
+            target_count += 1;
         }
     }
+
+    let num_guarded = plan.guarded_loops.len();
+    let mut loop_guard_blks: Vec<Block> = Vec::with_capacity(num_guarded);
+    let mut loop_body_blks: Vec<Block> = Vec::with_capacity(num_guarded);
+    let mut loop_latch_blks: Vec<Block> = Vec::with_capacity(num_guarded);
+    for _ in 0..num_guarded {
+        loop_guard_blks.push(b.create_block());
+        loop_body_blks.push(b.create_block());
+        loop_latch_blks.push(b.create_block());
+    }
+
+    // Track which target blocks receive a backward jump (excluding internal
+    // backedges of guarded loops, which are redirected to `loop_latch_blks`).
+    let mut has_backedge = vec![false; code_len];
+    for (pc, &instr) in proto.code.iter().enumerate() {
+        if let Some(t) = instr_jump_target(instr) {
+            let t = t as usize;
+            if t <= pc && t < code_len {
+                let is_guarded_backedge = plan.hdr_to_loop[t].is_some_and(|idx| {
+                    let lp = &plan.guarded_loops[idx];
+                    pc > lp.hdr_pc && pc < lp.exit_pc
+                });
+                if !is_guarded_backedge {
+                    has_backedge[t] = true;
+                }
+            }
+        }
+    }
+
+    let mut block_bounds = vec![I32Range::TOP; target_count * num_regs];
+    let mut block_init = vec![false; target_count];
+    if target_slot[0] != u32::MAX {
+        block_init[target_slot[0] as usize] = true;
+    }
+    for pc in 0..code_len {
+        if has_backedge[pc] && target_slot[pc] != u32::MAX {
+            block_init[target_slot[pc] as usize] = true;
+        }
+    }
+
     let ret_block = b.create_block();
     b.append_block_param(ret_block, types::I32);
     let deopt_block = b.create_block();
@@ -4294,8 +5688,6 @@ fn lower_i32_array_function(
     let params_slice = b.block_params(entry_block);
     entry_params[..params_slice.len()].copy_from_slice(params_slice);
 
-    let num_regs = proto.num_regs as usize;
-    let arity = proto.arity as usize;
     let mut i32_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
     let mut bool_vars: Vec<Option<Variable>> = Vec::with_capacity(num_regs);
     for r in 0..num_regs {
@@ -4336,35 +5728,336 @@ fn lower_i32_array_function(
 
     b.ins().jump(pc_blocks[0].unwrap(), &[]);
 
-    for start_pc in 0..proto.code.len() {
+    let resolve_target = |from_pc: usize, target_pc: usize| -> Block {
+        if let Some(loop_idx) = plan.hdr_to_loop[target_pc] {
+            let lp = &plan.guarded_loops[loop_idx];
+            if from_pc > lp.hdr_pc && from_pc < lp.exit_pc {
+                return loop_latch_blks[loop_idx];
+            }
+        }
+        pc_blocks[target_pc].unwrap()
+    };
+
+    let emit_loop_cmp = |b: &mut FunctionBuilder<'_>, iv_reg: u16, cmp: I32LoopCmp| -> Value {
+        let a = b.use_var(i32_vars[iv_reg as usize].unwrap());
+        match cmp {
+            I32LoopCmp::Lt(rhs) => {
+                let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                b.ins().icmp(IntCC::SignedLessThan, a, c)
+            }
+            I32LoopCmp::Le(rhs) => {
+                let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                b.ins().icmp(IntCC::SignedLessThanOrEqual, a, c)
+            }
+            I32LoopCmp::LtImm(imm) => b.ins().icmp_imm_s(IntCC::SignedLessThan, a, i64::from(imm)),
+        }
+    };
+
+    let mut cur_bounds = vec![I32Range::TOP; num_regs];
+    let mut taken_bounds = vec![I32Range::TOP; num_regs];
+
+    for start_pc in 0..code_len {
         let Some(ref entry_state) = plan.entry_states[start_pc] else {
             continue;
         };
         b.switch_to_block(pc_blocks[start_pc].unwrap());
         let mut state = entry_state.clone();
+        let slot = target_slot[start_pc] as usize;
+        if block_init[slot] {
+            let base = slot * num_regs;
+            cur_bounds.copy_from_slice(&block_bounds[base..base + num_regs]);
+        } else {
+            cur_bounds.fill(I32Range::TOP);
+        }
+        let mut cur_feasible = true;
         let mut pc = start_pc;
 
         loop {
             if pc > start_pc && plan.is_target[pc] {
+                if cur_feasible {
+                    merge_target_bounds(
+                        pc,
+                        &cur_bounds,
+                        &target_slot,
+                        &mut block_bounds,
+                        &mut block_init,
+                        num_regs,
+                    );
+                }
                 b.ins().jump(pc_blocks[pc].unwrap(), &[]);
                 break;
             }
+
+            if let Some(loop_idx) = plan.hdr_to_loop[pc] {
+                let lp = &plan.guarded_loops[loop_idx];
+                let exit_blk = resolve_target(pc, lp.exit_pc);
+
+                // Merge conservative exit bounds into `lp.exit_pc` (covering both
+                // entry-time exit and post-iteration exit from `loop_latch_blks`).
+                if cur_feasible && lp.exit_pc > pc {
+                    taken_bounds.copy_from_slice(&cur_bounds);
+                    for (r, &written) in lp.written_regs.iter().enumerate() {
+                        if written {
+                            taken_bounds[r] = I32Range::TOP;
+                        }
+                    }
+                    merge_target_bounds(
+                        lp.exit_pc,
+                        &taken_bounds,
+                        &target_slot,
+                        &mut block_bounds,
+                        &mut block_init,
+                        num_regs,
+                    );
+                }
+
+                // 1. Entry header block (currently active): check loop condition
+                //    first so 0-iteration loops (e.g. `sieve(-1)`) never enter
+                //    `guard_blk` or spuriously deopt.
+                let entry_cond = emit_loop_cmp(&mut b, lp.iv_reg, lp.cmp);
+                b.ins()
+                    .brif(entry_cond, loop_guard_blks[loop_idx], &[], exit_blk, &[]);
+
+                // 2. Entry guard block (executes once per entered loop).
+                b.switch_to_block(loop_guard_blks[loop_idx]);
+                let mut all_ok: Option<Value> = None;
+                let mut and_cond = |b: &mut FunctionBuilder<'_>, cond: Value| {
+                    all_ok = Some(match all_ok {
+                        Some(prev) => b.ins().band(prev, cond),
+                        None => cond,
+                    });
+                };
+
+                let need_non_neg_iv = lp.guarded_arr_mask != 0 || !lp.guarded_inc_pcs.is_empty();
+                let iv_val = if need_non_neg_iv {
+                    let v = b.use_var(i32_vars[lp.iv_reg as usize].unwrap());
+                    if cur_bounds[lp.iv_reg as usize].min < 0 {
+                        let c = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, v, 0);
+                        and_cond(&mut b, c);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+
+                // Guard step > 0 (if dynamic) and induction-variable non-overflow.
+                let max_iv_val = match lp.cmp {
+                    I32LoopCmp::Le(limit_reg) => {
+                        let lim = b.use_var(i32_vars[limit_reg as usize].unwrap());
+                        match lp.step {
+                            I32LoopStep::Const(k) => {
+                                let max_lim = i32::MAX - k;
+                                if cur_bounds[limit_reg as usize].max > max_lim {
+                                    let c = b.ins().icmp_imm_s(
+                                        IntCC::SignedLessThanOrEqual,
+                                        lim,
+                                        i64::from(max_lim),
+                                    );
+                                    and_cond(&mut b, c);
+                                }
+                            }
+                            I32LoopStep::Reg(step_reg) => {
+                                let step = b.use_var(i32_vars[step_reg as usize].unwrap());
+                                if cur_bounds[step_reg as usize].min <= 0 {
+                                    let step_ok =
+                                        b.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+                                    and_cond(&mut b, step_ok);
+                                }
+                                let i32_max = b.ins().iconst(types::I32, i64::from(i32::MAX));
+                                let max_lim = b.ins().isub(i32_max, step);
+                                let ovf_ok =
+                                    b.ins().icmp(IntCC::SignedLessThanOrEqual, lim, max_lim);
+                                and_cond(&mut b, ovf_ok);
+                            }
+                        }
+                        Some(lim)
+                    }
+                    I32LoopCmp::Lt(limit_reg) => {
+                        let lim = b.use_var(i32_vars[limit_reg as usize].unwrap());
+                        let mut lim_m1 = None;
+                        match lp.step {
+                            I32LoopStep::Const(1) => {}
+                            I32LoopStep::Const(k) => {
+                                let max_lim = i32::MAX - (k - 1);
+                                if cur_bounds[limit_reg as usize].max > max_lim {
+                                    let c = b.ins().icmp_imm_s(
+                                        IntCC::SignedLessThanOrEqual,
+                                        lim,
+                                        i64::from(max_lim),
+                                    );
+                                    and_cond(&mut b, c);
+                                }
+                            }
+                            I32LoopStep::Reg(step_reg) => {
+                                let step = b.use_var(i32_vars[step_reg as usize].unwrap());
+                                if cur_bounds[step_reg as usize].min <= 0 {
+                                    let step_ok =
+                                        b.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+                                    and_cond(&mut b, step_ok);
+                                }
+                                let lm1 = b.ins().iadd_imm_s(lim, -1);
+                                lim_m1 = Some(lm1);
+                                let i32_max = b.ins().iconst(types::I32, i64::from(i32::MAX));
+                                let max_iv = b.ins().isub(i32_max, step);
+                                let ovf_ok =
+                                    b.ins().icmp(IntCC::SignedLessThanOrEqual, lm1, max_iv);
+                                and_cond(&mut b, ovf_ok);
+                            }
+                        }
+                        if !lp.guarded_inc_pcs.is_empty() {
+                            Some(lim_m1.unwrap_or_else(|| b.ins().iadd_imm_s(lim, -1)))
+                        } else {
+                            None
+                        }
+                    }
+                    I32LoopCmp::LtImm(imm) => {
+                        let max_iv_c = i32::from(imm) - 1;
+                        if let I32LoopStep::Reg(step_reg) = lp.step {
+                            let step = b.use_var(i32_vars[step_reg as usize].unwrap());
+                            if cur_bounds[step_reg as usize].min <= 0 {
+                                let step_ok = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+                                and_cond(&mut b, step_ok);
+                            }
+                            let i32_max = b.ins().iconst(types::I32, i64::from(i32::MAX));
+                            let max_iv = b.ins().isub(i32_max, step);
+                            let ovf_ok = b.ins().icmp_imm_s(
+                                IntCC::SignedGreaterThanOrEqual,
+                                max_iv,
+                                i64::from(max_iv_c),
+                            );
+                            and_cond(&mut b, ovf_ok);
+                        }
+                        if !lp.guarded_inc_pcs.is_empty() {
+                            Some(b.ins().iconst(types::I32, i64::from(max_iv_c)))
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                // Guard loop-invariant array lengths for slots not already covered
+                // by an enclosing guarded loop.
+                let arr_mask_to_check = lp.guarded_arr_mask & !lp.inherited_arr_mask;
+                if arr_mask_to_check != 0 {
+                    let (lim_ptr, cc) = match lp.cmp {
+                        I32LoopCmp::Le(limit_reg) => {
+                            let lim = b.use_var(i32_vars[limit_reg as usize].unwrap());
+                            let lp_val = if ptr_ty == types::I32 {
+                                lim
+                            } else {
+                                b.ins().sextend(ptr_ty, lim)
+                            };
+                            (lp_val, IntCC::UnsignedLessThan)
+                        }
+                        I32LoopCmp::Lt(limit_reg) => {
+                            let lim = b.use_var(i32_vars[limit_reg as usize].unwrap());
+                            let lp_val = if ptr_ty == types::I32 {
+                                lim
+                            } else {
+                                b.ins().sextend(ptr_ty, lim)
+                            };
+                            (lp_val, IntCC::UnsignedLessThanOrEqual)
+                        }
+                        I32LoopCmp::LtImm(imm) => (
+                            b.ins().iconst(ptr_ty, i64::from(imm)),
+                            IntCC::UnsignedLessThanOrEqual,
+                        ),
+                    };
+                    for (slot, &len_var) in arr_len.iter().enumerate().take(plan.num_arrays) {
+                        if (arr_mask_to_check & (1u8 << slot)) != 0 {
+                            let len = b.use_var(len_var);
+                            let c = b.ins().icmp(cc, lim_ptr, len);
+                            and_cond(&mut b, c);
+                        }
+                    }
+                }
+
+                // Guard secondary monotonic counters (`acc++` at most once per
+                // iteration): `acc_init <= (i32::MAX - 1) - (max_iv - iv_start)`.
+                if !lp.guarded_inc_pcs.is_empty() {
+                    let span = b.ins().isub(max_iv_val.unwrap(), iv_val.unwrap());
+                    let max_m1 = b.ins().iconst(types::I32, i64::from(i32::MAX - 1));
+                    let max_acc = b.ins().isub(max_m1, span);
+                    for &(_, acc_reg) in &lp.guarded_inc_pcs {
+                        let acc_init = b.use_var(i32_vars[acc_reg as usize].unwrap());
+                        let c = b
+                            .ins()
+                            .icmp(IntCC::SignedLessThanOrEqual, acc_init, max_acc);
+                        and_cond(&mut b, c);
+                    }
+                }
+
+                if let Some(ok) = all_ok {
+                    b.ins()
+                        .brif(ok, loop_body_blks[loop_idx], &[], deopt_block, &[]);
+                } else {
+                    b.ins().jump(loop_body_blks[loop_idx], &[]);
+                }
+
+                // 3. Latch header block (target of internal backedges): re-check
+                //    only the loop exit condition without re-running guards.
+                b.switch_to_block(loop_latch_blks[loop_idx]);
+                let latch_cond = emit_loop_cmp(&mut b, lp.iv_reg, lp.cmp);
+                b.ins()
+                    .brif(latch_cond, loop_body_blks[loop_idx], &[], exit_blk, &[]);
+
+                // 4. Loop body block: reset bounds for loop-modified registers and
+                //    install the proven monotonic bounds for `lp.iv_reg`.
+                b.switch_to_block(loop_body_blks[loop_idx]);
+                let entry_iv = cur_bounds[lp.iv_reg as usize];
+                for (r, &written) in lp.written_regs.iter().enumerate() {
+                    if written {
+                        cur_bounds[r] = I32Range::TOP;
+                    }
+                }
+                let iv_min = if need_non_neg_iv {
+                    entry_iv.min.max(0)
+                } else {
+                    entry_iv.min
+                };
+                let iv_max = match lp.cmp {
+                    I32LoopCmp::LtImm(imm) => i32::from(imm) - 1,
+                    I32LoopCmp::Le(_) | I32LoopCmp::Lt(_) => i32::MAX - 1,
+                };
+                cur_bounds[lp.iv_reg as usize] = if iv_min <= iv_max {
+                    I32Range {
+                        min: iv_min,
+                        max: iv_max,
+                    }
+                } else {
+                    I32Range::TOP
+                };
+                pc += 1;
+                continue;
+            }
+
             match proto.code[pc] {
                 Instr::LoadInt { dst, imm } => {
-                    let v = b.ins().iconst(types::I32, i64::from(imm));
+                    let v = if imm == 0 {
+                        zero_i32
+                    } else {
+                        b.ins().iconst(types::I32, i64::from(imm))
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::constant(imm);
                 }
                 Instr::LoadConst { dst, idx } => match compiled.constants[idx as usize] {
                     ConstValue::Int(i) => {
-                        let v = b.ins().iconst(types::I32, i64::from(i));
+                        let v = if i == 0 {
+                            zero_i32
+                        } else {
+                            b.ins().iconst(types::I32, i64::from(i))
+                        };
                         b.def_var(i32_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = I32ArrRegTy::I32;
+                        cur_bounds[dst as usize] = I32Range::constant(i);
                     }
                     ConstValue::Bool(val) => {
                         let v = b.ins().iconst(types::I8, i64::from(val));
                         b.def_var(bool_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = I32ArrRegTy::Bool;
+                        cur_bounds[dst as usize] = I32Range::TOP;
                     }
                     _ => unreachable!("excluded by analyze_i32_array_body"),
                 },
@@ -4372,15 +6065,15 @@ fn lower_i32_array_function(
                     let v = b.ins().iconst(types::I8, 1);
                     b.def_var(bool_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::LoadFalse { dst } => {
                     let v = b.ins().iconst(types::I8, 0);
                     b.def_var(bool_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::NewArray { dst, count: 0, .. } => {
-                    // Find slot assigned to this PC by checking entry_states or
-                    // scanning; each `NewArray` initializes once before loops.
                     let mut slot = 0u8;
                     for &prev in &proto.code[..pc] {
                         if matches!(prev, Instr::NewArray { .. }) {
@@ -4388,77 +6081,171 @@ fn lower_i32_array_function(
                         }
                     }
                     state[dst as usize] = I32ArrRegTy::LocalArr(slot);
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Move { dst, src } => match state[src as usize] {
                     I32ArrRegTy::I32 => {
                         let v = b.use_var(i32_vars[src as usize].unwrap());
                         b.def_var(i32_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = I32ArrRegTy::I32;
+                        cur_bounds[dst as usize] = cur_bounds[src as usize];
                     }
                     I32ArrRegTy::Bool => {
                         let v = b.use_var(bool_vars[src as usize].unwrap());
                         b.def_var(bool_vars[dst as usize].unwrap(), v);
                         state[dst as usize] = I32ArrRegTy::Bool;
+                        cur_bounds[dst as usize] = I32Range::TOP;
                     }
                     I32ArrRegTy::LocalArr(slot) => {
                         state[dst as usize] = I32ArrRegTy::LocalArr(slot);
+                        cur_bounds[dst as usize] = I32Range::TOP;
                     }
                     I32ArrRegTy::Invalid => unreachable!("excluded by analyze_i32_array_body"),
                 },
                 Instr::Add { dst, lhs, rhs } => {
+                    let a_range = cur_bounds[lhs as usize];
+                    let b_range = cur_bounds[rhs as usize];
+                    let exact = i32_in_range(
+                        i64::from(a_range.min) + i64::from(b_range.min),
+                        i64::from(a_range.max) + i64::from(b_range.max),
+                    );
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
                     let c = b.use_var(i32_vars[rhs as usize].unwrap());
-                    let (sum, ovf) = b.ins().sadd_overflow(a, c);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let sum = if plan.update_to_loop[pc].is_some() || exact.is_some() {
+                        b.ins().iadd(a, c)
+                    } else {
+                        let (sum, ovf) = b.ins().sadd_overflow(a, c);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        sum
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), sum);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::AddIntImm { dst, lhs, imm } => {
+                    let a_range = cur_bounds[lhs as usize];
+                    let exact = i32_in_range(
+                        i64::from(a_range.min) + i64::from(imm),
+                        i64::from(a_range.max) + i64::from(imm),
+                    );
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
-                    let c = b.ins().iconst(types::I32, i64::from(imm));
-                    let (sum, ovf) = b.ins().sadd_overflow(a, c);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let sum = if plan.update_to_loop[pc].is_some() || exact.is_some() {
+                        b.ins().iadd_imm_s(a, i64::from(imm))
+                    } else {
+                        let c = b.ins().iconst(types::I32, i64::from(imm));
+                        let (sum, ovf) = b.ins().sadd_overflow(a, c);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        sum
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), sum);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::Sub { dst, lhs, rhs } => {
+                    let a_range = cur_bounds[lhs as usize];
+                    let b_range = cur_bounds[rhs as usize];
+                    let exact = i32_in_range(
+                        i64::from(a_range.min) - i64::from(b_range.max),
+                        i64::from(a_range.max) - i64::from(b_range.min),
+                    );
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
                     let c = b.use_var(i32_vars[rhs as usize].unwrap());
-                    let (diff, ovf) = b.ins().ssub_overflow(a, c);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let diff = if exact.is_some() {
+                        b.ins().isub(a, c)
+                    } else {
+                        let (diff, ovf) = b.ins().ssub_overflow(a, c);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        diff
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), diff);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::SubIntImm { dst, lhs, imm } => {
+                    let a_range = cur_bounds[lhs as usize];
+                    let exact = i32_in_range(
+                        i64::from(a_range.min) - i64::from(imm),
+                        i64::from(a_range.max) - i64::from(imm),
+                    );
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
-                    let c = b.ins().iconst(types::I32, i64::from(imm));
-                    let (diff, ovf) = b.ins().ssub_overflow(a, c);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let diff = if exact.is_some() {
+                        b.ins().iadd_imm_s(a, -i64::from(imm))
+                    } else {
+                        let c = b.ins().iconst(types::I32, i64::from(imm));
+                        let (diff, ovf) = b.ins().ssub_overflow(a, c);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        diff
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), diff);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::Mul { dst, lhs, rhs } => {
-                    let a = b.use_var(i32_vars[lhs as usize].unwrap());
-                    let c = b.use_var(i32_vars[rhs as usize].unwrap());
-                    let (prod, mut ovf) = b.ins().smul_overflow(a, c);
-                    let is_zero = b.ins().icmp_imm_s(IntCC::Equal, prod, 0);
-                    let neg_bits = b.ins().bor(a, c);
-                    let any_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, neg_bits, 0);
-                    let neg_zero = b.ins().band(is_zero, any_neg);
-                    ovf = b.ins().bor(ovf, neg_zero);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let a_range = cur_bounds[lhs as usize];
+                    let b_range = cur_bounds[rhs as usize];
+                    let p1 = i64::from(a_range.min) * i64::from(b_range.min);
+                    let p2 = i64::from(a_range.min) * i64::from(b_range.max);
+                    let p3 = i64::from(a_range.max) * i64::from(b_range.min);
+                    let p4 = i64::from(a_range.max) * i64::from(b_range.max);
+                    let exact_no_ovf =
+                        i32_in_range(p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4));
+                    let a_zero = a_range.min <= 0 && a_range.max >= 0;
+                    let a_neg = a_range.min < 0;
+                    let b_zero = b_range.min <= 0 && b_range.max >= 0;
+                    let b_neg = b_range.min < 0;
+                    let can_be_neg_zero = (a_zero && b_neg) || (b_zero && a_neg);
+                    let exact = if !can_be_neg_zero { exact_no_ovf } else { None };
+                    let prod = if exact.is_some() {
+                        if let Some(imm) = b_range.as_const() {
+                            let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                            b.ins().imul_imm_s(a, i64::from(imm))
+                        } else if let Some(imm) = a_range.as_const() {
+                            let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                            b.ins().imul_imm_s(c, i64::from(imm))
+                        } else {
+                            let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                            let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                            b.ins().imul(a, c)
+                        }
+                    } else {
+                        let a = b.use_var(i32_vars[lhs as usize].unwrap());
+                        let c = b.use_var(i32_vars[rhs as usize].unwrap());
+                        let (prod, mut ovf) = b.ins().smul_overflow(a, c);
+                        if can_be_neg_zero {
+                            let is_zero = b.ins().icmp_imm_s(IntCC::Equal, prod, 0);
+                            let neg_bits = b.ins().bor(a, c);
+                            let any_neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, neg_bits, 0);
+                            let neg_zero = b.ins().band(is_zero, any_neg);
+                            ovf = b.ins().bor(ovf, neg_zero);
+                        }
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        prod
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), prod);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or_else(|| {
+                        if a_range.min >= 0 && b_range.min >= 0 {
+                            let lo = (i64::from(a_range.min) * i64::from(b_range.min))
+                                .min(i64::from(i32::MAX))
+                                as i32;
+                            I32Range {
+                                min: lo,
+                                max: i32::MAX,
+                            }
+                        } else {
+                            I32Range::TOP
+                        }
+                    });
                 }
                 Instr::Rem { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4480,6 +6267,7 @@ fn lower_i32_array_function(
                     b.switch_to_block(ok);
                     b.def_var(i32_vars[dst as usize].unwrap(), rem);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::BitAnd { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4487,6 +6275,7 @@ fn lower_i32_array_function(
                     let r = b.ins().band(a, c);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::BitOr { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4494,6 +6283,7 @@ fn lower_i32_array_function(
                     let r = b.ins().bor(a, c);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::BitXor { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4501,6 +6291,7 @@ fn lower_i32_array_function(
                     let r = b.ins().bxor(a, c);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Shl { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4509,6 +6300,7 @@ fn lower_i32_array_function(
                     let r = b.ins().ishl(a, amt);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Shr { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4517,44 +6309,81 @@ fn lower_i32_array_function(
                     let r = b.ins().sshr(a, amt);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::BitNot { dst, src } => {
                     let a = b.use_var(i32_vars[src as usize].unwrap());
                     let r = b.ins().bnot(a);
                     b.def_var(i32_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Inc { reg } => {
+                    let a_range = cur_bounds[reg as usize];
+                    let exact =
+                        i32_in_range(i64::from(a_range.min) + 1, i64::from(a_range.max) + 1);
                     let a = b.use_var(i32_vars[reg as usize].unwrap());
-                    let one = b.ins().iconst(types::I32, 1);
-                    let (sum, ovf) = b.ins().sadd_overflow(a, one);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let sum = if plan.update_to_loop[pc].is_some()
+                        || plan.acc_inc_pcs[pc]
+                        || exact.is_some()
+                    {
+                        b.ins().iadd_imm_s(a, 1)
+                    } else {
+                        let one = b.ins().iconst(types::I32, 1);
+                        let (sum, ovf) = b.ins().sadd_overflow(a, one);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        sum
+                    };
                     b.def_var(i32_vars[reg as usize].unwrap(), sum);
                     state[reg as usize] = I32ArrRegTy::I32;
+                    cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::Dec { reg } => {
+                    let a_range = cur_bounds[reg as usize];
+                    let exact =
+                        i32_in_range(i64::from(a_range.min) - 1, i64::from(a_range.max) - 1);
                     let a = b.use_var(i32_vars[reg as usize].unwrap());
-                    let one = b.ins().iconst(types::I32, 1);
-                    let (diff, ovf) = b.ins().ssub_overflow(a, one);
-                    let ok = b.create_block();
-                    b.ins().brif(ovf, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
+                    let diff = if exact.is_some() {
+                        b.ins().iadd_imm_s(a, -1)
+                    } else {
+                        let one = b.ins().iconst(types::I32, 1);
+                        let (diff, ovf) = b.ins().ssub_overflow(a, one);
+                        let ok = b.create_block();
+                        b.ins().brif(ovf, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        diff
+                    };
                     b.def_var(i32_vars[reg as usize].unwrap(), diff);
                     state[reg as usize] = I32ArrRegTy::I32;
+                    cur_bounds[reg as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::Neg { dst, src } => {
+                    let a_range = cur_bounds[src as usize];
+                    let exact = if a_range.min > i32::MIN && (a_range.min > 0 || a_range.max < 0) {
+                        Some(I32Range {
+                            min: -a_range.max,
+                            max: -a_range.min,
+                        })
+                    } else {
+                        None
+                    };
                     let a = b.use_var(i32_vars[src as usize].unwrap());
-                    let is_zero = b.ins().icmp_imm_s(IntCC::Equal, a, 0);
-                    let is_min = b.ins().icmp_imm_s(IntCC::Equal, a, i64::from(i32::MIN));
-                    let bad = b.ins().bor(is_zero, is_min);
-                    let ok = b.create_block();
-                    b.ins().brif(bad, deopt_block, &[], ok, &[]);
-                    b.switch_to_block(ok);
-                    let neg = b.ins().ineg(a);
+                    let neg = if exact.is_some() {
+                        b.ins().ineg(a)
+                    } else {
+                        let is_zero = b.ins().icmp_imm_s(IntCC::Equal, a, 0);
+                        let is_min = b.ins().icmp_imm_s(IntCC::Equal, a, i64::from(i32::MIN));
+                        let bad = b.ins().bor(is_zero, is_min);
+                        let ok = b.create_block();
+                        b.ins().brif(bad, deopt_block, &[], ok, &[]);
+                        b.switch_to_block(ok);
+                        b.ins().ineg(a)
+                    };
                     b.def_var(i32_vars[dst as usize].unwrap(), neg);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = exact.unwrap_or(I32Range::TOP);
                 }
                 Instr::Not { dst, src } => {
                     let r = match state[src as usize] {
@@ -4570,6 +6399,7 @@ fn lower_i32_array_function(
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Lt { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4577,6 +6407,7 @@ fn lower_i32_array_function(
                     let r = b.ins().icmp(IntCC::SignedLessThan, a, c);
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Le { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4584,6 +6415,7 @@ fn lower_i32_array_function(
                     let r = b.ins().icmp(IntCC::SignedLessThanOrEqual, a, c);
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Gt { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4591,6 +6423,7 @@ fn lower_i32_array_function(
                     let r = b.ins().icmp(IntCC::SignedGreaterThan, a, c);
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::Ge { dst, lhs, rhs } => {
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
@@ -4598,6 +6431,7 @@ fn lower_i32_array_function(
                     let r = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, c);
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::StrictEq { dst, lhs, rhs } => {
                     let r = match (state[lhs as usize], state[rhs as usize]) {
@@ -4615,6 +6449,7 @@ fn lower_i32_array_function(
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::StrictNe { dst, lhs, rhs } => {
                     let r = match (state[lhs as usize], state[rhs as usize]) {
@@ -4632,6 +6467,7 @@ fn lower_i32_array_function(
                     };
                     b.def_var(bool_vars[dst as usize].unwrap(), r);
                     state[dst as usize] = I32ArrRegTy::Bool;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::GetProp { dst, obj, .. } => {
                     let I32ArrRegTy::LocalArr(slot) = state[obj as usize] else {
@@ -4645,6 +6481,7 @@ fn lower_i32_array_function(
                     };
                     b.def_var(i32_vars[dst as usize].unwrap(), len32);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::CallMethod {
                     dst,
@@ -4719,6 +6556,7 @@ fn lower_i32_array_function(
                     };
                     b.def_var(i32_vars[dst as usize].unwrap(), len32);
                     state[dst as usize] = I32ArrRegTy::I32;
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::GetElem { dst, obj, key } => {
                     let I32ArrRegTy::LocalArr(slot) = state[obj as usize] else {
@@ -4726,17 +6564,25 @@ fn lower_i32_array_function(
                     };
                     let slot = slot as usize;
                     let idx32 = b.use_var(i32_vars[key as usize].unwrap());
-                    let idx = if ptr_ty == types::I32 {
-                        idx32
+                    let idx = if plan.unchecked_elem_pcs[pc] {
+                        if ptr_ty == types::I32 {
+                            idx32
+                        } else {
+                            b.ins().uextend(ptr_ty, idx32)
+                        }
                     } else {
-                        b.ins().sextend(ptr_ty, idx32)
+                        let idx = if ptr_ty == types::I32 {
+                            idx32
+                        } else {
+                            b.ins().sextend(ptr_ty, idx32)
+                        };
+                        let len = b.use_var(arr_len[slot]);
+                        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                        let ok_blk = b.create_block();
+                        b.ins().brif(in_bounds, ok_blk, &[], deopt_block, &[]);
+                        b.switch_to_block(ok_blk);
+                        idx
                     };
-                    let len = b.use_var(arr_len[slot]);
-                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
-                    let ok_blk = b.create_block();
-                    b.ins().brif(in_bounds, ok_blk, &[], deopt_block, &[]);
-
-                    b.switch_to_block(ok_blk);
                     let data = b.use_var(arr_data[slot]);
                     match plan.elem_kinds[slot] {
                         LocalElemKind::Bool => {
@@ -4756,6 +6602,7 @@ fn lower_i32_array_function(
                             unreachable!("excluded by analyze_i32_array_body")
                         }
                     }
+                    cur_bounds[dst as usize] = I32Range::TOP;
                 }
                 Instr::SetElem { obj, key, val } => {
                     let I32ArrRegTy::LocalArr(slot) = state[obj as usize] else {
@@ -4763,17 +6610,25 @@ fn lower_i32_array_function(
                     };
                     let slot = slot as usize;
                     let idx32 = b.use_var(i32_vars[key as usize].unwrap());
-                    let idx = if ptr_ty == types::I32 {
-                        idx32
+                    let idx = if plan.unchecked_elem_pcs[pc] {
+                        if ptr_ty == types::I32 {
+                            idx32
+                        } else {
+                            b.ins().uextend(ptr_ty, idx32)
+                        }
                     } else {
-                        b.ins().sextend(ptr_ty, idx32)
+                        let idx = if ptr_ty == types::I32 {
+                            idx32
+                        } else {
+                            b.ins().sextend(ptr_ty, idx32)
+                        };
+                        let len = b.use_var(arr_len[slot]);
+                        let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                        let ok_blk = b.create_block();
+                        b.ins().brif(in_bounds, ok_blk, &[], deopt_block, &[]);
+                        b.switch_to_block(ok_blk);
+                        idx
                     };
-                    let len = b.use_var(arr_len[slot]);
-                    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
-                    let ok_blk = b.create_block();
-                    b.ins().brif(in_bounds, ok_blk, &[], deopt_block, &[]);
-
-                    b.switch_to_block(ok_blk);
                     let data = b.use_var(arr_data[slot]);
                     match plan.elem_kinds[slot] {
                         LocalElemKind::Bool => {
@@ -4793,10 +6648,32 @@ fn lower_i32_array_function(
                     }
                 }
                 Instr::Jump { target } => {
-                    b.ins().jump(pc_blocks[target as usize].unwrap(), &[]);
+                    let target_pc = target as usize;
+                    if cur_feasible && target_pc > pc {
+                        merge_target_bounds(
+                            target_pc,
+                            &cur_bounds,
+                            &target_slot,
+                            &mut block_bounds,
+                            &mut block_init,
+                            num_regs,
+                        );
+                    }
+                    b.ins().jump(resolve_target(pc, target_pc), &[]);
                     break;
                 }
                 Instr::JumpIfFalse { cond, target } => {
+                    let target_pc = target as usize;
+                    if cur_feasible && target_pc > pc {
+                        merge_target_bounds(
+                            target_pc,
+                            &cur_bounds,
+                            &target_slot,
+                            &mut block_bounds,
+                            &mut block_init,
+                            num_regs,
+                        );
+                    }
                     let truthy = match state[cond as usize] {
                         I32ArrRegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
                         I32ArrRegTy::I32 => {
@@ -4805,9 +6682,19 @@ fn lower_i32_array_function(
                         }
                         _ => unreachable!("excluded by analyze_i32_array_body"),
                     };
-                    let tgt = pc_blocks[target as usize].unwrap();
+                    let tgt = resolve_target(pc, target_pc);
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
+                        if cur_feasible {
+                            merge_target_bounds(
+                                next_pc,
+                                &cur_bounds,
+                                &target_slot,
+                                &mut block_bounds,
+                                &mut block_init,
+                                num_regs,
+                            );
+                        }
                         b.ins()
                             .brif(truthy, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
                         break;
@@ -4817,6 +6704,17 @@ fn lower_i32_array_function(
                     b.switch_to_block(fall);
                 }
                 Instr::JumpIfTrue { cond, target } => {
+                    let target_pc = target as usize;
+                    if cur_feasible && target_pc > pc {
+                        merge_target_bounds(
+                            target_pc,
+                            &cur_bounds,
+                            &target_slot,
+                            &mut block_bounds,
+                            &mut block_init,
+                            num_regs,
+                        );
+                    }
                     let truthy = match state[cond as usize] {
                         I32ArrRegTy::Bool => b.use_var(bool_vars[cond as usize].unwrap()),
                         I32ArrRegTy::I32 => {
@@ -4825,9 +6723,19 @@ fn lower_i32_array_function(
                         }
                         _ => unreachable!("excluded by analyze_i32_array_body"),
                     };
-                    let tgt = pc_blocks[target as usize].unwrap();
+                    let tgt = resolve_target(pc, target_pc);
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
+                        if cur_feasible {
+                            merge_target_bounds(
+                                next_pc,
+                                &cur_bounds,
+                                &target_slot,
+                                &mut block_bounds,
+                                &mut block_init,
+                                num_regs,
+                            );
+                        }
                         b.ins()
                             .brif(truthy, tgt, &[], pc_blocks[next_pc].unwrap(), &[]);
                         break;
@@ -4837,12 +6745,42 @@ fn lower_i32_array_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LtJumpFalse { lhs, rhs, target } => {
+                    let target_pc = target as usize;
+                    if cur_feasible {
+                        if target_pc > pc {
+                            taken_bounds.copy_from_slice(&cur_bounds);
+                            if refine_ge(&mut taken_bounds, lhs, rhs) {
+                                merge_target_bounds(
+                                    target_pc,
+                                    &taken_bounds,
+                                    &target_slot,
+                                    &mut block_bounds,
+                                    &mut block_init,
+                                    num_regs,
+                                );
+                            }
+                        }
+                        if !refine_lt(&mut cur_bounds, lhs, rhs) {
+                            cur_feasible = false;
+                            cur_bounds.fill(I32Range::TOP);
+                        }
+                    }
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
                     let c = b.use_var(i32_vars[rhs as usize].unwrap());
                     let cond = b.ins().icmp(IntCC::SignedLessThan, a, c);
-                    let tgt = pc_blocks[target as usize].unwrap();
+                    let tgt = resolve_target(pc, target_pc);
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
+                        if cur_feasible {
+                            merge_target_bounds(
+                                next_pc,
+                                &cur_bounds,
+                                &target_slot,
+                                &mut block_bounds,
+                                &mut block_init,
+                                num_regs,
+                            );
+                        }
                         b.ins()
                             .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
                         break;
@@ -4852,12 +6790,42 @@ fn lower_i32_array_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LeJumpFalse { lhs, rhs, target } => {
+                    let target_pc = target as usize;
+                    if cur_feasible {
+                        if target_pc > pc {
+                            taken_bounds.copy_from_slice(&cur_bounds);
+                            if refine_gt(&mut taken_bounds, lhs, rhs) {
+                                merge_target_bounds(
+                                    target_pc,
+                                    &taken_bounds,
+                                    &target_slot,
+                                    &mut block_bounds,
+                                    &mut block_init,
+                                    num_regs,
+                                );
+                            }
+                        }
+                        if !refine_le(&mut cur_bounds, lhs, rhs) {
+                            cur_feasible = false;
+                            cur_bounds.fill(I32Range::TOP);
+                        }
+                    }
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
                     let c = b.use_var(i32_vars[rhs as usize].unwrap());
                     let cond = b.ins().icmp(IntCC::SignedLessThanOrEqual, a, c);
-                    let tgt = pc_blocks[target as usize].unwrap();
+                    let tgt = resolve_target(pc, target_pc);
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
+                        if cur_feasible {
+                            merge_target_bounds(
+                                next_pc,
+                                &cur_bounds,
+                                &target_slot,
+                                &mut block_bounds,
+                                &mut block_init,
+                                num_regs,
+                            );
+                        }
                         b.ins()
                             .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
                         break;
@@ -4867,11 +6835,41 @@ fn lower_i32_array_function(
                     b.switch_to_block(fall);
                 }
                 Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                    let target_pc = target as usize;
+                    if cur_feasible {
+                        if target_pc > pc {
+                            taken_bounds.copy_from_slice(&cur_bounds);
+                            if refine_ge_imm(&mut taken_bounds, lhs, imm) {
+                                merge_target_bounds(
+                                    target_pc,
+                                    &taken_bounds,
+                                    &target_slot,
+                                    &mut block_bounds,
+                                    &mut block_init,
+                                    num_regs,
+                                );
+                            }
+                        }
+                        if !refine_lt_imm(&mut cur_bounds, lhs, imm) {
+                            cur_feasible = false;
+                            cur_bounds.fill(I32Range::TOP);
+                        }
+                    }
                     let a = b.use_var(i32_vars[lhs as usize].unwrap());
                     let cond = b.ins().icmp_imm_s(IntCC::SignedLessThan, a, i64::from(imm));
-                    let tgt = pc_blocks[target as usize].unwrap();
+                    let tgt = resolve_target(pc, target_pc);
                     let next_pc = pc + 1;
                     if plan.is_target[next_pc] {
+                        if cur_feasible {
+                            merge_target_bounds(
+                                next_pc,
+                                &cur_bounds,
+                                &target_slot,
+                                &mut block_bounds,
+                                &mut block_init,
+                                num_regs,
+                            );
+                        }
                         b.ins()
                             .brif(cond, pc_blocks[next_pc].unwrap(), &[], tgt, &[]);
                         break;
