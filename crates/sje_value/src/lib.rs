@@ -252,6 +252,35 @@ mod tests {
             simd_str::find_bytes(&buf, needle)
         }
 
+        fn first_short_haystack_mismatch(needle: &[u8]) -> Option<(usize, usize, Option<usize>)> {
+            for hlen in 0..=128 {
+                let empty_buf = vec![b'a'; hlen];
+                let expected_absent = if needle.is_empty() {
+                    Some(0)
+                } else {
+                    empty_buf.windows(needle.len()).position(|w| w == needle)
+                };
+                let got_absent = simd_str::find_bytes(&empty_buf, needle);
+                if got_absent != expected_absent {
+                    return Some((hlen, usize::MAX, got_absent));
+                }
+                if needle.is_empty() || needle.len() > hlen {
+                    continue;
+                }
+                let max_pos = hlen - needle.len();
+                for pos in [0, max_pos / 2, max_pos] {
+                    let mut buf = vec![b'a'; hlen];
+                    buf[pos..pos + needle.len()].copy_from_slice(needle);
+                    let expected = buf.windows(needle.len()).position(|w| w == needle);
+                    let got = simd_str::find_bytes(&buf, needle);
+                    if got != expected {
+                        return Some((hlen, pos, got));
+                    }
+                }
+            }
+            None
+        }
+
         let res = simd_str::find_byte(b"", b'x');
         assert_eq!(res, None);
 
@@ -297,16 +326,62 @@ mod tests {
         let res = simd_str::find_bytes(b"short needle", b"le");
         assert_eq!(res, Some(10));
 
-        let res = first_find_bytes_mismatch(b"xy", 129);
+        let res = first_find_bytes_mismatch(b"xy", 270);
         assert_eq!(res, None);
 
-        let res = first_find_bytes_mismatch(b"xyz", 129);
+        let res = first_find_bytes_mismatch(b"xyz", 270);
         assert_eq!(res, None);
 
-        let res = first_find_bytes_mismatch(b"wxyz", 129);
+        let res = first_find_bytes_mismatch(b"wxyz", 270);
         assert_eq!(res, None);
 
-        let res = first_find_bytes_mismatch(b"needle-123", 129);
+        let res = first_find_bytes_mismatch(b"needle-123", 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"0123456789abcdef", 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"0123456789abcdef0123456789ABCDEF", 270);
+        assert_eq!(res, None);
+
+        let long_needle = b"0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF!";
+        let res = first_find_bytes_mismatch(long_needle, 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"zzza", 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"azzz", 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"zzzz", 270);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch("한국어-🚀-end".as_bytes(), 270);
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"z");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"xy");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"xyz");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"wxyz");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"0123456789abcdef");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(b"0123456789abcdef0123456789ABCDEF");
+        assert_eq!(res, None);
+
+        let res = first_short_haystack_mismatch(long_needle);
         assert_eq!(res, None);
 
         let res = find_bytes_in(
@@ -315,6 +390,28 @@ mod tests {
             b"n12xt",
         );
         assert_eq!(res, Some(130));
+
+        let res = find_bytes_in(
+            300,
+            &[
+                (15, b"token-1390"),
+                (63, b"token-1391"),
+                (127, b"token-1392"),
+                (255, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(255));
+
+        let res = find_bytes_in(
+            400,
+            &[
+                (16, "한국어-🚀-no".as_bytes()),
+                (191, "한국어-🚀-ok".as_bytes()),
+            ],
+            "한국어-🚀-ok".as_bytes(),
+        );
+        assert_eq!(res, Some(191));
 
         let res = find_bytes_in(65_537, &[(65_530, b"endmark")], b"endmark");
         assert_eq!(res, Some(65_530));

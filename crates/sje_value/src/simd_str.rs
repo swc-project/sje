@@ -123,44 +123,140 @@ fn find_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> Option<usize
         .map(|i| offset + i)
 }
 
+/// Background byte-frequency rank table (lower = rarer) for English prose,
+/// JavaScript/JSON source text, and UTF-8 bytes. Used by `find_bytes` to
+/// select two predictive prefilter offsets in `needle`.
+#[rustfmt::skip]
+const BYTE_RANK: [u8; 256] = [
+    // 0x00..=0x0F (control; \t=0x09, \n=0x0A, \r=0x0D)
+     55,  52,  51,  50,  49,  48,  47,  46,  45, 180, 242,  66,  67, 219,  44,  43,
+    // 0x10..=0x1F (control)
+     42,  41,  40,  39,  38,  37,  36,  35,  34,  33,  56,  32,  31,  30,  29,  28,
+    // 0x20..=0x2F (' ' ! " # $ % & ' ( ) * + , - . /)
+    255, 155, 225, 143, 142, 144, 154, 217, 226, 227, 169, 170, 232, 216, 231, 220,
+    // 0x30..=0x3F (0 1 2 3 4 5 6 7 8 9 : ; < = > ?)
+    175, 174, 168, 165, 163, 162, 160, 157, 159, 158, 223, 224, 172, 222, 171, 150,
+    // 0x40..=0x4F (@ A B C D E F G H I J K L M N O)
+    140, 200, 178, 198, 186, 204, 181, 179, 182, 199, 148, 164, 187, 188, 196, 192,
+    // 0x50..=0x5F (P Q R S T U V W X Y Z [ \ ] ^ _)
+    189, 141, 195, 202, 203, 183, 167, 173, 149, 166, 147, 176, 145, 175, 138, 221,
+    // 0x60..=0x6F (` a b c d e f g h i j k l m n o)
+    135, 249, 228, 238, 239, 253, 235, 233, 240, 246, 146, 215, 241, 236, 245, 247,
+    // 0x70..=0x7F (p q r s t u v w x y z { | } ~ DEL)
+    234, 148, 243, 244, 251, 237, 218, 230, 156, 229, 152, 185, 153, 184, 136,  27,
+    // 0x80..=0xBF (UTF-8 continuation bytes)
+    120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120,
+    120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120,
+    120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120,
+    120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120,
+    // 0xC0..=0xFF (UTF-8 leading bytes / high bytes)
+     40,  40, 110, 110, 108, 108, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106,
+    106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106,
+    104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104, 104,
+    102, 102, 102, 102, 102,  40,  40,  40,  40,  40,  40,  40,  40,  40,  40,  40,
+];
+
+/// Picks two distinct offsets `(i1, i2)` in `needle` with the lowest
+/// background frequency ranks, plus a third quick-reject offset `i3` when
+/// `needle.len() >= 3`.
+#[inline(always)]
+fn select_prefilter_offsets(needle: &[u8]) -> (usize, usize, usize) {
+    let nlen = needle.len();
+    if nlen == 2 {
+        return (0, 1, 0);
+    }
+
+    let mut i1 = 0usize;
+    let mut b1 = needle[0];
+    let mut r1 = BYTE_RANK[b1 as usize];
+
+    let mut i2 = 1usize;
+    let mut r2 = BYTE_RANK[needle[1] as usize];
+
+    if r2 < r1 {
+        core::mem::swap(&mut i1, &mut i2);
+        b1 = needle[i1];
+        core::mem::swap(&mut r1, &mut r2);
+    }
+
+    let limit = nlen.min(256);
+    let mut i = 2;
+    while i < limit {
+        let b = needle[i];
+        let r = BYTE_RANK[b as usize];
+        if r < r1 {
+            i2 = i1;
+            r2 = r1;
+            i1 = i;
+            b1 = b;
+            r1 = r;
+        } else if b != b1 && r < r2 {
+            i2 = i;
+            r2 = r;
+        }
+        i += 1;
+    }
+
+    // Pick a third distinct offset for fast scalar rejection on prefilter hits.
+    // Three distinct indices always leave at least one outside `{i1, i2}`, and
+    // for `nlen == 3` this is the unique remaining byte.
+    let i3 = if i1 != nlen - 1 && i2 != nlen - 1 {
+        nlen - 1
+    } else if i1 != nlen - 2 && i2 != nlen - 2 {
+        nlen - 2
+    } else {
+        nlen - 3
+    };
+
+    (i1, i2, i3)
+}
+
 /// Finds the first occurrence of `needle` inside `haystack` using a
-/// first-and-last-byte SIMD prefilter.
+/// two-byte rare-offset SIMD prefilter.
 #[inline]
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    let nlen = needle.len();
+    if nlen == 0 {
         return Some(0);
     }
-    if needle.len() > haystack.len() {
+    if nlen > haystack.len() {
         return None;
     }
-    if needle.len() == 1 {
+    if nlen == 1 {
         return find_byte(haystack, needle[0]);
     }
-    if haystack.len() < 32 {
-        return haystack
-            .windows(needle.len())
-            .position(|window| window == needle);
+    let num_starts = haystack.len() - nlen + 1;
+    if num_starts < 16 {
+        let first = needle[0];
+        let last = needle[nlen - 1];
+        for pos in 0..num_starts {
+            if haystack[pos] == first
+                && haystack[pos + nlen - 1] == last
+                && (nlen == 2 || haystack[pos + 1..pos + nlen - 1] == needle[1..nlen - 1])
+            {
+                return Some(pos);
+            }
+        }
+        return None;
     }
     dispatch!(level(), simd => find_bytes_simd(simd, haystack, needle))
 }
 
 #[inline(always)]
-fn verify_needle_candidates<S: Simd>(
+fn verify_bits(
     haystack: &[u8],
     needle: &[u8],
     base: usize,
-    mask: S::mask8s,
+    mut bits: u64,
+    check_idx: usize,
+    check_byte: u8,
 ) -> Option<usize> {
-    let mut bits = mask.to_bitmask();
-    if bits == 0 {
-        return None;
-    }
     let nlen = needle.len();
     while bits != 0 {
         let cand = base + bits.trailing_zeros() as usize;
         if nlen == 2
-            || (haystack[cand + nlen - 2] == needle[nlen - 2]
-                && haystack[cand + 1..cand + nlen - 2] == needle[1..nlen - 2])
+            || (haystack[cand + check_idx] == check_byte
+                && (nlen == 3 || &haystack[cand..cand + nlen] == needle))
         {
             return Some(cand);
         }
@@ -170,43 +266,88 @@ fn verify_needle_candidates<S: Simd>(
 }
 
 #[inline(always)]
+fn verify_needle_candidates<S: Simd>(
+    haystack: &[u8],
+    needle: &[u8],
+    base: usize,
+    mask: S::mask8s,
+    check_idx: usize,
+    check_byte: u8,
+) -> Option<usize> {
+    if !mask.any_true() {
+        return None;
+    }
+    verify_bits(
+        haystack,
+        needle,
+        base,
+        mask.to_bitmask(),
+        check_idx,
+        check_byte,
+    )
+}
+
+#[inline(always)]
 fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let lanes = S::u8s::LEN;
-    let quad = lanes * 4;
     let nlen = needle.len();
     let num_starts = haystack.len() - nlen + 1;
-    let first = S::u8s::splat(simd, needle[0]);
-    let last = S::u8s::splat(simd, needle[nlen - 1]);
+    let (i1, i2, i3) = select_prefilter_offsets(needle);
+    let b1 = needle[i1];
+    let b2 = needle[i2];
+    let check_byte = needle[i3];
 
-    let first_slice = &haystack[..num_starts];
-    let last_slice = &haystack[nlen - 1..];
+    if num_starts < lanes {
+        for pos in 0..num_starts {
+            if haystack[pos + i1] == b1
+                && haystack[pos + i2] == b2
+                && (nlen == 2
+                    || (haystack[pos + i3] == check_byte
+                        && (nlen == 3 || &haystack[pos..pos + nlen] == needle)))
+            {
+                return Some(pos);
+            }
+        }
+        return None;
+    }
 
+    let v1 = S::u8s::splat(simd, b1);
+    let v2 = S::u8s::splat(simd, b2);
+
+    let s1 = &haystack[i1..i1 + num_starts];
+    let s2 = &haystack[i2..i2 + num_starts];
+
+    let quad = lanes * 4;
     let mut pos = 0;
-    let mut f_quads = first_slice.chunks_exact(quad);
-    let mut l_quads = last_slice.chunks_exact(quad);
-    for (fc, lc) in (&mut f_quads).zip(&mut l_quads) {
-        let m0 = S::u8s::from_slice(simd, &fc[..lanes]).simd_eq(first)
-            & S::u8s::from_slice(simd, &lc[..lanes]).simd_eq(last);
-        let m1 = S::u8s::from_slice(simd, &fc[lanes..lanes * 2]).simd_eq(first)
-            & S::u8s::from_slice(simd, &lc[lanes..lanes * 2]).simd_eq(last);
-        let m2 = S::u8s::from_slice(simd, &fc[lanes * 2..lanes * 3]).simd_eq(first)
-            & S::u8s::from_slice(simd, &lc[lanes * 2..lanes * 3]).simd_eq(last);
-        let m3 = S::u8s::from_slice(simd, &fc[lanes * 3..]).simd_eq(first)
-            & S::u8s::from_slice(simd, &lc[lanes * 3..]).simd_eq(last);
+    let mut q1 = s1.chunks_exact(quad);
+    let mut q2 = s2.chunks_exact(quad);
+    for (c1, c2) in (&mut q1).zip(&mut q2) {
+        let m0 = S::u8s::from_slice(simd, &c1[..lanes]).simd_eq(v1)
+            & S::u8s::from_slice(simd, &c2[..lanes]).simd_eq(v2);
+        let m1 = S::u8s::from_slice(simd, &c1[lanes..lanes * 2]).simd_eq(v1)
+            & S::u8s::from_slice(simd, &c2[lanes..lanes * 2]).simd_eq(v2);
+        let m2 = S::u8s::from_slice(simd, &c1[lanes * 2..lanes * 3]).simd_eq(v1)
+            & S::u8s::from_slice(simd, &c2[lanes * 2..lanes * 3]).simd_eq(v2);
+        let m3 = S::u8s::from_slice(simd, &c1[lanes * 3..]).simd_eq(v1)
+            & S::u8s::from_slice(simd, &c2[lanes * 3..]).simd_eq(v2);
         if ((m0 | m1) | (m2 | m3)).any_true() {
-            if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m0) {
-                return Some(found);
-            }
-            if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos + lanes, m1) {
-                return Some(found);
-            }
             if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 2, m2)
+                verify_needle_candidates::<S>(haystack, needle, pos, m0, i3, check_byte)
             {
                 return Some(found);
             }
             if let Some(found) =
-                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 3, m3)
+                verify_needle_candidates::<S>(haystack, needle, pos + lanes, m1, i3, check_byte)
+            {
+                return Some(found);
+            }
+            if let Some(found) =
+                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 2, m2, i3, check_byte)
+            {
+                return Some(found);
+            }
+            if let Some(found) =
+                verify_needle_candidates::<S>(haystack, needle, pos + lanes * 3, m3, i3, check_byte)
             {
                 return Some(found);
             }
@@ -214,24 +355,28 @@ fn find_bytes_simd<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> Option<u
         pos += quad;
     }
 
-    let mut f_chunks = f_quads.remainder().chunks_exact(lanes);
-    let mut l_chunks = l_quads.remainder().chunks_exact(lanes);
-    for (fc, lc) in (&mut f_chunks).zip(&mut l_chunks) {
-        let m = S::u8s::from_slice(simd, fc).simd_eq(first)
-            & S::u8s::from_slice(simd, lc).simd_eq(last);
-        if m.any_true()
-            && let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m)
+    let mut ch1 = q1.remainder().chunks_exact(lanes);
+    let mut ch2 = q2.remainder().chunks_exact(lanes);
+    for (c1, c2) in (&mut ch1).zip(&mut ch2) {
+        let m = S::u8s::from_slice(simd, c1).simd_eq(v1) & S::u8s::from_slice(simd, c2).simd_eq(v2);
+        if let Some(found) = verify_needle_candidates::<S>(haystack, needle, pos, m, i3, check_byte)
         {
             return Some(found);
         }
         pos += lanes;
     }
 
-    while pos < num_starts {
-        if &haystack[pos..pos + nlen] == needle {
-            return Some(pos);
+    if pos < num_starts {
+        let last_pos = num_starts - lanes;
+        let m = S::u8s::from_slice(simd, &s1[last_pos..last_pos + lanes]).simd_eq(v1)
+            & S::u8s::from_slice(simd, &s2[last_pos..last_pos + lanes]).simd_eq(v2);
+        if m.any_true() {
+            let skip = pos - last_pos;
+            let bits = m.to_bitmask() >> skip;
+            if let Some(found) = verify_bits(haystack, needle, pos, bits, i3, check_byte) {
+                return Some(found);
+            }
         }
-        pos += 1;
     }
     None
 }
