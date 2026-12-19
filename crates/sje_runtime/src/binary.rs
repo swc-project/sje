@@ -878,6 +878,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     heap.set_global("Atomics", JsValue::from_obj_id(atomics));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -885,9 +886,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 fn kind_from_i32(v: i32) -> TypedArrayKind {

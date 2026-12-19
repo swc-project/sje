@@ -1919,14 +1919,62 @@ impl Heap {
     /// Registers a native host function and returns its handle.
     pub fn register_native_fn(&mut self, name: &str, arity: u16, func: NativeFn) -> NativeFnId {
         let name_id = self.intern(name);
+        self.register_native_fn_with_id(name_id, arity, func)
+    }
+
+    fn register_native_fn_with_id(
+        &mut self,
+        name: StrId,
+        arity: u16,
+        func: NativeFn,
+    ) -> NativeFnId {
         let id = NativeFnId(self.native_fns.len() as u32);
         self.native_fns.push(NativeFnEntry {
-            name: name_id,
+            name,
             func,
             arity,
             extra_props: None,
         });
         id
+    }
+
+    /// Registers a native function and defines it as a property on `obj`.
+    #[inline(never)]
+    pub(crate) fn install_method(
+        &mut self,
+        obj: ObjId,
+        name: &str,
+        arity: u16,
+        func: NativeFn,
+    ) -> NativeFnId {
+        let key = self.intern(name);
+        let id = self.register_native_fn_with_id(key, arity, func);
+        self.set_object_prop(obj, key, JsValue::from_native_fn_id(id));
+        id
+    }
+
+    /// Registers a slice of native methods onto `obj`.
+    #[inline(never)]
+    pub(crate) fn install_methods(&mut self, obj: ObjId, methods: &[(&str, u16, NativeFn)]) {
+        for &(name, arity, func) in methods {
+            self.install_method(obj, name, arity, func);
+        }
+    }
+
+    /// Registers a native function onto the global object.
+    #[inline(never)]
+    pub(crate) fn register_global_fn(&mut self, name: &str, arity: u16, func: NativeFn) {
+        let key = self.intern(name);
+        let id = self.register_native_fn_with_id(key, arity, func);
+        self.set_global_by_id(key, JsValue::from_native_fn_id(id));
+    }
+
+    /// Registers a slice of native functions onto the global object.
+    #[inline(never)]
+    pub(crate) fn register_global_fns(&mut self, fns: &[(&str, u16, NativeFn)]) {
+        for &(name, arity, func) in fns {
+            self.register_global_fn(name, arity, func);
+        }
     }
 
     #[inline(always)]

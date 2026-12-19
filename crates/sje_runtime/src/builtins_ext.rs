@@ -33,6 +33,7 @@ pub fn install_extended_builtins(heap: &mut Heap) {
     install_extended_function_and_json(heap);
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -40,10 +41,7 @@ fn install_method(
     arity: u16,
     func: NativeFn,
 ) -> sje_value::NativeFnId {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
-    fid
+    heap.install_method(obj, name, arity, func)
 }
 
 // ============================================================================

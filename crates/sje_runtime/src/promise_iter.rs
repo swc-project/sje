@@ -220,6 +220,7 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     heap.set_global("queueMicrotask", JsValue::from_native_fn_id(qm_fn));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -227,9 +228,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 fn return_this(

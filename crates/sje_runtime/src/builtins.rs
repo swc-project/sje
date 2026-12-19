@@ -22,12 +22,14 @@ pub fn install_builtins(heap: &mut Heap) {
     heap.set_global("globalThis", JsValue::from_obj_id(heap.global_obj));
 
     // Global functions
-    register_global_fn(heap, "isNaN", 1, global_is_nan);
-    register_global_fn(heap, "isFinite", 1, global_is_finite);
-    register_global_fn(heap, "parseInt", 2, global_parse_int);
-    register_global_fn(heap, "parseFloat", 1, global_parse_float);
-    register_global_fn(heap, "eval", 1, global_eval);
-    register_global_fn(heap, "Boolean", 1, builtin_boolean);
+    heap.register_global_fns(&[
+        ("isNaN", 1, global_is_nan),
+        ("isFinite", 1, global_is_finite),
+        ("parseInt", 2, global_parse_int),
+        ("parseFloat", 1, global_parse_float),
+        ("eval", 1, global_eval),
+        ("Boolean", 1, builtin_boolean),
+    ]);
 
     install_symbol(heap);
     install_bigint(heap);
@@ -52,11 +54,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::builtins_ext::install_extended_builtins(heap);
 }
 
-fn register_global_fn(heap: &mut Heap, name: &str, arity: u16, func: NativeFn) {
-    let id = heap.register_native_fn(name, arity, func);
-    heap.set_global(name, JsValue::from_native_fn_id(id));
-}
-
+#[inline(always)]
 fn install_method_on_obj(
     heap: &mut Heap,
     obj: sje_value::ObjId,
@@ -64,21 +62,23 @@ fn install_method_on_obj(
     arity: u16,
     func: NativeFn,
 ) -> sje_value::NativeFnId {
-    let fn_id = heap.register_native_fn(name, arity, func);
-    let key = heap.intern(name);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fn_id));
-    fn_id
+    heap.install_method(obj, name, arity, func)
 }
 
 fn install_console(heap: &mut Heap) {
     let obj = heap.alloc_object();
-    install_method_on_obj(heap, obj, "log", 0, console_log);
-    install_method_on_obj(heap, obj, "info", 0, console_log);
-    install_method_on_obj(heap, obj, "warn", 0, console_warn);
-    install_method_on_obj(heap, obj, "error", 0, console_error);
-    install_method_on_obj(heap, obj, "assert", 1, console_assert);
-    install_method_on_obj(heap, obj, "time", 1, console_time);
-    install_method_on_obj(heap, obj, "timeEnd", 1, console_time_end);
+    heap.install_methods(
+        obj,
+        &[
+            ("log", 0, console_log),
+            ("info", 0, console_log),
+            ("warn", 0, console_warn),
+            ("error", 0, console_error),
+            ("assert", 1, console_assert),
+            ("time", 1, console_time),
+            ("timeEnd", 1, console_time_end),
+        ],
+    );
     heap.set_global("console", JsValue::from_obj_id(obj));
 }
 
@@ -99,33 +99,38 @@ fn install_math(heap: &mut Heap) {
         heap.set_object_prop(obj, key, JsValue::from_f64(val));
     }
 
-    install_method_on_obj(heap, obj, "abs", 1, math_abs);
-    install_method_on_obj(heap, obj, "floor", 1, math_floor);
-    install_method_on_obj(heap, obj, "ceil", 1, math_ceil);
-    install_method_on_obj(heap, obj, "round", 1, math_round);
-    install_method_on_obj(heap, obj, "trunc", 1, math_trunc);
-    install_method_on_obj(heap, obj, "sqrt", 1, math_sqrt);
-    install_method_on_obj(heap, obj, "cbrt", 1, math_cbrt);
-    install_method_on_obj(heap, obj, "pow", 2, math_pow);
-    install_method_on_obj(heap, obj, "min", 2, math_min);
-    install_method_on_obj(heap, obj, "max", 2, math_max);
-    install_method_on_obj(heap, obj, "sin", 1, math_sin);
-    install_method_on_obj(heap, obj, "cos", 1, math_cos);
-    install_method_on_obj(heap, obj, "tan", 1, math_tan);
-    install_method_on_obj(heap, obj, "asin", 1, math_asin);
-    install_method_on_obj(heap, obj, "acos", 1, math_acos);
-    install_method_on_obj(heap, obj, "atan", 1, math_atan);
-    install_method_on_obj(heap, obj, "atan2", 2, math_atan2);
-    install_method_on_obj(heap, obj, "log", 1, math_log);
-    install_method_on_obj(heap, obj, "log2", 1, math_log2);
-    install_method_on_obj(heap, obj, "log10", 1, math_log10);
-    install_method_on_obj(heap, obj, "exp", 1, math_exp);
-    install_method_on_obj(heap, obj, "imul", 2, math_imul);
-    install_method_on_obj(heap, obj, "clz32", 1, math_clz32);
-    install_method_on_obj(heap, obj, "fround", 1, math_fround);
-    install_method_on_obj(heap, obj, "sign", 1, math_sign);
-    install_method_on_obj(heap, obj, "hypot", 2, math_hypot);
-    install_method_on_obj(heap, obj, "random", 0, math_random);
+    heap.install_methods(
+        obj,
+        &[
+            ("abs", 1, math_abs),
+            ("floor", 1, math_floor),
+            ("ceil", 1, math_ceil),
+            ("round", 1, math_round),
+            ("trunc", 1, math_trunc),
+            ("sqrt", 1, math_sqrt),
+            ("cbrt", 1, math_cbrt),
+            ("pow", 2, math_pow),
+            ("min", 2, math_min),
+            ("max", 2, math_max),
+            ("sin", 1, math_sin),
+            ("cos", 1, math_cos),
+            ("tan", 1, math_tan),
+            ("asin", 1, math_asin),
+            ("acos", 1, math_acos),
+            ("atan", 1, math_atan),
+            ("atan2", 2, math_atan2),
+            ("log", 1, math_log),
+            ("log2", 1, math_log2),
+            ("log10", 1, math_log10),
+            ("exp", 1, math_exp),
+            ("imul", 2, math_imul),
+            ("clz32", 1, math_clz32),
+            ("fround", 1, math_fround),
+            ("sign", 1, math_sign),
+            ("hypot", 2, math_hypot),
+            ("random", 0, math_random),
+        ],
+    );
 
     heap.set_global("Math", JsValue::from_obj_id(obj));
 }
@@ -152,12 +157,17 @@ fn install_number(heap: &mut Heap) {
         let key = heap.intern(name);
         heap.set_object_prop(obj, key, val);
     }
-    install_method_on_obj(heap, obj, "isInteger", 1, number_is_integer);
-    install_method_on_obj(heap, obj, "isFinite", 1, number_is_finite);
-    install_method_on_obj(heap, obj, "isNaN", 1, number_is_nan);
-    install_method_on_obj(heap, obj, "isSafeInteger", 1, number_is_safe_integer);
-    install_method_on_obj(heap, obj, "parseInt", 2, global_parse_int);
-    install_method_on_obj(heap, obj, "parseFloat", 1, global_parse_float);
+    heap.install_methods(
+        obj,
+        &[
+            ("isInteger", 1, number_is_integer),
+            ("isFinite", 1, number_is_finite),
+            ("isNaN", 1, number_is_nan),
+            ("isSafeInteger", 1, number_is_safe_integer),
+            ("parseInt", 2, global_parse_int),
+            ("parseFloat", 1, global_parse_float),
+        ],
+    );
 
     let proto = heap.protos.number_proto;
     let to_fixed = install_method_on_obj(heap, proto, "toFixed", 1, number_to_fixed);
@@ -276,72 +286,58 @@ fn install_array(heap: &mut Heap) {
 
 fn install_object(heap: &mut Heap) {
     let obj = heap.alloc_object();
-    install_method_on_obj(heap, obj, "keys", 1, object_keys);
-    install_method_on_obj(heap, obj, "values", 1, object_values);
-    install_method_on_obj(heap, obj, "entries", 1, object_entries);
-    install_method_on_obj(heap, obj, "assign", 2, object_assign);
-    install_method_on_obj(heap, obj, "create", 1, object_create);
-    install_method_on_obj(heap, obj, "fromEntries", 1, object_from_entries);
-    install_method_on_obj(heap, obj, "hasOwn", 2, object_has_own);
-    install_method_on_obj(heap, obj, "defineProperty", 3, object_define_property);
-    install_method_on_obj(heap, obj, "defineProperties", 2, object_define_properties);
-    install_method_on_obj(
-        heap,
+    heap.install_methods(
         obj,
-        "getOwnPropertyDescriptor",
-        2,
-        object_get_own_property_descriptor,
+        &[
+            ("keys", 1, object_keys),
+            ("values", 1, object_values),
+            ("entries", 1, object_entries),
+            ("assign", 2, object_assign),
+            ("create", 1, object_create),
+            ("fromEntries", 1, object_from_entries),
+            ("hasOwn", 2, object_has_own),
+            ("defineProperty", 3, object_define_property),
+            ("defineProperties", 2, object_define_properties),
+            (
+                "getOwnPropertyDescriptor",
+                2,
+                object_get_own_property_descriptor,
+            ),
+            (
+                "getOwnPropertyDescriptors",
+                1,
+                object_get_own_property_descriptors,
+            ),
+            ("getOwnPropertyNames", 1, object_get_own_property_names),
+            ("getOwnPropertySymbols", 1, object_get_own_property_symbols),
+            ("freeze", 1, object_freeze),
+            ("isFrozen", 1, object_is_frozen),
+            ("seal", 1, object_seal),
+            ("isSealed", 1, object_is_sealed),
+            ("preventExtensions", 1, object_prevent_extensions),
+            ("isExtensible", 1, object_is_extensible),
+            ("groupBy", 2, object_group_by),
+            ("is", 2, object_is),
+            ("getPrototypeOf", 1, object_get_prototype_of),
+            ("setPrototypeOf", 2, object_set_prototype_of),
+        ],
     );
-    install_method_on_obj(
-        heap,
-        obj,
-        "getOwnPropertyDescriptors",
-        1,
-        object_get_own_property_descriptors,
-    );
-    install_method_on_obj(
-        heap,
-        obj,
-        "getOwnPropertyNames",
-        1,
-        object_get_own_property_names,
-    );
-    install_method_on_obj(
-        heap,
-        obj,
-        "getOwnPropertySymbols",
-        1,
-        object_get_own_property_symbols,
-    );
-    install_method_on_obj(heap, obj, "freeze", 1, object_freeze);
-    install_method_on_obj(heap, obj, "isFrozen", 1, object_is_frozen);
-    install_method_on_obj(heap, obj, "seal", 1, object_seal);
-    install_method_on_obj(heap, obj, "isSealed", 1, object_is_sealed);
-    install_method_on_obj(heap, obj, "preventExtensions", 1, object_prevent_extensions);
-    install_method_on_obj(heap, obj, "isExtensible", 1, object_is_extensible);
-    install_method_on_obj(heap, obj, "groupBy", 2, object_group_by);
-    install_method_on_obj(heap, obj, "is", 2, object_is);
-    install_method_on_obj(heap, obj, "getPrototypeOf", 1, object_get_prototype_of);
-    install_method_on_obj(heap, obj, "setPrototypeOf", 2, object_set_prototype_of);
 
     let proto = heap.protos.object_proto;
-    install_method_on_obj(heap, proto, "hasOwnProperty", 1, object_proto_has_own);
-    install_method_on_obj(
-        heap,
+    heap.install_methods(
         proto,
-        "isPrototypeOf",
-        1,
-        object_proto_is_prototype_of,
+        &[
+            ("hasOwnProperty", 1, object_proto_has_own),
+            ("isPrototypeOf", 1, object_proto_is_prototype_of),
+            (
+                "propertyIsEnumerable",
+                1,
+                object_proto_property_is_enumerable,
+            ),
+            ("valueOf", 0, object_proto_value_of),
+            ("toString", 0, object_proto_to_string),
+        ],
     );
-    install_method_on_obj(
-        heap,
-        proto,
-        "propertyIsEnumerable",
-        1,
-        object_proto_property_is_enumerable,
-    );
-    install_method_on_obj(heap, proto, "valueOf", 0, object_proto_value_of);
-    install_method_on_obj(heap, proto, "toString", 0, object_proto_to_string);
 
     let proto_key = heap.well_known.prototype;
     heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(proto));
@@ -421,12 +417,14 @@ fn install_date_and_performance(heap: &mut Heap) {
 }
 
 fn install_errors(heap: &mut Heap) {
-    register_global_fn(heap, "Error", 1, error_ctor);
-    register_global_fn(heap, "TypeError", 1, type_error_ctor);
-    register_global_fn(heap, "ReferenceError", 1, reference_error_ctor);
-    register_global_fn(heap, "RangeError", 1, range_error_ctor);
-    register_global_fn(heap, "SyntaxError", 1, syntax_error_ctor);
-    register_global_fn(heap, "SuppressedError", 3, suppressed_error_ctor);
+    heap.register_global_fns(&[
+        ("Error", 1, error_ctor),
+        ("TypeError", 1, type_error_ctor),
+        ("ReferenceError", 1, reference_error_ctor),
+        ("RangeError", 1, range_error_ctor),
+        ("SyntaxError", 1, syntax_error_ctor),
+        ("SuppressedError", 3, suppressed_error_ctor),
+    ]);
 }
 
 fn install_function_methods(heap: &mut Heap) {
@@ -452,11 +450,16 @@ fn install_function_methods(heap: &mut Heap) {
 
 fn install_disposable_stacks(heap: &mut Heap) {
     let proto = heap.alloc_object();
-    install_method_on_obj(heap, proto, "use", 1, disposable_stack_use);
-    install_method_on_obj(heap, proto, "adopt", 2, disposable_stack_adopt);
-    install_method_on_obj(heap, proto, "defer", 1, disposable_stack_defer);
-    install_method_on_obj(heap, proto, "dispose", 0, disposable_stack_dispose);
-    install_method_on_obj(heap, proto, "move", 0, disposable_stack_move);
+    heap.install_methods(
+        proto,
+        &[
+            ("use", 1, disposable_stack_use),
+            ("adopt", 2, disposable_stack_adopt),
+            ("defer", 1, disposable_stack_defer),
+            ("dispose", 0, disposable_stack_dispose),
+            ("move", 0, disposable_stack_move),
+        ],
+    );
     let dispose_sym = heap.well_known_symbols.dispose;
     let k_dispose = heap.intern("dispose");
     let disp_fn = heap.get_object_prop(proto, k_dispose);
@@ -472,11 +475,16 @@ fn install_disposable_stacks(heap: &mut Heap) {
 
     // AsyncDisposableStack shares the same stack mechanics with asyncDispose alias.
     let aproto = heap.alloc_object();
-    install_method_on_obj(heap, aproto, "use", 1, disposable_stack_use);
-    install_method_on_obj(heap, aproto, "adopt", 2, disposable_stack_adopt);
-    install_method_on_obj(heap, aproto, "defer", 1, disposable_stack_defer);
-    install_method_on_obj(heap, aproto, "disposeAsync", 0, disposable_stack_dispose);
-    install_method_on_obj(heap, aproto, "move", 0, disposable_stack_move);
+    heap.install_methods(
+        aproto,
+        &[
+            ("use", 1, disposable_stack_use),
+            ("adopt", 2, disposable_stack_adopt),
+            ("defer", 1, disposable_stack_defer),
+            ("disposeAsync", 0, disposable_stack_dispose),
+            ("move", 0, disposable_stack_move),
+        ],
+    );
     let adispose_sym = heap.well_known_symbols.async_dispose;
     let k_dispose_async = heap.intern("disposeAsync");
     let adisp_fn = heap.get_object_prop(aproto, k_dispose_async);

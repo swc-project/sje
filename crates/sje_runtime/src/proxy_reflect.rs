@@ -2024,6 +2024,7 @@ pub fn install_proxy_and_reflect(heap: &mut Heap) {
     heap.set_global("Reflect", JsValue::from_obj_id(reflect));
 }
 
+#[inline(always)]
 fn install_method(
     heap: &mut Heap,
     obj: ObjId,
@@ -2031,9 +2032,7 @@ fn install_method(
     arity: u16,
     func: crate::heap::NativeFn,
 ) {
-    let key = heap.intern(name);
-    let fid = heap.register_native_fn(name, arity, func);
-    heap.set_object_prop(obj, key, JsValue::from_native_fn_id(fid));
+    heap.install_method(obj, name, arity, func);
 }
 
 fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResult<ObjId> {
