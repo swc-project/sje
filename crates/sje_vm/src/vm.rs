@@ -9,9 +9,10 @@ use sje_compiler::{
     CompiledModule, ConstValue, FunctionProto, Instr, compile_module_source, compile_source,
 };
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, GeneratorResumeKind, GeneratorState, GeneratorStatus, Heap,
-    IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn, PrivateSlot,
-    PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId, from_usize_len,
+    AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
+    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn,
+    PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
@@ -4550,6 +4551,7 @@ impl Vm {
                     proto_id: child_id,
                     upvalues,
                     name: self.prepared.str_ids[child.name_str as usize],
+                    name_slot: FnNameSlot::Builtin,
                     arity: child.arity,
                     prototype: None,
                     prototype_writable: true,
@@ -4744,12 +4746,11 @@ impl Vm {
                 func,
                 is_setter,
             } => {
-                if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
-                    let k_val = self.regs[base + key as usize];
-                    let fn_val = self.regs[base + func as usize];
-                    let pkey = heap.to_prop_key(k_val);
-                    heap.object_define_accessor(oid, pkey, fn_val, is_setter);
-                }
+                let target = self.regs[base + obj as usize];
+                let k_val = self.regs[base + key as usize];
+                let fn_val = self.regs[base + func as usize];
+                let pkey = heap.to_prop_key(k_val);
+                heap.define_accessor_val(target, pkey, fn_val, is_setter);
                 Ok(None)
             }
             Instr::FreezeObject { obj } => {

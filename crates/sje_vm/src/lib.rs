@@ -346,6 +346,110 @@ mod tests {
     }
 
     #[test]
+    fn function_name_property() {
+        let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'name'); [d.value, d.writable, d.enumerable, d.configurable, f.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, "f,false,false,true,true");
+
+        let out = run_js("function f() {}\nf.name = 'x'; f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js(
+            "function f() {}\nconst ok = delete f.name; [ok, f.hasOwnProperty('name'), JSON.stringify(f.name), Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, r#"true,false,"",length|prototype"#);
+
+        let out = run_js(
+            "function f() {}\nObject.defineProperty(f, 'name', { value: 'g' }); [f.name, Object.getOwnPropertyDescriptor(f, 'name').configurable, Reflect.ownKeys(f).join('|')].join(',');",
+        );
+        assert_eq!(out, "g,true,length|name|prototype");
+
+        let out =
+            run_js("class A { static m() {} static name() {} }\nReflect.ownKeys(A).join('|');");
+        assert_eq!(out, "length|name|prototype|m");
+
+        let out = run_js(
+            "class C { static length = 7; }\n[Reflect.ownKeys(C).join('|'), Object.getOwnPropertyNames(C).join('|')].join(',');",
+        );
+        assert_eq!(out, "length|name|prototype,length|name|prototype");
+
+        let out = run_js(
+            "function f() {}\nf.z = 1; f[10] = 2; f[0] = 3;\n[Reflect.ownKeys(f).join('|'), Object.getOwnPropertyNames(f).join('|')].join(',');",
+        );
+        assert_eq!(
+            out,
+            "0|10|length|name|prototype|z,0|10|length|name|prototype|z"
+        );
+
+        let out = run_js("const k = Object.keys; k[1] = 1; Reflect.ownKeys(k).join('|');");
+        assert_eq!(out, "1|length|name");
+
+        let out = run_js(
+            "class C { static get name() { return 'g'; } static get x() { return 1; } }\n[C.name, C.x].join(',');",
+        );
+        assert_eq!(out, "g,1");
+
+        let out = run_js(
+            "class C { static get name() { return 'g'; } static set x(v) {} }\n[Object.getOwnPropertyDescriptor(C, 'name').enumerable, C.propertyIsEnumerable('x')].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js(
+            "const k = Object.keys; const ok = delete k.name; [ok, k.hasOwnProperty('name'), JSON.stringify(k.name)].join(',');",
+        );
+        assert_eq!(out, r#"true,false,"""#);
+
+        let out = run_js(
+            "function f() {}\ndelete f.name; f.name = 'x'; [JSON.stringify(f.name), f.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, r#""",false"#);
+
+        let out = run_js(
+            "const k = Object.keys; delete k.name; k.name = 'x'; [JSON.stringify(k.name), k.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, r#""",false"#);
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'name'); [JSON.stringify(d.value), d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, r#""",false,false,true"#);
+
+        let out = run_js(
+            "function f() {}\nlet e; try { Object.defineProperty(f, 'name', { get: 42 }); } catch (err) { e = err; } [e instanceof TypeError, f.name].join(',');",
+        );
+        assert_eq!(out, "true,f");
+
+        let out = run_js(
+            "function f() {}\nlet e; try { Reflect.defineProperty(f, 'name', { set: 42 }); } catch (err) { e = err; } [e instanceof TypeError, f.name].join(',');",
+        );
+        assert_eq!(out, "true,f");
+    }
+
+    #[test]
+    fn function_prototype_property() {
+        let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'prototype'); [f.hasOwnProperty('prototype'), d.value === f.prototype, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "true,true,true,false,false");
+
+        let out = run_js(
+            "const a = () => {};\n[a.hasOwnProperty('prototype'), Object.getOwnPropertyDescriptor(a, 'prototype'), 'prototype' in a, a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "false,,false,,length|name");
+
+        let out = run_js(
+            "const a = () => {};\na.prototype = 1; const d = Object.getOwnPropertyDescriptor(a, 'prototype'); [a.prototype, d.writable, d.enumerable, d.configurable, delete a.prototype, a.hasOwnProperty('prototype')].join(',');",
+        );
+        assert_eq!(out, "1,true,true,true,true,false");
+
+        let out = run_js(
+            "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
+        );
+        assert_eq!(out, "2,length|name|prototype");
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(
@@ -5030,7 +5134,7 @@ mod tests {
     #[test]
     fn upvalue_fusion_reload_forwarding_and_set_elem() {
         use sje_compiler::{CompiledModule, FunctionProto, Instr, UpvalueDesc};
-        use sje_runtime::{JsClosure, JsInvoker};
+        use sje_runtime::{FnNameSlot, JsClosure, JsInvoker};
         use sje_value::StrId;
 
         use crate::packed::{
@@ -5161,6 +5265,7 @@ mod tests {
                 proto_id: 1,
                 upvalues: smallvec::smallvec![uid],
                 name,
+                name_slot: FnNameSlot::Builtin,
                 arity: 0,
                 prototype: None,
                 prototype_writable: true,

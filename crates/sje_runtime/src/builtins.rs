@@ -429,6 +429,21 @@ fn install_function_methods(heap: &mut Heap) {
     heap.function_methods.insert(k_call, call_id);
     heap.function_methods.insert(k_apply, apply_id);
     heap.function_methods.insert(k_bind, bind_id);
+    for (key, value) in [
+        (heap.well_known.length, JsValue::from_i32(0)),
+        (heap.well_known.name, JsValue::from_str_id(heap.intern(""))),
+    ] {
+        let _ = heap.object_define_own_property(
+            proto,
+            PropKey::Str(key),
+            Some(value),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(true),
+        );
+    }
 
     let fn_ctor_obj = heap.alloc_object();
     let proto_key = heap.well_known.prototype;
@@ -4271,6 +4286,12 @@ fn apply_parsed_property_descriptor(
     Ok(())
 }
 
+/// Returns whether `val` is a closure or native function, whose own properties the
+/// `Object` reflection built-ins read through the generic exotic-object paths.
+fn is_function_value(val: JsValue) -> bool {
+    val.is_function() || val.is_native_fn()
+}
+
 fn object_define_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4279,9 +4300,17 @@ fn object_define_property(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let Some(oid) = target.as_obj_id() else {
-        return Err(JsError::type_error(
-            "Object.defineProperty called on non-object",
-        ));
+        if !is_function_value(target) {
+            return Err(JsError::type_error(
+                "Object.defineProperty called on non-object",
+            ));
+        }
+        let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+        let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+        if !heap.define_property_from_desc(invoker, target, pkey, desc)? {
+            return Err(JsError::type_error("Cannot redefine property"));
+        }
+        return Ok(target);
     };
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
@@ -4425,7 +4454,7 @@ fn build_descriptor_obj(heap: &mut Heap, oid: sje_value::ObjId, pkey: PropKey) -
 
 fn object_get_own_property_descriptor(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -4433,6 +4462,9 @@ fn object_get_own_property_descriptor(
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     if let Some(oid) = target.as_obj_id() {
         return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
+    }
+    if is_function_value(target) {
+        return heap.get_own_property_descriptor_val(invoker, target, pkey);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -4479,6 +4511,14 @@ fn object_get_own_property_names(
             .collect();
         out.push(JsValue::from_str_id(heap.well_known.length));
         out
+    } else if is_function_value(target) {
+        heap.ordinary_own_keys(target)?
+            .into_iter()
+            .filter_map(|k| match k {
+                PropKey::Str(s) => Some(JsValue::from_str_id(s)),
+                PropKey::Sym(_) => None,
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -4788,10 +4828,16 @@ fn object_proto_has_own(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = this_val.as_obj_id().is_some_and(|oid| match pkey {
-        PropKey::Str(s) => heap.has_own_object_prop(oid, s),
-        PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
-    });
+    let has = match this_val.as_obj_id() {
+        Some(oid) => match pkey {
+            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
+            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
+        },
+        None if is_function_value(this_val) => {
+            heap.get_own_prop_attrs_val(this_val, pkey).is_some()
+        }
+        None => false,
+    };
     Ok(JsValue::from_bool(has))
 }
 
@@ -4825,10 +4871,12 @@ fn object_proto_property_is_enumerable(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let res = this_val
-        .as_obj_id()
-        .and_then(|oid| heap.get_own_prop_attrs(oid, pkey))
-        .is_some_and(|a| a.enumerable);
+    let res = match this_val.as_obj_id() {
+        Some(oid) => heap.get_own_prop_attrs(oid, pkey),
+        None if is_function_value(this_val) => heap.get_own_prop_attrs_val(this_val, pkey),
+        None => None,
+    }
+    .is_some_and(|a| a.enumerable);
     Ok(JsValue::from_bool(res))
 }
 

@@ -157,6 +157,8 @@ pub struct NativeFnEntry {
     pub name: StrId,
     pub func: NativeFn,
     pub arity: u16,
+    /// State of the `name` own property.
+    pub name_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1182,12 +1184,26 @@ impl JsArray {
     }
 }
 
+/// State of the `name` own property of a closure or native function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnNameSlot {
+    /// `name` is the built-in non-writable string backed by the function's name slot.
+    Builtin,
+    /// `name` was redefined and lives in `extra_props`, but keeps its original
+    /// position (after `length`) in the own property key order.
+    Redefined,
+    /// `name` was deleted; a later definition is an ordinary `extra_props` property.
+    Removed,
+}
+
 /// Heap-allocated JavaScript closure.
 #[derive(Clone, Debug)]
 pub struct JsClosure {
     pub proto_id: u32,
     pub upvalues: SmallVec<[UpvalueId; 4]>,
     pub name: StrId,
+    /// State of the `name` own property.
+    pub name_slot: FnNameSlot,
     pub arity: u16,
     pub prototype: Option<ObjId>,
     pub prototype_writable: bool,
@@ -3053,6 +3069,7 @@ impl Heap {
             name,
             func,
             arity,
+            name_slot: FnNameSlot::Builtin,
             extra_props: None,
         });
         id
@@ -3648,6 +3665,19 @@ impl Heap {
         func: JsValue,
         is_setter: bool,
     ) {
+        self.object_define_accessor_with_enumerable(obj_id, key, func, is_setter, true);
+    }
+
+    /// Defines or updates a getter or setter accessor on `obj_id` with the given
+    /// `enumerable` attribute. A class `static` accessor uses `enumerable: false`.
+    pub(crate) fn object_define_accessor_with_enumerable(
+        &mut self,
+        obj_id: ObjId,
+        key: PropKey,
+        func: JsValue,
+        is_setter: bool,
+        enumerable: bool,
+    ) {
         let existing = self
             .get_object(obj_id)
             .attrs()
@@ -3667,7 +3697,7 @@ impl Heap {
         self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
         let new_attrs = PropAttrs {
             kind: PropKind::Accessor { get, set },
-            enumerable: true,
+            enumerable,
             configurable: true,
         };
         self.get_object_mut(obj_id)
@@ -3798,6 +3828,11 @@ impl Heap {
             );
         }
         if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key
+                && self.is_builtin_fn_name(target, s)
+            {
+                self.materialize_builtin_fn_name(target);
+            }
             let extra = match self.get_closure(fid).extra_props {
                 Some(e) => e,
                 None => {
