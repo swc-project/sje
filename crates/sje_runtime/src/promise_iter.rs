@@ -56,6 +56,7 @@ pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
 
 /// Installs `Promise`, `AggregateError`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
 /// `AsyncGenerator.prototype`, and `[Symbol.iterator]` on built-in prototypes.
+#[cold]
 pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     // --- Iterator.prototype & AsyncIterator.prototype ---
     let iter_proto = heap.protos.iterator_proto;
@@ -63,17 +64,22 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     let self_fn = heap.register_native_fn("[Symbol.iterator]", 0, return_this);
     heap.set_object_symbol_prop(iter_proto, sym_iter, JsValue::from_native_fn_id(self_fn));
 
-    install_method(heap, iter_proto, "map", 1, iter_helper_map);
-    install_method(heap, iter_proto, "filter", 1, iter_helper_filter);
-    install_method(heap, iter_proto, "take", 1, iter_helper_take);
-    install_method(heap, iter_proto, "drop", 1, iter_helper_drop);
-    install_method(heap, iter_proto, "flatMap", 1, iter_helper_flat_map);
-    install_method(heap, iter_proto, "reduce", 1, iter_helper_reduce);
-    install_method(heap, iter_proto, "toArray", 0, iter_helper_to_array);
-    install_method(heap, iter_proto, "forEach", 1, iter_helper_for_each);
-    install_method(heap, iter_proto, "some", 1, iter_helper_some);
-    install_method(heap, iter_proto, "every", 1, iter_helper_every);
-    install_method(heap, iter_proto, "find", 1, iter_helper_find);
+    heap.install_methods(
+        iter_proto,
+        &[
+            ("map", 1, iter_helper_map),
+            ("filter", 1, iter_helper_filter),
+            ("take", 1, iter_helper_take),
+            ("drop", 1, iter_helper_drop),
+            ("flatMap", 1, iter_helper_flat_map),
+            ("reduce", 1, iter_helper_reduce),
+            ("toArray", 0, iter_helper_to_array),
+            ("forEach", 1, iter_helper_for_each),
+            ("some", 1, iter_helper_some),
+            ("every", 1, iter_helper_every),
+            ("find", 1, iter_helper_find),
+        ],
+    );
     let next_key = heap.intern("next");
     let builtin_next_id = heap.register_native_fn("next", 0, builtin_iter_next);
     heap.set_object_prop(
@@ -187,26 +193,19 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("Promise", 1, promise_ctor_fn);
     heap.set_object_prop(promise_ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
-    install_method(heap, promise_ctor, "resolve", 1, promise_static_resolve);
-    install_method(heap, promise_ctor, "reject", 1, promise_static_reject);
-    install_method(heap, promise_ctor, "all", 1, promise_static_all);
-    install_method(
-        heap,
+    heap.install_methods(
         promise_ctor,
-        "allSettled",
-        1,
-        promise_static_all_settled,
+        &[
+            ("resolve", 1, promise_static_resolve),
+            ("reject", 1, promise_static_reject),
+            ("all", 1, promise_static_all),
+            ("allSettled", 1, promise_static_all_settled),
+            ("race", 1, promise_static_race),
+            ("any", 1, promise_static_any),
+            ("withResolvers", 0, promise_static_with_resolvers),
+            ("try", 1, promise_static_try),
+        ],
     );
-    install_method(heap, promise_ctor, "race", 1, promise_static_race);
-    install_method(heap, promise_ctor, "any", 1, promise_static_any);
-    install_method(
-        heap,
-        promise_ctor,
-        "withResolvers",
-        0,
-        promise_static_with_resolvers,
-    );
-    install_method(heap, promise_ctor, "try", 1, promise_static_try);
     let k_ctor = heap.well_known.constructor;
     heap.set_object_prop(promise_proto, k_ctor, JsValue::from_obj_id(promise_ctor));
     heap.set_global("Promise", JsValue::from_obj_id(promise_ctor));

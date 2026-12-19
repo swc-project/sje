@@ -2571,6 +2571,7 @@ impl Heap {
 }
 
 /// Installs the global `RegExp` constructor, `RegExp.escape`, and `RegExp.prototype` methods.
+#[cold]
 pub fn install_regexp_builtins(heap: &mut Heap) {
     let proto = heap.protos.regexp_proto;
     install_method(heap, proto, "exec", 1, regexp_exec);

@@ -3832,6 +3832,7 @@ impl Heap {
 
     /// Runs a stop-the-world mark-and-sweep collection starting from `roots`,
     /// active frame `root_upvalues`, and built-in globals/prototypes.
+    #[cold]
     pub fn collect_garbage_with_upvalues(
         &mut self,
         roots: &[JsValue],

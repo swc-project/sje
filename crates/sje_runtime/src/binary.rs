@@ -660,6 +660,7 @@ fn bigint_to_i64_wrap(bi: &BigInt) -> i64 {
 // Built-in Installation: ArrayBuffer, SharedArrayBuffer, DataView, TypedArrays, Atomics
 // ============================================================================
 
+#[cold]
 pub fn install_binary_builtins(heap: &mut Heap) {
     let proto_key = heap.well_known.prototype;
     let call_key = heap.intern("__call__");
@@ -668,15 +669,14 @@ pub fn install_binary_builtins(heap: &mut Heap) {
 
     // --- ArrayBuffer ---
     let ab_proto = heap.protos.array_buffer_proto;
-    install_method(heap, ab_proto, "slice", 2, ab_slice);
-    install_method(heap, ab_proto, "resize", 1, ab_resize);
-    install_method(heap, ab_proto, "transfer", 1, ab_transfer);
-    install_method(
-        heap,
+    heap.install_methods(
         ab_proto,
-        "transferToFixedLength",
-        1,
-        ab_transfer_fixed,
+        &[
+            ("slice", 2, ab_slice),
+            ("resize", 1, ab_resize),
+            ("transfer", 1, ab_transfer),
+            ("transferToFixedLength", 1, ab_transfer_fixed),
+        ],
     );
     let ab_tag = JsValue::from_str_id(heap.intern("ArrayBuffer"));
     heap.set_object_symbol_prop(ab_proto, sym_tag, ab_tag);
@@ -725,9 +725,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ("getBigUint64", 1, dv_get_bu64),
         ("setBigUint64", 2, dv_set_bu64),
     ];
-    for &(name, arity, f) in dv_methods {
-        install_method(heap, dv_proto, name, arity, f);
-    }
+    heap.install_methods(dv_proto, dv_methods);
     let dv_tag = JsValue::from_str_id(heap.intern("DataView"));
     heap.set_object_symbol_prop(dv_proto, sym_tag, dv_tag);
     let dv_ctor = heap.alloc_object();
@@ -770,9 +768,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ("keys", 0, ta_keys),
         ("entries", 0, ta_entries),
     ];
-    for &(name, arity, f) in ta_methods {
-        install_method(heap, ta_base, name, arity, f);
-    }
+    heap.install_methods(ta_base, ta_methods);
     let k_values = heap.intern("values");
     let ta_val_fn = heap.get_object_prop(ta_base, k_values);
     heap.set_object_symbol_prop(ta_base, sym_iter, ta_val_fn);
@@ -840,12 +836,22 @@ pub fn install_binary_builtins(heap: &mut Heap) {
 
         // ES2025 Uint8Array base64/hex methods
         if kind == TypedArrayKind::Uint8 {
-            install_method(heap, ctor, "fromBase64", 1, u8_from_base64);
-            install_method(heap, ctor, "fromHex", 1, u8_from_hex);
-            install_method(heap, proto, "toBase64", 0, u8_to_base64);
-            install_method(heap, proto, "toHex", 0, u8_to_hex);
-            install_method(heap, proto, "setFromBase64", 1, u8_set_from_base64);
-            install_method(heap, proto, "setFromHex", 1, u8_set_from_hex);
+            heap.install_methods(
+                ctor,
+                &[
+                    ("fromBase64", 1, u8_from_base64),
+                    ("fromHex", 1, u8_from_hex),
+                ],
+            );
+            heap.install_methods(
+                proto,
+                &[
+                    ("toBase64", 0, u8_to_base64),
+                    ("toHex", 0, u8_to_hex),
+                    ("setFromBase64", 1, u8_set_from_base64),
+                    ("setFromHex", 1, u8_set_from_hex),
+                ],
+            );
         }
 
         heap.set_global(kind.name(), JsValue::from_obj_id(ctor));
@@ -853,26 +859,25 @@ pub fn install_binary_builtins(heap: &mut Heap) {
 
     // --- Atomics ---
     let atomics = heap.alloc_object();
-    install_method(heap, atomics, "add", 3, atomics_add);
-    install_method(heap, atomics, "sub", 3, atomics_sub);
-    install_method(heap, atomics, "and", 3, atomics_and);
-    install_method(heap, atomics, "or", 3, atomics_or);
-    install_method(heap, atomics, "xor", 3, atomics_xor);
-    install_method(heap, atomics, "exchange", 3, atomics_exchange);
-    install_method(
-        heap,
+    heap.install_methods(
         atomics,
-        "compareExchange",
-        4,
-        atomics_compare_exchange,
+        &[
+            ("add", 3, atomics_add),
+            ("sub", 3, atomics_sub),
+            ("and", 3, atomics_and),
+            ("or", 3, atomics_or),
+            ("xor", 3, atomics_xor),
+            ("exchange", 3, atomics_exchange),
+            ("compareExchange", 4, atomics_compare_exchange),
+            ("load", 2, atomics_load),
+            ("store", 3, atomics_store),
+            ("isLockFree", 1, atomics_is_lock_free),
+            ("wait", 4, atomics_wait),
+            ("waitAsync", 4, atomics_wait_async),
+            ("notify", 3, atomics_notify),
+            ("pause", 0, atomics_pause),
+        ],
     );
-    install_method(heap, atomics, "load", 2, atomics_load);
-    install_method(heap, atomics, "store", 3, atomics_store);
-    install_method(heap, atomics, "isLockFree", 1, atomics_is_lock_free);
-    install_method(heap, atomics, "wait", 4, atomics_wait);
-    install_method(heap, atomics, "waitAsync", 4, atomics_wait_async);
-    install_method(heap, atomics, "notify", 3, atomics_notify);
-    install_method(heap, atomics, "pause", 0, atomics_pause);
     let at_tag = JsValue::from_str_id(heap.intern("Atomics"));
     heap.set_object_symbol_prop(atomics, sym_tag, at_tag);
     heap.set_global("Atomics", JsValue::from_obj_id(atomics));
@@ -1275,25 +1280,19 @@ fn require_data_view(heap: &Heap, this_val: JsValue) -> JsResult<ObjId> {
     Ok(oid)
 }
 
-fn dv_read_bytes<const N: usize>(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<([u8; N], bool)> {
-    let oid = require_data_view(heap, this_val)?;
-    let off = parse_byte_len(
-        heap,
-        invoker,
-        args.first().copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    let le = heap.to_boolean(args.get(1).copied().unwrap_or(JsValue::FALSE));
+#[inline(never)]
+fn dv_checked_buf_offset(
+    heap: &Heap,
+    oid: ObjId,
+    off: usize,
+    len: usize,
+) -> JsResult<(ObjId, usize)> {
     let Some(dv_len) = heap.data_view_byte_len(oid) else {
         return Err(JsError::type_error(
             "DataView buffer is detached or out of bounds",
         ));
     };
-    if off.checked_add(N).is_none_or(|end| end > dv_len) {
+    if off.checked_add(len).is_none_or(|end| end > dv_len) {
         return Err(JsError::range_error(
             "Offset is outside the bounds of the DataView",
         ));
@@ -1302,12 +1301,50 @@ fn dv_read_bytes<const N: usize>(
         Some(ExoticObject::DataView(dv)) => (dv.buffer, dv.byte_offset),
         _ => unreachable!(),
     };
+    Ok((buf_oid, base_off + off))
+}
+
+#[inline(never)]
+fn dv_read_slice(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    out: &mut [u8],
+) -> JsResult<bool> {
+    let oid = require_data_view(heap, this_val)?;
+    let off = parse_byte_len(
+        heap,
+        invoker,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let le = heap.to_boolean(args.get(1).copied().unwrap_or(JsValue::FALSE));
+    let (buf_oid, start) = dv_checked_buf_offset(heap, oid, off, out.len())?;
     let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object(buf_oid).exotic() else {
         return Err(JsError::type_error("Invalid DataView buffer"));
     };
+    out.copy_from_slice(&ab.data[start..start + out.len()]);
+    Ok(le)
+}
+
+fn dv_read_bytes<const N: usize>(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<([u8; N], bool)> {
     let mut out = [0u8; N];
-    out.copy_from_slice(&ab.data[base_off + off..base_off + off + N]);
+    let le = dv_read_slice(heap, invoker, this_val, args, &mut out)?;
     Ok((out, le))
+}
+
+#[inline(never)]
+fn dv_write_slice(heap: &mut Heap, oid: ObjId, off: usize, bytes: &[u8]) -> JsResult<JsValue> {
+    let (buf_oid, start) = dv_checked_buf_offset(heap, oid, off, bytes.len())?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf_oid).exotic_mut() {
+        ab.data[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn dv_write_at<const N: usize>(
@@ -1316,24 +1353,7 @@ fn dv_write_at<const N: usize>(
     off: usize,
     bytes: [u8; N],
 ) -> JsResult<JsValue> {
-    let Some(dv_len) = heap.data_view_byte_len(oid) else {
-        return Err(JsError::type_error(
-            "DataView buffer is detached or out of bounds",
-        ));
-    };
-    if off.checked_add(N).is_none_or(|end| end > dv_len) {
-        return Err(JsError::range_error(
-            "Offset is outside the bounds of the DataView",
-        ));
-    }
-    let (buf_oid, base_off) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::DataView(dv)) => (dv.buffer, dv.byte_offset),
-        _ => unreachable!(),
-    };
-    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf_oid).exotic_mut() {
-        ab.data[base_off + off..base_off + off + N].copy_from_slice(&bytes);
-    }
-    Ok(JsValue::UNDEFINED)
+    dv_write_slice(heap, oid, off, &bytes)
 }
 
 fn dv_set_number<const N: usize>(

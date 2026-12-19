@@ -14,6 +14,7 @@ use crate::{
 };
 
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
+#[cold]
 pub fn install_builtins(heap: &mut Heap) {
     // Global primitive constants
     heap.set_global("undefined", JsValue::UNDEFINED);
