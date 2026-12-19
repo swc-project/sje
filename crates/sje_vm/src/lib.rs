@@ -1777,9 +1777,11 @@ mod tests {
 
     #[test]
     fn iterator_includes() {
-        let out =
-            run_js("[Iterator.from([1, NaN, -0]).includes(NaN), [1].values().includes(2)].join()");
-        assert_eq!(out, "true,false");
+        let out = run_js("Iterator.from([1, NaN, -0]).includes(NaN)");
+        assert_eq!(out, "true");
+
+        let out = run_js("[1].values().includes(2)");
+        assert_eq!(out, "false");
 
         let out = run_js("[1, 2, 1].values().includes(1, 1)");
         assert_eq!(out, "true");
