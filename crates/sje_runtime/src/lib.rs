@@ -1475,6 +1475,10 @@ mod tests {
         assert!(regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯🇵"));
         assert!(!regexp_matches(r"^\p{RGI_Emoji_Flag_Sequence}$", "v", "🇯"));
 
+        assert!(regexp_matches(r"^\p{RGI_Emoji}+$", "v", &"😀".repeat(400)));
+
+        assert!(regexp_matches(r"(?<=^[\q{ab|b}]+)c", "v", "abbc"));
+
         assert!(regexp_matches(
             r"^[\p{Emoji_Keycap_Sequence}a]$",
             "v",

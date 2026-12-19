@@ -212,6 +212,19 @@ enum Node {
         body: Box<Node>,
         positive: bool,
     },
+    /// A `v`-flag class or property of strings.
+    ClassStrings(Box<ClassStrings>),
+}
+
+/// The strings and single code points of a `v`-flag class or property of strings.
+#[derive(Clone, Debug)]
+struct ClassStrings {
+    /// Strings of two or more code points, grouped by the simple case folding of their
+    /// first code point. The groups are sorted by that key, and each group is sorted
+    /// longest first.
+    groups: Vec<(u32, Vec<Box<[u32]>>)>,
+    singles: CharClassAtom,
+    has_empty: bool,
 }
 
 /// Compiled ECMAScript regular expression shared behind `Arc`.
@@ -1162,7 +1175,7 @@ impl Parser {
                         atoms: vec![atom],
                     }),
                     PropertyEscape::Strings { singles, strings } => {
-                        Ok(strings_alternation(singles, strings))
+                        Ok(class_strings(singles, strings))
                     }
                 }
             }
@@ -1378,7 +1391,7 @@ impl Parser {
                     atoms: vec![CharClassAtom::Expr(Box::new(set.chars))],
                 });
             }
-            return Ok(strings_alternation(
+            return Ok(class_strings(
                 CharClassAtom::Expr(Box::new(set.chars)),
                 set.strings,
             ));
@@ -1756,7 +1769,7 @@ fn is_deterministic(node: &Node) -> bool {
         | Node::Lookbehind { .. } => true,
         Node::Seq(items) => items.iter().all(is_deterministic),
         Node::Group { body, .. } => is_deterministic(body),
-        Node::Alt(_) | Node::Quant(_) => false,
+        Node::Alt(_) | Node::Quant(_) | Node::ClassStrings(_) => false,
     }
 }
 
@@ -1801,6 +1814,12 @@ enum ContUndo<'ast> {
 }
 
 enum Choice<'ast> {
+    /// Remaining end positions of a `Node::ClassStrings`, in reverse order of priority.
+    Ends {
+        ends: Vec<usize>,
+        cont_trail_len: usize,
+        cap_trail_len: usize,
+    },
     Alt {
         branches: &'ast [Node],
         pos: usize,
@@ -2066,6 +2085,14 @@ impl<'a> Matcher<'a> {
             Node::Alt(branches) => {
                 for br in branches {
                     if let Some(end) = self.eval(br, pos, mods, caps, reverse, cont) {
+                        return Some(end);
+                    }
+                }
+                None
+            }
+            Node::ClassStrings(set) => {
+                for end in self.class_string_ends(set, pos, mods.ignore_case, reverse) {
+                    if let Some(end) = self.run_cont(cont, end, caps, reverse) {
                         return Some(end);
                     }
                 }
@@ -2601,6 +2628,24 @@ impl<'a> Matcher<'a> {
                                 };
                             }
                         },
+                        Node::ClassStrings(set) => {
+                            let mut ends =
+                                self.class_string_ends(set, pos, mods.ignore_case, reverse);
+                            ends.reverse();
+                            match ends.pop() {
+                                None => action = BacktrackAction::Backtrack,
+                                Some(first) => {
+                                    if !ends.is_empty() {
+                                        choices.push(Choice::Ends {
+                                            ends,
+                                            cont_trail_len: cont_trail.len(),
+                                            cap_trail_len: cap_trail.len(),
+                                        });
+                                    }
+                                    action = BacktrackAction::Continue { pos: first };
+                                }
+                            }
+                        }
                         Node::Group {
                             index,
                             body,
@@ -2884,6 +2929,23 @@ impl<'a> Matcher<'a> {
                         return None;
                     };
                     match choice {
+                        Choice::Ends {
+                            mut ends,
+                            cont_trail_len,
+                            cap_trail_len,
+                        } => {
+                            unwind_cont(&mut cont_stack, &mut cont_trail, cont_trail_len);
+                            unwind_caps(caps, &mut cap_trail, cap_trail_len);
+                            let pos = ends.pop().unwrap();
+                            if !ends.is_empty() {
+                                choices.push(Choice::Ends {
+                                    ends,
+                                    cont_trail_len,
+                                    cap_trail_len,
+                                });
+                            }
+                            action = BacktrackAction::Continue { pos };
+                        }
                         Choice::Alt {
                             branches,
                             pos,
@@ -2939,6 +3001,73 @@ impl<'a> Matcher<'a> {
                 }
             }
         }
+    }
+
+    /// Returns the positions where `set` can end a match that starts at `pos`, in the
+    /// order to try them: the longest string first, then a single code point, then the
+    /// empty string.
+    fn class_string_ends(
+        &self,
+        set: &ClassStrings,
+        pos: usize,
+        ignore_case: bool,
+        reverse: bool,
+    ) -> Vec<usize> {
+        let mut ends = Vec::new();
+        let Some((next_pos, ch)) = self.step_char(pos, reverse) else {
+            if set.has_empty {
+                ends.push(pos);
+            }
+            return ends;
+        };
+        // In reverse, the strings end with `ch`, so the first code point does not select
+        // a group.
+        let groups = if reverse {
+            &set.groups[..]
+        } else {
+            let key = simple_fold(ch);
+            match set.groups.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(i) => std::slice::from_ref(&set.groups[i]),
+                Err(_) => &[],
+            }
+        };
+        let mut matched: Vec<(usize, usize)> = groups
+            .iter()
+            .flat_map(|(_, strings)| strings.iter())
+            .filter_map(|s| {
+                let end = self.match_class_string(s, pos, ignore_case, reverse)?;
+                Some((s.len(), end))
+            })
+            .collect();
+        matched.sort_by_key(|&(len, _)| std::cmp::Reverse(len));
+        ends.extend(matched.into_iter().map(|(_, end)| end));
+        ends.dedup();
+        if match_atom(&set.singles, ch, ignore_case) {
+            ends.push(next_pos);
+        }
+        if set.has_empty {
+            ends.push(pos);
+        }
+        ends
+    }
+
+    /// Matches the class string `s` at `pos` and returns the end position.
+    fn match_class_string(
+        &self,
+        s: &[u32],
+        mut pos: usize,
+        ignore_case: bool,
+        reverse: bool,
+    ) -> Option<usize> {
+        for i in 0..s.len() {
+            let target = if reverse { s[s.len() - 1 - i] } else { s[i] };
+            let (next_pos, ch) = self.step_char(pos, reverse)?;
+            if !chars_equal(ch, target, ignore_case) {
+                return None;
+            }
+            pos = next_pos;
+        }
+        Some(pos)
     }
 
     #[inline(always)]
@@ -3157,24 +3286,32 @@ fn string_property(name: &str) -> Option<PropertyEscape> {
 
 /// Builds a node that matches the longest of `strings` first, then a code point in
 /// `singles`, then the empty string if `strings` has it.
-fn strings_alternation(singles: CharClassAtom, mut strings: Vec<Vec<u32>>) -> Node {
-    strings.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let has_empty = strings.last().is_some_and(Vec::is_empty);
-    if has_empty {
-        strings.pop();
+fn class_strings(singles: CharClassAtom, mut strings: Vec<Vec<u32>>) -> Node {
+    let key = |s: &Vec<u32>| {
+        (
+            s.first().map(|&c| simple_fold(c)),
+            std::cmp::Reverse(s.len()),
+        )
+    };
+    strings.sort_by_key(key);
+    let mut groups: Vec<(u32, Vec<Box<[u32]>>)> = Vec::new();
+    let mut has_empty = false;
+    for s in strings {
+        let Some(&first) = s.first() else {
+            has_empty = true;
+            continue;
+        };
+        let key = simple_fold(first);
+        match groups.last_mut() {
+            Some((k, group)) if *k == key => group.push(s.into_boxed_slice()),
+            _ => groups.push((key, vec![s.into_boxed_slice()])),
+        }
     }
-    let mut alts: Vec<Node> = strings
-        .into_iter()
-        .map(|s| Node::Seq(s.into_iter().map(Node::Literal).collect()))
-        .collect();
-    alts.push(Node::Class {
-        negated: false,
-        atoms: vec![singles],
-    });
-    if has_empty {
-        alts.push(Node::Empty);
-    }
-    Node::Alt(alts)
+    Node::ClassStrings(Box::new(ClassStrings {
+        groups,
+        singles,
+        has_empty,
+    }))
 }
 
 /// Returns whether two class strings are equal, comparing case-insensitively when
