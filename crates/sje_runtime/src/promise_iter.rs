@@ -1,6 +1,8 @@
 //! ECMAScript Iteration protocol, ES2025 Iterator helpers, Generators,
 //! Promises, AggregateError, and FIFO microtask queue.
 
+use std::rc::Rc;
+
 use sje_value::{JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
 
 use crate::{
@@ -18,6 +20,8 @@ pub type AddEntry<'a> =
     dyn FnMut(&mut Heap, &mut dyn JsInvoker, JsValue, JsValue) -> JsResult<()> + 'a;
 
 pub use crate::exotic::IteratorRecord;
+
+mod concat;
 
 /// Creates an `{ value, done }` IteratorResult object.
 fn to_length_f64(n: f64) -> u64 {
@@ -1627,6 +1631,7 @@ impl Heap {
                     *slot = current_inner;
                 }
             },
+            IteratorHelperState::Concat { .. } => self.run_concat(invoker, oid),
         }
     }
 
@@ -1669,7 +1674,8 @@ impl IteratorHelperState {
             | Self::Filter { status, .. }
             | Self::Take { status, .. }
             | Self::Drop { status, .. }
-            | Self::FlatMap { status, .. } => status,
+            | Self::FlatMap { status, .. }
+            | Self::Concat { status, .. } => status,
             Self::Wrap { .. } => unreachable!(),
         }
     }
@@ -1677,8 +1683,15 @@ impl IteratorHelperState {
     fn complete(&mut self) {
         *self.status_mut() = GeneratorStatus::Completed;
         // Keep the inner iterator rooted until all close callbacks have returned.
-        if let Self::FlatMap { current_inner, .. } = self {
-            *current_inner = None;
+        match self {
+            Self::FlatMap { current_inner, .. } => *current_inner = None,
+            Self::Concat {
+                iterables, current, ..
+            } => {
+                *iterables = Rc::from([]);
+                *current = None;
+            }
+            _ => {}
         }
     }
 
@@ -2059,6 +2072,7 @@ fn install_iterator_builtins(heap: &mut Heap) {
     let proto_val = JsValue::from_obj_id(iter_proto);
     define_builtin_data(heap, ctor, k_proto, proto_val, false, false);
     define_builtin_method(heap, ctor, "from", 1, iterator_from);
+    define_builtin_method(heap, ctor, "concat", 0, concat::iterator_concat);
     heap.iterator_ctor = Some(ctor);
 
     let ctor_val = JsValue::from_obj_id(ctor);
@@ -2279,21 +2293,26 @@ fn iterator_helper_return(
             IteratorHelperState::Map { inner, .. }
             | IteratorHelperState::Filter { inner, .. }
             | IteratorHelperState::Take { inner, .. }
-            | IteratorHelperState::Drop { inner, .. } => (inner, None),
+            | IteratorHelperState::Drop { inner, .. } => (Some(inner), None),
             IteratorHelperState::FlatMap {
                 inner,
                 current_inner,
                 ..
-            } => (inner, current_inner),
+            } => (Some(inner), current_inner),
+            IteratorHelperState::Concat { current, .. } => (None, current),
             IteratorHelperState::Wrap { .. } => unreachable!(),
         };
         let result = if let Some(current) = current
             && let Err(err) = heap.iterator_close_normal(invoker, current.iterator)
         {
-            heap.iterator_close_on_error(invoker, inner.iterator, &err);
+            if let Some(inner) = inner {
+                heap.iterator_close_on_error(invoker, inner.iterator, &err);
+            }
             Err(err)
-        } else {
+        } else if let Some(inner) = inner {
             heap.iterator_close_normal(invoker, inner.iterator)
+        } else {
+            Ok(())
         };
         if let Some(helper) = heap.helper_state_mut(oid) {
             helper.complete();
