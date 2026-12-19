@@ -4177,6 +4177,7 @@ mod tests {
         let eh_proto = FunctionProto {
             name_str: 0,
             arity: 0,
+            length: 0,
             has_rest: false,
             is_arrow: false,
             is_generator: false,

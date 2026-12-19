@@ -884,6 +884,7 @@ mod tests {
         FunctionProto {
             name_str: 0,
             arity: 1,
+            length: 1,
             has_rest: false,
             is_arrow: false,
             is_generator: false,

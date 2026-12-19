@@ -619,6 +619,18 @@ mod tests {
 
         let out = run_js("function f(a, b) {}\nf.length = 9; f.length;");
         assert_eq!(out, "2");
+
+        let out = run_js("function f(a, b = 1, c) {}\nf.length;");
+        assert_eq!(out, "1");
+
+        let out = run_js("((a, b, ...c) => 0).length;");
+        assert_eq!(out, "2");
+
+        let out = run_js("(async function (a = 1, b) {}).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("({ set s(v = 1) {} }).__lookupSetter__('s').length;");
+        assert_eq!(out, "0");
     }
 
     #[test]
@@ -6468,6 +6480,7 @@ mod tests {
             let func = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -6495,6 +6508,7 @@ mod tests {
             let closure_proto = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -6525,6 +6539,7 @@ mod tests {
             let entry_proto = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -7299,6 +7314,7 @@ mod tests {
             FunctionProto {
                 name_str: 0,
                 arity,
+                length: arity,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,

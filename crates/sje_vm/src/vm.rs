@@ -4675,7 +4675,7 @@ impl Vm {
                     name: self.prepared.str_ids[child.name_str as usize],
                     name_slot: FnNameSlot::Builtin,
                     length_slot: FnNameSlot::Builtin,
-                    arity: child.arity,
+                    arity: child.length,
                     prototype: None,
                     prototype_writable: true,
                     bound_this,
