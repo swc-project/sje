@@ -1248,6 +1248,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "test262"
+version = "0.0.0"
+dependencies = [
+ "sje_compiler",
+ "sje_malloc",
+ "sje_runtime",
+ "sje_value",
+ "sje_vm",
+]
+
+[[package]]
 name = "tinytemplate"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
