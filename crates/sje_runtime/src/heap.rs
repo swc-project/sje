@@ -19,10 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{
-        ExoticObject, GeneratorResumeKind, IteratorHelperState, Microtask, PromiseReaction,
-        PromiseStatus,
-    },
+    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -1340,6 +1337,8 @@ pub struct BuiltinPrototypes {
     pub set_proto: ObjId,
     pub error_proto: ObjId,
     pub iterator_proto: ObjId,
+    /// Prototypes of the built-in iterator kinds, each inheriting from `iterator_proto`.
+    pub iterator_kind_protos: IteratorKindProtos,
     pub async_iterator_proto: ObjId,
     pub generator_proto: ObjId,
     pub async_generator_proto: ObjId,
@@ -1420,6 +1419,48 @@ pub struct NativeRootFrame {
     pub len: usize,
 }
 
+/// Prototypes of the built-in iterator kinds (`%ArrayIteratorPrototype%` and so on).
+#[derive(Clone, Copy, Debug)]
+pub struct IteratorKindProtos {
+    pub array: ObjId,
+    pub string: ObjId,
+    pub map: ObjId,
+    pub set: ObjId,
+    pub regexp_string: ObjId,
+    /// `%IteratorHelperPrototype%`.
+    pub helper: ObjId,
+    /// `%WrapForValidIteratorPrototype%`.
+    pub wrap: ObjId,
+}
+
+impl IteratorKindProtos {
+    /// Returns all prototypes, for GC rooting.
+    pub fn all(&self) -> [ObjId; 7] {
+        [
+            self.array,
+            self.string,
+            self.map,
+            self.set,
+            self.regexp_string,
+            self.helper,
+            self.wrap,
+        ]
+    }
+}
+
+/// Original `next` methods of the built-in iterator prototypes, in the order of
+/// [`IteratorKindProtos`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IteratorKindNextFns {
+    pub array: Option<NativeFnId>,
+    pub string: Option<NativeFnId>,
+    pub map: Option<NativeFnId>,
+    pub set: Option<NativeFnId>,
+    pub regexp_string: Option<NativeFnId>,
+    pub helper: Option<NativeFnId>,
+    pub wrap: Option<NativeFnId>,
+}
+
 /// Original built-in iterator method IDs used to guard fast-path iteration.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinIterFns {
@@ -1427,7 +1468,7 @@ pub struct BuiltinIterFns {
     pub str_iter: Option<NativeFnId>,
     pub map_entries: Option<NativeFnId>,
     pub set_values: Option<NativeFnId>,
-    pub builtin_iter_next: Option<NativeFnId>,
+    pub next_fns: IteratorKindNextFns,
     pub next_key: Option<StrId>,
 }
 
@@ -1497,6 +1538,8 @@ pub struct Heap {
     pub well_known: WellKnownStrings,
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
+    /// The abstract `Iterator` constructor, which only subclasses can construct.
+    pub iterator_ctor: Option<ObjId>,
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
@@ -1647,6 +1690,15 @@ impl Heap {
         let native_error_protos =
             [(); NATIVE_ERROR_NAMES.len()].map(|()| alloc_proto(Some(error_proto)));
         let iterator_proto = alloc_proto(Some(object_proto));
+        let iterator_kind_protos = IteratorKindProtos {
+            array: alloc_proto(Some(iterator_proto)),
+            string: alloc_proto(Some(iterator_proto)),
+            map: alloc_proto(Some(iterator_proto)),
+            set: alloc_proto(Some(iterator_proto)),
+            regexp_string: alloc_proto(Some(iterator_proto)),
+            helper: alloc_proto(Some(iterator_proto)),
+            wrap: alloc_proto(Some(iterator_proto)),
+        };
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
         let async_generator_proto = alloc_proto(Some(async_iterator_proto));
@@ -1753,6 +1805,7 @@ impl Heap {
                 set_proto,
                 error_proto,
                 iterator_proto,
+                iterator_kind_protos,
                 async_iterator_proto,
                 generator_proto,
                 async_generator_proto,
@@ -1772,6 +1825,7 @@ impl Heap {
                 native_error_protos,
             },
             object_ctor: None,
+            iterator_ctor: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
             array_ctor: None,
@@ -5116,6 +5170,9 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.error_proto));
         worklist.push(JsValue::from_obj_id(self.protos.iterator_proto));
+        for p in self.protos.iterator_kind_protos.all() {
+            worklist.push(JsValue::from_obj_id(p));
+        }
         worklist.push(JsValue::from_obj_id(self.protos.async_iterator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
@@ -5147,7 +5204,7 @@ impl Heap {
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
-        if let Some(oid) = self.object_ctor {
+        for oid in [self.object_ctor, self.iterator_ctor].into_iter().flatten() {
             worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.array_ctor {
@@ -5352,34 +5409,9 @@ impl Heap {
                                     ExoticObject::SetIterator { target, .. } => {
                                         worklist.push(JsValue::from_set_id(*target));
                                     }
-                                    ExoticObject::IteratorHelper(h) => match h.as_ref() {
-                                        IteratorHelperState::Map {
-                                            inner, callback, ..
-                                        }
-                                        | IteratorHelperState::Filter {
-                                            inner, callback, ..
-                                        } => {
-                                            worklist.push(*inner);
-                                            worklist.push(*callback);
-                                        }
-                                        IteratorHelperState::Take { inner, .. }
-                                        | IteratorHelperState::Drop { inner, .. }
-                                        | IteratorHelperState::Wrap { inner, .. } => {
-                                            worklist.push(*inner);
-                                        }
-                                        IteratorHelperState::FlatMap {
-                                            inner,
-                                            callback,
-                                            current_inner,
-                                            ..
-                                        } => {
-                                            worklist.push(*inner);
-                                            worklist.push(*callback);
-                                            if let Some(ci) = current_inner {
-                                                worklist.push(*ci);
-                                            }
-                                        }
-                                    },
+                                    ExoticObject::IteratorHelper(h) => {
+                                        h.trace(&mut worklist);
+                                    }
                                     ExoticObject::PromiseResolver {
                                         promise_id,
                                         already_resolved,
