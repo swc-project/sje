@@ -1142,6 +1142,9 @@ mod tests {
 
         let out = run_js("function f() { let a = 1; a *= (a = 5); return a; }\nf();");
         assert_eq!(out, "5");
+
+        let out = run_js("function f(a, b = 0) { return a.concat(a = [2]).join(); }\nf([1]);");
+        assert_eq!(out, "1,2");
     }
 
     #[test]

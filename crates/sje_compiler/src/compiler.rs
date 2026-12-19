@@ -8378,7 +8378,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
             let save = self.cur().next_reg;
-            let obj_reg = self.compile_operand(mem.object(self.ast))?;
+            let mut obj_reg = self.compile_operand(mem.object(self.ast))?;
+            if obj_reg < save
+                && args.iter().any(|id| {
+                    match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
+                        ArgumentData::Expr(e) => self.expr_may_write_local_reg(e),
+                        ArgumentData::SpreadElement(_) => true,
+                    }
+                })
+            {
+                // `obj_reg` is the live register of a local. Copy its value so that a write to
+                // the local in an argument, as in `a.concat(a = [2])`, does not change the
+                // receiver.
+                let copy = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::Move {
+                    dst: copy,
+                    src: obj_reg,
+                });
+                obj_reg = copy;
+            }
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
             for (i, id) in args.iter().enumerate() {

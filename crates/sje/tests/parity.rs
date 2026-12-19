@@ -299,6 +299,12 @@ fn executable() {
     );
 
     check(
+        "method_receiver_operand_write",
+        "function f(a, b = 0) { return a.concat(a = [2]).join(); }\nconsole.log(f([1]));",
+        "1,2\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",
