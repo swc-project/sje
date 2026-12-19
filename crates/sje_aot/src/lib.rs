@@ -3467,8 +3467,9 @@ mod tests {
         assert_eq!(vm, "undefined,7,8,11,12");
         assert_eq!(vm, aot);
 
-        let (err, unlinked) =
-            run_native_aot_err("function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);");
+        let (err, unlinked) = run_native_aot_err(
+            "'use strict';\nfunction Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);",
+        );
         assert!(matches!(
             err,
             JsError::Runtime {
@@ -3477,6 +3478,12 @@ mod tests {
             }
         ));
         assert!(unlinked);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint(1, 2);\n[globalThis.x, globalThis.y].join(',');",
+        );
+        assert_eq!(vm, "1,2");
+        assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
             "function Ctor(x, y) { this.x = x; this.y = y; }\nlet seen = [];\nObject.defineProperty(Ctor.prototype, 'x', { set(v) { seen.push(v); this._x = v * 2; }, get() { return this._x; }, configurable: true });\nconst a = new Ctor(5, 6); const b = new Ctor(9, 10);\n[a.x, a.y, b.x, b.y, seen.join(':'), a.hasOwnProperty('x')].join(',');",
@@ -4170,6 +4177,7 @@ mod tests {
         let eh_proto = FunctionProto {
             name_str: 0,
             arity: 0,
+            length: 0,
             has_rest: false,
             is_arrow: false,
             is_generator: false,

@@ -434,9 +434,6 @@ mod tests {
         let out = run_js("var t = Symbol();\n({ [t]: () => {} })[t].name;");
         assert_eq!(out, "");
 
-        let out = run_js("({ __proto__: function () {} }).__proto__.name;");
-        assert_eq!(out, "");
-
         let out = run_js("({ [Symbol.iterator]() {} })[Symbol.iterator].name;");
         assert_eq!(out, "[Symbol.iterator]");
 
@@ -619,6 +616,18 @@ mod tests {
 
         let out = run_js("function f(a, b) {}\nf.length = 9; f.length;");
         assert_eq!(out, "2");
+
+        let out = run_js("function f(a, b = 1, c) {}\nf.length;");
+        assert_eq!(out, "1");
+
+        let out = run_js("((a, b, ...c) => 0).length;");
+        assert_eq!(out, "2");
+
+        let out = run_js("(async function (a = 1, b) {}).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("({ set s(v = 1) {} }).__lookupSetter__('s').length;");
+        assert_eq!(out, "0");
     }
 
     #[test]
@@ -1749,6 +1758,35 @@ mod tests {
     }
 
     #[test]
+    fn iterator_chunking() {
+        let out = run_js("Iterator.from([1, 2, 3, 4, 5]).chunks(2).toArray().join('|')");
+        assert_eq!(out, "1,2|3,4|5");
+
+        let out = run_js("Iterator.from([1, 2, 3]).windows(2).toArray().join('|')");
+        assert_eq!(out, "1,2|2,3");
+
+        let out = run_js("Iterator.from([1]).windows(2).toArray().length");
+        assert_eq!(out, "0");
+
+        let out = run_js("Iterator.from([1]).windows(2, 'allow-partial').toArray().join('|')");
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name("Iterator.from([1]).chunks('2')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Iterator.from([1]).windows(0)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Iterator.from([1]).windows(1, 'partial')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let closed = 0; const src = { i: 0, next() { return this.i < 3 ? { value: this.i++, done: false } : { done: true }; }, return() { closed++; return {}; } }; const it = Iterator.prototype.chunks.call(src, 2); it.next(); it.next(); it.return(); closed",
+        );
+        assert_eq!(out, "0");
+    }
+
+    #[test]
     fn iterator_concat() {
         let out =
             run_js("Iterator.concat([1, 2], new Set([3]), [], 'ab'.split('')).toArray().join()");
@@ -2778,6 +2816,27 @@ mod tests {
 
         let out = run_js("({ x: 1 }).__lookupGetter__('x')");
         assert_eq!(out, "undefined");
+
+        let out = run_js("({ __proto__: Array.prototype }) instanceof Array");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf({ '__proto__': null }) === null");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = { __proto__: 1 };\n[Object.getPrototypeOf(o) === Object.prototype, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const __proto__ = 1;\nconst o = { __proto__ };\n[o.__proto__, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js(
+            "const o = { ['__proto__']: 1 };\n[o.__proto__, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "1,true");
     }
 
     #[test]
@@ -4133,6 +4192,59 @@ mod tests {
         let key = heap.intern("default");
         let value = heap.get_object_prop(ns, key);
         Ok(heap.value_to_string(value))
+    }
+
+    #[test]
+    fn this_binding() {
+        let out = run_js("function f() { return this; }\nf() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return this; }\nf.call(null) === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Function('return this')() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return () => this; }\nf()() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function* g() { yield this; yield this; }\nconst it = g();\n[it.next().value === globalThis, it.next().value === globalThis].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const o = { f() { return this; } };\nconst f = o.f;\n[o.f() === o, f() === globalThis].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js("const o = { m() { return eval('this'); } };\no.m() === o;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return eval('this'); }\nf() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { 'use strict'; return eval('this'); }\nf() === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { 'use strict'; return this; }\ntypeof f();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("Function('\"use strict\"; return this')() === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js("'use strict';\nfunction f() { return this; }\nf() === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function f() { 'use strict'; return function () { return this; }; }\nf()() === undefined;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class C { static m() { return function () { return this; }; } }\nC.m()() === undefined;",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]
@@ -6451,6 +6563,7 @@ mod tests {
             let func = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -6478,6 +6591,7 @@ mod tests {
             let closure_proto = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -6508,6 +6622,7 @@ mod tests {
             let entry_proto = FunctionProto {
                 name_str: 0,
                 arity: 0,
+                length: 0,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
@@ -7282,6 +7397,7 @@ mod tests {
             FunctionProto {
                 name_str: 0,
                 arity,
+                length: arity,
                 has_rest: false,
                 is_arrow: false,
                 is_generator: false,
