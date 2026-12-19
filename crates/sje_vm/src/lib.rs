@@ -1136,6 +1136,12 @@ mod tests {
 
         let out = run_js("function f() { let a = 1; return a + (a = 5); }\nf();");
         assert_eq!(out, "6");
+
+        let out = run_js("function f(a, b = 0) { return a += (a = 2); }\nf(1);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f() { let a = 1; a *= (a = 5); return a; }\nf();");
+        assert_eq!(out, "5");
     }
 
     #[test]

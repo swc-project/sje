@@ -7545,8 +7545,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 let save = self.cur().next_reg;
+                // Use the live register of a local only when the right operand cannot write
+                // it. Otherwise `a += (a = 2)` would add to the new value of `a`.
                 let lhs = if self.cur().inner_with_count(name) == 0
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+                    && !self.expr_may_write_local_reg(right)
                 {
                     r
                 } else {

@@ -293,6 +293,12 @@ fn executable() {
     );
 
     check(
+        "compound_assignment_operand_write",
+        "function f(a, b = 0) { return a += (a = 2); }\nfunction g() { let n = 1; n *= (n = 5); return n; }\nconsole.log(f(1), g());",
+        "3 5\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",
