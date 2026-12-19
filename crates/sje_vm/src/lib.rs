@@ -2612,6 +2612,9 @@ mod tests {
         let out = run_js("try { null.x; } catch (e) { Object.keys(e).length; }");
         assert_eq!(out, "0");
 
+        let out = run_js("try { null.x; } catch (e) { typeof e.stack; }");
+        assert_eq!(out, "string");
+
         let out =
             run_js("Promise.any([]).catch((e) => console.log(e.constructor === AggregateError));");
         assert_eq!(out, "true");

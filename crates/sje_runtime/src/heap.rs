@@ -3196,9 +3196,15 @@ impl Heap {
     }
 
     /// Converts a native runtime error into the error object that JavaScript code sees.
+    /// The error has an own non-enumerable `stack` string. It is empty because the engine
+    /// does not capture stack frames.
     pub fn runtime_error_value(&mut self, kind: &str, message: String) -> JsValue {
         let msg = self.alloc_string(message);
-        JsValue::from_obj_id(self.alloc_error_object(kind, Some(msg)))
+        let obj = self.alloc_error_object(kind, Some(msg));
+        let k_stack = self.well_known.stack;
+        let empty = JsValue::from_str_id(self.well_known.empty);
+        self.define_non_enumerable_prop(obj, k_stack, empty);
+        JsValue::from_obj_id(obj)
     }
 
     /// Defines an own writable, non-enumerable, configurable data property on an object that
