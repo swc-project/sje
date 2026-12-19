@@ -2,8 +2,10 @@
 //! including inline array/shape-IC fast paths and unboxed `i32` specialization
 //! for pure numeric functions.
 
+#[cfg(debug_assertions)]
+use std::cell::Cell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     fmt::Write,
     sync::{Arc, OnceLock},
 };
