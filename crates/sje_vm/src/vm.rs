@@ -34,14 +34,14 @@ use crate::packed::{
     OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM,
     OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM,
     OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
-    lower_function,
+    compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
-/// Unified inline cache state stored per IC site in [`PreparedModule::vm_ics`],
+/// Unified inline cache state stored per IC site in [`PreparedModule`],
 /// shared by the VM and `sje_aot` runtime helpers while keeping
-/// `#[repr(C)] ShapeIc` in [`PreparedModule::ics`] unchanged for inline
-/// machine-code access in `sje_aot`.
+/// `#[repr(C)] ShapeIc` tables unchanged for inline machine-code access in
+/// `sje_aot`.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum VmIc {
     #[default]
@@ -70,20 +70,32 @@ pub enum VmIc {
 pub struct PreparedFuncMeta {
     pub num_regs: u16,
     pub arity: u16,
+    pub init_regs: u16,
     pub is_simple: bool,
+    pub needs_reg_init: bool,
 }
 
 impl PreparedFuncMeta {
     #[inline]
     fn from_proto(proto: &FunctionProto) -> Self {
+        let is_simple = !proto.has_rest
+            && !proto.is_generator
+            && !proto.is_async
+            && proto.num_local_cells == 0
+            && !proto.uses_arguments
+            && proto.arity <= proto.num_regs;
+        let needs_reg_init = compute_needs_reg_init(proto, is_simple);
+        let init_regs = if needs_reg_init {
+            proto.num_regs
+        } else {
+            proto.arity
+        };
         Self {
             num_regs: proto.num_regs,
             arity: proto.arity,
-            is_simple: !proto.has_rest
-                && !proto.is_generator
-                && !proto.is_async
-                && proto.num_local_cells == 0
-                && !proto.uses_arguments,
+            init_regs,
+            is_simple,
+            needs_reg_init,
         }
     }
 }
@@ -91,21 +103,53 @@ impl PreparedFuncMeta {
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
+///
+/// The backing tables are crate-private so external callers cannot shrink or
+/// replace validated bytecode tables after preparation.
 pub struct PreparedModule {
-    pub module: CompiledModule,
-    pub str_ids: Vec<StrId>,
-    pub consts: Vec<JsValue>,
-    pub ics: Vec<Vec<ShapeIc>>,
-    pub vm_ics: Vec<Vec<VmIc>>,
-    pub func_meta: Vec<PreparedFuncMeta>,
+    pub(crate) module: CompiledModule,
+    pub(crate) str_ids: Vec<StrId>,
+    pub(crate) consts: Vec<JsValue>,
+    pub(crate) ics: Vec<Vec<ShapeIc>>,
+    pub(crate) vm_ics: Vec<Vec<VmIc>>,
+    pub(crate) func_meta: Vec<PreparedFuncMeta>,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub global_cache: Vec<(u64, JsValue)>,
-    pub template_cache: Vec<JsValue>,
-    pub call_key: StrId,
-    pub construct_key: StrId,
+    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) template_cache: Vec<JsValue>,
+    pub(crate) call_key: StrId,
+    pub(crate) construct_key: StrId,
 }
 
 impl PreparedModule {
+    /// Returns the underlying compiled bytecode module.
+    #[inline]
+    pub fn module(&self) -> &CompiledModule {
+        &self.module
+    }
+
+    /// Returns the pre-interned string ID table.
+    #[inline]
+    pub fn str_ids(&self) -> &[StrId] {
+        &self.str_ids
+    }
+
+    /// Returns the materialized constant pool.
+    #[inline]
+    pub fn consts(&self) -> &[JsValue] {
+        &self.consts
+    }
+
+    /// Returns the per-name global lookup cache.
+    #[inline]
+    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+        &self.global_cache
+    }
+
+    /// Returns the VM inline cache slice for `proto_id`.
+    #[inline]
+    pub fn vm_ics(&self, proto_id: usize) -> &[VmIc] {
+        &self.vm_ics[proto_id]
+    }
     /// Interns all module strings, lowers per-function 8-byte bytecode, and
     /// materializes constants onto `heap`.
     pub fn prepare(module: CompiledModule, heap: &mut Heap) -> Self {
@@ -145,15 +189,19 @@ impl PreparedModule {
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
         let consts_len = consts.len();
+        let funcs_len = module.functions.len();
         let packed_code: Vec<Vec<PackedInstr>> = module
             .functions
             .iter()
             .enumerate()
             .map(|(idx, f)| {
+                let meta = func_meta[idx];
                 lower_function(
                     f,
                     idx as u32,
-                    func_meta[idx].is_simple,
+                    meta.is_simple,
+                    meta.init_regs,
+                    funcs_len,
                     &str_ids,
                     consts_len,
                     length_key,
@@ -254,7 +302,11 @@ fn ensure_regs_len(regs_vec: &mut Vec<JsValue>, new_top: usize) {
 
 #[inline(always)]
 fn reg_window(regs_vec: &mut [JsValue], base: usize) -> &mut [JsValue; REG_WINDOW] {
-    (&mut regs_vec[base..base + REG_WINDOW]).try_into().unwrap()
+    debug_assert!(base + REG_WINDOW <= regs_vec.len());
+    // SAFETY: Every active frame satisfies `base + REG_WINDOW <= regs_vec.len()`
+    // via `Vm::new` (`INITIAL_REGS_LEN = 512`) and `ensure_regs_len`, and
+    // `regs_vec` never shrinks.
+    unsafe { &mut *(regs_vec.as_mut_ptr().add(base) as *mut [JsValue; REG_WINDOW]) }
 }
 
 #[cold]
@@ -265,6 +317,7 @@ fn push_simple_regs_slow(
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
+    init_regs: usize,
 ) -> usize {
     let new_base = *regs_top;
     let new_top = new_base + num_regs;
@@ -273,8 +326,8 @@ fn push_simple_regs_slow(
     if copy_n > 0 {
         regs_vec.copy_within(caller_args_start..caller_args_start + copy_n, new_base);
     }
-    if num_regs > copy_n {
-        regs_vec[new_base + copy_n..new_top].fill(JsValue::UNDEFINED);
+    if init_regs > copy_n {
+        regs_vec[new_base + copy_n..new_base + init_regs].fill(JsValue::UNDEFINED);
     }
     new_base
 }
@@ -286,43 +339,47 @@ fn push_simple_regs<'a>(
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
+    init_regs: usize,
 ) -> (usize, &'a mut [JsValue; REG_WINDOW]) {
-    debug_assert!(copy_n <= num_regs);
+    debug_assert!(copy_n <= init_regs && init_regs <= num_regs);
     let new_base = *regs_top;
     let new_top = new_base + num_regs;
     let required = new_top + REG_WINDOW;
     if required <= regs_vec.len() && copy_n <= 2 {
+        debug_assert!(copy_n == 0 || caller_args_start + copy_n <= new_base);
         *regs_top = new_top;
-        let all = &mut regs_vec[..required];
-        match copy_n {
-            0 => {
-                if num_regs > 0 {
-                    all[new_base..new_top].fill(JsValue::UNDEFINED);
+        let ptr = regs_vec.as_mut_ptr();
+        // SAFETY: `required = new_top + REG_WINDOW <= regs_vec.len()`,
+        // `caller_args_start + copy_n <= new_base` when `copy_n > 0`, and
+        // `copy_n <= init_regs <= num_regs`, so every read/write and the
+        // returned `[JsValue; REG_WINDOW]` window are strictly in bounds.
+        unsafe {
+            match copy_n {
+                0 => {}
+                1 => {
+                    *ptr.add(new_base) = *ptr.add(caller_args_start);
+                }
+                _ => {
+                    *ptr.add(new_base) = *ptr.add(caller_args_start);
+                    *ptr.add(new_base + 1) = *ptr.add(caller_args_start + 1);
                 }
             }
-            1 => {
-                let a0 = all[caller_args_start];
-                all[new_base] = a0;
-                if num_regs > 1 {
-                    all[new_base + 1..new_top].fill(JsValue::UNDEFINED);
-                }
+            if init_regs > copy_n {
+                std::slice::from_raw_parts_mut(ptr.add(new_base + copy_n), init_regs - copy_n)
+                    .fill(JsValue::UNDEFINED);
             }
-            _ => {
-                let a0 = all[caller_args_start];
-                let a1 = all[caller_args_start + 1];
-                all[new_base] = a0;
-                all[new_base + 1] = a1;
-                if num_regs > 2 {
-                    all[new_base + 2..new_top].fill(JsValue::UNDEFINED);
-                }
-            }
+            let win = &mut *(ptr.add(new_base) as *mut [JsValue; REG_WINDOW]);
+            (new_base, win)
         }
-        let win = (&mut all[new_base..new_base + REG_WINDOW])
-            .try_into()
-            .unwrap();
-        (new_base, win)
     } else {
-        let base = push_simple_regs_slow(regs_vec, regs_top, caller_args_start, copy_n, num_regs);
+        let base = push_simple_regs_slow(
+            regs_vec,
+            regs_top,
+            caller_args_start,
+            copy_n,
+            num_regs,
+            init_regs,
+        );
         (base, reg_window(regs_vec, base))
     }
 }
@@ -454,10 +511,11 @@ enum ModuleEvalState {
 
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
-    pub prepared: PreparedModule,
+    pub(crate) prepared: PreparedModule,
     script_referrer: Option<String>,
     regs: Vec<JsValue>,
     regs_top: usize,
+    last_gc_collections: usize,
     frames: Vec<CallFrame>,
     rare_frames: Vec<FrameRareData>,
     module_cache: HashMap<String, ObjId>,
@@ -491,6 +549,7 @@ impl Vm {
             script_referrer: None,
             regs,
             regs_top: 0,
+            last_gc_collections: heap.gc_collections,
             frames: Vec::with_capacity(128),
             rare_frames: Vec::new(),
             module_cache: HashMap::new(),
@@ -501,6 +560,53 @@ impl Vm {
             module_stack: Vec::new(),
             temp_roots: Vec::new(),
             module_states: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn scrub_unused_regs(&mut self) {
+        self.regs[self.regs_top..].fill(JsValue::UNDEFINED);
+    }
+
+    /// Returns a read-only view of the prepared bytecode tables.
+    #[inline]
+    pub fn prepared(&self) -> &PreparedModule {
+        &self.prepared
+    }
+
+    /// Returns a fixed-length mutable slice of the global lookup cache.
+    #[inline]
+    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+        &mut self.prepared.global_cache
+    }
+
+    /// Returns fixed-length mutable slices of the AOT and VM IC tables for `proto_id`.
+    #[inline]
+    pub fn ic_slots_mut(&mut self, proto_id: usize) -> (&mut [ShapeIc], &mut [VmIc]) {
+        (
+            &mut self.prepared.ics[proto_id],
+            &mut self.prepared.vm_ics[proto_id],
+        )
+    }
+
+    /// Returns a fixed-length mutable slice of the VM IC table for `proto_id`.
+    #[inline]
+    pub fn vm_ics_mut(&mut self, proto_id: usize) -> &mut [VmIc] {
+        &mut self.prepared.vm_ics[proto_id]
+    }
+
+    /// Returns mutable base pointers to each function's inline `ShapeIc` table.
+    #[inline]
+    pub fn ic_table_ptrs(&mut self) -> Vec<*mut ShapeIc> {
+        self.prepared.ics.iter_mut().map(Vec::as_mut_ptr).collect()
+    }
+
+    #[inline]
+    fn sync_gc_epoch(&mut self, heap: &Heap) {
+        if self.last_gc_collections != heap.gc_collections {
+            cold_path();
+            self.scrub_unused_regs();
+            self.last_gc_collections = heap.gc_collections;
         }
     }
 
@@ -935,13 +1041,16 @@ impl Vm {
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
         let consts_len = self.prepared.consts.len();
+        let funcs_len = self.prepared.func_meta.len();
         for (local_idx, func) in module.functions.iter().enumerate() {
             let cur_proto_id = fn_off + local_idx as u32;
-            let cur_is_simple = self.prepared.func_meta[cur_proto_id as usize].is_simple;
+            let meta = self.prepared.func_meta[cur_proto_id as usize];
             self.prepared.packed_code.push(lower_function(
                 func,
                 cur_proto_id,
-                cur_is_simple,
+                meta.is_simple,
+                meta.init_regs,
+                funcs_len,
                 &self.prepared.str_ids,
                 consts_len,
                 length_key,
@@ -1612,6 +1721,9 @@ impl Vm {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
         }
+        if let Some(dst) = ret_dst {
+            assert!(dst < self.regs.len());
+        }
         let proto = &self.prepared.module.functions[proto_id as usize];
         let base = self.regs_top;
         let num_regs = proto.num_regs as usize;
@@ -1744,16 +1856,24 @@ impl Vm {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
         }
+        self.sync_gc_epoch(heap);
         let meta = self.prepared.func_meta[proto_id as usize];
         let num_regs = meta.num_regs as usize;
         let arity = meta.arity as usize;
-        let copy_n = argc.min(arity);
+        let copy_n = argc.min(arity).min(num_regs);
+        if copy_n > 0 {
+            assert!(caller_args_start + copy_n <= self.regs_top);
+        }
+        if let Some(dst) = ret_dst {
+            assert!(dst < self.regs.len());
+        }
         let (base, _) = push_simple_regs(
             &mut self.regs,
             &mut self.regs_top,
             caller_args_start,
             copy_n,
             num_regs,
+            meta.init_regs as usize,
         );
 
         let rare_idx = if meta.is_simple && module_exports.is_none() {
@@ -2006,9 +2126,10 @@ impl Vm {
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
         'frame: loop {
+            self.sync_gc_epoch(heap);
             let mut frame_idx = self.frames.len() - 1;
             let (mut proto_id, mut base, mut pc) = {
-                let f = self.frames[frame_idx];
+                let f = &self.frames[frame_idx];
                 (f.proto_id as usize, f.base as usize, f.pc as usize)
             };
 
@@ -2018,19 +2139,30 @@ impl Vm {
                 let rare_frames = &mut self.rare_frames;
                 let regs_vec = &mut self.regs;
                 let regs_top = &mut self.regs_top;
-                let mut code = prepared.packed_code[proto_id].as_slice();
-                let mut vm_ics = prepared.vm_ics[proto_id].as_slice();
+                let code_slice = prepared.packed_code[proto_id].as_slice();
+                assert!(pc < code_slice.len());
+                let mut code_ptr = code_slice.as_ptr();
+                let mut vm_ics_ptr = prepared.vm_ics[proto_id].as_ptr();
                 let mut regs: &mut [JsValue; REG_WINDOW] = reg_window(regs_vec, base);
 
                 loop {
                     heap.before_instruction()?;
-                    let instr = code[pc];
+                    debug_assert!(pc < prepared.packed_code[proto_id].len());
+                    // SAFETY: `pc < packed_code[proto_id].len()` holds on entry
+                    // (asserted above), across packed jumps (`target < code.len()`),
+                    // sequential advance (stopped by trailing `OP_ORIG` sentinel at
+                    // `code.len()`), calls (`pc = 0 < len >= 1`), and returns
+                    // (saved `pc <= code.len()`).
+                    let instr = unsafe { *code_ptr.add(pc) };
                     pc += 1;
 
                     match instr.op() {
                         OP_NOP => {}
                         OP_LOAD_CONST => {
-                            regs[instr.a() as usize] = prepared.consts[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.consts.len());
+                            // SAFETY: `lower_single` verified `idx < consts_len` and `consts` only grows.
+                            regs[instr.a() as usize] =
+                                unsafe { *prepared.consts.get_unchecked(instr.d() as usize) };
                         }
                         OP_LOAD_INT => {
                             regs[instr.a() as usize] = JsValue::from_i32(instr.d_i32());
@@ -2048,13 +2180,20 @@ impl Vm {
                             regs[instr.a() as usize] = JsValue::FALSE;
                         }
                         OP_LOAD_THIS => {
-                            regs[instr.a() as usize] = frames[frame_idx].this_val;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            regs[instr.a() as usize] =
+                                unsafe { frames.get_unchecked(frame_idx).this_val };
                         }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
                         OP_GET_GLOBAL => {
-                            let entry = prepared.global_cache[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.global_cache.len());
+                            // SAFETY: `lower_single` verified `name < str_len`, and
+                            // `global_cache.len() == str_ids.len()` only grows.
+                            let entry =
+                                unsafe { *prepared.global_cache.get_unchecked(instr.d() as usize) };
                             if entry.0 == heap.globals_version {
                                 regs[instr.a() as usize] = entry.1;
                             } else {
@@ -2062,31 +2201,42 @@ impl Vm {
                             }
                         }
                         OP_SET_GLOBAL => {
-                            let key = prepared.str_ids[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.str_ids.len());
+                            // SAFETY: `lower_single` verified `name < str_len` and `str_ids` only grows.
+                            let key =
+                                unsafe { *prepared.str_ids.get_unchecked(instr.d() as usize) };
                             let val = regs[instr.a() as usize];
                             heap.set_global_by_id(key, val);
                         }
                         OP_GET_LOCAL_CELL => {
-                            let ridx = frames[frame_idx].rare_idx;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
                             debug_assert_ne!(ridx, NONE_U32);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             regs[instr.a() as usize] = heap.get_upvalue(uid);
                         }
                         OP_SET_LOCAL_CELL => {
-                            let ridx = frames[frame_idx].rare_idx;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
                             debug_assert_ne!(ridx, NONE_U32);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             let val = regs[instr.a() as usize];
                             heap.set_upvalue(uid, val);
                         }
                         OP_GET_UPVAL => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             let uid = heap.get_closure(FuncId(cid)).upvalues[instr.d() as usize];
                             regs[instr.a() as usize] = heap.get_upvalue(uid);
                         }
                         OP_SET_UPVAL => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             let uid = heap.get_closure(FuncId(cid)).upvalues[instr.d() as usize];
                             let val = regs[instr.a() as usize];
@@ -2620,9 +2770,13 @@ impl Vm {
                         OP_GET_PROP => {
                             let target = regs[instr.b() as usize];
                             if let Some(oid) = target.as_obj_id() {
-                                if let Some(val) =
-                                    vm_ics[instr.d() as usize].get_prop_fast(heap, oid)
-                                {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if let Some(val) = unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize)).get_prop_fast(heap, oid)
+                                } {
                                     regs[instr.a() as usize] = val;
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -2640,9 +2794,13 @@ impl Vm {
                                 regs[instr.a() as usize] =
                                     from_usize_len(heap.get_string(sid).utf16_len());
                             } else if let Some(oid) = target.as_obj_id() {
-                                if let Some(val) =
-                                    vm_ics[instr.d() as usize].get_prop_fast(heap, oid)
-                                {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if let Some(val) = unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize)).get_prop_fast(heap, oid)
+                                } {
                                     regs[instr.a() as usize] = val;
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -2654,12 +2812,19 @@ impl Vm {
                         OP_SET_PROP => {
                             let target = regs[instr.a() as usize];
                             let v = regs[instr.b() as usize];
-                            if let Some(oid) = target.as_obj_id()
-                                && vm_ics[instr.d() as usize].set_prop_fast(heap, oid, v)
-                            {
-                            } else {
-                                break InnerExit::Slow((pc - 1) as u32);
+                            if let Some(oid) = target.as_obj_id() {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize))
+                                        .set_prop_fast(heap, oid, v)
+                                } {
+                                    continue;
+                                }
                             }
+                            break InnerExit::Slow((pc - 1) as u32);
                         }
                         OP_GET_ELEM => {
                             let target = regs[instr.b() as usize];
@@ -2703,7 +2868,10 @@ impl Vm {
                         OP_DEFINE_OWN_PROP => {
                             let target = regs[instr.a() as usize];
                             let v = regs[instr.b() as usize];
-                            let key = prepared.str_ids[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.str_ids.len());
+                            // SAFETY: `lower_single` verified `key < str_len` and `str_ids` only grows.
+                            let key =
+                                unsafe { *prepared.str_ids.get_unchecked(instr.d() as usize) };
                             if !vm_define_own_prop_fast(heap, target, key, v) {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -2713,7 +2881,9 @@ impl Vm {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = instr.c() as usize;
-                                let num_regs = instr.d() as usize;
+                                let d = instr.d();
+                                let num_regs = (d & 0xffff) as usize;
+                                let init_regs = (d >> 16) as usize;
                                 heap.before_push_frame(frames.len())?;
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
@@ -2721,8 +2891,11 @@ impl Vm {
                                     caller_args_start,
                                     copy_n,
                                     num_regs,
+                                    init_regs,
                                 );
-                                frames[frame_idx].pc = pc as u32;
+                                debug_assert_eq!(frame_idx + 1, frames.len());
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                 frames.push(CallFrame {
                                     proto_id: proto_id as u32,
                                     closure_id: NONE_U32,
@@ -2733,7 +2906,7 @@ impl Vm {
                                     rare_idx: NONE_U32,
                                     this_val: JsValue::UNDEFINED,
                                 });
-                                frame_idx = frames.len() - 1;
+                                frame_idx += 1;
                                 base = new_base;
                                 pc = 0;
                                 regs = new_regs;
@@ -2744,7 +2917,11 @@ impl Vm {
                         }
                         OP_CALL_KNOWN => {
                             let target_proto = instr.d();
-                            let meta = prepared.func_meta[target_proto as usize];
+                            debug_assert!((target_proto as usize) < prepared.func_meta.len());
+                            // SAFETY: `lower_single` verified `proto_id < funcs_len`,
+                            // and `func_meta` only grows.
+                            let meta =
+                                unsafe { *prepared.func_meta.get_unchecked(target_proto as usize) };
                             if meta.is_simple && frames.len() < 10_000 {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
@@ -2756,8 +2933,11 @@ impl Vm {
                                     caller_args_start,
                                     copy_n,
                                     meta.num_regs as usize,
+                                    meta.init_regs as usize,
                                 );
-                                frames[frame_idx].pc = pc as u32;
+                                debug_assert_eq!(frame_idx + 1, frames.len());
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                 frames.push(CallFrame {
                                     proto_id: target_proto,
                                     closure_id: NONE_U32,
@@ -2771,10 +2951,15 @@ impl Vm {
                                 let target_idx = target_proto as usize;
                                 if target_idx != proto_id {
                                     proto_id = target_idx;
-                                    code = prepared.packed_code[proto_id].as_slice();
-                                    vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                    // SAFETY: `packed_code` and `vm_ics` match `func_meta.len()`.
+                                    unsafe {
+                                        code_ptr =
+                                            prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                        vm_ics_ptr =
+                                            prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                    }
                                 }
-                                frame_idx = frames.len() - 1;
+                                frame_idx += 1;
                                 base = new_base;
                                 pc = 0;
                                 regs = new_regs;
@@ -2810,8 +2995,11 @@ impl Vm {
                                         caller_args_start,
                                         copy_n,
                                         meta.num_regs as usize,
+                                        meta.init_regs as usize,
                                     );
-                                    frames[frame_idx].pc = pc as u32;
+                                    debug_assert_eq!(frame_idx + 1, frames.len());
+                                    // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                    unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                     frames.push(CallFrame {
                                         proto_id: target_proto,
                                         closure_id: fid.0,
@@ -2825,10 +3013,18 @@ impl Vm {
                                     let target_idx = target_proto as usize;
                                     if target_idx != proto_id {
                                         proto_id = target_idx;
-                                        code = prepared.packed_code[proto_id].as_slice();
-                                        vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                        // SAFETY: `target_proto` passed bounds check against
+                                        // `func_meta`, which matches `packed_code` and `vm_ics`.
+                                        unsafe {
+                                            code_ptr = prepared
+                                                .packed_code
+                                                .get_unchecked(proto_id)
+                                                .as_ptr();
+                                            vm_ics_ptr =
+                                                prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                        }
                                     }
-                                    frame_idx = frames.len() - 1;
+                                    frame_idx += 1;
                                     base = new_base;
                                     pc = 0;
                                     regs = new_regs;
@@ -2865,20 +3061,35 @@ impl Vm {
                         }
                         OP_RETURN => {
                             let mut ret_val = regs[instr.a() as usize];
-                            let finished = frames.pop().unwrap();
-                            *regs_top = finished.base as usize;
-                            if (finished.rare_idx & finished.construct_obj) != NONE_U32 {
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            let (
+                                finished_base,
+                                finished_ret_dst,
+                                finished_rare_idx,
+                                finished_construct_obj,
+                                finished_closure_id,
+                            ) = {
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                let f = unsafe { frames.get_unchecked(frame_idx) };
+                                (f.base, f.ret_dst, f.rare_idx, f.construct_obj, f.closure_id)
+                            };
+                            // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
+                            unsafe { frames.set_len(frame_idx) };
+                            *regs_top = finished_base as usize;
+                            if (finished_rare_idx & finished_construct_obj) != NONE_U32 {
                                 cold_path();
-                                if finished.rare_idx != NONE_U32 {
+                                if finished_rare_idx != NONE_U32 {
                                     debug_assert_eq!(
-                                        finished.rare_idx as usize,
+                                        finished_rare_idx as usize,
                                         rare_frames.len() - 1
                                     );
                                     let rare = rare_frames.pop().unwrap();
                                     if !rare.new_target.is_undefined()
-                                        && finished.closure_id().is_some_and(|cid| {
-                                            heap.get_closure(cid).super_ctor.is_some()
-                                        })
+                                        && finished_closure_id != NONE_U32
+                                        && heap
+                                            .get_closure(FuncId(finished_closure_id))
+                                            .super_ctor
+                                            .is_some()
                                     {
                                         if !ret_val.is_object_like() {
                                             if !ret_val.is_undefined() {
@@ -2893,32 +3104,44 @@ impl Vm {
                                         && !ret_val.is_object_like()
                                     {
                                         ret_val = rare.construct_val;
-                                    } else if finished.construct_obj != NONE_U32
+                                    } else if finished_construct_obj != NONE_U32
                                         && !ret_val.is_object_like()
                                     {
                                         ret_val =
-                                            JsValue::from_obj_id(ObjId(finished.construct_obj));
+                                            JsValue::from_obj_id(ObjId(finished_construct_obj));
                                     }
                                 } else if !ret_val.is_object_like() {
-                                    ret_val = JsValue::from_obj_id(ObjId(finished.construct_obj));
+                                    ret_val = JsValue::from_obj_id(ObjId(finished_construct_obj));
                                 }
                             }
-                            if frames.len() <= min_depth {
+                            if frame_idx <= min_depth {
                                 return Ok(FrameOutcome::Returned(ret_val));
                             }
-                            if finished.ret_dst != NONE_U32 {
-                                regs_vec[finished.ret_dst as usize] = ret_val;
+                            if finished_ret_dst != NONE_U32 {
+                                debug_assert!((finished_ret_dst as usize) < regs_vec.len());
+                                // SAFETY: `finished_ret_dst` was validated `< regs.len()`
+                                // on frame push and `regs_vec` never shrinks.
+                                unsafe {
+                                    *regs_vec.get_unchecked_mut(finished_ret_dst as usize) =
+                                        ret_val;
+                                }
                             }
-                            frame_idx = frames.len() - 1;
-                            let caller = frames[frame_idx];
+                            frame_idx -= 1;
+                            // SAFETY: `frame_idx` was `> min_depth >= 0`, so `frame_idx < frames.len()`.
+                            let caller = unsafe { frames.get_unchecked(frame_idx) };
                             let caller_proto = caller.proto_id as usize;
                             if caller_proto != proto_id {
                                 proto_id = caller_proto;
-                                code = prepared.packed_code[proto_id].as_slice();
-                                vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                // SAFETY: Every active frame has a valid `proto_id`.
+                                unsafe {
+                                    code_ptr =
+                                        prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                    vm_ics_ptr = prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                }
                             }
                             base = caller.base as usize;
                             pc = caller.pc as usize;
+                            debug_assert!(pc < prepared.packed_code[proto_id].len());
                             regs = reg_window(regs_vec, base);
                         }
                         OP_SLOW => {
@@ -3059,7 +3282,9 @@ impl Vm {
                             }
                         }
                         OP_ADD_UPVAL_INT_IMM => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             if let Some(v) = add_upval_int_imm_fast(
                                 heap,
@@ -4874,7 +5099,7 @@ impl Vm {
     }
 
     /// Collects unreachable heap objects using all active VM and native roots.
-    pub fn maybe_gc(&self, heap: &mut Heap) {
+    pub fn maybe_gc(&mut self, heap: &mut Heap) {
         let mut roots = Vec::with_capacity(
             self.regs_top
                 + self.frames.len() * 4
@@ -4936,6 +5161,11 @@ impl Vm {
             roots.push(JsValue::from_obj_id(oid));
         }
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
+        // Scrub unused register slots above `regs_top` after sweeping so
+        // functions with `needs_reg_init == false` never inherit freed heap
+        // handles into a subsequent GC cycle.
+        self.scrub_unused_regs();
+        self.last_gc_collections = heap.gc_collections;
     }
 
     fn eval_super_call(

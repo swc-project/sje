@@ -41,7 +41,7 @@ fn eager(mode: &str) -> ExitCode {
         "vm" => vm.run(&mut heap),
         #[cfg(feature = "jit")]
         "jit" => {
-            let module = &vm.prepared.module;
+            let module = vm.prepared().module();
             let engine = sje_aot::AotEngine::compile(module).unwrap();
             let eligible = |proto| sje_aot::codegen::is_native_eligible(module, proto);
             assert!(eligible(&module.functions[0]));
