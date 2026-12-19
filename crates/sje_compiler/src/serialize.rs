@@ -478,7 +478,6 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
             if len == 0 {
                 return Err(DecodeErr::UnknownOpcode(buf[0]));
             }
-            debug_assert!(len <= MAX_INSTR_BYTES);
             // SAFETY: `p <= end - MAX_INSTR_BYTES` and `len <= MAX_INSTR_BYTES`, so `p.add(len) <= end`.
             p = unsafe { p.add(len) };
             // SAFETY: `dst < dst_end`, so `dst.add(1) <= dst_end`.
@@ -552,526 +551,1112 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
+const OPCODE_COUNT: usize = 116;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum InstrShape {
+    Invalid = 0,
+    Empty = 1,
+    U16 = 2,
+    U32 = 3,
+    U16x2 = 4,
+    U16x3 = 5,
+    U16U32 = 6,
+    U32U16 = 7,
+    U16x2U32 = 8,
+    U16x4 = 9,
+    U16U32U16 = 10,
+    U16U32U16x2 = 11,
+    GetProp = 12,
+    SetProp = 13,
+    CallMethod = 14,
+    Rare = 15,
+}
+
+/// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
+///
+/// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
+/// entire `0..=115` dispatch into a single dense jump table pointing directly at the 15
+/// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+macro_rules! dispatch_op_shape {
+    (
+        $op:expr,
+        empty => $empty:expr,
+        u16 => $u16:expr,
+        u32 => $u32:expr,
+        u16x2 => $u16x2:expr,
+        u16x3 => $u16x3:expr,
+        u16_u32 => $u16_u32:expr,
+        u32_u16 => $u32_u16:expr,
+        u16x2_u32 => $u16x2_u32:expr,
+        u16x4 => $u16x4:expr,
+        u16_u32_u16 => $u16_u32_u16:expr,
+        u16_u32_u16x2 => $u16_u32_u16x2:expr,
+        get_prop => $get_prop:expr,
+        set_prop => $set_prop:expr,
+        call_method => $call_method:expr,
+        rare => $rare:expr,
+        invalid => $invalid:expr $(,)?
+    ) => {
+        #[allow(clippy::manual_range_patterns)]
+        match $op {
+            73 | 92 => $empty,
+            2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
+            | 113 => $u16,
+            45 | 96 => $u32,
+            7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
+            | 81 | 82 | 83 | 86 | 101 | 102 | 112 => $u16x2,
+            14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
+            | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115 => {
+                $u16x3
+            }
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            9 | 107 => $u32_u16,
+            50 | 51 | 52 => $u16x2_u32,
+            66 | 69 | 70 => $u16x4,
+            110 => $u16_u32_u16,
+            68 | 94 => $u16_u32_u16x2,
+            58 => $get_prop,
+            59 => $set_prop,
+            67 => $call_method,
+            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 => $rare,
+            _ => $invalid,
+        }
+    };
+}
+
+// Compile-time RFC-2195 layout verification for `#[repr(C, u8)] Instr`.
+// Every variant's discriminant and every payload field's byte offset and size are checked
+// against `dispatch_op_shape!`, and an exhaustive match ensures any new variant causes a
+// compile error until registered in the shape dispatch.
+const _: () = {
+    assert!(std::mem::size_of::<Instr>() == 20);
+    assert!(std::mem::align_of::<Instr>() == 4);
+
+    const fn shape_of_op(op: u8) -> InstrShape {
+        dispatch_op_shape!(
+            op,
+            empty => InstrShape::Empty,
+            u16 => InstrShape::U16,
+            u32 => InstrShape::U32,
+            u16x2 => InstrShape::U16x2,
+            u16x3 => InstrShape::U16x3,
+            u16_u32 => InstrShape::U16U32,
+            u32_u16 => InstrShape::U32U16,
+            u16x2_u32 => InstrShape::U16x2U32,
+            u16x4 => InstrShape::U16x4,
+            u16_u32_u16 => InstrShape::U16U32U16,
+            u16_u32_u16x2 => InstrShape::U16U32U16x2,
+            get_prop => InstrShape::GetProp,
+            set_prop => InstrShape::SetProp,
+            call_method => InstrShape::CallMethod,
+            rare => InstrShape::Rare,
+            invalid => InstrShape::Invalid,
+        )
+    }
+
+    let mut op = 0usize;
+    while op < OPCODE_COUNT {
+        assert!(shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8);
+        op += 1;
+    }
+    while op < 256 {
+        assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
+        op += 1;
+    }
+
+    const fn tag_of(instr: &Instr) -> u8 {
+        // SAFETY: `Instr` is `#[repr(C, u8)]`, so byte 0 is always the initialized `u8` tag.
+        unsafe { *(instr as *const Instr).cast::<u8>() }
+    }
+
+    const fn field_off<T>(base: &Instr, field: &T) -> usize {
+        // SAFETY: `field` borrows a field inside `base`, so both pointers lie in one allocation.
+        unsafe {
+            (field as *const T)
+                .cast::<u8>()
+                .offset_from((base as *const Instr).cast::<u8>()) as usize
+        }
+    }
+
+    const fn check_empty(instr: Instr, op: u8) {
+        assert!(tag_of(&instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::Empty as u8);
+    }
+
+    const fn check_u16<A>(instr: &Instr, op: u8, a: &A) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+    }
+
+    const fn check_u32<A>(instr: &Instr, op: u8, a: &A) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U32 as u8);
+        assert!(std::mem::size_of::<A>() == 4 && field_off(instr, a) == 4);
+    }
+
+    const fn check_u16x2<A, B>(instr: &Instr, op: u8, a: &A, b: &B) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16x2 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 2 && field_off(instr, b) == 6);
+    }
+
+    const fn check_u16x3<A, B, C>(instr: &Instr, op: u8, a: &A, b: &B, c: &C) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16x3 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 2 && field_off(instr, b) == 6);
+        assert!(std::mem::size_of::<C>() == 2 && field_off(instr, c) == 8);
+    }
+
+    const fn check_u16_u32<A, B>(instr: &Instr, op: u8, a: &A, b: &B) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16U32 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 4 && field_off(instr, b) == 8);
+    }
+
+    const fn check_u32_u16<A, B>(instr: &Instr, op: u8, a: &A, b: &B) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U32U16 as u8);
+        assert!(std::mem::size_of::<A>() == 4 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 2 && field_off(instr, b) == 8);
+    }
+
+    const fn check_u16x2_u32<A, B, C>(instr: &Instr, op: u8, a: &A, b: &B, c: &C) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16x2U32 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 2 && field_off(instr, b) == 6);
+        assert!(std::mem::size_of::<C>() == 4 && field_off(instr, c) == 8);
+    }
+
+    const fn check_u16x4<A, B, C, D>(instr: &Instr, op: u8, a: &A, b: &B, c: &C, d: &D) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16x4 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 2 && field_off(instr, b) == 6);
+        assert!(std::mem::size_of::<C>() == 2 && field_off(instr, c) == 8);
+        assert!(std::mem::size_of::<D>() == 2 && field_off(instr, d) == 10);
+    }
+
+    const fn check_u16_u32_u16<A, B, C>(instr: &Instr, op: u8, a: &A, b: &B, c: &C) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16U32U16 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 4 && field_off(instr, b) == 8);
+        assert!(std::mem::size_of::<C>() == 2 && field_off(instr, c) == 12);
+    }
+
+    const fn check_u16_u32_u16x2<A, B, C, D>(instr: &Instr, op: u8, a: &A, b: &B, c: &C, d: &D) {
+        assert!(tag_of(instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::U16U32U16x2 as u8);
+        assert!(std::mem::size_of::<A>() == 2 && field_off(instr, a) == 4);
+        assert!(std::mem::size_of::<B>() == 4 && field_off(instr, b) == 8);
+        assert!(std::mem::size_of::<C>() == 2 && field_off(instr, c) == 12);
+        assert!(std::mem::size_of::<D>() == 2 && field_off(instr, d) == 14);
+    }
+
+    const fn check_rare(instr: Instr, op: u8) {
+        assert!(tag_of(&instr) == op);
+        assert!(shape_of_op(op) as u8 == InstrShape::Rare as u8);
+    }
+
+    const fn verify_variant(instr: Instr) {
+        match &instr {
+            Instr::LoadConst { dst, idx } => check_u16_u32(&instr, 0, dst, idx),
+            Instr::LoadInt { dst, imm } => check_u16_u32(&instr, 1, dst, imm),
+            Instr::LoadUndef { dst } => check_u16(&instr, 2, dst),
+            Instr::LoadNull { dst } => check_u16(&instr, 3, dst),
+            Instr::LoadTrue { dst } => check_u16(&instr, 4, dst),
+            Instr::LoadFalse { dst } => check_u16(&instr, 5, dst),
+            Instr::LoadThis { dst } => check_u16(&instr, 6, dst),
+            Instr::Move { dst, src } => check_u16x2(&instr, 7, dst, src),
+            Instr::GetGlobal { dst, name } => check_u16_u32(&instr, 8, dst, name),
+            Instr::SetGlobal { name, src } => check_u32_u16(&instr, 9, name, src),
+            Instr::GetUpval { dst, idx } => check_u16x2(&instr, 10, dst, idx),
+            Instr::SetUpval { idx, src } => check_u16x2(&instr, 11, idx, src),
+            Instr::GetLocalCell { dst, slot } => check_u16x2(&instr, 12, dst, slot),
+            Instr::SetLocalCell { slot, src } => check_u16x2(&instr, 13, slot, src),
+            Instr::Add { dst, lhs, rhs } => check_u16x3(&instr, 14, dst, lhs, rhs),
+            Instr::AddIntImm { dst, lhs, imm } => check_u16x3(&instr, 15, dst, lhs, imm),
+            Instr::Sub { dst, lhs, rhs } => check_u16x3(&instr, 16, dst, lhs, rhs),
+            Instr::SubIntImm { dst, lhs, imm } => check_u16x3(&instr, 17, dst, lhs, imm),
+            Instr::Mul { dst, lhs, rhs } => check_u16x3(&instr, 18, dst, lhs, rhs),
+            Instr::Div { dst, lhs, rhs } => check_u16x3(&instr, 19, dst, lhs, rhs),
+            Instr::Rem { dst, lhs, rhs } => check_u16x3(&instr, 20, dst, lhs, rhs),
+            Instr::Pow { dst, lhs, rhs } => check_u16x3(&instr, 21, dst, lhs, rhs),
+            Instr::Neg { dst, src } => check_u16x2(&instr, 22, dst, src),
+            Instr::BitNot { dst, src } => check_u16x2(&instr, 23, dst, src),
+            Instr::BitAnd { dst, lhs, rhs } => check_u16x3(&instr, 24, dst, lhs, rhs),
+            Instr::BitOr { dst, lhs, rhs } => check_u16x3(&instr, 25, dst, lhs, rhs),
+            Instr::BitXor { dst, lhs, rhs } => check_u16x3(&instr, 26, dst, lhs, rhs),
+            Instr::Shl { dst, lhs, rhs } => check_u16x3(&instr, 27, dst, lhs, rhs),
+            Instr::Shr { dst, lhs, rhs } => check_u16x3(&instr, 28, dst, lhs, rhs),
+            Instr::Ushr { dst, lhs, rhs } => check_u16x3(&instr, 29, dst, lhs, rhs),
+            Instr::Inc { reg } => check_u16(&instr, 30, reg),
+            Instr::Dec { reg } => check_u16(&instr, 31, reg),
+            Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
+            Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
+            Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
+            Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
+            Instr::StrictNe { dst, lhs, rhs } => check_u16x3(&instr, 36, dst, lhs, rhs),
+            Instr::Eq { dst, lhs, rhs } => check_u16x3(&instr, 37, dst, lhs, rhs),
+            Instr::Ne { dst, lhs, rhs } => check_u16x3(&instr, 38, dst, lhs, rhs),
+            Instr::Lt { dst, lhs, rhs } => check_u16x3(&instr, 39, dst, lhs, rhs),
+            Instr::Le { dst, lhs, rhs } => check_u16x3(&instr, 40, dst, lhs, rhs),
+            Instr::Gt { dst, lhs, rhs } => check_u16x3(&instr, 41, dst, lhs, rhs),
+            Instr::Ge { dst, lhs, rhs } => check_u16x3(&instr, 42, dst, lhs, rhs),
+            Instr::In { dst, lhs, rhs } => check_u16x3(&instr, 43, dst, lhs, rhs),
+            Instr::InstanceOf { dst, lhs, rhs } => check_u16x3(&instr, 44, dst, lhs, rhs),
+            Instr::Jump { target } => check_u32(&instr, 45, target),
+            Instr::JumpIfFalse { cond, target } => check_u16_u32(&instr, 46, cond, target),
+            Instr::JumpIfTrue { cond, target } => check_u16_u32(&instr, 47, cond, target),
+            Instr::JumpIfNullish { val, target } => check_u16_u32(&instr, 48, val, target),
+            Instr::JumpIfNotNullish { val, target } => check_u16_u32(&instr, 49, val, target),
+            Instr::LtJumpFalse { lhs, rhs, target } => {
+                check_u16x2_u32(&instr, 50, lhs, rhs, target)
+            }
+            Instr::LeJumpFalse { lhs, rhs, target } => {
+                check_u16x2_u32(&instr, 51, lhs, rhs, target)
+            }
+            Instr::LtIntImmJumpFalse { lhs, imm, target } => {
+                check_u16x2_u32(&instr, 52, lhs, imm, target);
+            }
+            Instr::NewObject { dst, cap } => check_u16x2(&instr, 53, dst, cap),
+            Instr::NewArray { dst, start, count } => check_u16x3(&instr, 54, dst, start, count),
+            Instr::ArrayPush { arr, val } => check_u16x2(&instr, 55, arr, val),
+            Instr::ArraySpread { arr, src } => check_u16x2(&instr, 56, arr, src),
+            Instr::ObjectSpread { obj, src } => check_u16x2(&instr, 57, obj, src),
+            Instr::GetProp { dst, obj, key, ic } => {
+                assert!(tag_of(&instr) == 58);
+                assert!(shape_of_op(58) as u8 == InstrShape::GetProp as u8);
+                assert!(field_off(&instr, dst) == 4 && field_off(&instr, obj) == 6);
+                assert!(field_off(&instr, key) == 8 && field_off(&instr, ic) == 12);
+            }
+            Instr::SetProp { obj, key, val, ic } => {
+                assert!(tag_of(&instr) == 59);
+                assert!(shape_of_op(59) as u8 == InstrShape::SetProp as u8);
+                assert!(field_off(&instr, obj) == 4 && field_off(&instr, key) == 8);
+                assert!(field_off(&instr, val) == 12 && field_off(&instr, ic) == 16);
+            }
+            Instr::GetElem { dst, obj, key } => check_u16x3(&instr, 60, dst, obj, key),
+            Instr::SetElem { obj, key, val } => check_u16x3(&instr, 61, obj, key, val),
+            Instr::DeleteElem { dst, obj, key } => check_u16x3(&instr, 62, dst, obj, key),
+            Instr::ObjectKeys { dst, obj } => check_u16x2(&instr, 63, dst, obj),
+            Instr::SetProto { obj, proto } => check_u16x2(&instr, 64, obj, proto),
+            Instr::MakeClosure { dst, proto_id } => check_u16_u32(&instr, 65, dst, proto_id),
+            Instr::Call {
+                dst,
+                callee,
+                args_start,
+                argc,
+            } => check_u16x4(&instr, 66, dst, callee, args_start, argc),
+            Instr::CallMethod {
+                dst,
+                obj,
+                key,
+                args_start,
+                argc,
+                ic,
+            } => {
+                assert!(tag_of(&instr) == 67);
+                assert!(shape_of_op(67) as u8 == InstrShape::CallMethod as u8);
+                assert!(field_off(&instr, dst) == 4 && field_off(&instr, obj) == 6);
+                assert!(field_off(&instr, key) == 8 && field_off(&instr, args_start) == 12);
+                assert!(field_off(&instr, argc) == 14 && field_off(&instr, ic) == 16);
+            }
+            Instr::CallKnown {
+                dst,
+                proto_id,
+                args_start,
+                argc,
+            } => check_u16_u32_u16x2(&instr, 68, dst, proto_id, args_start, argc),
+            Instr::CallSpread {
+                dst,
+                callee,
+                this_reg,
+                args_arr,
+            } => check_u16x4(&instr, 69, dst, callee, this_reg, args_arr),
+            Instr::Construct {
+                dst,
+                callee,
+                args_start,
+                argc,
+            } => check_u16x4(&instr, 70, dst, callee, args_start, argc),
+            Instr::Return { val } => check_u16(&instr, 71, val),
+            Instr::Throw { val } => check_u16(&instr, 72, val),
+            Instr::Nop => check_empty(instr, 73),
+            Instr::DefineAccessor { .. } => check_rare(instr, 74),
+            Instr::ToString { dst, src } => check_u16x2(&instr, 75, dst, src),
+            Instr::GetGlobalOrUndef { dst, name } => check_u16_u32(&instr, 76, dst, name),
+            Instr::ReboxLocalCell { slot } => check_u16(&instr, 77, slot),
+            Instr::LoadNewTarget { dst } => check_u16(&instr, 78, dst),
+            Instr::LoadArguments { dst } => check_u16(&instr, 79, dst),
+            Instr::FreezeObject { obj } => check_u16(&instr, 80, obj),
+            Instr::SetHomeObject { func, home } => check_u16x2(&instr, 81, func, home),
+            Instr::SetSuperCtor { func, super_ctor } => check_u16x2(&instr, 82, func, super_ctor),
+            Instr::SetFieldInit { func, init_fn } => check_u16x2(&instr, 83, func, init_fn),
+            Instr::SuperCall {
+                dst,
+                args_start,
+                argc,
+            } => check_u16x3(&instr, 84, dst, args_start, argc),
+            Instr::GetSuperProp { dst, key } => check_u16_u32(&instr, 85, dst, key),
+            Instr::GetSuperElem { dst, key } => check_u16x2(&instr, 86, dst, key),
+            Instr::DefinePrivate { .. } => check_rare(instr, 87),
+            Instr::GetPrivate { .. } => check_rare(instr, 88),
+            Instr::SetPrivate { .. } => check_rare(instr, 89),
+            Instr::HasPrivate { .. } => check_rare(instr, 90),
+            Instr::PushWith { obj } => check_u16(&instr, 91, obj),
+            Instr::PopWith => check_empty(instr, 92),
+            Instr::GetWithVar { .. } => check_rare(instr, 93),
+            Instr::SetWithVar {
+                handled,
+                name,
+                src,
+                limit,
+            } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
+            Instr::Dispose { .. } => check_rare(instr, 95),
+            Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::CallWithThis { .. } => check_rare(instr, 97),
+            Instr::GetIterator { .. } => check_rare(instr, 98),
+            Instr::IterStep {
+                dst_val,
+                dst_done,
+                iter,
+            } => check_u16x3(&instr, 99, dst_val, dst_done, iter),
+            Instr::IterClose { iter } => check_u16(&instr, 100, iter),
+            Instr::Yield { dst, val } => check_u16x2(&instr, 101, dst, val),
+            Instr::Await { dst, val } => check_u16x2(&instr, 102, dst, val),
+            Instr::NewRegExp { .. } => check_rare(instr, 103),
+            Instr::ImportModule { .. } => check_rare(instr, 104),
+            Instr::DynamicImport { dst, spec, opts } => check_u16x3(&instr, 105, dst, spec, opts),
+            Instr::LoadImportMeta { dst } => check_u16(&instr, 106, dst),
+            Instr::ExportBinding { name, val } => check_u32_u16(&instr, 107, name, val),
+            Instr::ExportStar { ns } => check_u16(&instr, 108, ns),
+            Instr::ReexportBinding { .. } => check_rare(instr, 109),
+            Instr::DefineOwnProp { obj, key, val } => check_u16_u32_u16(&instr, 110, obj, key, val),
+            Instr::DefineDataProp { obj, key, val } => check_u16x3(&instr, 111, obj, key, val),
+            Instr::ToPropKey { dst, src } => check_u16x2(&instr, 112, dst, src),
+            Instr::AllocPrivateBrand { dst } => check_u16(&instr, 113, dst),
+            Instr::GetTemplateObject { dst, site_id } => check_u16_u32(&instr, 114, dst, site_id),
+            Instr::MakeSuppressedError {
+                dst,
+                error,
+                suppressed,
+            } => check_u16x3(&instr, 115, dst, error, suppressed),
+        }
+    }
+
+    const SAMPLES: [Instr; OPCODE_COUNT] = [
+        Instr::LoadConst { dst: 0, idx: 0 },
+        Instr::LoadInt { dst: 0, imm: 0 },
+        Instr::LoadUndef { dst: 0 },
+        Instr::LoadNull { dst: 0 },
+        Instr::LoadTrue { dst: 0 },
+        Instr::LoadFalse { dst: 0 },
+        Instr::LoadThis { dst: 0 },
+        Instr::Move { dst: 0, src: 0 },
+        Instr::GetGlobal { dst: 0, name: 0 },
+        Instr::SetGlobal { name: 0, src: 0 },
+        Instr::GetUpval { dst: 0, idx: 0 },
+        Instr::SetUpval { idx: 0, src: 0 },
+        Instr::GetLocalCell { dst: 0, slot: 0 },
+        Instr::SetLocalCell { slot: 0, src: 0 },
+        Instr::Add {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::AddIntImm {
+            dst: 0,
+            lhs: 0,
+            imm: 0,
+        },
+        Instr::Sub {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::SubIntImm {
+            dst: 0,
+            lhs: 0,
+            imm: 0,
+        },
+        Instr::Mul {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Div {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Rem {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Pow {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Neg { dst: 0, src: 0 },
+        Instr::BitNot { dst: 0, src: 0 },
+        Instr::BitAnd {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::BitOr {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::BitXor {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Shl {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Shr {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Ushr {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Inc { reg: 0 },
+        Instr::Dec { reg: 0 },
+        Instr::ToNumber { dst: 0, src: 0 },
+        Instr::Not { dst: 0, src: 0 },
+        Instr::TypeOf { dst: 0, src: 0 },
+        Instr::StrictEq {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::StrictNe {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Eq {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Ne {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Lt {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Le {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Gt {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Ge {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::In {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::InstanceOf {
+            dst: 0,
+            lhs: 0,
+            rhs: 0,
+        },
+        Instr::Jump { target: 0 },
+        Instr::JumpIfFalse { cond: 0, target: 0 },
+        Instr::JumpIfTrue { cond: 0, target: 0 },
+        Instr::JumpIfNullish { val: 0, target: 0 },
+        Instr::JumpIfNotNullish { val: 0, target: 0 },
+        Instr::LtJumpFalse {
+            lhs: 0,
+            rhs: 0,
+            target: 0,
+        },
+        Instr::LeJumpFalse {
+            lhs: 0,
+            rhs: 0,
+            target: 0,
+        },
+        Instr::LtIntImmJumpFalse {
+            lhs: 0,
+            imm: 0,
+            target: 0,
+        },
+        Instr::NewObject { dst: 0, cap: 0 },
+        Instr::NewArray {
+            dst: 0,
+            start: 0,
+            count: 0,
+        },
+        Instr::ArrayPush { arr: 0, val: 0 },
+        Instr::ArraySpread { arr: 0, src: 0 },
+        Instr::ObjectSpread { obj: 0, src: 0 },
+        Instr::GetProp {
+            dst: 0,
+            obj: 0,
+            key: 0,
+            ic: 0,
+        },
+        Instr::SetProp {
+            obj: 0,
+            key: 0,
+            val: 0,
+            ic: 0,
+        },
+        Instr::GetElem {
+            dst: 0,
+            obj: 0,
+            key: 0,
+        },
+        Instr::SetElem {
+            obj: 0,
+            key: 0,
+            val: 0,
+        },
+        Instr::DeleteElem {
+            dst: 0,
+            obj: 0,
+            key: 0,
+        },
+        Instr::ObjectKeys { dst: 0, obj: 0 },
+        Instr::SetProto { obj: 0, proto: 0 },
+        Instr::MakeClosure {
+            dst: 0,
+            proto_id: 0,
+        },
+        Instr::Call {
+            dst: 0,
+            callee: 0,
+            args_start: 0,
+            argc: 0,
+        },
+        Instr::CallMethod {
+            dst: 0,
+            obj: 0,
+            key: 0,
+            args_start: 0,
+            argc: 0,
+            ic: 0,
+        },
+        Instr::CallKnown {
+            dst: 0,
+            proto_id: 0,
+            args_start: 0,
+            argc: 0,
+        },
+        Instr::CallSpread {
+            dst: 0,
+            callee: 0,
+            this_reg: 0,
+            args_arr: 0,
+        },
+        Instr::Construct {
+            dst: 0,
+            callee: 0,
+            args_start: 0,
+            argc: 0,
+        },
+        Instr::Return { val: 0 },
+        Instr::Throw { val: 0 },
+        Instr::Nop,
+        Instr::DefineAccessor {
+            obj: 0,
+            key: 0,
+            func: 0,
+            is_setter: false,
+        },
+        Instr::ToString { dst: 0, src: 0 },
+        Instr::GetGlobalOrUndef { dst: 0, name: 0 },
+        Instr::ReboxLocalCell { slot: 0 },
+        Instr::LoadNewTarget { dst: 0 },
+        Instr::LoadArguments { dst: 0 },
+        Instr::FreezeObject { obj: 0 },
+        Instr::SetHomeObject { func: 0, home: 0 },
+        Instr::SetSuperCtor {
+            func: 0,
+            super_ctor: 0,
+        },
+        Instr::SetFieldInit {
+            func: 0,
+            init_fn: 0,
+        },
+        Instr::SuperCall {
+            dst: 0,
+            args_start: 0,
+            argc: 0,
+        },
+        Instr::GetSuperProp { dst: 0, key: 0 },
+        Instr::GetSuperElem { dst: 0, key: 0 },
+        Instr::DefinePrivate {
+            obj: 0,
+            brand: 0,
+            slot_id: 0,
+            val: 0,
+            kind: 0,
+        },
+        Instr::GetPrivate {
+            dst: 0,
+            obj: 0,
+            brand: 0,
+            slot_id: 0,
+        },
+        Instr::SetPrivate {
+            obj: 0,
+            brand: 0,
+            slot_id: 0,
+            val: 0,
+        },
+        Instr::HasPrivate {
+            dst: 0,
+            obj: 0,
+            brand: 0,
+            slot_id: 0,
+        },
+        Instr::PushWith { obj: 0 },
+        Instr::PopWith,
+        Instr::GetWithVar {
+            dst: 0,
+            name: 0,
+            limit: 0,
+            has_lexical: false,
+        },
+        Instr::SetWithVar {
+            handled: 0,
+            name: 0,
+            src: 0,
+            limit: 0,
+        },
+        Instr::Dispose {
+            reg: 0,
+            is_async: false,
+        },
+        Instr::ThrowTypeError { msg: 0 },
+        Instr::CallWithThis {
+            dst: 0,
+            callee: 0,
+            this_reg: 0,
+            args_start: 0,
+            argc: 0,
+        },
+        Instr::GetIterator {
+            dst: 0,
+            src: 0,
+            is_async: false,
+        },
+        Instr::IterStep {
+            dst_val: 0,
+            dst_done: 0,
+            iter: 0,
+        },
+        Instr::IterClose { iter: 0 },
+        Instr::Yield { dst: 0, val: 0 },
+        Instr::Await { dst: 0, val: 0 },
+        Instr::NewRegExp {
+            dst: 0,
+            pattern: 0,
+            flags: 0,
+        },
+        Instr::ImportModule {
+            dst: 0,
+            spec: 0,
+            is_json: false,
+        },
+        Instr::DynamicImport {
+            dst: 0,
+            spec: 0,
+            opts: 0,
+        },
+        Instr::LoadImportMeta { dst: 0 },
+        Instr::ExportBinding { name: 0, val: 0 },
+        Instr::ExportStar { ns: 0 },
+        Instr::ReexportBinding {
+            name: 0,
+            ns: 0,
+            src_name: 0,
+        },
+        Instr::DefineOwnProp {
+            obj: 0,
+            key: 0,
+            val: 0,
+        },
+        Instr::DefineDataProp {
+            obj: 0,
+            key: 0,
+            val: 0,
+        },
+        Instr::ToPropKey { dst: 0, src: 0 },
+        Instr::AllocPrivateBrand { dst: 0 },
+        Instr::GetTemplateObject { dst: 0, site_id: 0 },
+        Instr::MakeSuppressedError {
+            dst: 0,
+            error: 0,
+            suppressed: 0,
+        },
+    ];
+
+    let mut i = 0;
+    while i < OPCODE_COUNT {
+        assert!(tag_of(&SAMPLES[i]) == i as u8);
+        verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+};
+
 #[inline(always)]
-fn instr_opcode(instr: &Instr) -> u8 {
-    match *instr {
-        Instr::LoadConst { .. } => 0,
-        Instr::LoadInt { .. } => 1,
-        Instr::LoadUndef { .. } => 2,
-        Instr::LoadNull { .. } => 3,
-        Instr::LoadTrue { .. } => 4,
-        Instr::LoadFalse { .. } => 5,
-        Instr::LoadThis { .. } => 6,
-        Instr::Move { .. } => 7,
-        Instr::GetGlobal { .. } => 8,
-        Instr::SetGlobal { .. } => 9,
-        Instr::GetUpval { .. } => 10,
-        Instr::SetUpval { .. } => 11,
-        Instr::GetLocalCell { .. } => 12,
-        Instr::SetLocalCell { .. } => 13,
-        Instr::Add { .. } => 14,
-        Instr::AddIntImm { .. } => 15,
-        Instr::Sub { .. } => 16,
-        Instr::SubIntImm { .. } => 17,
-        Instr::Mul { .. } => 18,
-        Instr::Div { .. } => 19,
-        Instr::Rem { .. } => 20,
-        Instr::Pow { .. } => 21,
-        Instr::Neg { .. } => 22,
-        Instr::BitNot { .. } => 23,
-        Instr::BitAnd { .. } => 24,
-        Instr::BitOr { .. } => 25,
-        Instr::BitXor { .. } => 26,
-        Instr::Shl { .. } => 27,
-        Instr::Shr { .. } => 28,
-        Instr::Ushr { .. } => 29,
-        Instr::Inc { .. } => 30,
-        Instr::Dec { .. } => 31,
-        Instr::ToNumber { .. } => 32,
-        Instr::Not { .. } => 33,
-        Instr::TypeOf { .. } => 34,
-        Instr::StrictEq { .. } => 35,
-        Instr::StrictNe { .. } => 36,
-        Instr::Eq { .. } => 37,
-        Instr::Ne { .. } => 38,
-        Instr::Lt { .. } => 39,
-        Instr::Le { .. } => 40,
-        Instr::Gt { .. } => 41,
-        Instr::Ge { .. } => 42,
-        Instr::In { .. } => 43,
-        Instr::InstanceOf { .. } => 44,
-        Instr::Jump { .. } => 45,
-        Instr::JumpIfFalse { .. } => 46,
-        Instr::JumpIfTrue { .. } => 47,
-        Instr::JumpIfNullish { .. } => 48,
-        Instr::JumpIfNotNullish { .. } => 49,
-        Instr::LtJumpFalse { .. } => 50,
-        Instr::LeJumpFalse { .. } => 51,
-        Instr::LtIntImmJumpFalse { .. } => 52,
-        Instr::NewObject { .. } => 53,
-        Instr::NewArray { .. } => 54,
-        Instr::ArrayPush { .. } => 55,
-        Instr::ArraySpread { .. } => 56,
-        Instr::ObjectSpread { .. } => 57,
-        Instr::GetProp { .. } => 58,
-        Instr::SetProp { .. } => 59,
-        Instr::GetElem { .. } => 60,
-        Instr::SetElem { .. } => 61,
-        Instr::DeleteElem { .. } => 62,
-        Instr::ObjectKeys { .. } => 63,
-        Instr::SetProto { .. } => 64,
-        Instr::MakeClosure { .. } => 65,
-        Instr::Call { .. } => 66,
-        Instr::CallMethod { .. } => 67,
-        Instr::CallKnown { .. } => 68,
-        Instr::CallSpread { .. } => 69,
-        Instr::Construct { .. } => 70,
-        Instr::Return { .. } => 71,
-        Instr::Throw { .. } => 72,
-        Instr::Nop => 73,
-        Instr::DefineAccessor { .. } => 74,
-        Instr::ToString { .. } => 75,
-        Instr::GetGlobalOrUndef { .. } => 76,
-        Instr::ReboxLocalCell { .. } => 77,
-        Instr::LoadNewTarget { .. } => 78,
-        Instr::LoadArguments { .. } => 79,
-        Instr::FreezeObject { .. } => 80,
-        Instr::SetHomeObject { .. } => 81,
-        Instr::SetSuperCtor { .. } => 82,
-        Instr::SetFieldInit { .. } => 83,
-        Instr::SuperCall { .. } => 84,
-        Instr::GetSuperProp { .. } => 85,
-        Instr::GetSuperElem { .. } => 86,
-        Instr::DefinePrivate { .. } => 87,
-        Instr::GetPrivate { .. } => 88,
-        Instr::SetPrivate { .. } => 89,
-        Instr::HasPrivate { .. } => 90,
-        Instr::PushWith { .. } => 91,
-        Instr::PopWith => 92,
-        Instr::GetWithVar { .. } => 93,
-        Instr::SetWithVar { .. } => 94,
-        Instr::Dispose { .. } => 95,
-        Instr::ThrowTypeError { .. } => 96,
-        Instr::CallWithThis { .. } => 97,
-        Instr::GetIterator { .. } => 98,
-        Instr::IterStep { .. } => 99,
-        Instr::IterClose { .. } => 100,
-        Instr::Yield { .. } => 101,
-        Instr::Await { .. } => 102,
-        Instr::NewRegExp { .. } => 103,
-        Instr::ImportModule { .. } => 104,
-        Instr::DynamicImport { .. } => 105,
-        Instr::LoadImportMeta { .. } => 106,
-        Instr::ExportBinding { .. } => 107,
-        Instr::ExportStar { .. } => 108,
-        Instr::ReexportBinding { .. } => 109,
-        Instr::DefineOwnProp { .. } => 110,
-        Instr::DefineDataProp { .. } => 111,
-        Instr::ToPropKey { .. } => 112,
-        Instr::AllocPrivateBrand { .. } => 113,
-        Instr::GetTemplateObject { .. } => 114,
-        Instr::MakeSuppressedError { .. } => 115,
+unsafe fn read_instr_u16(base: *const u8, off: usize) -> u16 {
+    // SAFETY: `base` is 4-byte aligned (`align_of::<Instr>() == 4`), `off` is 2-byte aligned,
+    // and the compile-time layout check verifies an initialized `u16`/`i16` field at `off`.
+    unsafe { base.add(off).cast::<u16>().read() }
+}
+
+#[inline(always)]
+unsafe fn read_instr_u32(base: *const u8, off: usize) -> u32 {
+    // SAFETY: `base` is 4-byte aligned (`align_of::<Instr>() == 4`), `off` is 4-byte aligned,
+    // and the compile-time layout check verifies an initialized `u32`/`i32` field at `off`.
+    unsafe { base.add(off).cast::<u32>().read() }
+}
+
+#[inline(always)]
+unsafe fn write_le_u16(dst: *mut u8, off: usize, v: u16) {
+    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    unsafe {
+        dst.add(off).cast::<u16>().write_unaligned(v.to_le());
+    }
+}
+
+#[inline(always)]
+unsafe fn write_le_u32(dst: *mut u8, off: usize, v: u32) {
+    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    unsafe {
+        dst.add(off).cast::<u32>().write_unaligned(v.to_le());
+    }
+}
+
+#[inline(always)]
+unsafe fn write_le_u64(dst: *mut u8, off: usize, v: u64) {
+    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    unsafe {
+        dst.add(off).cast::<u64>().write_unaligned(v.to_le());
     }
 }
 
 #[inline(always)]
 fn encode_instr(w: &mut BufWriter<'_>, instr: &Instr) {
-    let op = instr_opcode(instr);
-    match *instr {
-        Instr::Nop => w.write_packed_u64(73, 1),
-        Instr::PopWith => w.write_packed_u64(92, 1),
-        Instr::LoadUndef { dst: a }
-        | Instr::LoadNull { dst: a }
-        | Instr::LoadTrue { dst: a }
-        | Instr::LoadFalse { dst: a }
-        | Instr::LoadThis { dst: a }
-        | Instr::Inc { reg: a }
-        | Instr::Dec { reg: a }
-        | Instr::Return { val: a }
-        | Instr::Throw { val: a }
-        | Instr::ReboxLocalCell { slot: a }
-        | Instr::LoadNewTarget { dst: a }
-        | Instr::LoadArguments { dst: a }
-        | Instr::FreezeObject { obj: a }
-        | Instr::PushWith { obj: a }
-        | Instr::IterClose { iter: a }
-        | Instr::LoadImportMeta { dst: a }
-        | Instr::ExportStar { ns: a }
-        | Instr::AllocPrivateBrand { dst: a } => w.write_op_u16(op, a),
-        Instr::Jump { target } => w.write_op_u32(45, target),
-        Instr::ThrowTypeError { msg } => w.write_op_u32(96, msg),
-        Instr::Move { dst: a, src: b }
-        | Instr::GetUpval { dst: a, idx: b }
-        | Instr::SetUpval { idx: a, src: b }
-        | Instr::GetLocalCell { dst: a, slot: b }
-        | Instr::SetLocalCell { slot: a, src: b }
-        | Instr::Neg { dst: a, src: b }
-        | Instr::BitNot { dst: a, src: b }
-        | Instr::ToNumber { dst: a, src: b }
-        | Instr::Not { dst: a, src: b }
-        | Instr::TypeOf { dst: a, src: b }
-        | Instr::NewObject { dst: a, cap: b }
-        | Instr::ArrayPush { arr: a, val: b }
-        | Instr::ArraySpread { arr: a, src: b }
-        | Instr::ObjectSpread { obj: a, src: b }
-        | Instr::ObjectKeys { dst: a, obj: b }
-        | Instr::SetProto { obj: a, proto: b }
-        | Instr::ToString { dst: a, src: b }
-        | Instr::SetHomeObject { func: a, home: b }
-        | Instr::SetSuperCtor {
-            func: a,
-            super_ctor: b,
-        }
-        | Instr::SetFieldInit {
-            func: a,
-            init_fn: b,
-        }
-        | Instr::GetSuperElem { dst: a, key: b }
-        | Instr::Yield { dst: a, val: b }
-        | Instr::Await { dst: a, val: b }
-        | Instr::ToPropKey { dst: a, src: b } => w.write_op_u16x2(op, a, b),
-        Instr::Add {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Sub {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Mul {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Div {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Rem {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Pow {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::BitAnd {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::BitOr {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::BitXor {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Shl {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Shr {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Ushr {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::StrictEq {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::StrictNe {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Eq {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Ne {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Lt {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Le {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Gt {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::Ge {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::In {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::InstanceOf {
-            dst: a,
-            lhs: b,
-            rhs: c,
-        }
-        | Instr::NewArray {
-            dst: a,
-            start: b,
-            count: c,
-        }
-        | Instr::GetElem {
-            dst: a,
-            obj: b,
-            key: c,
-        }
-        | Instr::SetElem {
-            obj: a,
-            key: b,
-            val: c,
-        }
-        | Instr::DeleteElem {
-            dst: a,
-            obj: b,
-            key: c,
-        }
-        | Instr::SuperCall {
-            dst: a,
-            args_start: b,
-            argc: c,
-        }
-        | Instr::IterStep {
-            dst_val: a,
-            dst_done: b,
-            iter: c,
-        }
-        | Instr::DynamicImport {
-            dst: a,
-            spec: b,
-            opts: c,
-        }
-        | Instr::DefineDataProp {
-            obj: a,
-            key: b,
-            val: c,
-        }
-        | Instr::MakeSuppressedError {
-            dst: a,
-            error: b,
-            suppressed: c,
-        } => w.write_op_u16x3(op, a, b, c),
-        Instr::AddIntImm { dst, lhs, imm } => w.write_op_u16x3(15, dst, lhs, imm as u16),
-        Instr::SubIntImm { dst, lhs, imm } => w.write_op_u16x3(17, dst, lhs, imm as u16),
-        Instr::LoadConst { dst: a, idx: b }
-        | Instr::GetGlobal { dst: a, name: b }
-        | Instr::JumpIfFalse { cond: a, target: b }
-        | Instr::JumpIfTrue { cond: a, target: b }
-        | Instr::JumpIfNullish { val: a, target: b }
-        | Instr::JumpIfNotNullish { val: a, target: b }
-        | Instr::MakeClosure {
-            dst: a,
-            proto_id: b,
-        }
-        | Instr::GetGlobalOrUndef { dst: a, name: b }
-        | Instr::GetSuperProp { dst: a, key: b }
-        | Instr::GetTemplateObject { dst: a, site_id: b } => w.write_op_u16_u32(op, a, b),
-        Instr::LoadInt { dst, imm } => w.write_op_u16_u32(1, dst, imm as u32),
-        Instr::SetGlobal { name, src } => w.write_op_u32_u16(9, name, src),
-        Instr::ExportBinding { name, val } => w.write_op_u32_u16(107, name, val),
-        Instr::LtJumpFalse { lhs, rhs, target } => w.write_op_u16x2_u32(50, lhs, rhs, target),
-        Instr::LeJumpFalse { lhs, rhs, target } => w.write_op_u16x2_u32(51, lhs, rhs, target),
-        Instr::LtIntImmJumpFalse { lhs, imm, target } => {
-            w.write_op_u16x2_u32(52, lhs, imm as u16, target);
-        }
-        Instr::Call {
-            dst,
-            callee,
-            args_start,
-            argc,
-        } => w.write_op_u16x4(66, dst, callee, args_start, argc),
-        Instr::CallSpread {
-            dst,
-            callee,
-            this_reg,
-            args_arr,
-        } => w.write_op_u16x4(69, dst, callee, this_reg, args_arr),
-        Instr::Construct {
-            dst,
-            callee,
-            args_start,
-            argc,
-        } => w.write_op_u16x4(70, dst, callee, args_start, argc),
-        Instr::CallKnown {
-            dst,
-            proto_id,
-            args_start,
-            argc,
-        } => w.write_op_u16_u32_u16x2(68, dst, proto_id, args_start, argc),
-        Instr::SetWithVar {
-            handled,
-            name,
-            src,
-            limit,
-        } => w.write_op_u16_u32_u16x2(94, handled, name, src, limit),
-        Instr::GetPrivate {
-            dst,
-            obj,
-            brand,
-            slot_id,
-        } => w.write_op_u16x3_u32(88, dst, obj, brand, slot_id),
-        Instr::HasPrivate {
-            dst,
-            obj,
-            brand,
-            slot_id,
-        } => w.write_op_u16x3_u32(90, dst, obj, brand, slot_id),
-        Instr::GetProp { dst, obj, key, ic } => {
-            w.write_u64_at(0, 58u64 | ((dst as u64) << 8) | ((obj as u64) << 24));
-            w.write_u64_at(5, (key as u64) | ((ic as u64) << 32));
-            w.advance(13);
-        }
-        Instr::SetProp { obj, key, val, ic } => {
-            w.write_u64_at(0, 59u64 | ((obj as u64) << 8) | ((key as u64) << 24));
-            w.write_u64_at(7, (val as u64) | ((ic as u64) << 16));
-            w.advance(13);
-        }
-        Instr::CallMethod {
-            dst,
-            obj,
-            key,
-            args_start,
-            argc,
-            ic,
-        } => {
-            w.write_u64_at(0, 67u64 | ((dst as u64) << 8) | ((obj as u64) << 24));
-            w.write_u64_at(
-                5,
-                (key as u64) | ((args_start as u64) << 32) | ((argc as u64) << 48),
-            );
-            w.write_u32_at(13, ic);
-            w.advance(17);
-        }
-        Instr::DefineAccessor {
-            obj,
-            key,
-            func,
-            is_setter,
-        } => {
-            w.write_packed_u64(
-                74u64
-                    | ((obj as u64) << 8)
-                    | ((key as u64) << 24)
-                    | ((func as u64) << 40)
-                    | (u64::from(is_setter) << 56),
-                8,
-            );
-        }
-        Instr::DefinePrivate {
-            obj,
-            brand,
-            slot_id,
-            val,
-            kind,
-        } => {
-            w.write_u64_at(0, 87u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
-            w.write_u64_at(
-                5,
-                (slot_id as u64) | ((val as u64) << 32) | ((kind as u64) << 48),
-            );
-            w.advance(12);
-        }
-        Instr::SetPrivate {
-            obj,
-            brand,
-            slot_id,
-            val,
-        } => {
-            w.write_u64_at(0, 89u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
-            w.write_u64_at(5, (slot_id as u64) | ((val as u64) << 32));
-            w.advance(11);
-        }
-        Instr::GetWithVar {
-            dst,
-            name,
-            limit,
-            has_lexical,
-        } => {
-            w.write_u64_at(0, 93u64 | ((dst as u64) << 8) | ((name as u64) << 24));
-            w.write_u32_at(7, (limit as u32) | (u32::from(has_lexical) << 16));
-            w.advance(10);
-        }
-        Instr::Dispose { reg, is_async } => {
-            w.write_packed_u64(95u64 | ((reg as u64) << 8) | (u64::from(is_async) << 24), 4);
-        }
-        Instr::CallWithThis {
-            dst,
-            callee,
-            this_reg,
-            args_start,
-            argc,
-        } => {
-            w.write_u64_at(
-                0,
-                97u64 | ((dst as u64) << 8) | ((callee as u64) << 24) | ((this_reg as u64) << 40),
-            );
-            w.write_u32_at(7, (args_start as u32) | ((argc as u32) << 16));
-            w.advance(11);
-        }
-        Instr::GetIterator { dst, src, is_async } => {
-            w.write_packed_u64(
-                98u64 | ((dst as u64) << 8) | ((src as u64) << 24) | (u64::from(is_async) << 40),
-                6,
-            );
-        }
-        Instr::NewRegExp {
-            dst,
-            pattern,
-            flags,
-        } => {
-            w.write_u64_at(0, 103u64 | ((dst as u64) << 8) | ((pattern as u64) << 24));
-            w.write_u32_at(7, flags);
-            w.advance(11);
-        }
-        Instr::ImportModule { dst, spec, is_json } => {
-            w.write_packed_u64(
-                104u64 | ((dst as u64) << 8) | ((spec as u64) << 24) | (u64::from(is_json) << 56),
-                8,
-            );
-        }
-        Instr::ReexportBinding { name, ns, src_name } => {
-            w.write_u64_at(0, 109u64 | ((name as u64) << 8) | ((ns as u64) << 40));
-            w.write_u32_at(7, src_name);
-            w.advance(11);
-        }
-        Instr::DefineOwnProp { obj, key, val } => {
-            w.write_u64_at(0, 110u64 | ((obj as u64) << 8) | ((key as u64) << 24));
-            w.write_u16_at(7, val);
-            w.advance(9);
+    let base = (instr as *const Instr).cast::<u8>();
+    // SAFETY: `Instr` is `#[repr(C, u8)]`, so byte 0 is always the initialized `u8` wire opcode.
+    let op = unsafe { *base };
+
+    // SAFETY: Compile-time layout assertions verify that every opcode in each arm has
+    // initialized fields at the exact RFC-2195 offsets read below, and `reserve_instr(len)`
+    // guarantees `len + BUF_SLACK_BYTES` writable bytes starting at `dst`.
+    unsafe {
+        dispatch_op_shape!(
+            op,
+            empty => {
+                let dst = w.reserve_instr(1);
+                write_le_u64(dst, 0, op as u64);
+            },
+            u16 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let dst = w.reserve_instr(3);
+                write_le_u64(dst, 0, (op as u64) | (a << 8));
+            },
+            u32 => {
+                let a = read_instr_u32(base, 4) as u64;
+                let dst = w.reserve_instr(5);
+                write_le_u64(dst, 0, (op as u64) | (a << 8));
+            },
+            u16x2 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let dst = w.reserve_instr(5);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+            },
+            u16x3 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let c = read_instr_u16(base, 8) as u64;
+                let dst = w.reserve_instr(7);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24) | (c << 40));
+            },
+            u16_u32 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u32(base, 8) as u64;
+                let dst = w.reserve_instr(7);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+            },
+            u32_u16 => {
+                let a = read_instr_u32(base, 4) as u64;
+                let b = read_instr_u16(base, 8) as u64;
+                let dst = w.reserve_instr(7);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 40));
+            },
+            u16x2_u32 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let c = read_instr_u32(base, 8);
+                let dst = w.reserve_instr(9);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u32(dst, 5, c);
+            },
+            u16x4 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let c = read_instr_u16(base, 8) as u64;
+                let d = read_instr_u16(base, 10);
+                let dst = w.reserve_instr(9);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24) | (c << 40));
+                write_le_u16(dst, 7, d);
+            },
+            u16_u32_u16 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u32(base, 8) as u64;
+                let c = read_instr_u16(base, 12);
+                let dst = w.reserve_instr(9);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u16(dst, 7, c);
+            },
+            u16_u32_u16x2 => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u32(base, 8) as u64;
+                let c = read_instr_u16(base, 12) as u32;
+                let d = read_instr_u16(base, 14) as u32;
+                let dst = w.reserve_instr(11);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u32(dst, 7, c | (d << 16));
+            },
+            get_prop => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let c = read_instr_u32(base, 8) as u64;
+                let d = read_instr_u32(base, 12) as u64;
+                let dst = w.reserve_instr(13);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u64(dst, 5, c | (d << 32));
+            },
+            set_prop => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u32(base, 8) as u64;
+                let c = read_instr_u16(base, 12) as u64;
+                let d = read_instr_u32(base, 16) as u64;
+                let dst = w.reserve_instr(13);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u64(dst, 7, c | (d << 16));
+            },
+            call_method => {
+                let a = read_instr_u16(base, 4) as u64;
+                let b = read_instr_u16(base, 6) as u64;
+                let c = read_instr_u32(base, 8) as u64;
+                let d = read_instr_u16(base, 12) as u64;
+                let e = read_instr_u16(base, 14) as u64;
+                let f = read_instr_u32(base, 16);
+                let dst = w.reserve_instr(17);
+                write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                write_le_u64(dst, 5, c | (d << 32) | (e << 48));
+                write_le_u32(dst, 13, f);
+            },
+            rare => {
+                let len = encode_rare_instr(w.ptr, instr);
+                w.reserve_instr(len);
+            },
+            invalid => {
+                let len = encode_rare_instr(w.ptr, instr);
+                w.reserve_instr(len);
+            },
+        );
+    }
+}
+
+/// Encodes a rare or boolean-bearing instruction directly at `dst` and returns its wire byte
+/// length. Taking `dst` by value (rather than `&mut BufWriter`) keeps `BufWriter::ptr` in a
+/// register across the hot `encode_function` loop.
+///
+/// # Safety
+/// `dst` must have at least `MAX_INSTR_BYTES + BUF_SLACK_BYTES` writable bytes.
+#[cold]
+#[inline(never)]
+unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
+    // SAFETY: Caller guarantees `dst` has room for the instruction plus `BUF_SLACK_BYTES`.
+    unsafe {
+        match *instr {
+            Instr::DefineAccessor {
+                obj,
+                key,
+                func,
+                is_setter,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    74u64
+                        | ((obj as u64) << 8)
+                        | ((key as u64) << 24)
+                        | ((func as u64) << 40)
+                        | (u64::from(is_setter) << 56),
+                );
+                8
+            }
+            Instr::DefinePrivate {
+                obj,
+                brand,
+                slot_id,
+                val,
+                kind,
+            } => {
+                write_le_u64(dst, 0, 87u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
+                write_le_u64(
+                    dst,
+                    5,
+                    (slot_id as u64) | ((val as u64) << 32) | ((kind as u64) << 48),
+                );
+                12
+            }
+            Instr::GetPrivate {
+                dst: a,
+                obj,
+                brand,
+                slot_id,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    88u64 | ((a as u64) << 8) | ((obj as u64) << 24) | ((brand as u64) << 40),
+                );
+                write_le_u32(dst, 7, slot_id);
+                11
+            }
+            Instr::SetPrivate {
+                obj,
+                brand,
+                slot_id,
+                val,
+            } => {
+                write_le_u64(dst, 0, 89u64 | ((obj as u64) << 8) | ((brand as u64) << 24));
+                write_le_u64(dst, 5, (slot_id as u64) | ((val as u64) << 32));
+                11
+            }
+            Instr::HasPrivate {
+                dst: a,
+                obj,
+                brand,
+                slot_id,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    90u64 | ((a as u64) << 8) | ((obj as u64) << 24) | ((brand as u64) << 40),
+                );
+                write_le_u32(dst, 7, slot_id);
+                11
+            }
+            Instr::GetWithVar {
+                dst: a,
+                name,
+                limit,
+                has_lexical,
+            } => {
+                write_le_u64(dst, 0, 93u64 | ((a as u64) << 8) | ((name as u64) << 24));
+                write_le_u32(dst, 7, (limit as u32) | (u32::from(has_lexical) << 16));
+                10
+            }
+            Instr::Dispose { reg, is_async } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    95u64 | ((reg as u64) << 8) | (u64::from(is_async) << 24),
+                );
+                4
+            }
+            Instr::CallWithThis {
+                dst: a,
+                callee,
+                this_reg,
+                args_start,
+                argc,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    97u64 | ((a as u64) << 8) | ((callee as u64) << 24) | ((this_reg as u64) << 40),
+                );
+                write_le_u32(dst, 7, (args_start as u32) | ((argc as u32) << 16));
+                11
+            }
+            Instr::GetIterator {
+                dst: a,
+                src,
+                is_async,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    98u64 | ((a as u64) << 8) | ((src as u64) << 24) | (u64::from(is_async) << 40),
+                );
+                6
+            }
+            Instr::NewRegExp {
+                dst: a,
+                pattern,
+                flags,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    103u64 | ((a as u64) << 8) | ((pattern as u64) << 24),
+                );
+                write_le_u32(dst, 7, flags);
+                11
+            }
+            Instr::ImportModule {
+                dst: a,
+                spec,
+                is_json,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    104u64 | ((a as u64) << 8) | ((spec as u64) << 24) | (u64::from(is_json) << 56),
+                );
+                8
+            }
+            Instr::ReexportBinding { name, ns, src_name } => {
+                write_le_u64(dst, 0, 109u64 | ((name as u64) << 8) | ((ns as u64) << 40));
+                write_le_u32(dst, 7, src_name);
+                11
+            }
+            _ => unreachable!("non-rare instruction dispatched to encode_rare_instr"),
         }
     }
 }
@@ -1148,588 +1733,40 @@ fn read_u16_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u16 {
 }
 
 #[inline(always)]
-fn read_i16_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> i16 {
-    i16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline(always)]
 fn read_u32_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline(always)]
-fn read_i32_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> i32 {
-    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+unsafe fn write_instr_tag(out: *mut u8, op: u8) {
+    // SAFETY: `out` is 4-byte aligned (`align_of::<Instr>() == 4`) and bytes `0..4` hold the
+    // `u8` tag at offset 0 followed by 3 bytes of enum padding.
+    unsafe {
+        out.cast::<u32>().write(u32::from_ne_bytes([op, 0, 0, 0]));
+    }
 }
 
-/// Decodes one instruction from `buf` directly into `dst`, returning the encoded byte length
-/// (`1..=MAX_INSTR_BYTES`) or `0` if `buf[0]` is an unknown opcode.
-///
-/// # Safety
-/// `dst` must be valid for writes.
 #[inline(always)]
-unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
-    macro_rules! emit {
-        ($instr:expr, $len:expr $(,)?) => {{
-            // SAFETY: Caller guarantees `dst` is valid for writes.
-            unsafe {
-                dst.write($instr);
-            }
-            $len
-        }};
+unsafe fn write_instr_u16(out: *mut u8, off: usize, v: u16) {
+    // SAFETY: `out` is 4-byte aligned and `off` is a verified 2-byte-aligned field offset.
+    unsafe {
+        out.add(off).cast::<u16>().write(v);
     }
+}
 
-    match buf[0] {
-        0 => emit!(
-            Instr::LoadConst {
-                dst: read_u16_at(buf, 1),
-                idx: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        1 => emit!(
-            Instr::LoadInt {
-                dst: read_u16_at(buf, 1),
-                imm: read_i32_at(buf, 3),
-            },
-            7,
-        ),
-        2 => emit!(
-            Instr::LoadUndef {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        3 => emit!(
-            Instr::LoadNull {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        4 => emit!(
-            Instr::LoadTrue {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        5 => emit!(
-            Instr::LoadFalse {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        6 => emit!(
-            Instr::LoadThis {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        7 => emit!(
-            Instr::Move {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        8 => emit!(
-            Instr::GetGlobal {
-                dst: read_u16_at(buf, 1),
-                name: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        9 => emit!(
-            Instr::SetGlobal {
-                name: read_u32_at(buf, 1),
-                src: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        10 => emit!(
-            Instr::GetUpval {
-                dst: read_u16_at(buf, 1),
-                idx: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        11 => emit!(
-            Instr::SetUpval {
-                idx: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        12 => emit!(
-            Instr::GetLocalCell {
-                dst: read_u16_at(buf, 1),
-                slot: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        13 => emit!(
-            Instr::SetLocalCell {
-                slot: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        14 => emit!(
-            Instr::Add {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        15 => emit!(
-            Instr::AddIntImm {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                imm: read_i16_at(buf, 5),
-            },
-            7,
-        ),
-        16 => emit!(
-            Instr::Sub {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        17 => emit!(
-            Instr::SubIntImm {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                imm: read_i16_at(buf, 5),
-            },
-            7,
-        ),
-        18 => emit!(
-            Instr::Mul {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        19 => emit!(
-            Instr::Div {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        20 => emit!(
-            Instr::Rem {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        21 => emit!(
-            Instr::Pow {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        22 => emit!(
-            Instr::Neg {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        23 => emit!(
-            Instr::BitNot {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        24 => emit!(
-            Instr::BitAnd {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        25 => emit!(
-            Instr::BitOr {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        26 => emit!(
-            Instr::BitXor {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        27 => emit!(
-            Instr::Shl {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        28 => emit!(
-            Instr::Shr {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        29 => emit!(
-            Instr::Ushr {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        30 => emit!(
-            Instr::Inc {
-                reg: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        31 => emit!(
-            Instr::Dec {
-                reg: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        32 => emit!(
-            Instr::ToNumber {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        33 => emit!(
-            Instr::Not {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        34 => emit!(
-            Instr::TypeOf {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        35 => emit!(
-            Instr::StrictEq {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        36 => emit!(
-            Instr::StrictNe {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        37 => emit!(
-            Instr::Eq {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        38 => emit!(
-            Instr::Ne {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        39 => emit!(
-            Instr::Lt {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        40 => emit!(
-            Instr::Le {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        41 => emit!(
-            Instr::Gt {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        42 => emit!(
-            Instr::Ge {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        43 => emit!(
-            Instr::In {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        44 => emit!(
-            Instr::InstanceOf {
-                dst: read_u16_at(buf, 1),
-                lhs: read_u16_at(buf, 3),
-                rhs: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        45 => emit!(
-            Instr::Jump {
-                target: read_u32_at(buf, 1),
-            },
-            5,
-        ),
-        46 => emit!(
-            Instr::JumpIfFalse {
-                cond: read_u16_at(buf, 1),
-                target: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        47 => emit!(
-            Instr::JumpIfTrue {
-                cond: read_u16_at(buf, 1),
-                target: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        48 => emit!(
-            Instr::JumpIfNullish {
-                val: read_u16_at(buf, 1),
-                target: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        49 => emit!(
-            Instr::JumpIfNotNullish {
-                val: read_u16_at(buf, 1),
-                target: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        50 => emit!(
-            Instr::LtJumpFalse {
-                lhs: read_u16_at(buf, 1),
-                rhs: read_u16_at(buf, 3),
-                target: read_u32_at(buf, 5),
-            },
-            9,
-        ),
-        51 => emit!(
-            Instr::LeJumpFalse {
-                lhs: read_u16_at(buf, 1),
-                rhs: read_u16_at(buf, 3),
-                target: read_u32_at(buf, 5),
-            },
-            9,
-        ),
-        52 => emit!(
-            Instr::LtIntImmJumpFalse {
-                lhs: read_u16_at(buf, 1),
-                imm: read_i16_at(buf, 3),
-                target: read_u32_at(buf, 5),
-            },
-            9,
-        ),
-        53 => emit!(
-            Instr::NewObject {
-                dst: read_u16_at(buf, 1),
-                cap: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        54 => emit!(
-            Instr::NewArray {
-                dst: read_u16_at(buf, 1),
-                start: read_u16_at(buf, 3),
-                count: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        55 => emit!(
-            Instr::ArrayPush {
-                arr: read_u16_at(buf, 1),
-                val: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        56 => emit!(
-            Instr::ArraySpread {
-                arr: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        57 => emit!(
-            Instr::ObjectSpread {
-                obj: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        58 => emit!(
-            Instr::GetProp {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                key: read_u32_at(buf, 5),
-                ic: read_u32_at(buf, 9),
-            },
-            13,
-        ),
-        59 => emit!(
-            Instr::SetProp {
-                obj: read_u16_at(buf, 1),
-                key: read_u32_at(buf, 3),
-                val: read_u16_at(buf, 7),
-                ic: read_u32_at(buf, 9),
-            },
-            13,
-        ),
-        60 => emit!(
-            Instr::GetElem {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                key: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        61 => emit!(
-            Instr::SetElem {
-                obj: read_u16_at(buf, 1),
-                key: read_u16_at(buf, 3),
-                val: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        62 => emit!(
-            Instr::DeleteElem {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                key: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        63 => emit!(
-            Instr::ObjectKeys {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        64 => emit!(
-            Instr::SetProto {
-                obj: read_u16_at(buf, 1),
-                proto: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        65 => emit!(
-            Instr::MakeClosure {
-                dst: read_u16_at(buf, 1),
-                proto_id: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        66 => emit!(
-            Instr::Call {
-                dst: read_u16_at(buf, 1),
-                callee: read_u16_at(buf, 3),
-                args_start: read_u16_at(buf, 5),
-                argc: read_u16_at(buf, 7),
-            },
-            9,
-        ),
-        67 => emit!(
-            Instr::CallMethod {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                key: read_u32_at(buf, 5),
-                args_start: read_u16_at(buf, 9),
-                argc: read_u16_at(buf, 11),
-                ic: read_u32_at(buf, 13),
-            },
-            17,
-        ),
-        68 => emit!(
-            Instr::CallKnown {
-                dst: read_u16_at(buf, 1),
-                proto_id: read_u32_at(buf, 3),
-                args_start: read_u16_at(buf, 7),
-                argc: read_u16_at(buf, 9),
-            },
-            11,
-        ),
-        69 => emit!(
-            Instr::CallSpread {
-                dst: read_u16_at(buf, 1),
-                callee: read_u16_at(buf, 3),
-                this_reg: read_u16_at(buf, 5),
-                args_arr: read_u16_at(buf, 7),
-            },
-            9,
-        ),
-        70 => emit!(
-            Instr::Construct {
-                dst: read_u16_at(buf, 1),
-                callee: read_u16_at(buf, 3),
-                args_start: read_u16_at(buf, 5),
-                argc: read_u16_at(buf, 7),
-            },
-            9,
-        ),
-        71 => emit!(
-            Instr::Return {
-                val: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        72 => emit!(
-            Instr::Throw {
-                val: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        73 => emit!(Instr::Nop, 1),
-        74 => emit!(
+#[inline(always)]
+unsafe fn write_instr_u32(out: *mut u8, off: usize, v: u32) {
+    // SAFETY: `out` is 4-byte aligned and `off` is a verified 4-byte-aligned field offset.
+    unsafe {
+        out.add(off).cast::<u32>().write(v);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn decode_rare_instr_into(op: u8, buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
+    let (instr, len) = match op {
+        74 => (
             Instr::DefineAccessor {
                 obj: read_u16_at(buf, 1),
                 key: read_u16_at(buf, 3),
@@ -1738,88 +1775,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             8,
         ),
-        75 => emit!(
-            Instr::ToString {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        76 => emit!(
-            Instr::GetGlobalOrUndef {
-                dst: read_u16_at(buf, 1),
-                name: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        77 => emit!(
-            Instr::ReboxLocalCell {
-                slot: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        78 => emit!(
-            Instr::LoadNewTarget {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        79 => emit!(
-            Instr::LoadArguments {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        80 => emit!(
-            Instr::FreezeObject {
-                obj: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        81 => emit!(
-            Instr::SetHomeObject {
-                func: read_u16_at(buf, 1),
-                home: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        82 => emit!(
-            Instr::SetSuperCtor {
-                func: read_u16_at(buf, 1),
-                super_ctor: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        83 => emit!(
-            Instr::SetFieldInit {
-                func: read_u16_at(buf, 1),
-                init_fn: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        84 => emit!(
-            Instr::SuperCall {
-                dst: read_u16_at(buf, 1),
-                args_start: read_u16_at(buf, 3),
-                argc: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        85 => emit!(
-            Instr::GetSuperProp {
-                dst: read_u16_at(buf, 1),
-                key: read_u32_at(buf, 3),
-            },
-            7,
-        ),
-        86 => emit!(
-            Instr::GetSuperElem {
-                dst: read_u16_at(buf, 1),
-                key: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        87 => emit!(
+        87 => (
             Instr::DefinePrivate {
                 obj: read_u16_at(buf, 1),
                 brand: read_u16_at(buf, 3),
@@ -1829,7 +1785,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             12,
         ),
-        88 => emit!(
+        88 => (
             Instr::GetPrivate {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1838,7 +1794,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        89 => emit!(
+        89 => (
             Instr::SetPrivate {
                 obj: read_u16_at(buf, 1),
                 brand: read_u16_at(buf, 3),
@@ -1847,7 +1803,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        90 => emit!(
+        90 => (
             Instr::HasPrivate {
                 dst: read_u16_at(buf, 1),
                 obj: read_u16_at(buf, 3),
@@ -1856,14 +1812,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        91 => emit!(
-            Instr::PushWith {
-                obj: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        92 => emit!(Instr::PopWith, 1),
-        93 => emit!(
+        93 => (
             Instr::GetWithVar {
                 dst: read_u16_at(buf, 1),
                 name: read_u32_at(buf, 3),
@@ -1872,29 +1821,14 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             10,
         ),
-        94 => emit!(
-            Instr::SetWithVar {
-                handled: read_u16_at(buf, 1),
-                name: read_u32_at(buf, 3),
-                src: read_u16_at(buf, 7),
-                limit: read_u16_at(buf, 9),
-            },
-            11,
-        ),
-        95 => emit!(
+        95 => (
             Instr::Dispose {
                 reg: read_u16_at(buf, 1),
                 is_async: buf[3] != 0,
             },
             4,
         ),
-        96 => emit!(
-            Instr::ThrowTypeError {
-                msg: read_u32_at(buf, 1),
-            },
-            5,
-        ),
-        97 => emit!(
+        97 => (
             Instr::CallWithThis {
                 dst: read_u16_at(buf, 1),
                 callee: read_u16_at(buf, 3),
@@ -1904,7 +1838,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        98 => emit!(
+        98 => (
             Instr::GetIterator {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
@@ -1912,35 +1846,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             6,
         ),
-        99 => emit!(
-            Instr::IterStep {
-                dst_val: read_u16_at(buf, 1),
-                dst_done: read_u16_at(buf, 3),
-                iter: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        100 => emit!(
-            Instr::IterClose {
-                iter: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        101 => emit!(
-            Instr::Yield {
-                dst: read_u16_at(buf, 1),
-                val: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        102 => emit!(
-            Instr::Await {
-                dst: read_u16_at(buf, 1),
-                val: read_u16_at(buf, 3),
-            },
-            5,
-        ),
-        103 => emit!(
+        103 => (
             Instr::NewRegExp {
                 dst: read_u16_at(buf, 1),
                 pattern: read_u32_at(buf, 3),
@@ -1948,7 +1854,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        104 => emit!(
+        104 => (
             Instr::ImportModule {
                 dst: read_u16_at(buf, 1),
                 spec: read_u32_at(buf, 3),
@@ -1956,34 +1862,7 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             8,
         ),
-        105 => emit!(
-            Instr::DynamicImport {
-                dst: read_u16_at(buf, 1),
-                spec: read_u16_at(buf, 3),
-                opts: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        106 => emit!(
-            Instr::LoadImportMeta {
-                dst: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        107 => emit!(
-            Instr::ExportBinding {
-                name: read_u32_at(buf, 1),
-                val: read_u16_at(buf, 5),
-            },
-            7,
-        ),
-        108 => emit!(
-            Instr::ExportStar {
-                ns: read_u16_at(buf, 1),
-            },
-            3,
-        ),
-        109 => emit!(
+        109 => (
             Instr::ReexportBinding {
                 name: read_u32_at(buf, 1),
                 ns: read_u16_at(buf, 5),
@@ -1991,51 +1870,171 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
             },
             11,
         ),
-        110 => emit!(
-            Instr::DefineOwnProp {
-                obj: read_u16_at(buf, 1),
-                key: read_u32_at(buf, 3),
-                val: read_u16_at(buf, 7),
+        _ => unreachable!("non-rare opcode dispatched to decode_rare_instr_into"),
+    };
+    // SAFETY: Caller guarantees `dst` is valid for writes.
+    unsafe {
+        dst.write(instr);
+    }
+    len
+}
+
+/// Decodes one instruction from `buf` directly into `dst`, returning the encoded byte length
+/// (`1..=MAX_INSTR_BYTES`) or `0` if `buf[0]` is an unknown opcode.
+///
+/// Switching directly on `op` with explicit integer literals (no `..=` ranges) gives LLVM a
+/// single dense jump table pointing directly to 15 compact shape blocks while keeping each arm's
+/// byte length a compile-time constant so the CPU can speculate input pointer advancement.
+///
+/// # Safety
+/// `dst` must be valid for writes.
+#[inline(always)]
+unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usize {
+    let op = buf[0];
+    let out = dst.cast::<u8>();
+    // SAFETY: Caller guarantees `dst` is valid for writes and compile-time assertions verify
+    // every opcode's tag and RFC-2195 payload offsets. All fields are loaded before writing to
+    // `out` so LLVM can coalesce adjacent reads and writes freely.
+    unsafe {
+        dispatch_op_shape!(
+            op,
+            empty => {
+                write_instr_tag(out, op);
+                1
             },
-            9,
-        ),
-        111 => emit!(
-            Instr::DefineDataProp {
-                obj: read_u16_at(buf, 1),
-                key: read_u16_at(buf, 3),
-                val: read_u16_at(buf, 5),
+            u16 => {
+                let a = read_u16_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                3
             },
-            7,
-        ),
-        112 => emit!(
-            Instr::ToPropKey {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
+            u32 => {
+                let a = read_u32_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                5
             },
-            5,
-        ),
-        113 => emit!(
-            Instr::AllocPrivateBrand {
-                dst: read_u16_at(buf, 1),
+            u16x2 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                5
             },
-            3,
-        ),
-        114 => emit!(
-            Instr::GetTemplateObject {
-                dst: read_u16_at(buf, 1),
-                site_id: read_u32_at(buf, 3),
+            u16x3 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                let c = read_u16_at(buf, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                7
             },
-            7,
-        ),
-        115 => emit!(
-            Instr::MakeSuppressedError {
-                dst: read_u16_at(buf, 1),
-                error: read_u16_at(buf, 3),
-                suppressed: read_u16_at(buf, 5),
+            u16_u32 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u32_at(buf, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                7
             },
-            7,
-        ),
-        _ => 0,
+            u32_u16 => {
+                let a = read_u32_at(buf, 1);
+                let b = read_u16_at(buf, 5);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                write_instr_u16(out, 8, b);
+                7
+            },
+            u16x2_u32 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                let c = read_u32_at(buf, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                9
+            },
+            u16x4 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                let c = read_u16_at(buf, 5);
+                let d = read_u16_at(buf, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                write_instr_u16(out, 10, d);
+                9
+            },
+            u16_u32_u16 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u32_at(buf, 3);
+                let c = read_u16_at(buf, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                9
+            },
+            u16_u32_u16x2 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u32_at(buf, 3);
+                let c = read_u16_at(buf, 7);
+                let d = read_u16_at(buf, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                write_instr_u16(out, 14, d);
+                11
+            },
+            get_prop => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                let c = read_u32_at(buf, 5);
+                let d = read_u32_at(buf, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                write_instr_u32(out, 12, d);
+                13
+            },
+            set_prop => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u32_at(buf, 3);
+                let c = read_u16_at(buf, 7);
+                let d = read_u32_at(buf, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                write_instr_u32(out, 16, d);
+                13
+            },
+            call_method => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u16_at(buf, 3);
+                let c = read_u32_at(buf, 5);
+                let d = read_u16_at(buf, 9);
+                let e = read_u16_at(buf, 11);
+                let f = read_u32_at(buf, 13);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                write_instr_u16(out, 12, d);
+                write_instr_u16(out, 14, e);
+                write_instr_u32(out, 16, f);
+                17
+            },
+            rare => decode_rare_instr_into(op, buf, dst),
+            invalid => 0,
+        )
     }
 }
 
@@ -2253,66 +2252,22 @@ impl<'a> BufWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_op_u16(&mut self, op: u8, a: u16) {
-        self.write_packed_u64((op as u64) | ((a as u64) << 8), 3);
+    fn reserve_instr(&mut self, len: usize) -> *mut u8 {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            unsafe { self.end.offset_from(self.ptr) } >= (len + BUF_SLACK_BYTES) as isize
+        );
+        let dst = self.ptr;
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
+        unsafe {
+            self.ptr = self.ptr.add(len);
+        }
+        dst
     }
 
     #[inline(always)]
     fn write_op_u32(&mut self, op: u8, a: u32) {
         self.write_packed_u64((op as u64) | ((a as u64) << 8), 5);
-    }
-
-    #[inline(always)]
-    fn write_op_u16x2(&mut self, op: u8, a: u16, b: u16) {
-        let ab = (a as u32) | ((b as u32) << 16);
-        self.write_packed_u64((op as u64) | ((ab as u64) << 8), 5);
-    }
-
-    #[inline(always)]
-    fn write_op_u16x3(&mut self, op: u8, a: u16, b: u16, c: u16) {
-        let bc = (b as u32) | ((c as u32) << 16);
-        self.write_op_u16_u32(op, a, bc);
-    }
-
-    #[inline(always)]
-    fn write_op_u16_u32(&mut self, op: u8, a: u16, b: u32) {
-        self.write_packed_u64((op as u64) | ((a as u64) << 8) | ((b as u64) << 24), 7);
-    }
-
-    #[inline(always)]
-    fn write_op_u32_u16(&mut self, op: u8, a: u32, b: u16) {
-        self.write_packed_u64((op as u64) | ((a as u64) << 8) | ((b as u64) << 40), 7);
-    }
-
-    #[inline(always)]
-    fn write_op_u16x2_u32(&mut self, op: u8, a: u16, b: u16, c: u32) {
-        let ab = (a as u32) | ((b as u32) << 16);
-        self.write_u64_at(0, (op as u64) | ((ab as u64) << 8));
-        self.write_u32_at(5, c);
-        self.advance(9);
-    }
-
-    #[inline(always)]
-    fn write_op_u16x4(&mut self, op: u8, a: u16, b: u16, c: u16, d: u16) {
-        let bc = (b as u32) | ((c as u32) << 16);
-        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((bc as u64) << 24));
-        self.write_u16_at(7, d);
-        self.advance(9);
-    }
-
-    #[inline(always)]
-    fn write_op_u16_u32_u16x2(&mut self, op: u8, a: u16, b: u32, c: u16, d: u16) {
-        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((b as u64) << 24));
-        self.write_u32_at(7, (c as u32) | ((d as u32) << 16));
-        self.advance(11);
-    }
-
-    #[inline(always)]
-    fn write_op_u16x3_u32(&mut self, op: u8, a: u16, b: u16, c: u16, d: u32) {
-        let bc = (b as u32) | ((c as u32) << 16);
-        self.write_u64_at(0, (op as u64) | ((a as u64) << 8) | ((bc as u64) << 24));
-        self.write_u32_at(7, d);
-        self.advance(11);
     }
 }
 

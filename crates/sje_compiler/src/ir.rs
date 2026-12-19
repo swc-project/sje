@@ -49,450 +49,454 @@ pub struct ReturnHandler {
 }
 
 /// Register-based bytecode instruction.
+///
+/// Discriminants match `.sjec` wire opcodes (`0..=115`) and the `#[repr(C, u8)]`
+/// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, u8)]
 pub enum Instr {
     // Loads & moves
     LoadConst {
         dst: u16,
         idx: u32,
-    },
+    } = 0,
     LoadInt {
         dst: u16,
         imm: i32,
-    },
+    } = 1,
     LoadUndef {
         dst: u16,
-    },
+    } = 2,
     LoadNull {
         dst: u16,
-    },
+    } = 3,
     LoadTrue {
         dst: u16,
-    },
+    } = 4,
     LoadFalse {
         dst: u16,
-    },
+    } = 5,
     LoadThis {
         dst: u16,
-    },
+    } = 6,
     Move {
         dst: u16,
         src: u16,
-    },
+    } = 7,
 
     // Globals & upvalues
     GetGlobal {
         dst: u16,
         name: u32,
-    },
+    } = 8,
     GetGlobalOrUndef {
         dst: u16,
         name: u32,
-    },
+    } = 76,
     SetGlobal {
         name: u32,
         src: u16,
-    },
+    } = 9,
     GetUpval {
         dst: u16,
         idx: u16,
-    },
+    } = 10,
     SetUpval {
         idx: u16,
         src: u16,
-    },
+    } = 11,
     GetLocalCell {
         dst: u16,
         slot: u16,
-    },
+    } = 12,
     SetLocalCell {
         slot: u16,
         src: u16,
-    },
+    } = 13,
     ReboxLocalCell {
         slot: u16,
-    },
+    } = 77,
     LoadNewTarget {
         dst: u16,
-    },
+    } = 78,
     LoadArguments {
         dst: u16,
-    },
+    } = 79,
 
     // Arithmetic & bitwise
     Add {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 14,
     AddIntImm {
         dst: u16,
         lhs: u16,
         imm: i16,
-    },
+    } = 15,
     Sub {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 16,
     SubIntImm {
         dst: u16,
         lhs: u16,
         imm: i16,
-    },
+    } = 17,
     Mul {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 18,
     Div {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 19,
     Rem {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 20,
     Pow {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 21,
     Neg {
         dst: u16,
         src: u16,
-    },
+    } = 22,
     BitNot {
         dst: u16,
         src: u16,
-    },
+    } = 23,
     BitAnd {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 24,
     BitOr {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 25,
     BitXor {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 26,
     Shl {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 27,
     Shr {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 28,
     Ushr {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 29,
     Inc {
         reg: u16,
-    },
+    } = 30,
     Dec {
         reg: u16,
-    },
+    } = 31,
     ToNumber {
         dst: u16,
         src: u16,
-    },
+    } = 32,
     ToString {
         dst: u16,
         src: u16,
-    },
+    } = 75,
     Not {
         dst: u16,
         src: u16,
-    },
+    } = 33,
     TypeOf {
         dst: u16,
         src: u16,
-    },
+    } = 34,
 
     // Comparisons
     StrictEq {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 35,
     StrictNe {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 36,
     Eq {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 37,
     Ne {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 38,
     Lt {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 39,
     Le {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 40,
     Gt {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 41,
     Ge {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 42,
     In {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 43,
     InstanceOf {
         dst: u16,
         lhs: u16,
         rhs: u16,
-    },
+    } = 44,
 
     // Control flow & fused branches
     Jump {
         target: u32,
-    },
+    } = 45,
     JumpIfFalse {
         cond: u16,
         target: u32,
-    },
+    } = 46,
     JumpIfTrue {
         cond: u16,
         target: u32,
-    },
+    } = 47,
     JumpIfNullish {
         val: u16,
         target: u32,
-    },
+    } = 48,
     JumpIfNotNullish {
         val: u16,
         target: u32,
-    },
+    } = 49,
     LtJumpFalse {
         lhs: u16,
         rhs: u16,
         target: u32,
-    },
+    } = 50,
     LeJumpFalse {
         lhs: u16,
         rhs: u16,
         target: u32,
-    },
+    } = 51,
     LtIntImmJumpFalse {
         lhs: u16,
         imm: i16,
         target: u32,
-    },
+    } = 52,
 
     // Objects, arrays & properties
     NewObject {
         dst: u16,
         cap: u16,
-    },
+    } = 53,
     NewArray {
         dst: u16,
         start: u16,
         count: u16,
-    },
+    } = 54,
     ArrayPush {
         arr: u16,
         val: u16,
-    },
+    } = 55,
     ArraySpread {
         arr: u16,
         src: u16,
-    },
+    } = 56,
     ObjectSpread {
         obj: u16,
         src: u16,
-    },
+    } = 57,
     GetProp {
         dst: u16,
         obj: u16,
         key: u32,
         ic: u32,
-    },
+    } = 58,
     SetProp {
         obj: u16,
         key: u32,
         val: u16,
         ic: u32,
-    },
+    } = 59,
     GetElem {
         dst: u16,
         obj: u16,
         key: u16,
-    },
+    } = 60,
     SetElem {
         obj: u16,
         key: u16,
         val: u16,
-    },
+    } = 61,
     DefineOwnProp {
         obj: u16,
         key: u32,
         val: u16,
-    },
+    } = 110,
     DefineDataProp {
         obj: u16,
         key: u16,
         val: u16,
-    },
+    } = 111,
     ToPropKey {
         dst: u16,
         src: u16,
-    },
+    } = 112,
     DeleteElem {
         dst: u16,
         obj: u16,
         key: u16,
-    },
+    } = 62,
     ObjectKeys {
         dst: u16,
         obj: u16,
-    },
+    } = 63,
     SetProto {
         obj: u16,
         proto: u16,
-    },
+    } = 64,
     DefineAccessor {
         obj: u16,
         key: u16,
         func: u16,
         is_setter: bool,
-    },
+    } = 74,
     FreezeObject {
         obj: u16,
-    },
+    } = 80,
     GetTemplateObject {
         dst: u16,
         site_id: u32,
-    },
+    } = 114,
     SetHomeObject {
         func: u16,
         home: u16,
-    },
+    } = 81,
     SetSuperCtor {
         func: u16,
         super_ctor: u16,
-    },
+    } = 82,
     SetFieldInit {
         func: u16,
         init_fn: u16,
-    },
+    } = 83,
     SuperCall {
         dst: u16,
         args_start: u16,
         argc: u16,
-    },
+    } = 84,
     GetSuperProp {
         dst: u16,
         key: u32,
-    },
+    } = 85,
     GetSuperElem {
         dst: u16,
         key: u16,
-    },
+    } = 86,
     AllocPrivateBrand {
         dst: u16,
-    },
+    } = 113,
     DefinePrivate {
         obj: u16,
         brand: u16,
         slot_id: u32,
         val: u16,
         kind: u8,
-    },
+    } = 87,
     GetPrivate {
         dst: u16,
         obj: u16,
         brand: u16,
         slot_id: u32,
-    },
+    } = 88,
     SetPrivate {
         obj: u16,
         brand: u16,
         slot_id: u32,
         val: u16,
-    },
+    } = 89,
     HasPrivate {
         dst: u16,
         obj: u16,
         brand: u16,
         slot_id: u32,
-    },
+    } = 90,
     PushWith {
         obj: u16,
-    },
-    PopWith,
+    } = 91,
+    PopWith = 92,
     GetWithVar {
         dst: u16,
         name: u32,
         limit: u16,
         has_lexical: bool,
-    },
+    } = 93,
     SetWithVar {
         handled: u16,
         name: u32,
         src: u16,
         limit: u16,
-    },
+    } = 94,
     Dispose {
         reg: u16,
         is_async: bool,
-    },
+    } = 95,
     MakeSuppressedError {
         dst: u16,
         error: u16,
         suppressed: u16,
-    },
+    } = 115,
     ThrowTypeError {
         msg: u32,
-    },
+    } = 96,
 
     // Closures, calls & exceptions
     MakeClosure {
         dst: u16,
         proto_id: u32,
-    },
+    } = 65,
     Call {
         dst: u16,
         callee: u16,
         args_start: u16,
         argc: u16,
-    },
+    } = 66,
     CallWithThis {
         dst: u16,
         callee: u16,
         this_reg: u16,
         args_start: u16,
         argc: u16,
-    },
+    } = 97,
     CallMethod {
         dst: u16,
         obj: u16,
@@ -500,85 +504,85 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
         ic: u32,
-    },
+    } = 67,
     CallKnown {
         dst: u16,
         proto_id: u32,
         args_start: u16,
         argc: u16,
-    },
+    } = 68,
     CallSpread {
         dst: u16,
         callee: u16,
         this_reg: u16,
         args_arr: u16,
-    },
+    } = 69,
     Construct {
         dst: u16,
         callee: u16,
         args_start: u16,
         argc: u16,
-    },
+    } = 70,
     Return {
         val: u16,
-    },
+    } = 71,
     Throw {
         val: u16,
-    },
+    } = 72,
     // Iteration, generators & async/await
     GetIterator {
         dst: u16,
         src: u16,
         is_async: bool,
-    },
+    } = 98,
     IterStep {
         dst_val: u16,
         dst_done: u16,
         iter: u16,
-    },
+    } = 99,
     IterClose {
         iter: u16,
-    },
+    } = 100,
     Yield {
         dst: u16,
         val: u16,
-    },
+    } = 101,
     Await {
         dst: u16,
         val: u16,
-    },
+    } = 102,
     NewRegExp {
         dst: u16,
         pattern: u32,
         flags: u32,
-    },
+    } = 103,
     // ES Modules
     ImportModule {
         dst: u16,
         spec: u32,
         is_json: bool,
-    },
+    } = 104,
     DynamicImport {
         dst: u16,
         spec: u16,
         opts: u16,
-    },
+    } = 105,
     LoadImportMeta {
         dst: u16,
-    },
+    } = 106,
     ExportBinding {
         name: u32,
         val: u16,
-    },
+    } = 107,
     ReexportBinding {
         name: u32,
         ns: u16,
         src_name: u32,
-    },
+    } = 109,
     ExportStar {
         ns: u16,
-    },
-    Nop,
+    } = 108,
+    Nop = 73,
 }
 
 /// Compiled prototype for a single JavaScript function (or top-level script).
