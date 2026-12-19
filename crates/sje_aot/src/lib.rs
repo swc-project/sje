@@ -124,12 +124,13 @@ fn define_linked_module(
     data.set_align(8);
     obj.define_data(bytecode_id, &data).map_err(map_err)?;
 
-    // `NativeFnEntry { ptr, arity: u16, stack_bytes: u32 }`.
+    // `NativeFnEntry { ptr, arity: u16, has_upvalues: u8, stack_bytes: u32 }`.
     let entry_size = ptr + 8;
     let plans = plan_native_fns(module, fn_ids);
     let mut table = vec![0u8; entry_size * plans.len()];
     for (i, plan) in plans.iter().enumerate() {
         put_u16(&mut table, i * entry_size + ptr, plan.arity);
+        table[i * entry_size + ptr + 2] = u8::from(plan.has_upvalues);
         if let Some((_, stack_bytes)) = plan.direct {
             put_u32(&mut table, i * entry_size + ptr + 4, stack_bytes);
         }
@@ -3075,6 +3076,127 @@ mod tests {
             1,
         );
         assert_eq!(out, "alive:99:210");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both(
+            "function makeAdder(base) { return { bias: 2, add(x) { base += x; return base + this.bias; } }; }\nconst o = makeAdder(10); [o.add(5), o.add(3)].join(',');",
+        );
+        assert_eq!(vm, "17,20");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
+    fn native_upvalue_closures_and_gc() {
+        let upval_entry = |src: &str, name: &str| {
+            let module = compile_source(src, "upval.js").unwrap();
+            let engine = AotEngine::compile(&module).unwrap();
+            let idx = module
+                .functions
+                .iter()
+                .position(|proto| module.strings[proto.name_str as usize] == name)
+                .unwrap();
+            (
+                engine.native_fns[idx],
+                codegen::needs_root_frame(&module, &module.functions[idx]),
+            )
+        };
+
+        let counter_src = "function counter() { let count = 0; return function next() { count += 1; return count; }; }\nfunction run(n) { const next = counter(); let last = 0; for (let i = 0; i < n; i++) last = next(); return last; }\nrun(1000);";
+        let (entry, needs_roots) = upval_entry(counter_src, "next");
+        assert!(!entry.ptr.is_null());
+        assert_eq!(entry.has_upvalues, 1);
+        assert!(!needs_roots);
+        let (vm, aot) = run_both(counter_src);
+        assert_eq!(vm, "1000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function pair(init) { let v = init; return [function inc(d) { v += d; return v; }, function dec(d) { v -= d; return v; }, function get() { return v; }]; }\nconst p = pair(10); const inc = p[0]; const dec = p[1]; const get = p[2]; [inc(5), dec(3), get(), inc(8)].join(',');",
+        );
+        assert_eq!(vm, "15,12,12,20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let b = 10; return [function f0() { return b; }, function f1(a) { return b + (a ?? 1); }, function f2(a, c) { return b + (a ?? 1) + (c ?? 2); }, function f3(a, c, d) { return b + (a ?? 1) + (c ?? 2) + (d ?? 3); }, function f4(a, c, d, e) { return b + (a ?? 1) + (c ?? 2) + (d ?? 3) + (e ?? 4); }]; }\nconst fs = make(); [fs[0](99), fs[1](), fs[1](5), fs[2](5), fs[2](5, 6), fs[3](1, 2), fs[3](1, 2, 3), fs[4](1, 2, 3), fs[4](1, 2, 3, 4, 5)].join(',');",
+        );
+        assert_eq!(vm, "10,11,15,17,21,16,16,20,20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function many() { let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6; return function step(k) { a += k; f += a; return a + b + c + d + e + f; }; }\nconst s = many(); [s(1), s(2), s(3)].join(',');",
+        );
+        assert_eq!(vm, "24,30,40");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function churnClosures(n) { const arr = []; for (let i = 0; i < n; i++) { let local = i; arr.push(function () { return local; }); } return arr[n - 1](); }\nfunction make() { let x = 10; let y = 20; return function step() { const before = x; const r = churnClosures(200); x = before + 1; y += 2; return x + y + r; }; }\nconst f = make(); f() + f();",
+        );
+        assert_eq!(out, "467");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both(
+            "function nested() { let v = 1; const inner = function (d) { v += d; return v; }; const outer = function (a) { const x = inner(a); v += 10; return x + v; }; return [outer, inner]; }\nconst ns = nested(); [ns[0](2), ns[0](3), ns[1](1)].join(',');",
+        );
+        assert_eq!(vm, "16,42,27");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeRec() { let scale = 1; let rec = function (n) { if (n <= 0) return 0; return scale + rec(n - 1); }; return rec; }\nconst r = makeRec(); [r(5), r(400)].join(',');",
+        );
+        assert_eq!(vm, "5,400");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcChurn() { const a = []; for (let i = 0; i < 40; i++) a.push({ v: i }); return a.length; }\nfunction makeObj() { let state = { val: 41 }; const obj = { m() { delete obj.m; gcChurn(); state.val += 1; return state.val; } }; return obj; }\nfunction run() { const o = makeObj(); return o.m(); }\nrun();",
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcChurn() { const a = []; for (let i = 0; i < 40; i++) a.push({ v: i }); return a.length; }\nfunction makeGetterObj() { const obj = {}; Object.defineProperty(obj, 'm', { get() { let tag = { n: 99 }; return function () { gcChurn(); return tag.n; }; }, configurable: true }); return obj; }\nfunction run() { const o = makeGetterObj(); return o.m(); }\nrun();",
+        );
+        assert_eq!(out, "99");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both(
+            "function makeCtor() { let nextId = 0; return function Item(v) { nextId += 1; this.id = nextId; this.v = v; }; }\nconst Item = makeCtor(); const a = new Item('a'); const b = new Item('b'); [a.id, a.v, b.id, b.v].join(',');",
+        );
+        assert_eq!(vm, "1,a,2,b");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeArrow() { let n = 3; return { k: 7, f: () => this.k + n }; }\nconst o = { k: 100, make: makeArrow }; const r = o.make(); r.f();",
+        );
+        assert_eq!(vm, "103");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function growUpvals() { const a = []; for (let i = 0; i < 200; i++) { let c = i; a.push(function () { return c; }); } return a.length; }\nfunction makeSlowAdd() { let x = { valueOf() { x = 0; growUpvals(); return {}; }, toString() { return '41'; } }; return function step() { x += 1; return x; }; }\nconst step = makeSlowAdd(); step();",
+        );
+        assert_eq!(out, "411");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both(
+            "function targeted(flag) { let x = 1; let y = 20; return function (c) { if (c) { x = 5; } else { x = 9; } return x + y; }; }\nconst f = targeted(true); [f(true), f(false)].join(',');",
+        );
+        assert_eq!(vm, "25,29");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function twoSlots() { let a = 1; let b = 100; return function (v) { a = v; return b + a; }; }\nconst f = twoSlots(); [f(7), f(8)].join(',');",
+        );
+        assert_eq!(vm, "107,108");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function churn() { const a = []; for (let i = 0; i < 40; i++) a.push({ v: i }); return a.length; }\nfunction makeBox() { let box = null; return [function set(v) { box = { val: v }; }, function get() { churn(); return box.val; }]; }\nconst b = makeBox(); b[0](77); b[1]();",
+        );
+        assert_eq!(out, "77");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }

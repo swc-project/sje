@@ -275,6 +275,12 @@ fn executable() {
     );
 
     check(
+        "upvalue_closures",
+        "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
+        "50\n",
+    );
+
+    check(
         "microtasks",
         "Promise.resolve(1).then((v) => console.log('then', v));\nconsole.log('sync');",
         "sync\nthen 1\n",
