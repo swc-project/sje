@@ -2611,7 +2611,8 @@ fn builtin_array_ctor(
             return Err(JsError::range_error("Invalid array length"));
         }
         heap.check_heap_request((n as usize).saturating_mul(size_of::<JsValue>()))?;
-        let elems = vec![JsValue::UNDEFINED; n as usize];
+        // `Array(n)` only sets `length`, so every index starts as a hole.
+        let elems = vec![JsValue::EMPTY; n as usize];
         return Ok(JsValue::from_arr_id(heap.alloc_array(elems)));
     }
     Ok(JsValue::from_arr_id(heap.alloc_array(args.to_vec())))

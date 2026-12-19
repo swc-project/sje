@@ -5901,6 +5901,10 @@ mod tests {
         assert_eq!(out, "3,false");
 
         let out =
+            run_js("const a = new Array(2);\n[a.length, 0 in a, a.hasOwnProperty('1')].join(',');");
+        assert_eq!(out, "2,false,false");
+
+        let out =
             run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
         assert_eq!(out, "0,2");
 
