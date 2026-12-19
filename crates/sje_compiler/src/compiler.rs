@@ -8553,14 +8553,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let key_reg = if static_key.is_none() {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(key, key_reg)?;
-                        // `SetFunctionName` needs the property key itself; other values leave
-                        // the conversion to the define instruction.
-                        if self.anonymous_fn_def(p.value(self.ast)).is_some() {
-                            self.cur_mut().emit(Instr::ToPropKey {
-                                dst: key_reg,
-                                src: key_reg,
-                            });
-                        }
+                        // ECMA-262 PropertyDefinitionEvaluation converts the key with
+                        // ToPropertyKey before it evaluates the value.
+                        self.cur_mut().emit(Instr::ToPropKey {
+                            dst: key_reg,
+                            src: key_reg,
+                        });
                         Some(key_reg)
                     } else {
                         None
