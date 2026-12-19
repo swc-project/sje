@@ -16,7 +16,7 @@ use crate::{
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
     exotic::{BoundFunctionState, ExoticObject, PromiseReaction},
-    heap::{Heap, JsInvoker, NativeFn, PropKey},
+    heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
 };
 
@@ -329,19 +329,17 @@ fn install_full_date(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, sym_tag, tag_v);
 
     let ctor = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    let call_key = heap.intern("__call__");
-    let construct_key = heap.intern("__construct__");
-    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
     let call_fn = heap.register_native_fn("Date", 7, date_call);
     let ctor_fn = heap.register_native_fn("Date", 7, date_ctor);
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(call_fn));
-    heap.set_object_prop(ctor, construct_key, JsValue::from_native_fn_id(ctor_fn));
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(ctor_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(ctor, slots, Some(proto));
     install_method(heap, ctor, "now", 0, date_static_now);
     install_method(heap, ctor, "UTC", 7, date_static_utc);
     install_method(heap, ctor, "parse", 1, date_static_parse);
-    let k_ctor = heap.well_known.constructor;
-    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
     heap.set_global("Date", JsValue::from_obj_id(ctor));
 }
 
@@ -1535,19 +1533,26 @@ fn number_to_precision(
 // Extended Map & ES2025 Set Methods
 // ============================================================================
 
+/// Replaces the native function `ctor` of the global `name` with a built-in
+/// function object, which can have static methods.
+fn wrap_native_ctor(heap: &mut Heap, name: &str, ctor: JsValue, proto: ObjId) -> ObjId {
+    let call_fn = ctor
+        .as_native_fn_id()
+        .expect("a built-in constructor is a native function");
+    let obj = heap.alloc_object();
+    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
+    heap.set_global(name, JsValue::from_obj_id(obj));
+    obj
+}
+
 fn install_extended_map_and_set(heap: &mut Heap) {
     let k_map = heap.intern("Map");
-    let proto_key = heap.well_known.prototype;
-    let call_key = heap.intern("__call__");
     if let Some(old_map) = heap.get_global(k_map) {
         let map_ctor = if let Some(oid) = old_map.as_obj_id() {
             oid
         } else {
-            let obj = heap.alloc_object();
-            heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(heap.protos.map_proto));
-            heap.set_object_prop(obj, call_key, old_map);
-            heap.set_global("Map", JsValue::from_obj_id(obj));
-            obj
+            let proto = heap.protos.map_proto;
+            wrap_native_ctor(heap, "Map", old_map, proto)
         };
         install_method(heap, map_ctor, "groupBy", 2, map_group_by);
     }
@@ -1555,10 +1560,8 @@ fn install_extended_map_and_set(heap: &mut Heap) {
     if let Some(old_set) = heap.get_global(k_set)
         && old_set.as_obj_id().is_none()
     {
-        let obj = heap.alloc_object();
-        heap.set_object_prop(obj, proto_key, JsValue::from_obj_id(heap.protos.set_proto));
-        heap.set_object_prop(obj, call_key, old_set);
-        heap.set_global("Set", JsValue::from_obj_id(obj));
+        let proto = heap.protos.set_proto;
+        wrap_native_ctor(heap, "Set", old_set, proto);
     }
     let mproto = heap.protos.map_proto;
     let m_goi = install_method(heap, mproto, "getOrInsert", 2, map_get_or_insert);
@@ -2663,6 +2666,11 @@ fn function_to_string(
         heap.get_str(heap.get_closure(fid).name).to_owned()
     } else if let Some(nid) = this_val.as_native_fn_id() {
         heap.get_str(heap.native_fn(nid).name).to_owned()
+    } else if let Some(slots) = this_val
+        .as_obj_id()
+        .and_then(|oid| heap.native_call_slots(oid))
+    {
+        heap.get_str(heap.native_fn(slots.call).name).to_owned()
     } else {
         String::new()
     };

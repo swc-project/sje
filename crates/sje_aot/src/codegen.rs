@@ -407,7 +407,8 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
     for instr in &proto.code {
         match *instr {
             Instr::MakeClosure { proto_id, .. }
-                if !module.functions[proto_id as usize].upvalues.is_empty() =>
+                if !module.functions[proto_id as usize].upvalues.is_empty()
+                    || arrow_uses_super_property(module, proto_id) =>
             {
                 return false;
             }
@@ -459,6 +460,21 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
         }
     }
     true
+}
+
+/// Returns `true` if the function `proto_id` is an arrow function that reads a `super`
+/// property, directly or through a nested arrow function.
+///
+/// Such an arrow function takes its [[HomeObject]] from the closure that creates it, which
+/// only the VM tracks, so the creating function must run in the VM.
+fn arrow_uses_super_property(module: &CompiledModule, proto_id: u32) -> bool {
+    let proto = &module.functions[proto_id as usize];
+    proto.is_arrow
+        && proto.code.iter().any(|instr| match *instr {
+            Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+            Instr::MakeClosure { proto_id, .. } => arrow_uses_super_property(module, proto_id),
+            _ => false,
+        })
 }
 
 /// Returns `true` if `proto` statically uses floating-point values via division
@@ -2289,6 +2305,7 @@ enum Helper {
     SetFunctionName,
     MakeClosure,
     Call,
+    Call0,
     CallMethod,
     CallMethod1,
     CallKnown,
@@ -2299,7 +2316,7 @@ enum Helper {
     DirectEval,
 }
 
-const HELPER_COUNT: usize = 63;
+const HELPER_COUNT: usize = 64;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2506,6 +2523,7 @@ impl HelperTable {
             ),
             Helper::MakeClosure => ("sje_rt_make_closure", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::Call => ("sje_rt_call", &[ptr_ty, i64t, ptr_ty, i32t], Some(i64t)),
+            Helper::Call0 => ("sje_rt_call_0", &[ptr_ty, i64t], Some(i64t)),
             Helper::CallMethod => (
                 "sje_rt_call_method",
                 &[ptr_ty, i64t, i32t, ptr_ty, i32t, i32t, i32t],
@@ -7857,12 +7875,18 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
-                let h = refs.helper(b.func, Helper::Call)?;
                 let c = b.use_var(vars[callee as usize]);
-                let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
-                let cnt = b.ins().iconst(types::I32, argc as i64);
-                roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, c, ptr, cnt]);
+                let call = if argc == 0 {
+                    let h = refs.helper(b.func, Helper::Call0)?;
+                    roots.spill(&mut b);
+                    b.ins().call(h, &[ctx_val, c])
+                } else {
+                    let h = refs.helper(b.func, Helper::Call)?;
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                    let cnt = b.ins().iconst(types::I32, argc as i64);
+                    roots.spill(&mut b);
+                    b.ins().call(h, &[ctx_val, c, ptr, cnt])
+                };
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
