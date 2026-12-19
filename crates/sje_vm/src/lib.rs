@@ -347,102 +347,160 @@ mod tests {
 
     #[test]
     fn function_and_class_names() {
-        let names = |src: &str| run_js(&format!("{src}\nJSON.stringify(names);"));
+        let out = run_js("var f = function () {};\nf.name;");
+        assert_eq!(out, "f");
 
-        let out = names(
-            "var f = function () {}; var a = () => 1; var c = class {}; var names = [f.name, a.name, c.name];",
+        let out = run_js("var a = () => 1;\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var c = class {};\nc.name;");
+        assert_eq!(out, "c");
+
+        let out = run_js("let g = function* () {};\ng.name;");
+        assert_eq!(out, "g");
+
+        let out = run_js("const h = async () => {};\nh.name;");
+        assert_eq!(out, "h");
+
+        let out = run_js("var f = function inner() {};\nf.name;");
+        assert_eq!(out, "inner");
+
+        let out = run_js("(function () {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("(() => {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("(class {}).name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var cover = (function () {});\ncover.name;");
+        assert_eq!(out, "cover");
+
+        let out = run_js("var comma = (0, function () {});\ncomma.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var x;\nx = () => {};\nx.name;");
+        assert_eq!(out, "x");
+
+        let out = run_js("var y;\n(y) = () => {};\ny.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var o = {};\no.m = () => {};\no.m.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("var x;\nx ??= function () {};\nx.name;");
+        assert_eq!(out, "x");
+
+        let out = run_js("var [a = function () {}] = [];\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var { b = class {} } = {};\nb.name;");
+        assert_eq!(out, "b");
+
+        let out = run_js("var { k: c = () => {} } = {};\nc.name;");
+        assert_eq!(out, "c");
+
+        let out = run_js("var a;\n[a = function () {}] = [];\na.name;");
+        assert_eq!(out, "a");
+
+        let out = run_js("var b;\n({ b = () => {} } = {});\nb.name;");
+        assert_eq!(out, "b");
+
+        let out = run_js("({ m() {} }).m.name;");
+        assert_eq!(out, "m");
+
+        let out = run_js("({ f: function () {} }).f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js("({ 1: () => {} })[1].name;");
+        assert_eq!(out, "1");
+
+        let out = run_js("({ ['c' + 'k']: class {} }).ck.name;");
+        assert_eq!(out, "ck");
+
+        let out =
+            run_js("Object.getOwnPropertyDescriptor({ get x() { return 1; } }, 'x').get.name;");
+        assert_eq!(out, "get x");
+
+        let out = run_js("Object.getOwnPropertyDescriptor({ set x(v) {} }, 'x').set.name;");
+        assert_eq!(out, "set x");
+
+        let out = run_js("var s = Symbol('desc');\n({ [s]: function () {} })[s].name;");
+        assert_eq!(out, "[desc]");
+
+        let out = run_js("var t = Symbol();\n({ [t]: () => {} })[t].name;");
+        assert_eq!(out, "");
+
+        let out = run_js("({ __proto__: function () {} }).__proto__.name;");
+        assert_eq!(out, "");
+
+        let out = run_js("({ [Symbol.iterator]() {} })[Symbol.iterator].name;");
+        assert_eq!(out, "[Symbol.iterator]");
+
+        let out = run_js(
+            "Object.getOwnPropertyDescriptor({ get ['g' + 1]() { return 1; } }, 'g1').get.name;",
         );
-        assert_eq!(out, r#"["f","a","c"]"#);
+        assert_eq!(out, "get g1");
 
-        let out = names(
-            "let g = function* () {}; const h = async () => {}; var names = [g.name, h.name];",
+        let out = run_js("class C {}\nC.name;");
+        assert_eq!(out, "C");
+
+        let out = run_js("class C { m() {} }\nC.prototype.m.name;");
+        assert_eq!(out, "m");
+
+        let out = run_js("class C { static s() {} }\nC.s.name;");
+        assert_eq!(out, "s");
+
+        let out = run_js(
+            "class C { get g() { return 1; } }\nObject.getOwnPropertyDescriptor(C.prototype, 'g').get.name;",
         );
-        assert_eq!(out, r#"["g","h"]"#);
+        assert_eq!(out, "get g");
 
-        let out = names("var f = function inner() {}; var names = [f.name];");
-        assert_eq!(out, r#"["inner"]"#);
+        let out = run_js("class C { #m() {} t() { return this.#m.name; } }\nnew C().t();");
+        assert_eq!(out, "#m");
 
-        let out = names("var names = [(function () {}).name, (() => {}).name, (class {}).name];");
-        assert_eq!(out, r#"["","",""]"#);
+        let out = run_js("class C { f = () => {}; }\nnew C().f.name;");
+        assert_eq!(out, "f");
 
-        let out = names(
-            "var cover = (function () {}); var comma = (0, function () {}); var names = [cover.name, comma.name];",
+        let out =
+            run_js("class C { #p = function () {}; t() { return this.#p.name; } }\nnew C().t();");
+        assert_eq!(out, "#p");
+
+        let out = run_js("class C { ['k' + 1] = class {}; }\nnew C().k1.name;");
+        assert_eq!(out, "k1");
+
+        let out = run_js("class C { static f = function () {}; }\nC.f.name;");
+        assert_eq!(out, "f");
+
+        let out = run_js("var k = 'dyn';\nclass C { static [k] = () => {}; }\nC.dyn.name;");
+        assert_eq!(out, "dyn");
+
+        let out = run_js("class C { static [Symbol.iterator]() {} }\nC[Symbol.iterator].name;");
+        assert_eq!(out, "[Symbol.iterator]");
+
+        let out = run_js("var C = class { constructor() {} };\nC.name;");
+        assert_eq!(out, "C");
+
+        let out = run_js("var D = class { static name() { return 1; } };\ntypeof D.name;");
+        assert_eq!(out, "function");
+
+        let out = run_js("var E = class { static get name() { return 'e'; } };\nE.name;");
+        assert_eq!(out, "e");
+
+        let out = run_js(
+            "var o = { [Symbol('s')]: class { static name = 'own'; } };\no[Object.getOwnPropertySymbols(o)[0]].name;",
         );
-        assert_eq!(out, r#"["cover",""]"#);
+        assert_eq!(out, "own");
 
-        let out = names(
-            "var x, y, o = {}; x = () => {}; (y) = () => {}; o.m = () => {}; var names = [x.name, y.name, o.m.name];",
-        );
-        assert_eq!(out, r#"["x","",""]"#);
+        let out = run_js("function f() {}\nf.bind().name;");
+        assert_eq!(out, "bound f");
 
-        let out = names("var x, y = 1; x ??= function () {}; y += 0; var names = [x.name];");
-        assert_eq!(out, r#"["x"]"#);
+        let out = run_js("(() => {}).bind().name;");
+        assert_eq!(out, "bound ");
 
-        let out = names(
-            "var [a = function () {}] = []; var { b = class {} } = {}; var { k: c = () => {} } = {}; var names = [a.name, b.name, c.name];",
-        );
-        assert_eq!(out, r#"["a","b","c"]"#);
-
-        let out = names(
-            "var a, b; [a = function () {}] = []; ({ b = () => {} } = {}); var names = [a.name, b.name];",
-        );
-        assert_eq!(out, r#"["a","b"]"#);
-
-        let out = names(
-            "var o = { m() {}, f: function () {}, 1: () => {}, ['c' + 'k']: class {} }; var names = [o.m.name, o.f.name, o[1].name, o.ck.name];",
-        );
-        assert_eq!(out, r#"["m","f","1","ck"]"#);
-
-        let out = names(
-            "var d = Object.getOwnPropertyDescriptor({ get x() { return 1; }, set x(v) {} }, 'x'); var names = [d.get.name, d.set.name];",
-        );
-        assert_eq!(out, r#"["get x","set x"]"#);
-
-        let out = names(
-            "var s = Symbol('desc'), t = Symbol(); var o = { [s]: function () {}, [t]: () => {} }; var names = [o[s].name, o[t].name];",
-        );
-        assert_eq!(out, r#"["[desc]",""]"#);
-
-        let out = names("var o = { __proto__: function () {} }; var names = [o.__proto__.name];");
-        assert_eq!(out, r#"[""]"#);
-
-        let out = names(
-            "var o = { [Symbol.iterator]() {}, get ['g' + 1]() { return 1; } }; var names = [o[Symbol.iterator].name, Object.getOwnPropertyDescriptor(o, 'g1').get.name];",
-        );
-        assert_eq!(out, r#"["[Symbol.iterator]","get g1"]"#);
-
-        let out = names(
-            "class C { m() {} static s() {} get g() { return 1; } } var names = [C.name, C.prototype.m.name, C.s.name, Object.getOwnPropertyDescriptor(C.prototype, 'g').get.name];",
-        );
-        assert_eq!(out, r#"["C","m","s","get g"]"#);
-
-        let out = names(
-            "class C { #m() {} f = () => {}; #p = function () {}; ['k' + 1] = class {}; t() { return [this.#m.name, this.f.name, this.#p.name, this.k1.name]; } } var names = new C().t();",
-        );
-        assert_eq!(out, r##"["#m","f","#p","k1"]"##);
-
-        let out = names(
-            "var k = 'dyn'; class C { static f = function () {}; static [k] = () => {}; static [Symbol.iterator]() {} } var names = [C.f.name, C.dyn.name, C[Symbol.iterator].name];",
-        );
-        assert_eq!(out, r#"["f","dyn","[Symbol.iterator]"]"#);
-
-        let out = names(
-            "var C = class { constructor() {} }; var D = class { static name() { return 1; } }; var E = class { static get name() { return 'e'; } }; var names = [C.name, typeof D.name, E.name];",
-        );
-        assert_eq!(out, r#"["C","function","e"]"#);
-
-        let out = names(
-            "var o = { [Symbol('s')]: class { static name = 'own'; } }; var names = [o[Object.getOwnPropertySymbols(o)[0]].name];",
-        );
-        assert_eq!(out, r#"["own"]"#);
-
-        let out = names(
-            "function f() {} var names = [f.bind().name, (() => {}).bind().name, String(function () {})];",
-        );
-        assert_eq!(
-            out,
-            r#"["bound f","bound ","function () { [native code] }"]"#
-        );
+        let out = run_js("String(function () {});");
+        assert_eq!(out, "function () { [native code] }");
     }
 
     #[test]
