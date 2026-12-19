@@ -3809,63 +3809,49 @@ fn object_get_own_property_symbols(
 
 fn object_freeze(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        heap.object_freeze(oid);
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_freeze(aid);
+    if target.is_object_like() && !heap.set_integrity_level(invoker, target, true)? {
+        return Err(JsError::type_error("Cannot freeze object"));
     }
     Ok(target)
 }
 
 fn object_is_frozen(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let frozen = if let Some(oid) = target.as_obj_id() {
-        heap.object_is_frozen(oid)
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_is_frozen(aid)
-    } else {
-        true
-    };
+    let frozen = !target.is_object_like() || heap.test_integrity_level(invoker, target, true)?;
     Ok(JsValue::from_bool(frozen))
 }
 
 fn object_seal(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        heap.object_seal(oid);
+    if target.is_object_like() && !heap.set_integrity_level(invoker, target, false)? {
+        return Err(JsError::type_error("Cannot seal object"));
     }
     Ok(target)
 }
 
 fn object_is_sealed(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let sealed = if let Some(oid) = target.as_obj_id() {
-        heap.object_is_sealed(oid)
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_is_frozen(aid)
-    } else {
-        true
-    };
+    let sealed = !target.is_object_like() || heap.test_integrity_level(invoker, target, false)?;
     Ok(JsValue::from_bool(sealed))
 }
 
@@ -3876,18 +3862,8 @@ fn object_prevent_extensions(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            if !heap.proxy_prevent_extensions(invoker, oid)? {
-                return Err(JsError::type_error(
-                    "'preventExtensions' on proxy: trap returned falsish",
-                ));
-            }
-        } else {
-            heap.object_prevent_extensions(oid);
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.array_prevent_extensions(aid);
+    if target.is_object_like() && !heap.prevent_extensions_val(invoker, target)? {
+        return Err(JsError::type_error("Cannot prevent extensions"));
     }
     Ok(target)
 }
@@ -3899,17 +3875,7 @@ fn object_is_extensible(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ext = if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            heap.proxy_is_extensible(invoker, oid)?
-        } else {
-            heap.get_object(oid).is_extensible()
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.get_array(aid).extensible
-    } else {
-        false
-    };
+    let ext = target.is_object_like() && heap.is_extensible_val(invoker, target)?;
     Ok(JsValue::from_bool(ext))
 }
 
