@@ -647,6 +647,10 @@ pub struct FunctionProto {
     pub name_str: u32,
     /// Declared parameter count (excluding rest parameter).
     pub arity: u16,
+    /// Value of the function's `length` property: the number of parameters before the
+    /// first parameter with an initializer or the rest parameter (ECMA-262
+    /// ExpectedArgumentCount).
+    pub length: u16,
     /// Whether the function has a `...rest` parameter at register `arity`.
     pub has_rest: bool,
     /// Whether this function is an arrow function (lexical `this`).

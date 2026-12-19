@@ -1114,6 +1114,7 @@ struct ReturnUnwindEntry {
 struct FunctionBuilder<'a, B> {
     name_str: u32,
     arity: u16,
+    length: u16,
     has_rest: bool,
     is_arrow: bool,
     is_generator: bool,
@@ -1172,6 +1173,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
         Self {
             name_str,
             arity,
+            length: arity,
             has_rest,
             is_arrow,
             is_generator: false,
@@ -1413,6 +1415,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
         FunctionProto {
             name_str: self.name_str,
             arity: self.arity,
+            length: self.length,
             has_rest: self.has_rest,
             is_arrow: self.is_arrow,
             is_generator: self.is_generator,
@@ -1434,6 +1437,7 @@ fn placeholder_proto() -> FunctionProto {
     FunctionProto {
         name_str: 0,
         arity: 0,
+        length: 0,
         has_rest: false,
         is_arrow: false,
         is_generator: false,
@@ -5304,6 +5308,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
     ) -> Result<(), CompileError> {
+        // ECMA-262 ExpectedArgumentCount: the parameters before the first one with an
+        // initializer. The rest parameter is not in `items`.
+        let length = items
+            .iter()
+            .position(|id| {
+                let item = self.ast.get_node_in_sub_range(id);
+                matches!(
+                    self.ast.formal_parameter_item_data(item),
+                    FormalParameterItemData::FormalParameter(fp) if fp.initializer(self.ast).is_some()
+                )
+            })
+            .unwrap_or(items.len());
+        self.cur_mut().length = length as u16;
         self.cur_mut().in_formal_params = true;
         let res = self.bind_formal_params_inner(items, rest);
         self.cur_mut().in_formal_params = false;

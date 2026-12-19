@@ -1277,7 +1277,7 @@ unsafe extern "C" fn sje_rt_make_closure(
         let vm = (*ctx).vm();
         let child = &vm.prepared().module().functions[proto_id as usize];
         let name = vm.prepared().str_ids()[child.name_str as usize];
-        let arity = child.arity;
+        let arity = child.length;
         let is_arrow = child.is_arrow;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
