@@ -3545,10 +3545,12 @@ fn object_has_own(
         match pkey {
             PropKey::Str(s) => {
                 s == heap.well_known.length
+                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
+                        .is_some_and(|i| i < heap.get_array(aid).elements.len())
                     || heap
-                        .get_str(s)
-                        .parse::<usize>()
-                        .is_ok_and(|i| i < heap.get_array(aid).elements.len())
+                        .get_array(aid)
+                        .extra_props
+                        .is_some_and(|e| heap.has_own_object_prop(e, s))
             }
             PropKey::Sym(sym) => heap
                 .get_array(aid)

@@ -1468,7 +1468,8 @@ impl Heap {
             if let Some(&method) = self.array_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
-            if let Ok(idx) = self.get_str(key).parse::<usize>() {
+            if let Some(idx) = crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
+            {
                 let elems = &self.get_array(aid).elements;
                 if let Some(&v) = elems.get(idx)
                     && !v.is_empty()
@@ -1874,7 +1875,9 @@ impl Heap {
                     let _ = self.set_array_length(aid, new_len);
                     return Ok(());
                 }
-                if let Ok(idx) = self.get_str(key).parse::<usize>() {
+                if let Some(idx) =
+                    crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
+                {
                     if let Some(extra) = self.get_array(aid).extra_props
                         && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
                     {
@@ -2293,7 +2296,9 @@ impl Heap {
             {
                 return Ok(true);
             }
-            if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
+            if let Some(idx) =
+                crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
+            {
                 let elems = &self.get_array(aid).elements;
                 if idx < elems.len() && !elems[idx].is_empty() {
                     return Ok(true);
@@ -2439,7 +2444,9 @@ impl Heap {
             {
                 return false;
             }
-            if let Ok(idx) = self.get_str(key_id).parse::<usize>() {
+            if let Some(idx) =
+                crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
+            {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
                     arr.elements[idx] = JsValue::UNDEFINED;

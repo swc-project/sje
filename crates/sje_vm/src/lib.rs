@@ -4795,6 +4795,30 @@ mod tests {
     }
 
     #[test]
+    fn array_property_keys() {
+        let out = run_js("let a = [1, 2]; a['01'] = 3; [a[1], a['01'], a.length].join()");
+        assert_eq!(out, "2,3,2");
+
+        let out = run_js("let a = [1, 2]; a['1'] = 3; a[1]");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "let a = [1, 2]; delete a['01']; [a[1], '01' in a, Object.hasOwn(a, '01')].join()",
+        );
+        assert_eq!(out, "2,false,false");
+
+        let out = run_js(
+            "let a = []; a['4294967295'] = 4; [a.length, a[4294967295], Object.hasOwn(a, '4294967295')].join()",
+        );
+        assert_eq!(out, "0,4,true");
+
+        let out = run_js(
+            "let a = []; a['9007199254740990'] = 7; [a.length, a['9007199254740990']].join()",
+        );
+        assert_eq!(out, "0,7");
+    }
+
+    #[test]
     fn array_prototype_generic_receivers() {
         let out = run_js("Array.prototype.join.call({ length: 2, 0: 'a', 1: 'b' });");
         assert_eq!(out, "a,b");

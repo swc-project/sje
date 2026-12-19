@@ -19,7 +19,7 @@ pub struct ProxyState {
     pub is_constructor: bool,
 }
 
-fn parse_canonical_array_index(s: &str) -> Option<usize> {
+pub(crate) fn parse_canonical_array_index(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1710,10 +1710,8 @@ impl Heap {
         }
         if let Some(aid) = target.as_arr_id() {
             return Ok(key == self.well_known.length
-                || self
-                    .get_str(key)
-                    .parse::<usize>()
-                    .is_ok_and(|i| i < self.get_array(aid).elements.len())
+                || parse_canonical_array_index(self.get_str(key))
+                    .is_some_and(|i| i < self.get_array(aid).elements.len())
                 || self
                     .get_array(aid)
                     .extra_props

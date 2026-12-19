@@ -3857,7 +3857,8 @@ impl Heap {
                 ));
             }
             if let PropKey::Str(s) = key
-                && let Ok(idx) = self.get_str(s).parse::<usize>()
+                && let Some(idx) =
+                    crate::proxy_reflect::parse_canonical_array_index(self.get_str(s))
             {
                 let elems = &mut self.get_array_mut(aid).elements;
                 if idx >= elems.len() {
