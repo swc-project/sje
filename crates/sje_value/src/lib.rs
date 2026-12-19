@@ -137,9 +137,13 @@ mod tests {
         assert_eq!(format_i32_buf(-1, &mut buf), "-1");
 
         assert_eq!(format_i32_buf(9, &mut buf), "9");
+        assert_eq!(format_i32_buf(-9, &mut buf), "-9");
         assert_eq!(format_i32_buf(10, &mut buf), "10");
+        assert_eq!(format_i32_buf(-10, &mut buf), "-10");
         assert_eq!(format_i32_buf(99, &mut buf), "99");
+        assert_eq!(format_i32_buf(-99, &mut buf), "-99");
         assert_eq!(format_i32_buf(100, &mut buf), "100");
+        assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
@@ -147,6 +151,7 @@ mod tests {
         assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
         assert_eq!(format_js_i32(i32::MAX), "2147483647");
 
+        assert_eq!(format_i32_buf(i32::MIN + 1, &mut buf), "-2147483647");
         assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
     }
@@ -467,16 +472,47 @@ mod tests {
         let res = simd_str::to_ascii_uppercase(b"@AZ[`az{\x1f\x20\x7f\x80\"\\");
         assert_eq!(res, b"@AZ[`AZ{\x1f\x20\x7f\x80\"\\");
 
+        let res = simd_str::to_ascii_lowercase(
+            "Café ÜBER — naïve résumé ABCDEFGHIJKLMNOPQRSTUVWXYZ αβγ 日本語 1234567890!".as_bytes(),
+        );
+        assert_eq!(
+            res,
+            "café Über — naïve résumé abcdefghijklmnopqrstuvwxyz αβγ 日本語 1234567890!".as_bytes()
+        );
+
+        let res = simd_str::to_ascii_uppercase(
+            "Café ÜBER — naïve résumé abcdefghijklmnopqrstuvwxyz αβγ 日本語 1234567890!".as_bytes(),
+        );
+        assert_eq!(
+            res,
+            "CAFé ÜBER — NAïVE RéSUMé ABCDEFGHIJKLMNOPQRSTUVWXYZ αβγ 日本語 1234567890!".as_bytes()
+        );
+
+        let res = case_conversion_matches_scalar(1);
+        assert_eq!(res, (true, true));
+
         let res = case_conversion_matches_scalar(15);
         assert_eq!(res, (true, true));
 
         let res = case_conversion_matches_scalar(16);
         assert_eq!(res, (true, true));
 
+        let res = case_conversion_matches_scalar(17);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(31);
+        assert_eq!(res, (true, true));
+
         let res = case_conversion_matches_scalar(32);
         assert_eq!(res, (true, true));
 
+        let res = case_conversion_matches_scalar(63);
+        assert_eq!(res, (true, true));
+
         let res = case_conversion_matches_scalar(64);
+        assert_eq!(res, (true, true));
+
+        let res = case_conversion_matches_scalar(65);
         assert_eq!(res, (true, true));
 
         let res = case_conversion_matches_scalar(128);

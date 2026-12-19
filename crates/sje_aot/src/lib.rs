@@ -655,7 +655,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -664,7 +664,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -673,7 +673,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -690,7 +690,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -699,7 +699,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -708,7 +708,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -717,7 +717,7 @@ mod tests {
         );
         assert_eq!(out, "1999");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let (out, mut heap) = run_all_native_with_gc_threshold(
@@ -726,7 +726,7 @@ mod tests {
         );
         assert_eq!(out, "1");
         assert!(heap.gc_collections > 0);
-        assert!(heap.objects.len() < 1000);
+        assert!(heap.objects_len() < 1000);
         assert!(native_roots_unlinked(&mut heap));
 
         let src = "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function add(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }";
@@ -2014,5 +2014,307 @@ mod tests {
         );
         assert_eq!(vm, "1");
         assert_eq!(vm, aot);
+    }
+
+    fn run_both_with_instr(
+        src: &str,
+        pred: impl Fn(&sje_compiler::Instr) -> bool,
+    ) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(module.functions.iter().any(|f| f.code.iter().any(&pred)));
+        })
+    }
+
+    fn assert_slow_path_throw_42(src: &str) {
+        let (err, unlinked) = run_native_aot_err(src);
+        assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
+        assert!(unlinked);
+    }
+
+    fn assert_slow_path_type_error(src: &str) {
+        let (err, unlinked) = run_native_aot_err(src);
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+    }
+
+    #[test]
+    fn int_overflow_and_slow_path_exception_parity() {
+        use sje_compiler::Instr;
+
+        let (vm, aot) = run_both_with_instr("let a = 2147483647; let b = 1; a + b;", |i| {
+            matches!(i, Instr::Add { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; let b = -1; a + b;", |i| {
+            matches!(i, Instr::Add { .. })
+        });
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; let b = 1; a - b;", |i| {
+            matches!(i, Instr::Sub { .. })
+        });
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 2147483647; let b = -1; a - b;", |i| {
+            matches!(i, Instr::Sub { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 100000; let b = 100000; a * b;", |i| {
+            matches!(i, Instr::Mul { .. })
+        });
+        assert_eq!(vm, "10000000000");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; let b = -1; a * b;", |i| {
+            matches!(i, Instr::Mul { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 0; let b = -5; Object.is(a * b, -0);", |i| {
+            matches!(i, Instr::Mul { .. })
+        });
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -5; let b = 0; Object.is(a * b, -0);", |i| {
+            matches!(i, Instr::Mul { .. })
+        });
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 2147483647; a + 1;", |i| {
+            matches!(i, Instr::AddIntImm { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; a + -1;", |i| {
+            matches!(i, Instr::AddIntImm { .. })
+        });
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; a - 1;", |i| {
+            matches!(i, Instr::SubIntImm { .. })
+        });
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 2147483647; a - -1;", |i| {
+            matches!(i, Instr::SubIntImm { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = 2147483647; a++; a;", |i| {
+            matches!(i, Instr::Inc { .. })
+        });
+        assert_eq!(vm, "2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_with_instr("let a = -2147483648; a--; a;", |i| {
+            matches!(i, Instr::Dec { .. })
+        });
+        assert_eq!(vm, "-2147483649");
+        assert_eq!(vm, aot);
+
+        assert_slow_path_throw_42("const o = { get x() { throw 42; } }; o.x;");
+
+        assert_slow_path_type_error("const o = null; o.x;");
+
+        assert_slow_path_throw_42("const o = { set x(v) { throw 42; } }; o.x = 1;");
+
+        assert_slow_path_type_error("const o = null; o.x = 1;");
+
+        assert_slow_path_throw_42("const o = { get 0() { throw 42; } }; o[0];");
+
+        assert_slow_path_type_error("const o = null; o[0];");
+
+        assert_slow_path_throw_42("const o = { set 0(v) { throw 42; } }; o[0] = 1;");
+
+        assert_slow_path_type_error("const o = null; o[0] = 1;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; let x = 1; x + bad;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; let x = 1; x - bad;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; let x = 1; x * bad;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; bad + 1;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; bad - 1;");
+
+        assert_slow_path_throw_42("let bad = { valueOf() { throw 42; } }; bad++;");
+
+        assert_slow_path_throw_42("let bad = { valueOf() { throw 42; } }; bad--;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; 10 % bad;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; bad & 1;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; bad | 0;");
+
+        assert_slow_path_throw_42("const bad = { valueOf() { throw 42; } }; ~bad;");
+
+        assert_slow_path_throw_42(
+            "function f(a) { return a + 1.5; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a) { return a - 1.5; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a) { return a * 1.5; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a, b) { return a / b; }\nf({ valueOf() { throw 42; } }, 2);",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a) { const x = 0.5; return a + 1; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a) { const x = 0.5; return a - 1; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        assert_slow_path_throw_42(
+            "function f(a) { const x = 0.5; return -a; }\nf({ valueOf() { throw 42; } });",
+        );
+
+        let (res, unlinked) = run_pc0_loop_aot();
+        assert_eq!(res, "5");
+        assert!(unlinked);
+    }
+
+    fn run_pc0_loop_aot() -> (String, bool) {
+        use sje_compiler::Instr;
+
+        let mut module = compile_source("function f(a) { return a; }\nf(0);", "pc0.js").unwrap();
+        module.functions[1].num_regs = 2;
+        module.functions[1].code = vec![
+            Instr::NewObject { dst: 1, cap: 0 },
+            Instr::AddIntImm {
+                dst: 0,
+                lhs: 0,
+                imm: 1,
+            },
+            Instr::LtIntImmJumpFalse {
+                lhs: 0,
+                imm: 5,
+                target: 4,
+            },
+            Instr::Jump { target: 0 },
+            Instr::Return { val: 0 },
+        ];
+        assert!(!codegen::is_pure_int_eligible(
+            &module,
+            1,
+            &module.functions[1]
+        ));
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = engine.execute(&mut vm, &mut heap).unwrap();
+        (heap.value_to_string(val), native_roots_unlinked(&mut heap))
+    }
+
+    fn run_both_pure_f64(src: &str) -> (String, String) {
+        run_both_with(src, |module, engine| {
+            assert_all_native(module, engine);
+            assert!(codegen::is_pure_f64_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
+    #[test]
+    fn pure_f64_wrapper_fallback_parity() {
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(5, 2.5);",
+        );
+        assert_eq!(vm, "6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(6.5, 2);",
+        );
+        assert_eq!(vm, "9.75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf('6', 2);",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nf(6, '2');",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / 2; return s; }\nf(true);",
+        );
+        assert_eq!(vm, "1.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 2; i++) s = s + x / y; return s; }\nf(6);",
+        );
+        assert_eq!(vm, "NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = 0; for (let i = 0; i < x; i++) s = s + 0.5; return s; }\nf();",
+        );
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let zero_src = "function f() { let s = 0; for (let x = 0.5; x < 4; x = x + 1) s = s + x; return s; }\nf();";
+        let (vm, aot) = run_both_pure_f64(zero_src);
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+        let zero_obj = emit_object_bytes(&compile_source(zero_src, "z.js").unwrap(), "z").unwrap();
+        assert!(!zero_obj.is_empty());
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f() { let s = 0; for (let x = 0.5; x < 4; x = x + 1) s = s + x; return s; }\nf(1, 2);",
+        );
+        assert_eq!(vm, "8");
+        assert_eq!(vm, aot);
+
+        let (is_err, output) = run_aot_native_err(
+            "function f(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x / 2; return s; }\nf({ valueOf() { throw new Error('boom'); } }, 2); console.log('after');",
+        );
+        assert!(is_err);
+        assert!(output.is_empty());
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function f(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x / 2; return s; }\nfunction run() { const keep = { tag: 7 }; const v = f({ valueOf() { const tmp = { a: 1 }; return 4; } }, 3); return v + keep.tag; }\nrun();",
+        );
+        assert_eq!(out, "13");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 }
