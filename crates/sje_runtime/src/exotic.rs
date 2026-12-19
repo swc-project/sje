@@ -172,6 +172,16 @@ pub enum IteratorHelperState {
         current_inner: Option<IteratorRecord>,
         status: GeneratorStatus,
     },
+    /// `Iterator.concat` helper.
+    Concat {
+        /// `[[OpenMethod]]` and `[[Iterable]]` of each argument, stored as pairs.
+        iterables: Rc<[JsValue]>,
+        /// Index of the next pair in `iterables` to open.
+        next_pair: usize,
+        /// Iterator of the iterable that the helper currently reads.
+        current: Option<IteratorRecord>,
+        status: GeneratorStatus,
+    },
     /// `Iterator.from` wrapper (`%WrapForValidIteratorPrototype%` object).
     Wrap { inner: IteratorRecord },
 }
@@ -226,6 +236,14 @@ impl IteratorHelperState {
                 worklist.push(*callback);
                 if let Some(ci) = current_inner {
                     ci.trace(worklist);
+                }
+            }
+            Self::Concat {
+                iterables, current, ..
+            } => {
+                worklist.extend_from_slice(iterables);
+                if let Some(cur) = current {
+                    cur.trace(worklist);
                 }
             }
         }
