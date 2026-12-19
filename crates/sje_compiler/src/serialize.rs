@@ -763,7 +763,7 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 120;
+const OPCODE_COUNT: usize = 121;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -789,7 +789,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=119` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=120` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -813,7 +813,7 @@ macro_rules! dispatch_op_shape {
     ) => {
         #[allow(clippy::manual_range_patterns)]
         match $op {
-            73 | 92 => $empty,
+            73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
             45 | 96 => $u32,
@@ -1207,6 +1207,7 @@ const _: () = {
             Instr::HasPrivate { .. } => check_rare(instr, 90),
             Instr::PushWith { obj } => check_u16(&instr, 91, obj),
             Instr::PopWith => check_empty(instr, 92),
+            Instr::CoerceThis => check_empty(instr, 120),
             Instr::GetWithVar { .. } => check_rare(instr, 93),
             Instr::SetWithVar {
                 handled,
@@ -1645,6 +1646,7 @@ const _: () = {
             argc: 0,
             ctx: 0,
         },
+        Instr::CoerceThis,
     ];
 
     let mut i = 0;
@@ -3262,6 +3264,7 @@ mod tests {
             },
             Instr::PushWith { obj: 1 },
             Instr::PopWith,
+            Instr::CoerceThis,
             Instr::GetWithVar {
                 dst: 1,
                 name: 806,
@@ -4076,6 +4079,10 @@ mod tests {
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
         let instr = Instr::PopWith;
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::CoerceThis;
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
@@ -4946,17 +4953,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[120]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(120)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[121]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(121)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[121, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[122, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(121)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));

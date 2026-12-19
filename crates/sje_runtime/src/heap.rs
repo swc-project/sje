@@ -3221,6 +3221,21 @@ impl Heap {
         }
     }
 
+    /// Returns the `this` value that ECMA-262 OrdinaryCallBindThis binds for a call of a
+    /// non-strict function with `this_val`: `undefined` and `null` become the global object.
+    ///
+    /// Other primitive values stay unchanged: the runtime has no primitive wrapper objects
+    /// for ToObject yet. Native code (`sje_rt_coerce_this`) does not root the result, so a
+    /// result that is a new object must get a GC root there.
+    #[inline]
+    pub fn coerce_sloppy_this(&self, this_val: JsValue) -> JsValue {
+        if this_val.is_nullish() {
+            JsValue::from_obj_id(self.global_obj)
+        } else {
+            this_val
+        }
+    }
+
     /// Returns whether `val` is the intrinsic `%eval%` function.
     #[inline]
     pub fn is_intrinsic_eval(&self, val: JsValue) -> bool {

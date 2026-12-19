@@ -269,6 +269,12 @@ fn executable() {
     );
 
     check(
+        "sloppy_this",
+        "function self() { return this; }\nfunction Box() { this.v = 1; }\nconst o = { m: self };\nconst lexical = function () { return () => this; };\nlet n = 0;\nfor (let i = 0; i < 3; i++) { if (self() === globalThis) n++; }\nconsole.log(n, o.m() === o, self.call(null) === globalThis, lexical()() === globalThis, new Box().v, (function () { 'use strict'; return this; })());",
+        "3 true true true 1 undefined\n",
+    );
+
+    check(
         "closures",
         "const add = (a) => (b) => a + b;\nconsole.log([1, 2, 3].map(add(10)).join(','));",
         "11,12,13\n",

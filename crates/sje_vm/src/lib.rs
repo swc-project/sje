@@ -3801,6 +3801,50 @@ mod tests {
     }
 
     #[test]
+    fn this_binding() {
+        let out = run_js("function f() { return this; }\nf() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return this; }\nf.call(null) === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Function('return this')() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f() { return () => this; }\nf()() === globalThis;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function* g() { yield this; yield this; }\nconst it = g();\n[it.next().value === globalThis, it.next().value === globalThis].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const o = { f() { return this; } };\nconst f = o.f;\n[o.f() === o, f() === globalThis].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js("function f() { 'use strict'; return this; }\ntypeof f();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("Function('\"use strict\"; return this')() === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js("'use strict';\nfunction f() { return this; }\nf() === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function f() { 'use strict'; return function () { return this; }; }\nf()() === undefined;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class C { static m() { return function () { return this; }; } }\nC.m()() === undefined;",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn builtin_function_constructors() {
         let out = run_js("try { new Math.max(); } catch (e) { e instanceof TypeError; }");
         assert_eq!(out, "true");

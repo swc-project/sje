@@ -296,6 +296,7 @@ define_runtime_symbols!(
     sje_rt_throw,
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
+    sje_rt_coerce_this,
 );
 
 #[inline(always)]
@@ -748,6 +749,13 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
         }
         sje_rt_get_global_slow(ctx, idx, ver)
     }
+}
+
+/// Returns the `this` value that a non-strict function binds for the call `this` value
+/// `this_val` (ECMA-262 OrdinaryCallBindThis).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> u64 {
+    unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
 }
 
 #[unsafe(no_mangle)]

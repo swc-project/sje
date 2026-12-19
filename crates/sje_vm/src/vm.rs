@@ -23,21 +23,21 @@ use smallvec::SmallVec;
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
-    OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE,
-    OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH,
-    OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT, OP_GT_INT_IMM_JUMP_FALSE_BACK,
-    OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK, OP_GT_JUMP_FALSE_FWD, OP_INC,
-    OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD,
-    OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD, OP_JUMP_IF_NOT_NULLISH_BACK,
-    OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK, OP_JUMP_IF_NULLISH_FWD,
-    OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE, OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD,
-    OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE,
-    OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK, OP_LT_INT_IMM_JUMP_FALSE_FWD,
-    OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG,
-    OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM,
-    OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM,
-    OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
-    compute_needs_reg_init, lower_function,
+    OP_CALL_PUSH_1, OP_CALL_SELF, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV,
+    OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL,
+    OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
+    OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
+    OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK,
+    OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
+    OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK,
+    OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE,
+    OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT,
+    OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK,
+    OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL,
+    OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM,
+    OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP,
+    OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB,
+    OP_SUB_INT_IMM, OP_USHR, PackedInstr, compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
@@ -182,7 +182,8 @@ impl PureCtorFastPath {
 
         for &instr in &proto.code {
             match instr {
-                Instr::Nop => {}
+                // Pure constructors run with a new object as `this`.
+                Instr::Nop | Instr::CoerceThis => {}
                 Instr::LoadThis { dst } => {
                     let d = dst as usize;
                     if d >= num_regs {
@@ -2546,6 +2547,14 @@ impl Vm {
                             regs[instr.a() as usize] =
                                 unsafe { frames.get_unchecked(frame_idx).this_val };
                         }
+                        OP_COERCE_THIS => {
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let this_val = unsafe { frames.get_unchecked(frame_idx).this_val };
+                            if !this_val.is_object_like() {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -3933,6 +3942,21 @@ impl Vm {
             }
             Instr::LoadThis { dst } => {
                 self.regs[base + dst as usize] = self.frames[frame_idx].this_val;
+                Ok(None)
+            }
+            Instr::CoerceThis => {
+                let this_val = self.frames[frame_idx].this_val;
+                let coerced = heap.coerce_sloppy_this(this_val);
+                if coerced != this_val {
+                    self.frames[frame_idx].this_val = coerced;
+                    // A generator frame is rebuilt from its generator object on each resume.
+                    if let Some(gen_obj) = self.frame_active_gen(frame_idx)
+                        && let Some(ExoticObject::Generator(g)) =
+                            heap.get_object_exotic_mut(gen_obj)
+                    {
+                        g.this_val = coerced;
+                    }
+                }
                 Ok(None)
             }
             Instr::Move { dst, src } => {
