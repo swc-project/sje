@@ -1061,6 +1061,27 @@ mod tests {
 
         let out = run_js_err_name("let { ...rest } = null;");
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let src = { a: 1 }; let dst = {}; ({ ...dst[(src.b = 2, 'rest')] } = src);\nJSON.stringify(dst.rest);",
+        );
+        assert_eq!(out, r#"{"a":1,"b":2}"#);
+
+        let out = run_js(
+            "let log = []; let src = { get a() { log.push('get'); return 1; } }; let dst = {}; ({ ...dst[(log.push('key'), 'r')] } = src);\n[log.join(','), dst.r.a].join(';');",
+        );
+        assert_eq!(out, "key,get;1");
+
+        let out = run_js(
+            "let src = { a: 1 }; let dst = {}; let d2 = dst; ({ ...dst.r } = { get g() { dst = {}; return 0; } });\n[typeof d2.r, typeof dst.r].join(',');",
+        );
+        assert_eq!(out, "object,undefined");
+
+        let out = run_js(
+            "class C { #r; m(src) { ({ ...this.#r } = src); return JSON.stringify(this.#r); } }\nnew C().m({ a: 1 });",
+        );
+        assert_eq!(out, r#"{"a":1}"#);
+
         let out = run_js(
             "let out; for (let { a, b } = { a: 1, b: 2 }; ; ) { out = [String(a), String(b)].join(','); break; }\nout;",
         );
