@@ -1219,6 +1219,31 @@ mod tests {
     }
 
     #[test]
+    fn iterator_helper_lifecycle() {
+        let out = run_js(
+            "let n = 0; const it = Iterator.prototype.take.call({ return() { n++; return it.return(); } }, 1); it.return(); n",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name("const it = Iterator.from([1]).map(() => it.next()); it.next()");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("const it = Iterator.from([1]).filter(() => it.return()); it.next()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const it = Iterator.from([1, 2]).map(() => { throw 1; }); try { it.next(); } catch {} it.next().done",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name(
+            "const it = Iterator.prototype.drop.call({ next() { return {value: 1}; }, return() { return it.next(); } }, 0); it.next(); it.return()",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
