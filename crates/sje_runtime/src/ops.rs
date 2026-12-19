@@ -362,7 +362,34 @@ impl Heap {
             }
             return format!("{name}: {msg}");
         }
+        if let Some(oid) = val.as_obj_id()
+            && let Some(tag) = self.data_to_string_tag(oid)
+        {
+            return format!("[object {}]", self.get_str(tag));
+        }
         "[object Object]".to_owned()
+    }
+
+    /// Returns the string `@@toStringTag` of `oid` when the nearest such property on its
+    /// prototype chain is a data property, without running user code.
+    fn data_to_string_tag(&self, oid: ObjId) -> Option<StrId> {
+        let sym = self.well_known_symbols.to_string_tag;
+        let mut cur = Some(oid);
+        while let Some(id) = cur {
+            let obj = self.get_object(id);
+            if let Some(rare) = obj.rare()
+                && let Some(&value) = rare.symbol_props.as_ref().and_then(|m| m.get(&sym))
+            {
+                let is_data = rare
+                    .attrs
+                    .as_ref()
+                    .and_then(|a| a.get(&PropKey::Sym(sym)))
+                    .is_none_or(|attrs| matches!(attrs.kind, crate::heap::PropKind::Data { .. }));
+                return if is_data { value.as_str_id() } else { None };
+            }
+            cur = obj.prototype;
+        }
+        None
     }
 
     /// Returns `true` if `oid` carries a genuine internal error brand (`[[ErrorData]]`).
