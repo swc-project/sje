@@ -15,6 +15,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
     let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
+    vm.set_script_referrer(filename);
     let val = vm.run(&mut heap)?;
     Ok((val, heap))
 }

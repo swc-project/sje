@@ -455,6 +455,7 @@ enum ModuleEvalState {
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
     pub prepared: PreparedModule,
+    script_referrer: Option<String>,
     regs: Vec<JsValue>,
     regs_top: usize,
     frames: Vec<CallFrame>,
@@ -476,6 +477,7 @@ impl Vm {
         regs.resize(INITIAL_REGS_LEN, JsValue::UNDEFINED);
         Self {
             prepared,
+            script_referrer: None,
             regs,
             regs_top: 0,
             frames: Vec::with_capacity(128),
@@ -645,7 +647,10 @@ impl Vm {
                 return Some(key.as_str());
             }
         }
-        self.module_stack.last().map(String::as_str)
+        self.module_stack
+            .last()
+            .map(String::as_str)
+            .or(self.script_referrer.as_deref())
     }
 
     fn resolve_module_key(&self, spec: &str) -> String {
@@ -984,6 +989,11 @@ impl Vm {
             .template_sites
             .extend(module.template_sites);
         fn_off
+    }
+
+    /// Sets the referrer for dynamic imports in the prepared script and its callbacks.
+    pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
+        self.script_referrer = Some(referrer.into());
     }
 
     /// Executes the module's top-level entry (`functions[0]`) and returns its completion value.
