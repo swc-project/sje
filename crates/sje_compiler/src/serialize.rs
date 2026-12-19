@@ -755,7 +755,7 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 118;
+const OPCODE_COUNT: usize = 119;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -781,7 +781,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=117` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=118` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -813,11 +813,11 @@ macro_rules! dispatch_op_shape {
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 117 => $u16x3,
+            | 116 | 118 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 => $u16x4,
+            66 | 69 | 70 | 117 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1115,6 +1115,12 @@ const _: () = {
             Instr::SetFunctionName { func, key, prefix } => {
                 check_u16x3(&instr, 116, func, key, prefix)
             }
+            Instr::DefineMethod {
+                obj,
+                key,
+                func,
+                kind,
+            } => check_u16x4(&instr, 117, obj, key, func, kind),
             Instr::SuperCall {
                 dst,
                 args_start,
@@ -1157,7 +1163,7 @@ const _: () = {
             Instr::DefineOwnProp { obj, key, val } => check_u16_u32_u16(&instr, 110, obj, key, val),
             Instr::DefineDataProp { obj, key, val } => check_u16x3(&instr, 111, obj, key, val),
             Instr::ObjectRest { dst, src, excluded } => {
-                check_u16x3(&instr, 117, dst, src, excluded)
+                check_u16x3(&instr, 118, dst, src, excluded)
             }
             Instr::ToPropKey { dst, src } => check_u16x2(&instr, 112, dst, src),
             Instr::AllocPrivateBrand { dst } => check_u16(&instr, 113, dst),
@@ -1546,6 +1552,12 @@ const _: () = {
             func: 0,
             key: 0,
             prefix: 0,
+        },
+        Instr::DefineMethod {
+            obj: 0,
+            key: 0,
+            func: 0,
+            kind: 0,
         },
         Instr::ObjectRest {
             dst: 0,
@@ -3204,6 +3216,12 @@ mod tests {
                 key: 2,
                 prefix: 1,
             },
+            Instr::DefineMethod {
+                obj: 1,
+                key: 2,
+                func: 3,
+                kind: 2,
+            },
             Instr::ObjectRest {
                 dst: 1,
                 src: 2,
@@ -4789,8 +4807,8 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[118]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(118)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[119]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(119)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));

@@ -1491,6 +1491,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             func: val,
             ..
         }
+        | Instr::DefineMethod {
+            obj,
+            key,
+            func: val,
+            ..
+        }
         | Instr::DefinePrivate {
             obj,
             brand: key,
@@ -1938,6 +1944,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             func: val,
             ..
         }
+        | Instr::DefineMethod {
+            obj,
+            key,
+            func: val,
+            ..
+        }
         | Instr::DefinePrivate {
             obj,
             brand: key,
@@ -2139,6 +2151,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::SetSuperCtor { .. }
         | Instr::SetFieldInit { .. }
         | Instr::SetFunctionName { .. }
+        | Instr::DefineMethod { .. }
         | Instr::DefinePrivate { .. }
         | Instr::SetPrivate { .. }
         | Instr::PushWith { .. }
