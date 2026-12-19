@@ -1,4 +1,9 @@
-//! Runtime trampoline helpers callable from Cranelift-generated native code.
+//! Runtime helpers that SJE native code calls.
+//!
+//! Native code that `sje_aot` generates calls the `sje_rt_*` functions of this
+//! crate by symbol name. The functions have unmangled C ABI symbols, so a
+//! native object file can link against this crate. The crate does not depend
+//! on Cranelift.
 
 use std::slice;
 
@@ -9,7 +14,8 @@ use sje_runtime::{
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use sje_vm::Vm;
 
-use crate::codegen::MAX_DIRECT_ARITY;
+/// Maximum fixed parameter count for direct-register native ABI.
+pub const MAX_DIRECT_ARITY: u16 = 4;
 
 /// Sentinel returned by native code and helpers to signal a pending exception
 /// stored in [`AotContext::last_error`].
@@ -18,14 +24,13 @@ pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
 /// Maximum conservative native stack bytes allowed for helper-dispatched calls
 /// before falling back to [`Vm`] so deep or wide-frame JavaScript recursion
 /// uses the VM's heap-backed stack without exhausting the host thread stack.
-pub(crate) const MAX_NATIVE_STACK_BYTES: u32 = 256 * 1024;
+pub const MAX_NATIVE_STACK_BYTES: u32 = 256 * 1024;
 
 /// Maximum unpolled allocation-capable instructions allowed across a loop-free
 /// helper-dispatched function and its direct native `CallKnown` callees.
 /// Functions that contain loops or exceed this bound retain [`Vm`] dispatch so
 /// GC thresholds are polled continuously during execution.
-#[cfg(feature = "jit")]
-pub(crate) const MAX_HELPER_UNPOLLED_ALLOC_OPS: u32 = 64;
+pub const MAX_HELPER_UNPOLLED_ALLOC_OPS: u32 = 64;
 
 const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
@@ -86,7 +91,7 @@ unsafe fn with_native_root<R>(ctx: *mut AotContext, val: JsValue, f: impl FnOnce
 /// Stack-passed `(data, cap)` pair updated in place by `sje_rt_local_buf_grow`
 /// for unboxed `i32` + local dense-array twins.
 #[repr(C)]
-pub(crate) struct LocalBufState {
+pub struct LocalBufState {
     pub data: *mut u8,
     pub cap: usize,
 }
@@ -168,14 +173,13 @@ macro_rules! define_runtime_symbols {
             $((stringify!($name), $name as *const u8),)*
         ];
 
-        /// Lists all runtime helper `(symbol_name, fn_ptr)` pairs registered with Cranelift JIT.
+        /// Lists all runtime helper `(symbol_name, fn_ptr)` pairs.
         pub fn runtime_symbols() -> &'static [(&'static str, *const u8)] {
             RUNTIME_SYMBOLS
         }
 
         /// Resolves a runtime helper symbol pointer by name without heap allocation.
-        #[cfg(feature = "jit")]
-        pub(crate) fn lookup_runtime_symbol(name: &str) -> Option<*const u8> {
+        pub fn lookup_runtime_symbol(name: &str) -> Option<*const u8> {
             match name {
                 $(stringify!($name) => Some($name as *const u8),)*
                 _ => None,
@@ -278,6 +282,7 @@ unsafe fn sje_rt_add_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -292,6 +297,7 @@ unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_sub(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -307,6 +313,7 @@ unsafe extern "C" fn sje_rt_sub(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_mul(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -322,6 +329,7 @@ unsafe extern "C" fn sje_rt_mul(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_div(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -337,6 +345,7 @@ unsafe extern "C" fn sje_rt_div(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_rem(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -352,6 +361,7 @@ unsafe extern "C" fn sje_rt_rem(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_pow(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -372,6 +382,7 @@ unsafe extern "C" fn sje_rt_pow(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_neg(ctx: *mut AotContext, a: u64) -> u64 {
     let va = v(a);
     if let Some(n) = va.as_number() {
@@ -386,6 +397,7 @@ unsafe extern "C" fn sje_rt_neg(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_bit_not(ctx: *mut AotContext, a: u64) -> u64 {
     let va = v(a);
     if let Some(n) = va.to_number_fast() {
@@ -400,6 +412,7 @@ unsafe extern "C" fn sje_rt_bit_not(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_bit_and(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -415,6 +428,7 @@ unsafe extern "C" fn sje_rt_bit_and(ctx: *mut AotContext, a: u64, b: u64) -> u64
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_bit_or(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -430,6 +444,7 @@ unsafe extern "C" fn sje_rt_bit_or(ctx: *mut AotContext, a: u64, b: u64) -> u64 
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_bit_xor(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -445,6 +460,7 @@ unsafe extern "C" fn sje_rt_bit_xor(ctx: *mut AotContext, a: u64, b: u64) -> u64
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_shl(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -463,6 +479,7 @@ unsafe extern "C" fn sje_rt_shl(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_shr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -481,6 +498,7 @@ unsafe extern "C" fn sje_rt_shr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_ushr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let va = v(a);
     let vb = v(b);
@@ -497,6 +515,7 @@ unsafe extern "C" fn sje_rt_ushr(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_inc(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -514,6 +533,7 @@ unsafe extern "C" fn sje_rt_inc(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_dec(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -531,6 +551,7 @@ unsafe extern "C" fn sje_rt_dec(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_to_number(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let val = v(a);
@@ -544,6 +565,7 @@ unsafe extern "C" fn sje_rt_to_number(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_to_string(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let val = v(a);
@@ -557,10 +579,12 @@ unsafe extern "C" fn sje_rt_to_string(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_to_boolean(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe { (*ctx).heap().to_boolean(v(a)) as u64 }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_typeof(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -574,22 +598,27 @@ unsafe extern "C" fn sje_rt_typeof(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_strict_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe { (*ctx).heap().strict_eq(v(a), v(b)) as u64 }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe { (*ctx).heap().abstract_eq(v(a), v(b)) as u64 }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_lt(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe { (*ctx).heap().less_than(v(a), v(b)) as u64 }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_le(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe { (*ctx).heap().less_eq(v(a), v(b)) as u64 }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -602,6 +631,7 @@ unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_instanceof(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -637,6 +667,7 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -651,6 +682,7 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
@@ -658,6 +690,7 @@ unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val:
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -667,6 +700,7 @@ unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_new_array(ctx: *mut AotContext, ptr: *const u64, count: u32) -> u64 {
     unsafe {
         let elems = args_slice(ptr, count).to_vec();
@@ -677,6 +711,7 @@ unsafe extern "C" fn sje_rt_new_array(ctx: *mut AotContext, ptr: *const u64, cou
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64) {
     unsafe {
         if let Some(aid) = v(arr).as_arr_id() {
@@ -689,6 +724,7 @@ unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64)
 
 /// Grows a native twin's non-escaping local dense array buffer (`elem_size` in `{1, 4}`).
 /// Returns `1` on success or `0` if capacity cannot grow within `i32::MAX` (deopt).
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_local_buf_grow(state: *mut LocalBufState, elem_size: u32) -> u64 {
     let elem_size = elem_size as usize;
     debug_assert!(elem_size == 1 || elem_size == 4);
@@ -725,6 +761,7 @@ unsafe extern "C" fn sje_rt_local_buf_grow(state: *mut LocalBufState, elem_size:
 }
 
 /// Frees a native twin's non-escaping local dense array buffer.
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_local_buf_free(data: *mut u8, cap: usize, elem_size: u32) {
     if cap == 0 || data.is_null() {
         return;
@@ -736,6 +773,7 @@ unsafe extern "C" fn sje_rt_local_buf_free(data: *mut u8, cap: usize, elem_size:
     unsafe { std::alloc::dealloc(data, layout) };
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -755,6 +793,7 @@ unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u6
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_object_spread(ctx: *mut AotContext, obj: u64, src: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -803,6 +842,7 @@ unsafe fn sje_rt_get_prop_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_get_prop(
     ctx: *mut AotContext,
     obj: u64,
@@ -879,6 +919,7 @@ unsafe fn sje_rt_set_prop_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_prop(
     ctx: *mut AotContext,
     obj: u64,
@@ -903,6 +944,7 @@ unsafe extern "C" fn sje_rt_set_prop(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
@@ -912,6 +954,7 @@ unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, val: u64) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
@@ -943,6 +986,7 @@ unsafe fn sje_rt_define_own_prop_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_define_own_prop(
     ctx: *mut AotContext,
     obj: u64,
@@ -964,6 +1008,7 @@ unsafe extern "C" fn sje_rt_define_own_prop(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_define_data_prop(
     ctx: *mut AotContext,
     obj: u64,
@@ -982,6 +1027,7 @@ unsafe extern "C" fn sje_rt_define_data_prop(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -994,6 +1040,7 @@ unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
@@ -1017,6 +1064,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
         if let (Some(oid), Some(pid)) = (v(obj).as_obj_id(), v(proto).as_obj_id()) {
@@ -1025,6 +1073,7 @@ unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_define_accessor(
     ctx: *mut AotContext,
     obj: u64,
@@ -1042,6 +1091,7 @@ unsafe extern "C" fn sje_rt_define_accessor(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_make_closure(
     ctx: *mut AotContext,
     proto_id: u32,
@@ -1267,6 +1317,7 @@ unsafe fn sje_rt_call_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call(
     ctx: *mut AotContext,
     callee: u64,
@@ -1374,6 +1425,7 @@ unsafe fn sje_rt_call_method_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_method(
     ctx: *mut AotContext,
     obj: u64,
@@ -1412,6 +1464,7 @@ unsafe extern "C" fn sje_rt_call_method(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_known(
     ctx: *mut AotContext,
     proto_id: u32,
@@ -1428,6 +1481,7 @@ unsafe extern "C" fn sje_rt_call_known(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_spread(
     ctx: *mut AotContext,
     callee: u64,
@@ -1465,6 +1519,7 @@ unsafe fn sje_rt_construct_slow(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_construct(
     ctx: *mut AotContext,
     callee: u64,
@@ -1503,6 +1558,7 @@ unsafe extern "C" fn sje_rt_construct(
     }
 }
 
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_throw(ctx: *mut AotContext, val: u64) -> u64 {
     unsafe {
         (*ctx).last_error = Some(JsError::Thrown(v(val)));

@@ -1,12 +1,10 @@
 //! Native stack and GC-poll budgets of helper-dispatched native calls.
 
 use cranelift_module::FuncId as ClFuncId;
+use sje_aot_rt::{MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
 use sje_compiler::{CompiledModule, FunctionProto, Instr};
 
-use crate::{
-    codegen::{estimate_native_frame_bytes, has_backward_jump},
-    rt_helpers::{MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES},
-};
+use crate::codegen::{estimate_native_frame_bytes, has_backward_jump};
 
 #[derive(Clone, Copy)]
 enum HelperDispatchState {

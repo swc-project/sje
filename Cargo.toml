@@ -29,6 +29,7 @@ num-bigint             = "0.5.1"
 num-traits             = "0.2.19"
 rustc-hash             = "2.1.4"
 sje_aot                = { path = "crates/sje_aot" }
+sje_aot_rt             = { path = "crates/sje_aot_rt" }
 sje_compiler           = { path = "crates/sje_compiler" }
 sje_malloc             = { path = "crates/sje_malloc" }
 sje_runtime            = { path = "crates/sje_runtime" }
