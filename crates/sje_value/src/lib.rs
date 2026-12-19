@@ -159,36 +159,77 @@ mod tests {
         assert_eq!(format_i32_buf(100, &mut buf), "100");
         assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
-        for n in [
-            9,
-            -9,
-            10,
-            -10,
-            99,
-            -99,
-            100,
-            -100,
-            999,
-            -999,
-            1_000,
-            -1_000,
-            9_999,
-            -9_999,
-            10_000,
-            -10_000,
-            999_999,
-            -999_999,
-            1_000_000,
-            -1_000_000,
-            999_999_999,
-            -999_999_999,
-            1_000_000_000,
-            -1_000_000_000,
-        ] {
-            let expected = n.to_string();
-            assert_eq!(i32_decimal_len(n), expected.len());
-            assert_eq!(exact_i32_str(n), expected);
-        }
+        assert_eq!(i32_decimal_len(9), 1);
+        assert_eq!(exact_i32_str(9), "9");
+
+        assert_eq!(i32_decimal_len(-9), 2);
+        assert_eq!(exact_i32_str(-9), "-9");
+
+        assert_eq!(i32_decimal_len(10), 2);
+        assert_eq!(exact_i32_str(10), "10");
+
+        assert_eq!(i32_decimal_len(-10), 3);
+        assert_eq!(exact_i32_str(-10), "-10");
+
+        assert_eq!(i32_decimal_len(99), 2);
+        assert_eq!(exact_i32_str(99), "99");
+
+        assert_eq!(i32_decimal_len(-99), 3);
+        assert_eq!(exact_i32_str(-99), "-99");
+
+        assert_eq!(i32_decimal_len(100), 3);
+        assert_eq!(exact_i32_str(100), "100");
+
+        assert_eq!(i32_decimal_len(-100), 4);
+        assert_eq!(exact_i32_str(-100), "-100");
+
+        assert_eq!(i32_decimal_len(999), 3);
+        assert_eq!(exact_i32_str(999), "999");
+
+        assert_eq!(i32_decimal_len(-999), 4);
+        assert_eq!(exact_i32_str(-999), "-999");
+
+        assert_eq!(i32_decimal_len(1_000), 4);
+        assert_eq!(exact_i32_str(1_000), "1000");
+
+        assert_eq!(i32_decimal_len(-1_000), 5);
+        assert_eq!(exact_i32_str(-1_000), "-1000");
+
+        assert_eq!(i32_decimal_len(9_999), 4);
+        assert_eq!(exact_i32_str(9_999), "9999");
+
+        assert_eq!(i32_decimal_len(-9_999), 5);
+        assert_eq!(exact_i32_str(-9_999), "-9999");
+
+        assert_eq!(i32_decimal_len(10_000), 5);
+        assert_eq!(exact_i32_str(10_000), "10000");
+
+        assert_eq!(i32_decimal_len(-10_000), 6);
+        assert_eq!(exact_i32_str(-10_000), "-10000");
+
+        assert_eq!(i32_decimal_len(999_999), 6);
+        assert_eq!(exact_i32_str(999_999), "999999");
+
+        assert_eq!(i32_decimal_len(-999_999), 7);
+        assert_eq!(exact_i32_str(-999_999), "-999999");
+
+        assert_eq!(i32_decimal_len(1_000_000), 7);
+        assert_eq!(exact_i32_str(1_000_000), "1000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000), 8);
+        assert_eq!(exact_i32_str(-1_000_000), "-1000000");
+
+        assert_eq!(i32_decimal_len(999_999_999), 9);
+        assert_eq!(exact_i32_str(999_999_999), "999999999");
+
+        assert_eq!(i32_decimal_len(-999_999_999), 10);
+        assert_eq!(exact_i32_str(-999_999_999), "-999999999");
+
+        assert_eq!(i32_decimal_len(1_000_000_000), 10);
+        assert_eq!(exact_i32_str(1_000_000_000), "1000000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000_000), 11);
+        assert_eq!(exact_i32_str(-1_000_000_000), "-1000000000");
 
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
