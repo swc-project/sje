@@ -570,6 +570,134 @@ pub(crate) fn should_use_noopt_ion(compiled: &CompiledModule, proto: &FunctionPr
     !has_loop || all_call_loops || (any_call_loop && !proto_uses_floats(compiled, proto))
 }
 
+/// Returns `true` if `proto` is a pure field-initializer constructor whose
+/// `new` calls are intercepted at runtime by `try_construct_pure_ctor_fast`.
+///
+/// Mirrors `PureCtorFastPath::analyze` in `sje_vm` without heap allocations so
+/// AOT can lower these rarely-entered bodies with `cold_fallback` and
+/// `CompileProfile::Fast`.
+pub(crate) fn is_pure_ctor_proto(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
+    const MAX_PURE_CTOR_FIELDS: usize = 4;
+    const MAX_PURE_CTOR_REGS: usize = 32;
+    const MAX_PURE_CTOR_CODE_LEN: usize = 32;
+
+    if proto.has_rest
+        || proto.is_arrow
+        || proto.is_generator
+        || proto.is_async
+        || proto.uses_arguments
+        || proto.num_local_cells != 0
+        || !proto.captured_params.is_empty()
+        || !proto.upvalues.is_empty()
+        || !proto.handlers.is_empty()
+        || !proto.return_handlers.is_empty()
+        || proto.code.is_empty()
+        || proto.code.len() > MAX_PURE_CTOR_CODE_LEN
+        || proto.arity > proto.num_regs
+        || (proto.num_regs as usize) > MAX_PURE_CTOR_REGS
+        || has_backward_jump(proto)
+    {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegState {
+        Unknown,
+        This,
+        Arg,
+        NonObjConst,
+    }
+
+    let num_regs = proto.num_regs as usize;
+    let arity = proto.arity as usize;
+    let mut regs = [RegState::Unknown; MAX_PURE_CTOR_REGS];
+    regs[..arity].fill(RegState::Arg);
+    regs[arity..num_regs].fill(RegState::NonObjConst);
+
+    let mut keys = [""; MAX_PURE_CTOR_FIELDS];
+    let mut field_count = 0usize;
+
+    for &instr in &proto.code {
+        match instr {
+            Instr::Nop => {}
+            Instr::LoadThis { dst } => {
+                let d = dst as usize;
+                if d >= num_regs {
+                    return false;
+                }
+                regs[d] = RegState::This;
+            }
+            Instr::Move { dst, src } => {
+                let (d, s) = (dst as usize, src as usize);
+                if d >= num_regs || s >= num_regs {
+                    return false;
+                }
+                regs[d] = regs[s];
+            }
+            Instr::LoadUndef { dst }
+            | Instr::LoadNull { dst }
+            | Instr::LoadTrue { dst }
+            | Instr::LoadFalse { dst }
+            | Instr::LoadInt { dst, .. } => {
+                let d = dst as usize;
+                if d >= num_regs {
+                    return false;
+                }
+                regs[d] = RegState::NonObjConst;
+            }
+            Instr::LoadConst { dst, idx } => {
+                let d = dst as usize;
+                let Some(cval) = compiled.constants.get(idx as usize) else {
+                    return false;
+                };
+                let is_non_obj = matches!(
+                    cval,
+                    ConstValue::Int(_)
+                        | ConstValue::Float(_)
+                        | ConstValue::Str(_)
+                        | ConstValue::Bool(_)
+                        | ConstValue::Null
+                        | ConstValue::Undefined
+                        | ConstValue::BigInt(_)
+                );
+                if d >= num_regs || !is_non_obj {
+                    return false;
+                }
+                regs[d] = RegState::NonObjConst;
+            }
+            Instr::SetProp { obj, key, val, .. } => {
+                let (o, v) = (obj as usize, val as usize);
+                if o >= num_regs || v >= num_regs || regs[o] != RegState::This {
+                    return false;
+                }
+                if field_count >= MAX_PURE_CTOR_FIELDS {
+                    return false;
+                }
+                let Some(key_str) = compiled.strings.get(key as usize).map(String::as_str) else {
+                    return false;
+                };
+                if key_str == "__proto__" || keys[..field_count].contains(&key_str) {
+                    return false;
+                }
+                if !matches!(regs[v], RegState::Arg | RegState::NonObjConst) {
+                    return false;
+                }
+                keys[field_count] = key_str;
+                field_count += 1;
+            }
+            Instr::Return { val } => {
+                let v = val as usize;
+                return v < num_regs
+                    && field_count > 0
+                    && matches!(regs[v], RegState::This | RegState::NonObjConst);
+            }
+            _ => return false,
+        }
+    }
+
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PureF64RegTy {
     Invalid,
@@ -1188,7 +1316,8 @@ enum CompileProfile {
     /// Ion register allocation for compact register usage across calls.
     NoOptIon,
     /// Fast compilation (`opt_level = none`, single-pass register allocator)
-    /// for cold one-shot entry scripts and thin twin wrappers.
+    /// for cold one-shot entry scripts, pure field-initializer constructors,
+    /// and thin twin wrappers.
     Fast,
 }
 
@@ -2882,19 +3011,20 @@ fn compile_to_cranelift_inner(
                 )?;
                 CompileProfile::Fast
             } else {
+                let cold_fallback = one_shot_entry || is_pure_ctor_proto(compiled, proto);
                 lower_function(
                     compiled,
                     proto_id as u32,
                     proto,
                     &fn_ids,
                     i32_fn_ids[proto_id],
-                    one_shot_entry,
+                    cold_fallback,
                     &mut helpers,
                     cl_module,
                     scratch,
                     ptr_ty,
                 )?;
-                if one_shot_entry {
+                if cold_fallback {
                     CompileProfile::Fast
                 } else if should_use_noopt_ion(compiled, proto) {
                     CompileProfile::NoOptIon
@@ -5893,7 +6023,7 @@ fn lower_function(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     i32_twin: Option<ClFuncId>,
-    one_shot_entry: bool,
+    cold_fallback: bool,
     helpers: &mut HelperTable,
     cl_module: &mut dyn ClModule,
     scratch: &mut CompilerScratch,
@@ -5931,9 +6061,9 @@ fn lower_function(
     }
     let mut exc_block: Option<Block> = None;
     let uses_floats = proto_uses_floats(compiled, proto);
-    // When `one_shot_entry` is true, the top-level script has no loops and
-    // executes once. Emit direct helper calls to keep codegen and object size lean.
-    let cold_fallback = one_shot_entry;
+    // When `cold_fallback` is true (one-shot top-level scripts without loops or
+    // pure field-initializer constructors intercepted at runtime), emit direct
+    // helper calls to keep codegen and object size lean.
     let has_loop = has_backward_jump(proto);
 
     b.append_block_params_for_function_params(entry_block);
