@@ -3631,6 +3631,7 @@ impl Heap {
                 attrs.remove(&PropKey::Str(key));
             }
         }
+        self.bump_proto_set_version();
         true
     }
 

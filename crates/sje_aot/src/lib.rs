@@ -3041,6 +3041,12 @@ mod tests {
         assert_eq!(vm, "1,2,3,true,true,9,4");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both(
+            "function C(x) { this.x = x; }\nC.prototype = { x: 0 };\nObject.setPrototypeOf(C.prototype, { set x(v) { this.seen = v; } });\nnew C(1);\ndelete C.prototype.x;\nconst c = new C(2);\n[String(c.seen), c.hasOwnProperty('x')].join(',');",
+        );
+        assert_eq!(vm, "2,false");
+        assert_eq!(vm, aot);
+
         let (out, recognized, cached, _) = run_aot_inspect_pure_ctor(
             "function RetObj(x) { this.x = x; return { x: x + 1 }; }\nnew RetObj(5).x;",
             "RetObj",
