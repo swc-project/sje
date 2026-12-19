@@ -4839,4 +4839,77 @@ mod tests {
         assert_eq!(out, "250");
         assert_eq!(gcs, 0);
     }
+
+    #[test]
+    fn outlined_call_method_and_construct() {
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nPoint.prototype.sum = function() { return this.x + this.y; };\nconst step = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 16; i++) p = p.add(step);\n[p.x, p.y, p.sum(), p instanceof Point].join(',');",
+        );
+        assert_eq!(out, "16,32,48,true");
+
+        let out = run_js(
+            "function Cfg(x, y) { this.x = x; this.y = y; this.tag = 'ok'; }\nconst a = new Cfg(1);\nconst b = new Cfg(2, 3, 4);\nconst c = new Cfg();\n[a.x, String(a.y), a.tag, b.x, b.y, String(c.x), c.tag].join(',');",
+        );
+        assert_eq!(out, "1,undefined,ok,2,3,undefined,ok");
+
+        let out = run_js(
+            "function Box(v) { this.v = v; }\nBox.prototype.get = function(m) { return this.v * m; };\nfunction run(x, m) { return x.get(m); }\nconst a = new Box(3);\nconst b = { v: 4, extra: 1, get(m) { return this.v + m; } };\nconst r1 = run(a, 2) + run(a, 3);\nconst r2 = run(b, 5);\nBox.prototype.get = function(m) { return this.v - m; };\nconst r3 = run(a, 1);\nObject.setPrototypeOf(a, { get(m) { return this.v * m * 10; } });\nconst r4 = run(a, 2);\n[r1, r2, r3, r4].join(',');",
+        );
+        assert_eq!(out, "15,9,2,60");
+
+        let out = run_js(
+            "const box = { v: 7, make() { return { fn: () => this.v }; } };\nconst holder = box.make();\n[holder.fn(), holder.fn()].join(',');",
+        );
+        assert_eq!(out, "7,7");
+
+        let out = run_js(
+            "const a = [];\nfor (let i = 0; i < 5; i++) a.push(i);\nconst custom = { items: [], push(v) { this.items.push(v * 10); return this.items.length; } };\nconst r1 = custom.push(3);\nconst b = [1];\nb.tag = 'extra';\nconst r2 = b.push(4);\n[a.join(':'), r1, custom.items[0], r2, b.length, b[1], b.tag].join(',');",
+        );
+        assert_eq!(out, "0:1:2:3:4,1,30,2,2,4,extra");
+
+        let out = run_js_err_name("const a = Object.freeze([1]);\na.push(2);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function RetObj(x) { this.x = x; return { y: x * 2 }; }\nfunction RetPrim(x) { this.x = x; return 99; }\nfunction RetParam(x) { this.x = x; return x; }\nconst o1 = new RetObj(5);\nconst o2 = new RetPrim(6);\nconst o3 = new RetParam({ k: 7 });\nconst o4 = new RetParam(8);\n[String(o1.x), o1.y, o2.x, o3.k, String(o3.x), o4.x].join(',');",
+        );
+        assert_eq!(out, "undefined,10,6,7,undefined,8");
+
+        let out = run_js(
+            "function FrozenProto(x) { this.x = x; }\nconst a = new FrozenProto(1);\nObject.freeze(FrozenProto.prototype);\nconst b = new FrozenProto(2);\nlet hits = 0;\nfunction ProxyProto(x) { this.x = x; }\nconst p1 = new ProxyProto(3);\nProxyProto.prototype = new Proxy({}, { set(t, k, v) { hits++; t[k] = v; return true; } });\nconst p2 = new ProxyProto(4);\n[a.x, b.x, p1.x, p2.x, hits].join(',');",
+        );
+        assert_eq!(out, "1,2,3,4,0");
+
+        let out = run_js(
+            "const rev = Proxy.revocable({}, {}).revoke;\nconst errs = [];\nconst cases = [() => new (() => {})(), () => new (function*(){})(), () => new (async function(){})(), () => new ({})(), () => new (1)(), () => new Symbol(), () => new rev(), () => new ((() => {}).bind(null))()];\nfor (const f of cases) { try { f(); errs.push('ok'); } catch (e) { errs.push(e.name); } }\nerrs.join(',');",
+        );
+        assert_eq!(
+            out,
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+        );
+
+        let out = run_js(
+            "function Pair(a, b) { this.a = a; this.b = b; }\nconst Bound = Pair.bind(null, 10);\nconst p = new Bound(20);\nconst P = new Proxy(Pair, { construct(t, args) { return { sum: args[0] + args[1] }; } });\nconst px = new P(3, 4);\nconst arr = new Array(3);\nconst m = new Map([['k', 5]]);\nconst err = new Error('boom');\n[p.a, p.b, px.sum, arr.length, m.get('k'), err.message].join(',');",
+        );
+        assert_eq!(out, "10,20,7,3,5,boom");
+
+        let out = run_js(
+            "function Boom(x) { if (x < 0) throw new RangeError('neg'); this.x = x; }\nBoom.prototype.check = function(y) { if (y < 0) throw new TypeError('bad'); return this.x + y; };\nconst b = new Boom(4);\nconst r1 = b.check(2);\nlet e1 = '';\ntry { b.check(-1); } catch (e) { e1 = e.name; }\nlet e2 = '';\ntry { new Boom(-1); } catch (e) { e2 = e.name; }\nconst badProto = {};\nObject.defineProperty(badProto, 'm', { get() { throw new ReferenceError('getter'); } });\nconst obj = Object.create(badProto);\nlet e3 = '';\ntry { obj.m(); } catch (e) { e3 = e.name; }\n[r1, e1, e2, e3].join(',');",
+        );
+        assert_eq!(out, "6,TypeError,RangeError,ReferenceError");
+
+        let (out, gcs) = run_js_gc(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nconst step = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 64; i++) p = p.add(step);\n[p.x, p.y, p instanceof Point].join(',');",
+            2,
+        );
+        assert_eq!(out, "64,128,true");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc(
+            "function Node(v, next) { this.v = v; this.next = next; }\nNode.prototype.sum = function() { let s = 0; let c = this; while (c) { s += c.v; c = c.next; } return s; };\nlet head = null;\nfor (let i = 1; i <= 32; i++) head = new Node(i, head);\nhead.sum();",
+            1,
+        );
+        assert_eq!(out, "528");
+        assert!(gcs > 0);
+    }
 }
