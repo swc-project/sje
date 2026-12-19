@@ -20,6 +20,7 @@ cranelift-jit      = { workspace = true, optional = true }
 cranelift-module   = { workspace = true }
 cranelift-native   = { workspace = true }
 cranelift-object   = { workspace = true }
+sje_aot_rt         = { workspace = true }
 sje_compiler       = { workspace = true }
 sje_runtime        = { workspace = true }
 sje_value          = { workspace = true }

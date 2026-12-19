@@ -10,7 +10,6 @@ mod dispatch_budget;
 #[cfg(feature = "jit")]
 mod jit;
 mod liveness;
-pub mod rt_helpers;
 
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use sje_compiler::CompiledModule;

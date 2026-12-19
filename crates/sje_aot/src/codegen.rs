@@ -30,13 +30,11 @@ use sje_value::{
     NATIVE_FN_TAG, OBJECT_TAG, SET_TAG, SPECIAL_TAG, STRING_TAG, SYMBOL_TAG, TAG_MASK,
 };
 
-use crate::{
-    liveness::{LivenessScratch, RegSetTable},
-    rt_helpers::{AotContext, EXCEPTION_SENTINEL, LocalBufState},
-};
+use sje_aot_rt::{AotContext, EXCEPTION_SENTINEL, LocalBufState};
 
-/// Maximum fixed parameter count for direct-register native ABI.
-pub const MAX_DIRECT_ARITY: u16 = 4;
+use crate::liveness::{LivenessScratch, RegSetTable};
+
+pub use sje_aot_rt::MAX_DIRECT_ARITY;
 
 /// Sentinel returned by unboxed `i32` specialized twins to trigger fallback
 /// into the general NaN-boxed function body on integer overflow or `-0.0`.

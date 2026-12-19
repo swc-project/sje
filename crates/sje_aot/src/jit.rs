@@ -4,6 +4,7 @@
 //! compiler. Only builds with the `jit` feature include it.
 
 use cranelift_jit::{JITBuilder, JITModule};
+use sje_aot_rt::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, lookup_runtime_symbol};
 use sje_compiler::{CompiledModule, compile_source};
 use sje_runtime::{Heap, JsError, JsResult};
 use sje_value::JsValue;
@@ -12,7 +13,6 @@ use sje_vm::Vm;
 use crate::{
     codegen::{MAX_DIRECT_ARITY, build_host_isa, compile_to_cranelift},
     dispatch_budget::compute_helper_dispatch_budget,
-    rt_helpers::{AotContext, EXCEPTION_SENTINEL, NativeFnEntry, lookup_runtime_symbol},
 };
 
 /// Native execution engine backed by Cranelift-compiled machine code with

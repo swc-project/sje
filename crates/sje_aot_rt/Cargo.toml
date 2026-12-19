@@ -1,0 +1,15 @@
+[package]
+description = "Runtime helpers that SJE native code calls"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_aot_rt"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+sje_runtime = { workspace = true }
+sje_value   = { workspace = true }
+sje_vm      = { workspace = true }
