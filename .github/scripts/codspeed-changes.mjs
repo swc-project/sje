@@ -52,8 +52,9 @@ const ALL_FILES = [
 ]
 const ALL_PREFIXES = ['.cargo/']
 
-// Changed files that cannot change a benchmark result.
-export const IGNORED = [/\.md$/, /^crates\/[^/]+\/tests\//]
+// Changed files that cannot change a benchmark result. The engine comparison
+// in tasks/benchmark/engines is not a Criterion benchmark.
+export const IGNORED = [/\.md$/, /^crates\/[^/]+\/tests\//, /^tasks\/benchmark\/engines\//]
 
 const NOT_LIB = ['bin', 'bench', 'test', 'example', 'custom-build']
 

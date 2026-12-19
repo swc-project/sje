@@ -45,3 +45,6 @@ The job summary and the `paired-walltime-<arch>` artifact contain the results.
 Add `-f targets=all` or `-f rounds=<even number>` to change the targets or the
 number of rounds. The workflow must exist on the default branch before it can be
 dispatched.
+
+[engines](engines) compares SJE with other JavaScript engines: binary size,
+startup time, memory, and run time of whole processes.
