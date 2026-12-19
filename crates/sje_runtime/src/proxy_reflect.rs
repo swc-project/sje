@@ -9,6 +9,17 @@ use crate::{
     heap::{FnNameSlot, Heap, JsInvoker, PropAttrs, PropKey, PropKind},
 };
 
+/// The kind of a class element that [`Heap::define_method_property`] defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodKind {
+    /// A method, defined as a data property.
+    Method,
+    /// A getter.
+    Getter,
+    /// A setter.
+    Setter,
+}
+
 /// Internal slots of an ECMAScript `Proxy` exotic object.
 #[derive(Clone, Debug)]
 pub struct ProxyState {
@@ -611,9 +622,64 @@ impl Heap {
                 id
             }
         };
-        // Only a class body defines accessors on a function, and class members are
-        // not enumerable.
+        // An accessor on a function is defined like a class member, which is not
+        // enumerable. Class bodies use `define_method_property` instead.
         self.object_define_accessor_with_enumerable(extra, key, func, is_setter, false);
+    }
+
+    /// Defines the class element `func` on `target`, the prototype object or the
+    /// constructor of a class.
+    ///
+    /// This is ECMA-262 `DefineMethodProperty` for a method and the accessor cases of
+    /// `MethodDefinitionEvaluation` for a getter or a setter: the property is not
+    /// enumerable and is configurable, and a method is also writable. A getter keeps
+    /// an existing setter of the same accessor property, and a setter keeps an
+    /// existing getter. Throws a `TypeError` when the property cannot be defined,
+    /// for example for a computed static key `"prototype"`.
+    pub fn define_method_property(
+        &mut self,
+        target: JsValue,
+        key: PropKey,
+        func: JsValue,
+        kind: MethodKind,
+    ) -> JsResult<()> {
+        let oid = if let Some(oid) = target.as_obj_id() {
+            oid
+        } else if let Some(fid) = target.as_func_id() {
+            if let PropKey::Str(s) = key {
+                if self.is_builtin_closure_prototype(fid, s) {
+                    return Err(JsError::type_error("Cannot redefine property: prototype"));
+                }
+                if self.is_builtin_fn_name(target, s) {
+                    self.materialize_builtin_fn_name(target);
+                }
+            }
+            match self.get_closure(fid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
+                }
+            }
+        } else {
+            return Err(JsError::type_error("Cannot define property on non-object"));
+        };
+        let (value, writable, get, set) = match kind {
+            MethodKind::Method => (Some(func), Some(true), None, None),
+            MethodKind::Getter => (None, None, Some(func), None),
+            MethodKind::Setter => (None, None, None, Some(func)),
+        };
+        self.object_define_own_property(
+            oid,
+            key,
+            value,
+            writable,
+            get,
+            set,
+            Some(false),
+            Some(true),
+        )
     }
 
     /// Performs ECMA-262 `SetFunctionName(target, key, prefix)` for a closure named by the

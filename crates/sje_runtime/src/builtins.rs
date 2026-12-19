@@ -30,8 +30,9 @@ pub fn install_builtins(heap: &mut Heap) {
         ("parseInt", 2, global_parse_int),
         ("parseFloat", 1, global_parse_float),
         ("eval", 1, global_eval),
-        ("Boolean", 1, builtin_boolean),
     ]);
+    let boolean = heap.register_global_fn("Boolean", 1, builtin_boolean);
+    heap.native_fn_mut(boolean).is_constructor = true;
 
     install_symbol(heap);
     install_bigint(heap);

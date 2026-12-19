@@ -3358,10 +3358,7 @@ pub fn regexp_sym_match_all(
     heap.temp_roots.truncate(loop_root_len);
     loop_res?;
     let arr_id = heap.alloc_array(matches);
-    let it = heap.alloc_array_iterator(
-        JsValue::from_arr_id(arr_id),
-        crate::exotic::IterKind::Values,
-    );
+    let it = heap.alloc_regexp_string_iterator(JsValue::from_arr_id(arr_id));
     Ok(JsValue::from_obj_id(it))
 }
 
