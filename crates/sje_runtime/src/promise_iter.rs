@@ -1318,11 +1318,11 @@ impl Heap {
         let state = (**helper).clone();
         let result = self.run_iterator_helper(invoker, oid, state);
         if let Some(ExoticObject::IteratorHelper(helper)) = self.get_object_mut(oid).exotic_mut() {
-            *helper.status_mut() = if matches!(result, Ok((_, false))) {
-                GeneratorStatus::SuspendedYield
+            if matches!(result, Ok((_, false))) {
+                *helper.status_mut() = GeneratorStatus::SuspendedYield;
             } else {
-                GeneratorStatus::Completed
-            };
+                helper.complete();
+            }
         }
         result
     }
@@ -1461,6 +1461,14 @@ impl IteratorHelperState {
             | Self::Drop { status, .. }
             | Self::FlatMap { status, .. } => status,
             Self::Wrap { .. } => unreachable!(),
+        }
+    }
+
+    fn complete(&mut self) {
+        *self.status_mut() = GeneratorStatus::Completed;
+        // Keep the inner iterator rooted until all close callbacks have returned.
+        if let Self::FlatMap { current_inner, .. } = self {
+            *current_inner = None;
         }
     }
 
@@ -1678,7 +1686,7 @@ fn builtin_iter_return(
             heap.iterator_close(invoker, inner)
         };
         if let Some(ExoticObject::IteratorHelper(helper)) = heap.get_object_mut(oid).exotic_mut() {
-            *helper.status_mut() = GeneratorStatus::Completed;
+            helper.complete();
         }
         result?;
     }

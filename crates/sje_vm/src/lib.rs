@@ -1237,6 +1237,38 @@ mod tests {
     }
 
     #[test]
+    fn flat_map_completion() {
+        fn retains_inner(mapper: &str, finish: &str) -> bool {
+            let src =
+                format!("const it = Iterator.from([1]).flatMap({mapper}); it.next(); {finish}; it");
+            let (value, heap) = eval_source(&src, "test.js").unwrap();
+            let Some(sje_runtime::ExoticObject::IteratorHelper(helper)) =
+                heap.get_object(value.as_obj_id().unwrap()).exotic()
+            else {
+                panic!()
+            };
+            let sje_runtime::IteratorHelperState::FlatMap { current_inner, .. } = helper.as_ref()
+            else {
+                panic!()
+            };
+            current_inner.is_some()
+        }
+
+        let retained = retains_inner("x => [x]", "");
+        assert!(retained);
+
+        let retained = retains_inner("x => [x]", "it.return()");
+        assert!(!retained);
+
+        let retained = retains_inner("x => [x]", "it.next()");
+        assert!(!retained);
+
+        let mapper = "function* () { try { yield 1; } finally { throw 1; } }";
+        let retained = retains_inner(mapper, "try { it.return(); } catch {}");
+        assert!(!retained);
+    }
+
+    #[test]
     fn iterator_helper_lifecycle() {
         let out = run_js(
             "let n = 0; const it = Iterator.prototype.take.call({ return() { n++; return it.return(); } }, 1); it.return(); n",
