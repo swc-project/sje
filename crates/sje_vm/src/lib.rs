@@ -1578,6 +1578,26 @@ mod tests {
     }
 
     #[test]
+    fn iterator_join() {
+        let out = run_js("[1, null, 'a', undefined].values().join()");
+        assert_eq!(out, "1,,a,");
+
+        let out = run_js("[1, 2].values().join(' - ')");
+        assert_eq!(out, "1 - 2");
+
+        let out = run_js("JSON.stringify([].values().join())");
+        assert_eq!(out, "\"\"");
+
+        let out = run_js(
+            "let closed = 0; const src = { next() { return { value: Symbol(), done: false }; }, return() { closed++; return {}; } }; try { Iterator.prototype.join.call(src); } catch {} closed",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name("Iterator.prototype.join.call(1)");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
