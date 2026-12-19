@@ -1401,6 +1401,16 @@ mod tests {
         assert_eq!(out, "a,b,end");
 
         let out = run_js(
+            "function* inner() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nfunction* outer() { yield* inner(); }\nconst g = outer(); g.next(); g.throw('x').value;",
+        );
+        assert_eq!(out, "caught:x");
+
+        let out = run_js(
+            "const log = []; function* inner() { try { yield 1; } finally { log.push('inner'); } }\nfunction* outer() { yield* inner(); }\nconst g = outer(); g.next(); const r = g.return(5); [r.value, r.done, log.join(',')].join(':');",
+        );
+        assert_eq!(out, "5:true:inner");
+
+        let out = run_js(
             "function* catcher() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nconst g = catcher(); [g.next().value, g.throw('err').value, g.next().done].join(',');",
         );
         assert_eq!(out, "1,caught:err,true");
@@ -1500,6 +1510,11 @@ mod tests {
             "async function* g() { yield* [Promise.resolve(1), Promise.resolve(2)]; }\n(async () => { const a = []; for await (const x of g()) a.push(x); console.log(a.join(',')); })();",
         );
         assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const p = Promise.resolve(1); const it = { [Symbol.asyncIterator]() { return { next() { return { value: p, done: false }; } }; } };\nasync function* g() { yield* it; }\ng().next().then(r => console.log(r.value === p));",
+        );
+        assert_eq!(out, "true");
 
         let out = run_js(
             "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: Promise.reject('bad'), done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { try { for await (const x of it) {} } catch (e) { console.log(e + ':' + log.join(',')); } })();",
