@@ -19,20 +19,23 @@ use sje_value::{FuncId, JsValue, ObjId, StrId};
 use smallvec::SmallVec;
 
 use crate::packed::{
-    OP_ADD, OP_ADD_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND, OP_BIT_NOT, OP_BIT_OR, OP_BIT_XOR, OP_CALL,
-    OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC,
-    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
-    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
-    OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
-    OP_GT_JUMP_FALSE_FWD, OP_INC, OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK,
-    OP_JUMP_IF_FALSE_FWD, OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD,
-    OP_JUMP_IF_NULLISH_BACK, OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD,
-    OP_LE, OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT,
-    OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK,
-    OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL,
-    OP_NE, OP_NEG, OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_RETURN, OP_SET_ELEM,
-    OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SLOW,
-    OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr, lower_function,
+    OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ARRAY_PUSH, OP_BIT_AND, OP_BIT_NOT, OP_BIT_OR,
+    OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1,
+    OP_CALL_SELF, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE,
+    OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH,
+    OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT, OP_GT_INT_IMM_JUMP_FALSE_BACK,
+    OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK, OP_GT_JUMP_FALSE_FWD, OP_INC,
+    OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD,
+    OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD, OP_JUMP_IF_NOT_NULLISH_BACK,
+    OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK, OP_JUMP_IF_NULLISH_FWD,
+    OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE, OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD,
+    OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE,
+    OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK, OP_LT_INT_IMM_JUMP_FALSE_FWD,
+    OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG,
+    OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM,
+    OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM,
+    OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
+    lower_function,
 };
 
 /// Unified inline cache state stored per IC site in [`PreparedModule::vm_ics`],
@@ -2897,6 +2900,140 @@ impl Vm {
                         OP_SLOW => {
                             break InnerExit::Slow(instr.d());
                         }
+                        OP_MUL_INT_IMM => {
+                            let a = regs[instr.b() as usize];
+                            if a.is_number() {
+                                pc += 1;
+                                regs[instr.a() as usize] =
+                                    a.mul_numbers(JsValue::from_i32(instr.d_i32()));
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_REM_INT_IMM => {
+                            let a = regs[instr.b() as usize];
+                            let imm = instr.d_i32();
+                            if a.is_i32() && imm > 0 {
+                                let ia = a.as_i32_unchecked();
+                                let r = ia % imm;
+                                pc += 1;
+                                regs[instr.a() as usize] = if r == 0 && ia < 0 {
+                                    JsValue::from_f64(-0.0)
+                                } else {
+                                    JsValue::from_i32(r)
+                                };
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_SHR_INT_IMM => {
+                            let a = regs[instr.b() as usize];
+                            if let Some(ia) = a.as_i32() {
+                                pc += 1;
+                                regs[instr.a() as usize] =
+                                    JsValue::from_i32(ia.wrapping_shr(instr.d()));
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_BIT_OR_INT_IMM => {
+                            let a = regs[instr.b() as usize];
+                            if let Some(ia) = a.as_i32() {
+                                pc += instr.c() as usize;
+                                regs[instr.a() as usize] = JsValue::from_i32(ia | instr.d_i32());
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_INC_LT_BACK => {
+                            let r = instr.a() as usize;
+                            let v = regs[r];
+                            let lim = regs[instr.b() as usize];
+                            if v.is_i32()
+                                && lim.is_i32()
+                                && let Some(next) = v.as_i32_unchecked().checked_add(1)
+                            {
+                                regs[r] = JsValue::from_i32(next);
+                                if next < lim.as_i32_unchecked() {
+                                    pc = instr.d() as usize;
+                                    if heap.alloc_since_gc >= heap.gc_threshold {
+                                        cold_path();
+                                        break InnerExit::GcSafepoint;
+                                    }
+                                } else {
+                                    pc += instr.c() as usize;
+                                }
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_INC_LE_BACK => {
+                            let r = instr.a() as usize;
+                            let v = regs[r];
+                            let lim = regs[instr.b() as usize];
+                            if v.is_i32()
+                                && lim.is_i32()
+                                && let Some(next) = v.as_i32_unchecked().checked_add(1)
+                            {
+                                regs[r] = JsValue::from_i32(next);
+                                if next <= lim.as_i32_unchecked() {
+                                    pc = instr.d() as usize;
+                                    if heap.alloc_since_gc >= heap.gc_threshold {
+                                        cold_path();
+                                        break InnerExit::GcSafepoint;
+                                    }
+                                } else {
+                                    pc += instr.c() as usize;
+                                }
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_INC_LT_INT_IMM_BACK => {
+                            let r = instr.a() as usize;
+                            let v = regs[r];
+                            if v.is_i32()
+                                && let Some(next) = v.as_i32_unchecked().checked_add(1)
+                            {
+                                regs[r] = JsValue::from_i32(next);
+                                if next < instr.bc_i16() as i32 {
+                                    pc = instr.d() as usize;
+                                    if heap.alloc_since_gc >= heap.gc_threshold {
+                                        cold_path();
+                                        break InnerExit::GcSafepoint;
+                                    }
+                                } else {
+                                    pc += 1;
+                                }
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_ADD_LE_BACK => {
+                            let r = instr.a() as usize;
+                            let v = regs[r];
+                            let step = regs[instr.b() as usize];
+                            let lim = regs[instr.c() as usize];
+                            if v.is_i32()
+                                && step.is_i32()
+                                && lim.is_i32()
+                                && let Some(next) =
+                                    v.as_i32_unchecked().checked_add(step.as_i32_unchecked())
+                            {
+                                regs[r] = JsValue::from_i32(next);
+                                if next <= lim.as_i32_unchecked() {
+                                    pc = instr.d() as usize;
+                                    if heap.alloc_since_gc >= heap.gc_threshold {
+                                        cold_path();
+                                        break InnerExit::GcSafepoint;
+                                    }
+                                } else {
+                                    pc += 1;
+                                }
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
                         _ => {
                             cold_path();
                             break InnerExit::Orig((pc - 1) as u32);
@@ -3031,16 +3168,28 @@ impl Vm {
                     self.maybe_gc(heap);
                 }
                 InnerExit::Slow(orig_pc) => {
-                    self.frames[frame_idx].pc = pc as u32;
-                    let instr = self.prepared.module.functions[proto_id].code[orig_pc as usize];
-                    if let Err(err) = self.exec_slow_instr(heap, frame_idx, proto_id, base, instr) {
+                    let packed = self.prepared.packed_code[proto_id][orig_pc as usize];
+                    if packed.op() >= OP_MUL_INT_IMM {
                         cold_path();
-                        if !self.handle_exception(heap, &err, min_depth) {
-                            return Err(err);
+                        if let Some(ret) = self.exec_fused_slow(
+                            heap, frame_idx, proto_id, base, min_depth, orig_pc, packed,
+                        )? {
+                            return Ok(ret);
                         }
-                    } else if heap.alloc_since_gc >= heap.gc_threshold {
-                        cold_path();
-                        self.maybe_gc(heap);
+                    } else {
+                        self.frames[frame_idx].pc = pc as u32;
+                        let instr = self.prepared.module.functions[proto_id].code[orig_pc as usize];
+                        if let Err(err) =
+                            self.exec_slow_instr(heap, frame_idx, proto_id, base, instr)
+                        {
+                            cold_path();
+                            if !self.handle_exception(heap, &err, min_depth) {
+                                return Err(err);
+                            }
+                        } else if heap.alloc_since_gc >= heap.gc_threshold {
+                            cold_path();
+                            self.maybe_gc(heap);
+                        }
                     }
                 }
                 InnerExit::Orig(orig_pc) => {
@@ -3066,6 +3215,56 @@ impl Vm {
             }
             continue 'frame;
         }
+    }
+
+    /// Executes the original instruction sequence of a fused packed superinstruction
+    /// when its fast path cannot complete (non-integer operands, overflow, or side effects).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fused_slow(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        proto_id: usize,
+        base: usize,
+        min_depth: usize,
+        orig_pc: u32,
+        packed: PackedInstr,
+    ) -> JsResult<Option<FrameOutcome>> {
+        let skip = match packed.op() {
+            OP_BIT_OR_INT_IMM | OP_INC_LT_BACK | OP_INC_LE_BACK => packed.c() as usize,
+            OP_INC_LT_INT_IMM_BACK | OP_ADD_LE_BACK => 2,
+            _ => 1,
+        };
+        let mut cur_pc = orig_pc as usize;
+        let end_pc = cur_pc + skip + 1;
+        while cur_pc < end_pc {
+            let next_pc = cur_pc + 1;
+            self.frames[frame_idx].pc = next_pc as u32;
+            let instr = self.prepared.module.functions[proto_id].code[cur_pc];
+            match self.exec_orig_instr(heap, frame_idx, proto_id, base, min_depth, instr) {
+                Ok(Some(ret)) => return Ok(Some(ret)),
+                Ok(None) => {
+                    if heap.alloc_since_gc >= heap.gc_threshold {
+                        cold_path();
+                        self.maybe_gc(heap);
+                    }
+                    if self.frames[frame_idx].pc as usize != next_pc {
+                        break;
+                    }
+                    cur_pc = next_pc;
+                }
+                Err(err) => {
+                    cold_path();
+                    if !self.handle_exception(heap, &err, min_depth) {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Executes an original [`Instr`] escaped from the 8-byte packed stream

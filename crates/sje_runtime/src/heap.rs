@@ -1395,46 +1395,119 @@ impl Heap {
         let hay = hay_js_str.data.as_str();
         let mut parts = Vec::with_capacity(initial_cap);
         let mut start = 0usize;
-        let mut found_any = false;
 
         if src_is_ascii && self.free_strings.is_empty() {
+            const BATCH_CAP: usize = 128;
+
+            #[inline(never)]
+            fn flush_ascii_split_batch(
+                bytes: &[u8],
+                batch: &[usize],
+                start: &mut usize,
+                strings: &mut Vec<Option<JsString>>,
+                parts: &mut Vec<JsValue>,
+                empty_val: JsValue,
+            ) {
+                let n = batch.len();
+                parts.reserve(n);
+                let mut cur_start = *start;
+                let mut str_len = strings.len();
+                if strings.capacity() - str_len < n {
+                    let mut non_empty = 0usize;
+                    let mut probe = cur_start;
+                    for &pos in batch {
+                        if pos > probe {
+                            non_empty += 1;
+                        }
+                        probe = pos + 1;
+                    }
+                    strings.reserve(non_empty);
+                }
+                let mut part_len = parts.len();
+                // SAFETY: `parts` has spare capacity for `n` elements, `strings` has spare
+                // capacity for every non-empty slice in `batch`, every `pos` in `batch` was
+                // yielded in ascending order within `bytes`, and every subslice of an ASCII
+                // string is valid UTF-8.
+                unsafe {
+                    let str_ptr = strings.as_mut_ptr();
+                    let part_ptr = parts.as_mut_ptr();
+                    for &pos in batch {
+                        let slice = bytes.get_unchecked(cur_start..pos);
+                        let val = if slice.is_empty() {
+                            empty_val
+                        } else {
+                            let id = StrId(str_len as u32);
+                            let data = String::from_utf8_unchecked(slice.to_vec());
+                            str_ptr.add(str_len).write(Some(JsString {
+                                data,
+                                is_ascii: true,
+                                interned: false,
+                            }));
+                            str_len += 1;
+                            JsValue::from_str_id(id)
+                        };
+                        part_ptr.add(part_len).write(val);
+                        part_len += 1;
+                        cur_start = pos + 1;
+                    }
+                    strings.set_len(str_len);
+                    parts.set_len(part_len);
+                }
+                *start = cur_start;
+            }
+
             let empty_val = JsValue::from_str_id(self.well_known.empty);
             let strings = &mut self.strings;
             let start_len = strings.len();
+            let bytes = hay.as_bytes();
+            let mut batch = [0usize; BATCH_CAP];
+            let mut batch_len = 0usize;
+            let mut remaining = limit;
 
-            simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
-                found_any = true;
-                let part = &hay[start..pos];
-                let val = if part.is_empty() {
-                    empty_val
-                } else {
-                    let id = StrId(strings.len() as u32);
-                    strings.push(Some(JsString {
-                        data: part.to_owned(),
-                        is_ascii: true,
-                        interned: false,
-                    }));
-                    JsValue::from_str_id(id)
-                };
-                parts.push(val);
-                start = pos + 1;
-                parts.len() < limit
+            simd_str::for_each_byte(bytes, delim, |pos| {
+                debug_assert!(batch_len < BATCH_CAP);
+                // SAFETY: `batch_len` is reset to `0` whenever it reaches `BATCH_CAP`.
+                unsafe {
+                    *batch.get_unchecked_mut(batch_len) = pos;
+                }
+                batch_len += 1;
+                remaining -= 1;
+                if batch_len == BATCH_CAP {
+                    flush_ascii_split_batch(
+                        bytes, &batch, &mut start, strings, &mut parts, empty_val,
+                    );
+                    batch_len = 0;
+                }
+                remaining > 0
             });
 
-            if !found_any {
+            if parts.is_empty() && batch_len == 0 {
                 strings[hay_id.index()] = Some(hay_js_str);
                 parts.push(JsValue::from_str_id(hay_id));
                 return parts;
             }
 
+            if batch_len > 0 {
+                flush_ascii_split_batch(
+                    bytes,
+                    &batch[..batch_len],
+                    &mut start,
+                    strings,
+                    &mut parts,
+                    empty_val,
+                );
+            }
+
             if parts.len() < limit {
-                let tail = &hay[start..];
+                let tail = &bytes[start..];
                 let val = if tail.is_empty() {
                     empty_val
                 } else {
                     let id = StrId(strings.len() as u32);
+                    // SAFETY: `bytes` is ASCII, so any subslice is valid UTF-8.
+                    let data = unsafe { String::from_utf8_unchecked(tail.to_vec()) };
                     strings.push(Some(JsString {
-                        data: tail.to_owned(),
+                        data,
                         is_ascii: true,
                         interned: false,
                     }));
@@ -1445,6 +1518,7 @@ impl Heap {
 
             self.alloc_since_gc += strings.len() - start_len;
         } else {
+            let mut found_any = false;
             simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
                 found_any = true;
                 let part = &hay[start..pos];
@@ -2090,11 +2164,17 @@ impl Heap {
         a == b || self.get_bigint(a) == self.get_bigint(b)
     }
 
+    #[inline]
+    fn bump_globals_version(&mut self) {
+        let next = self.globals_version.wrapping_add(1);
+        self.globals_version = if next == 0 { 1 } else { next };
+    }
+
     /// Defines a global binding both in the fast global map and on `globalThis`.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
         self.globals.insert(key, value);
-        self.globals_version = self.globals_version.wrapping_add(1);
+        self.bump_globals_version();
         self.set_object_prop(self.global_obj, key, value);
     }
 
@@ -2102,7 +2182,7 @@ impl Heap {
     #[inline]
     pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
         self.globals.insert(key, value);
-        self.globals_version = self.globals_version.wrapping_add(1);
+        self.bump_globals_version();
     }
 
     /// Gets a global binding by interned key.
@@ -3731,10 +3811,17 @@ impl Heap {
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.
+    #[inline]
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         if let Some(proto) = self.get_closure(func_id).prototype {
             return proto;
         }
+        self.init_closure_prototype(func_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         let proto = self.alloc_object();
         self.set_object_prop(
             proto,

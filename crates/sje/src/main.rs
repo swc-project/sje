@@ -1,4 +1,7 @@
 //! The SJE command-line interface.
+//!
+//! Say SJE as one word: \[sɯ.dʑe\] in IPA (Korean: 스제), roughly "suh-jeh"
+//! in English with unrounded lips. Do not say "soo-jeh".
 
 use std::{env, fs, path::Path, process::ExitCode, time::Instant};
 
