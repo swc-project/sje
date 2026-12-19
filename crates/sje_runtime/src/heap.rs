@@ -39,6 +39,11 @@ pub trait JsInvoker {
         args: &[JsValue],
     ) -> JsResult<JsValue>;
 
+    /// Formats active JavaScript frames, innermost first.
+    fn capture_stack(&self, _heap: &Heap) -> String {
+        String::new()
+    }
+
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
@@ -880,6 +885,10 @@ pub struct NativeRootFrame {
     pub prev: *const NativeRootFrame,
     /// Number of `u64` value slots after the header.
     pub len: usize,
+    /// JavaScript prototype, or `u32::MAX` for a temporary root in a helper.
+    pub proto_id: u32,
+    /// Current instruction in the prototype.
+    pub pc: u32,
 }
 
 /// Original built-in iterator method IDs used to guard fast-path iteration.
@@ -990,6 +999,8 @@ pub struct Heap {
 
     /// Innermost linked [`NativeRootFrame`], or null when no native frame is active.
     native_roots: *const NativeRootFrame,
+    /// First fault across nested native and interpreted calls, until a handler takes it.
+    pub(crate) exception_stack: String,
 }
 
 impl Default for Heap {
@@ -1223,6 +1234,7 @@ impl Heap {
             active_array_joins: Vec::new(),
             error_to_string_depth: 0,
             native_roots: core::ptr::null(),
+            exception_stack: String::new(),
         }
     }
 
@@ -1256,6 +1268,23 @@ impl Heap {
     /// [`Heap::collect_garbage`] reads and marks every linked frame.
     pub fn native_roots_head(&mut self) -> *mut *const NativeRootFrame {
         &raw mut self.native_roots
+    }
+
+    /// Visits native JavaScript callers while their stack storage is live.
+    pub fn native_locations(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let mut next = self.native_roots;
+        std::iter::from_fn(move || {
+            while !next.is_null() {
+                // SAFETY: Linked headers remain initialized and live until
+                // the corresponding native call returns. See native_roots_head.
+                let frame = unsafe { &*next };
+                next = frame.prev;
+                if frame.proto_id != u32::MAX {
+                    return Some((frame.proto_id, frame.pc));
+                }
+            }
+            None
+        })
     }
 
     /// Enables capturing `console.log` output into memory instead of stdout.
@@ -2145,6 +2174,24 @@ impl Heap {
     #[inline(always)]
     pub fn get_set_mut(&mut self, id: SetId) -> &mut JsSet {
         self.sets[id.index()].as_mut().expect("valid SetId")
+    }
+
+    /// Sets a non-enumerable stack on a freshly constructed Error object.
+    pub fn set_error_stack(&mut self, obj: ObjId, frames: &str) {
+        let mut stack = self.value_to_string(JsValue::from_obj_id(obj));
+        stack.push_str(frames);
+        let value = JsValue::from_str_id(self.alloc_string(stack));
+        self.object_define_own_property(
+            obj,
+            PropKey::Str(self.well_known.stack),
+            Some(value),
+            Some(true),
+            None,
+            None,
+            Some(false),
+            Some(true),
+        )
+        .expect("fresh Error object");
     }
 
     /// Allocates a JavaScript `Error` object.

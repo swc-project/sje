@@ -75,7 +75,7 @@ const _: () = {
     );
     assert!(core::mem::offset_of!(NativeRootFrame, prev) == 0);
     assert!(core::mem::offset_of!(NativeRootFrame, len) == core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<NativeRootFrame>() == 2 * core::mem::size_of::<usize>() + 8);
 };
 
 /// Returns `true` if native code for `instr` can call into the runtime in a way
@@ -136,6 +136,15 @@ fn may_gc(pc: usize, instr: Instr) -> bool {
     may_run_js(instr) || is_backward_jump(pc, instr)
 }
 
+/// Instructions that can throw or call back into JavaScript need a source PC.
+fn needs_location(instr: Instr) -> bool {
+    may_run_js(instr)
+        || matches!(
+            instr,
+            Instr::GetGlobal { .. } | Instr::ObjectSpread { .. } | Instr::Throw { .. }
+        )
+}
+
 /// GC root frame of one activation of a NaN-boxed native function.
 ///
 /// The garbage collector cannot see values in Cranelift variables. Before each
@@ -143,14 +152,14 @@ fn may_gc(pc: usize, instr: Instr) -> bool {
 /// the function stores the registers that the instruction reads or that are
 /// live after it (except known non-heap values and caller-rooted
 /// arguments/`this`) into this [`NativeRootFrame`] in ascending register order.
-/// When every such point has an empty root set, no frame is allocated or linked.
+/// A function that can throw also links its source PC even with zero roots.
 struct RootFrame<'a> {
     slot: Option<StackSlot>,
     vars: &'a [Variable],
     ptr_ty: types::Type,
     head_offset: i32,
     /// Registers to root for a runtime call or GC poll made by each instruction.
-    /// `None` when no instruction needs to spill any roots, so the frame is not linked.
+    /// `None` when no instruction needs to spill any roots.
     call_roots: Option<&'a RegSetTable>,
     /// Values of the registers to root for the instruction being lowered.
     ///
@@ -168,17 +177,20 @@ impl<'a> RootFrame<'a> {
     const HEADER: i32 = core::mem::size_of::<NativeRootFrame>() as i32;
     const PREV: i32 = core::mem::offset_of!(NativeRootFrame, prev) as i32;
     const LEN: i32 = core::mem::offset_of!(NativeRootFrame, len) as i32;
+    const PROTO: i32 = core::mem::offset_of!(NativeRootFrame, proto_id) as i32;
+    const PC: i32 = core::mem::offset_of!(NativeRootFrame, pc) as i32;
 
     fn new(
         b: &mut FunctionBuilder<'_>,
         call_roots: Option<&'a RegSetTable>,
         max_call_roots: usize,
+        trace: bool,
         vars: &'a [Variable],
         values: &'a mut Vec<Value>,
         ptr_ty: types::Type,
     ) -> Self {
         values.clear();
-        let (slot, call_roots) = if max_call_roots > 0 && call_roots.is_some() {
+        let (slot, call_roots) = if trace || max_call_roots > 0 && call_roots.is_some() {
             let size = Self::HEADER as u32 + (max_call_roots as u32) * 8;
             (
                 Some(b.create_sized_stack_slot(StackSlotData::new(
@@ -207,7 +219,7 @@ impl<'a> RootFrame<'a> {
 
     /// Pushes the frame onto the heap's root frame list with zero rooted slots.
     /// Every native caller already roots `this` and the declared arguments.
-    fn link(&self, b: &mut FunctionBuilder<'_>, ctx: Value) {
+    fn link(&self, b: &mut FunctionBuilder<'_>, ctx: Value, proto_id: u32) {
         let Some(slot) = self.slot else {
             return;
         };
@@ -219,6 +231,10 @@ impl<'a> RootFrame<'a> {
         b.ins().stack_store(ptr_ty, prev, slot, Self::PREV);
         let len = b.ins().iconst(ptr_ty, 0);
         b.ins().stack_store(ptr_ty, len, slot, Self::LEN);
+        let proto = b.ins().iconst(types::I32, proto_id as i64);
+        b.ins().stack_store(ptr_ty, proto, slot, Self::PROTO);
+        let pc = b.ins().iconst(types::I32, 0);
+        b.ins().stack_store(ptr_ty, pc, slot, Self::PC);
         let addr = b.ins().stack_addr(ptr_ty, slot, 0);
         b.ins().store(MachMemFlags::trusted(), addr, head, 0);
     }
@@ -4960,7 +4976,7 @@ pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
         .code
         .iter()
         .enumerate()
-        .any(|(pc, &instr)| may_gc(pc, instr))
+        .any(|(pc, &instr)| may_gc(pc, instr) || needs_location(instr))
     {
         (core::mem::size_of::<NativeRootFrame>() as u32).saturating_add(
             u32::from(proto.num_regs)
@@ -4994,7 +5010,7 @@ fn max_call_roots_for_proto(
     })
 }
 
-/// Returns `true` if lowering `proto` allocates and links a [`RootFrame`].
+/// Returns `true` if lowering `proto` needs GC root slots in its frame.
 #[cfg(all(test, feature = "jit"))]
 pub(crate) fn needs_root_frame(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
     let may_gc_any = proto
@@ -5139,11 +5155,12 @@ fn lower_function(
         &mut b,
         call_roots,
         max_call_roots,
+        proto.code.iter().copied().any(needs_location),
         vars,
         &mut scratch.root_values,
         ptr_ty,
     );
-    roots.link(&mut b, ctx_val);
+    roots.link(&mut b, ctx_val, proto_id);
 
     let ptr_bytes = ptr_ty.bytes() as i32;
     let consts_ptr_offset = 2 * ptr_bytes;
@@ -5194,6 +5211,12 @@ fn lower_function(
         if terminated {
             pc += 1;
             continue;
+        }
+
+        if needs_location(instr) {
+            let location = b.ins().iconst(types::I32, pc as i64);
+            b.ins()
+                .stack_store(ptr_ty, location, roots.slot.unwrap(), RootFrame::PC);
         }
 
         // Fuse `Lt`/`Le`/`Gt`/`Ge`/`StrictEq`/`StrictNe`/`Not` followed by

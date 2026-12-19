@@ -3596,7 +3596,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
+        let span = params.span(self.ast);
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
+        builder.span = span;
         builder.is_generator = is_generator;
         builder.is_async = is_async;
 
@@ -3771,7 +3773,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
+        let span = params.span(self.ast);
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
+        builder.span = span;
         builder.is_async = is_async;
 
         self.bind_formal_params(items, rest)?;
@@ -3799,6 +3803,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 continue;
             };
 
+            self.cur_mut().span = fp.span(self.ast);
             if let Some(init) = fp.initializer(self.ast) {
                 let save = self.cur().next_reg;
                 let undef_reg = self.cur_mut().alloc_reg();
@@ -3823,6 +3828,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if let Some(rest_param) = rest {
+            self.cur_mut().span = rest_param.span(self.ast);
             let rest_reg = items.len() as u16;
             self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg)?;
         }

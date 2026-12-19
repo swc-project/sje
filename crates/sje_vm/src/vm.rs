@@ -593,6 +593,7 @@ impl Vm {
             })
             .collect();
         let ns = self.alloc_module_namespace(heap);
+        heap.clear_exception();
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
         self.module_states
@@ -2010,6 +2011,8 @@ impl Vm {
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
         'frame: loop {
+            // An earlier callback's exception was handled if execution resumed.
+            heap.clear_exception();
             let mut frame_idx = self.frames.len() - 1;
             let (mut proto_id, mut base, mut pc) = {
                 let f = self.frames[frame_idx];
@@ -4482,8 +4485,9 @@ impl Vm {
             } => {
                 let err_val = self.regs[base + error as usize];
                 let sup_val = self.regs[base + suppressed as usize];
-                self.regs[base + dst as usize] =
-                    heap.alloc_suppressed_error(err_val, sup_val, None);
+                let value = heap.alloc_suppressed_error(err_val, sup_val, None);
+                heap.set_error_stack(value.as_obj_id().unwrap(), &self.capture_stack(heap));
+                self.regs[base + dst as usize] = value;
                 Ok(None)
             }
             Instr::ThrowTypeError { msg } => {
@@ -4851,6 +4855,7 @@ impl Vm {
             }
         };
 
+        heap.capture_exception(self);
         while self.frames.len() > min_depth {
             let idx = self.frames.len() - 1;
             let proto_id = self.frames[idx].proto_id as usize;
@@ -4861,6 +4866,7 @@ impl Vm {
                 .find(|h| fault_pc >= h.try_start && fault_pc < h.try_end)
             {
                 let base = self.frames[idx].base as usize;
+                heap.attach_exception_stack(thrown);
                 self.regs[base + handler.catch_reg as usize] = thrown;
                 self.frames[idx].pc = handler.catch_pc;
                 return true;
@@ -5103,6 +5109,29 @@ fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
 }
 
 impl JsInvoker for Vm {
+    fn capture_stack(&self, heap: &Heap) -> String {
+        use std::fmt::Write;
+
+        let mut stack = String::new();
+        let frames = self
+            .frames
+            .iter()
+            .rev()
+            .map(|f| (f.proto_id, f.pc.saturating_sub(1)));
+        // Limit diagnostic work even when reporting a stack overflow.
+        for (id, pc) in frames.chain(heap.native_locations()).take(64) {
+            let func = &self.prepared.module.functions[id as usize];
+            let name = &self.prepared.module.strings[func.name_str as usize];
+            let _ = write!(stack, "\n    at {name}");
+            if let Some(source) = &func.source
+                && let Some(pos) = source.positions.get(pc as usize)
+            {
+                let _ = write!(stack, " ({}:{}:{})", source.filename, pos.line, pos.column);
+            }
+        }
+        stack
+    }
+
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;

@@ -43,7 +43,7 @@ pub fn make_iter_result(heap: &mut Heap, value: JsValue, done: bool) -> JsValue 
 
 /// Converts a `JsError` into the JavaScript error value to pass to rejection / catch handlers.
 pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
-    match err {
+    let value = match err {
         JsError::Thrown(v) => v,
         JsError::Runtime { kind, message } => {
             let k = heap.intern(kind);
@@ -51,7 +51,9 @@ pub fn error_to_js_value(heap: &mut Heap, err: JsError) -> JsValue {
             let id = heap.alloc_error(k, m);
             JsValue::from_err_id(id)
         }
-    }
+    };
+    heap.attach_exception_stack(value);
+    value
 }
 
 /// Installs `Promise`, `AggregateError`, `queueMicrotask`, `Iterator`, `Generator.prototype`,
@@ -2783,6 +2785,7 @@ fn promise_static_any(
             let empty = heap.alloc_array(Vec::new());
             let agg = make_aggregate_error(
                 heap,
+                invoker,
                 JsValue::from_arr_id(empty),
                 "All promises were rejected",
             );
@@ -2837,7 +2840,7 @@ fn promise_static_any(
 
 fn promise_any_reject_step(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -2865,6 +2868,7 @@ fn promise_any_reject_step(
         {
             let agg = make_aggregate_error(
                 heap,
+                invoker,
                 JsValue::from_arr_id(aid),
                 "All promises were rejected",
             );
@@ -2874,7 +2878,12 @@ fn promise_any_reject_step(
     Ok(JsValue::UNDEFINED)
 }
 
-fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue {
+fn make_aggregate_error(
+    heap: &mut Heap,
+    invoker: &dyn JsInvoker,
+    errors: JsValue,
+    msg: &str,
+) -> JsValue {
     let obj = heap.alloc_object_with_proto(Some(heap.protos.error_proto));
     heap.get_object_mut(obj).is_error = true;
     let k_name = heap.well_known.name;
@@ -2885,6 +2894,7 @@ fn make_aggregate_error(heap: &mut Heap, errors: JsValue, msg: &str) -> JsValue 
     heap.set_object_prop(obj, k_name, name_v);
     heap.set_object_prop(obj, k_msg, msg_v);
     heap.set_object_prop(obj, k_errors, errors);
+    heap.set_error_stack(obj, &invoker.capture_stack(heap));
     JsValue::from_obj_id(obj)
 }
 
@@ -2903,7 +2913,12 @@ fn aggregate_error_ctor(
         .filter(|v| !v.is_undefined())
         .map(|v| heap.value_to_string(v))
         .unwrap_or_default();
-    Ok(make_aggregate_error(heap, JsValue::from_arr_id(arr), &msg))
+    Ok(make_aggregate_error(
+        heap,
+        invoker,
+        JsValue::from_arr_id(arr),
+        &msg,
+    ))
 }
 
 fn builtin_queue_microtask(

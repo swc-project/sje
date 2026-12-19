@@ -2619,6 +2619,7 @@ fn error_ctor_with_cause(
         heap.set_object_prop(obj, k_name, name_val);
         heap.set_object_prop(obj, k_msg, msg_val);
         heap.set_object_prop(obj, k_is_err, JsValue::TRUE);
+        heap.set_error_stack(obj, &invoker.capture_stack(heap));
         if let Some(opts) = opts_arg
             && opts.is_object_like()
         {

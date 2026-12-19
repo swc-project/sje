@@ -15,7 +15,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
     let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
-    let val = vm.run(&mut heap)?;
+    let val = vm.run(&mut heap).map_err(|e| heap.uncaught_error(e))?;
     Ok((val, heap))
 }
 
@@ -2339,6 +2339,69 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         run_esm(entry_src, &refs)
+    }
+
+    #[test]
+    fn error_stacks() {
+        let out = run_js(
+            "function make() {\n  return new TypeError('bad');\n}\nconst e = make();\ntry { throw e; } catch (caught) { caught.stack; }",
+        );
+        assert!(out.starts_with("TypeError: bad\n"));
+        assert!(out.contains("at make (test.js:2:10)\n    at <main> (test.js:4:11)"));
+
+        let out = run_js("function fail() {\n  null.x;\n}\ntry { fail(); } catch (e) { e.stack; }");
+        assert!(out.starts_with("TypeError:"));
+        assert!(out.contains("at fail (test.js:2:3)\n    at <main> (test.js:4:7)"));
+
+        let out = run_js(
+            "function outer() {\n  function inner({x}) {}\n  inner(null);\n}\ntry { outer(); } catch (e) { e.stack; }",
+        );
+        assert!(out.contains("at inner (test.js:2:18)\n    at outer (test.js:3:3)"));
+
+        let out = run_js(
+            "class C {\n  method(a,\n    {x}) {}\n}\ntry { new C().method(1, null); } catch (e) { e.stack; }",
+        );
+        assert!(out.contains("test.js:3:5)"));
+
+        let out = run_js("Object.getOwnPropertyDescriptor(new Error(), 'stack').enumerable");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "async function fail() {\n  missing;\n}\nfail().catch(e => console.log(e.stack));",
+        );
+        assert!(out.contains("at fail (test.js:2:3)"));
+
+        let out = run_js(
+            "function first() { throw 1; }\ntry { first(); } catch {}\ntry { missing; } catch (e) { e.stack; }",
+        );
+        assert!(out.contains("at <main> (test.js:3:7)"));
+        assert!(!out.contains("first"));
+
+        let out = run_js("try { eval('\\nmissing'); } catch (e) { e.stack; }");
+        assert!(out.contains("at <main> (<eval>:2:1)\n    at <main> (test.js:1:7)"));
+    }
+
+    #[test]
+    fn module_diagnostics() {
+        fn failure(dependency: &str) -> String {
+            let entry = "import { fail } from './dep.mjs';\nfail();";
+            let compiled = sje_compiler::compile_module_source(entry, "entry.mjs").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(compiled, &mut heap);
+            vm.register_virtual_module("dep.mjs", dependency);
+            let err = vm.run_module(&mut heap, "entry.mjs").unwrap_err();
+            heap.uncaught_error(err).to_string()
+        }
+
+        let out = failure("export function fail() {\n  missing;\n}");
+        assert!(out.contains("at fail (dep.mjs:2:3)\n    at <module_body> (entry.mjs:2:1)"));
+
+        let out = failure("\nexport const fail = ;");
+        assert!(out.contains("dep.mjs:2:21"));
+
+        let out = failure("\nthrow new Error('dep');");
+        assert!(out.contains("Error: dep"));
+        assert!(out.contains("at <module_body> (dep.mjs:2:7)"));
     }
 
     #[test]

@@ -917,6 +917,29 @@ mod tests {
         (out_vm, out_aot)
     }
 
+    #[test]
+    fn javascript_stacks() {
+        let (vm, native) = run_both_all_native(
+            "function inner() {\n  return new Error('boom').stack;\n}\nfunction outer() { return inner(); }\nouter();",
+        );
+        assert_eq!(vm, native);
+        assert!(native.contains("at inner (parity.js:2:10)\n    at outer (parity.js:4:27)\n    at <main> (parity.js:5:1)"));
+
+        let (vm, mixed) = run_both(
+            "function fallback() {\n  return new Error(arguments.length).stack;\n}\nfunction call() { return fallback(); }\ncall();",
+        );
+        assert_eq!(vm, mixed);
+        assert!(mixed.contains("at fallback (parity.js:2:10)\n    at call (parity.js:4:26)"));
+
+        let err = eval_aot_source("function fail() {\n  missing;\n}\nfail()", "jit.js")
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("at fail (jit.js:2:3)\n    at <main> (jit.js:4:1)")
+        );
+    }
+
     fn run_native_aot_err(src: &str) -> (JsError, bool) {
         let module = compile_source(src, "dispatch_err.js").unwrap();
         let engine = AotEngine::compile(&module).unwrap();

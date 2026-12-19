@@ -31,6 +31,7 @@ pub const AOT_ABI_VERSION: u64 = {
     let sizes = [
         core::mem::size_of::<usize>() as u64,
         core::mem::size_of::<AotContext>() as u64,
+        core::mem::size_of::<sje_runtime::NativeRootFrame>() as u64,
         core::mem::size_of::<NativeFnEntry>() as u64,
         core::mem::size_of::<LinkedModule>() as u64,
     ];
@@ -112,7 +113,8 @@ pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Hea
     let mut vm = Vm::new(compiled, &mut heap);
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
-    let value = unsafe { execute_native(entry, native_fns, &mut vm, &mut heap)? };
+    let value = unsafe { execute_native(entry, native_fns, &mut vm, &mut heap) }
+        .map_err(|e| heap.uncaught_error(e))?;
     Ok((value, heap))
 }
 
@@ -142,6 +144,7 @@ pub unsafe fn execute_native(
     vm: &mut Vm,
     heap: &mut Heap,
 ) -> JsResult<JsValue> {
+    heap.clear_exception();
     let Some(entry) = entry else {
         return vm.run(heap);
     };

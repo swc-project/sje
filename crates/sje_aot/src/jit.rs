@@ -77,6 +77,8 @@ pub fn eval_aot_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)
     let engine = AotEngine::compile(&module).map_err(JsError::error)?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
-    let val = engine.execute(&mut vm, &mut heap)?;
+    let val = engine
+        .execute(&mut vm, &mut heap)
+        .map_err(|e| heap.uncaught_error(e))?;
     Ok((val, heap))
 }

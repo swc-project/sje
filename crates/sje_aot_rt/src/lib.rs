@@ -84,7 +84,12 @@ unsafe fn with_native_root<R>(ctx: *mut AotContext, val: JsValue, f: impl FnOnce
     let head = unsafe { (*ctx).native_roots_head };
     let prev = unsafe { *head };
     let root = SingleNativeRoot {
-        header: NativeRootFrame { prev, len: 1 },
+        header: NativeRootFrame {
+            prev,
+            len: 1,
+            proto_id: u32::MAX,
+            pc: 0,
+        },
         value: val.raw_bits(),
     };
     unsafe {
@@ -167,10 +172,12 @@ impl AotContext {
     }
 
     #[inline(always)]
-    fn finish(&mut self, res: JsResult<JsValue>) -> u64 {
+    unsafe fn finish(&mut self, res: JsResult<JsValue>) -> u64 {
         match res {
             Ok(v) => v.raw_bits(),
             Err(e) => {
+                // SAFETY: The caller keeps both pointers live throughout execution.
+                unsafe { (*self.heap).capture_exception(&*self.vm) };
                 self.last_error = Some(e);
                 EXCEPTION_SENTINEL
             }
@@ -668,13 +675,10 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
                 vm.prepared.global_cache[idx] = (ver, val);
                 val.raw_bits()
             }
-            None => {
-                (*ctx).last_error = Some(JsError::reference_error(format!(
-                    "{} is not defined",
-                    heap.get_str(key)
-                )));
-                EXCEPTION_SENTINEL
-            }
+            None => (*ctx).finish(Err(JsError::reference_error(format!(
+                "{} is not defined",
+                heap.get_str(key)
+            )))),
         }
     }
 }
@@ -1424,8 +1428,7 @@ unsafe fn sje_rt_call_method_slow(
                 }
                 Err(e) => {
                     (*ctx).refresh_views();
-                    (*ctx).last_error = Some(e);
-                    return EXCEPTION_SENTINEL;
+                    return (*ctx).finish(Err(e));
                 }
             }
         } else {
@@ -1433,8 +1436,7 @@ unsafe fn sje_rt_call_method_slow(
                 Ok(m) => m,
                 Err(e) => {
                     (*ctx).refresh_views();
-                    (*ctx).last_error = Some(e);
-                    return EXCEPTION_SENTINEL;
+                    return (*ctx).finish(Err(e));
                 }
             }
         };
@@ -1577,8 +1579,5 @@ unsafe extern "C" fn sje_rt_construct(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_throw(ctx: *mut AotContext, val: u64) -> u64 {
-    unsafe {
-        (*ctx).last_error = Some(JsError::Thrown(v(val)));
-        EXCEPTION_SENTINEL
-    }
+    unsafe { (*ctx).finish(Err(JsError::Thrown(v(val)))) }
 }

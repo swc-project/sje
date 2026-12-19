@@ -30,7 +30,7 @@ pub struct CompileDiagnostic {
 pub struct CompileError {
     pub filename: Arc<str>,
     pub diagnostics: Vec<CompileDiagnostic>,
-    /// Summary for callers that only need the messages.
+    /// Located messages for runtime SyntaxError constructors, without the error kind.
     pub message: String,
 }
 
@@ -109,27 +109,40 @@ impl SourceIndex {
         }
     }
 
-    pub fn syntax_errors(&self, errors: &[Diagnostic]) -> CompileError {
-        let diagnostics = errors
-            .iter()
-            .map(|d| self.diagnostic(d.span, format!("SyntaxError: {}", d.message)))
-            .collect();
-        let messages = errors
-            .iter()
-            .map(|d| d.message.as_ref())
-            .collect::<Vec<_>>();
+    fn report(&self, diagnostics: Vec<CompileDiagnostic>) -> CompileError {
+        use std::fmt::Write;
+        let mut message = String::new();
+        for d in &diagnostics {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            let text = d
+                .message
+                .strip_prefix("SyntaxError: ")
+                .unwrap_or(&d.message);
+            let _ = write!(
+                message,
+                "{}:{}:{}: {text}",
+                self.filename, d.position.line, d.position.column
+            );
+        }
         CompileError {
             filename: self.filename.clone(),
             diagnostics,
-            message: format!("SyntaxError: {}", messages.join("; ")),
+            message,
         }
     }
 
+    pub fn syntax_errors(&self, errors: &[Diagnostic]) -> CompileError {
+        self.report(
+            errors
+                .iter()
+                .map(|d| self.diagnostic(d.span, format!("SyntaxError: {}", d.message)))
+                .collect(),
+        )
+    }
+
     pub fn error(&self, span: Span, message: String) -> CompileError {
-        CompileError {
-            filename: self.filename.clone(),
-            diagnostics: vec![self.diagnostic(span, message.clone())],
-            message,
-        }
+        self.report(vec![self.diagnostic(span, message)])
     }
 }

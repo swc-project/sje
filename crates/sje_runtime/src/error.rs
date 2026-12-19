@@ -1,5 +1,6 @@
 //! Runtime exception and result types for SJE.
 
+use crate::{Heap, JsInvoker};
 use core::fmt;
 use sje_value::JsValue;
 
@@ -85,3 +86,67 @@ impl std::error::Error for JsError {}
 
 /// Convenience result alias for runtime operations.
 pub type JsResult<T> = Result<T, JsError>;
+
+impl Heap {
+    /// Snapshot the original fault before the VM or native code unwinds.
+    pub fn capture_exception(&mut self, invoker: &dyn JsInvoker) {
+        if self.exception_stack.is_empty() {
+            self.exception_stack = invoker.capture_stack(self);
+        }
+    }
+
+    /// Clear the previous fault when execution resumes.
+    pub fn clear_exception(&mut self) {
+        self.exception_stack.clear();
+    }
+
+    /// Move the trace to a newly materialized runtime error. A rethrow
+    /// preserves the stack captured when the error was first constructed.
+    pub fn attach_exception_stack(&mut self, value: JsValue) {
+        if let Some(id) = value.as_err_id()
+            && self.get_error(id).stack.is_empty()
+        {
+            let mut stack = self.value_to_string(value);
+            stack.push_str(&self.exception_stack);
+            self.get_error_mut(id).stack.push(stack);
+        }
+        self.clear_exception();
+    }
+
+    /// Formats an escaping error while its heap and last fault are available.
+    /// A constructed Error retains its creation stack even after a rethrow.
+    pub fn uncaught_error(&self, error: JsError) -> JsError {
+        match error {
+            JsError::Runtime { kind, mut message } => {
+                message.push_str(&self.exception_stack);
+                JsError::runtime(kind, message)
+            }
+            JsError::Thrown(value) => {
+                let stack = if let Some(id) = value.as_err_id() {
+                    Some(self.get_error(id).stack.join("\n"))
+                } else if let Some(id) = value.as_obj_id()
+                    && self.is_branded_error(id)
+                {
+                    self.get_object_prop(id, self.well_known.stack)
+                        .as_str_id()
+                        .map(|sid| self.get_str(sid).to_owned())
+                } else {
+                    None
+                };
+                let text = stack.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    let mut text = if value
+                        .as_obj_id()
+                        .is_some_and(|id| !self.is_error_object(id))
+                    {
+                        self.format_console_value(value, 0)
+                    } else {
+                        self.value_to_string(value)
+                    };
+                    text.push_str(&self.exception_stack);
+                    text
+                });
+                JsError::runtime("Uncaught", text)
+            }
+        }
+    }
+}

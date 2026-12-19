@@ -534,7 +534,7 @@ fn builtin_function_ctor(
 
 fn suppressed_error_ctor(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -545,7 +545,9 @@ fn suppressed_error_ctor(
         .copied()
         .filter(|v| !v.is_undefined())
         .map(|v| heap.value_to_string(v));
-    Ok(heap.alloc_suppressed_error(err, suppressed, msg))
+    let value = heap.alloc_suppressed_error(err, suppressed, msg);
+    heap.set_error_stack(value.as_obj_id().unwrap(), &invoker.capture_stack(heap));
+    Ok(value)
 }
 
 fn disposable_stack_ctor(
