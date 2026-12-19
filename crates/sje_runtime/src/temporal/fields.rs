@@ -212,3 +212,59 @@ pub fn interpret_date_time_fields(f: &Fields, overflow: Overflow) -> JsResult<Is
     let time = math::regulate_time(f.time_values(), overflow)?;
     Ok(IsoDateTime::new(date, time))
 }
+
+/// `ISODateToFields`.
+pub fn date_to_fields(date: IsoDate, ty: FieldsType) -> Fields {
+    let mut f = Fields {
+        month_code: Some((date.month as u32, false)),
+        ..Fields::default()
+    };
+    if ty != FieldsType::YearMonth {
+        f.day = Some(f64::from(date.day));
+    }
+    if ty != FieldsType::MonthDay {
+        f.year = Some(date.year as f64);
+    }
+    f
+}
+
+/// Sets the time fields of `f` from `time`.
+pub fn set_time_fields(f: &mut Fields, time: math::Time) {
+    f.time = [
+        time.hour,
+        time.minute,
+        time.second,
+        time.millisecond,
+        time.microsecond,
+        time.nanosecond,
+    ]
+    .map(|v| Some(f64::from(v)));
+}
+
+/// `CalendarMergeFields` for the ISO 8601 calendar.
+pub fn merge_fields(fields: &Fields, additional: &Fields) -> Fields {
+    let mut merged = fields.clone();
+    // A new month or month code overrides both of the existing ones.
+    if additional.month.is_some() || additional.month_code.is_some() {
+        merged.month = additional.month;
+        merged.month_code = additional.month_code;
+    }
+    if additional.year.is_some() {
+        merged.year = additional.year;
+    }
+    if additional.day.is_some() {
+        merged.day = additional.day;
+    }
+    for i in 0..6 {
+        if additional.time[i].is_some() {
+            merged.time[i] = additional.time[i];
+        }
+    }
+    if additional.offset.is_some() {
+        merged.offset = additional.offset;
+    }
+    if additional.time_zone.is_some() {
+        merged.time_zone = additional.time_zone;
+    }
+    merged
+}

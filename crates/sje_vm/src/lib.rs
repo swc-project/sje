@@ -6126,4 +6126,98 @@ mod tests {
         );
         assert_eq!(out, "TypeError");
     }
+
+    #[test]
+    fn temporal_plain_date_and_time() {
+        let out = run_js("new Temporal.PlainTime(13, 5, 9, 1).toString()");
+        assert_eq!(out, "13:05:09.001");
+
+        let out = run_js("Temporal.PlainTime.from('T23:59:60').add({ minutes: 1 }).toString()");
+        assert_eq!(out, "00:00:59");
+
+        let out = run_js(
+            "Temporal.PlainTime.from({ hour: 25, minute: 3 }).toString({ smallestUnit: 'minute' })",
+        );
+        assert_eq!(out, "23:03");
+
+        let out = run_js(
+            "Temporal.PlainTime.from('12:34:56.789').round({ smallestUnit: 'second', roundingIncrement: 15 }).toString()",
+        );
+        assert_eq!(out, "12:35:00");
+
+        let out = run_js(
+            "Temporal.PlainTime.from('10:00').until('12:30', { largestUnit: 'minute' }).toString()",
+        );
+        assert_eq!(out, "PT150M");
+
+        let out = run_js("Temporal.PlainDate.from('2024-01-31').add({ months: 1 }).toString()");
+        assert_eq!(out, "2024-02-29");
+
+        let out = run_js(
+            "Temporal.PlainDate.from({ year: 2021, monthCode: 'M02', day: 31 }).toString({ calendarName: 'always' })",
+        );
+        assert_eq!(out, "2021-02-28[u-ca=iso8601]");
+
+        let out = run_js(
+            "const d = Temporal.PlainDate.from('2020-12-31'); [d.dayOfWeek, d.dayOfYear, d.weekOfYear, d.yearOfWeek, d.inLeapYear, d.monthCode].join()",
+        );
+        assert_eq!(out, "4,366,53,2020,true,M12");
+
+        let out = run_js(
+            "Temporal.PlainDate.from('2019-01-08').until('2021-09-07', { largestUnit: 'year' }).toString()",
+        );
+        assert_eq!(out, "P2Y7M30D");
+
+        let out = run_js(
+            "Temporal.PlainDate.from('2012-01-01').until('2012-02-01', { largestUnit: 'month', smallestUnit: 'week', roundingMode: 'ceil' }).toString()",
+        );
+        assert_eq!(out, "P1M");
+
+        let out =
+            run_js("Temporal.PlainDate.from('2020-03-15').with({ month: 2, day: 30 }).toString()");
+        assert_eq!(out, "2020-02-29");
+
+        let out = run_js(
+            "Temporal.PlainDateTime.from('2020-01-01T23:30').add({ hours: 1, days: 1 }).toString()",
+        );
+        assert_eq!(out, "2020-01-03T00:30:00");
+
+        let out = run_js("Temporal.PlainDateTime.from('2020-01-01T12:00').round('day').toString()");
+        assert_eq!(out, "2020-01-02T00:00:00");
+
+        let out = run_js(
+            "Temporal.PlainDateTime.from('2020-02-29T12:00').since('2019-02-28T13:00', { largestUnit: 'year' }).toString()",
+        );
+        assert_eq!(out, "P11M28DT23H");
+
+        let out = run_js(
+            "Temporal.PlainDateTime.from('+275760-09-13T00:00').toPlainDate().equals('+275760-09-13')",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("Temporal.Now.plainDateISO('+01:00') instanceof Temporal.PlainDate");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("Temporal.PlainDate.from('2020-01-01T00:00Z')");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name(
+            "Temporal.PlainDate.from({ year: 2020, month: 13, day: 1 }, { overflow: 'reject' })",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Temporal.PlainDate.from({ year: 2020, day: 1 })");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new Temporal.PlainDate(2020, 1, 1, 'gregory')");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Temporal.PlainTime.from('1214')");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name(
+            "Temporal.PlainDateTime.prototype.toString.call(Temporal.PlainDate.from('2020-01-01'))",
+        );
+        assert_eq!(out, "TypeError");
+    }
 }
