@@ -396,7 +396,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             | Instr::LtJumpFalse { target: t, .. }
             | Instr::LeJumpFalse { target: t, .. }
             | Instr::LtIntImmJumpFalse { target: t, .. } => *t = target,
-            other => panic!("attempted to patch non-jump instruction: {other:?}"),
+            _ => panic!("attempted to patch non-jump instruction at pc {jump_pc}"),
         }
     }
 
