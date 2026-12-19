@@ -830,10 +830,14 @@ pub fn i32_decimal_len(n: i32) -> usize {
 
 /// Writes the base-10 ASCII representation of `n` directly into `out`, which
 /// must have exact length `i32_decimal_len(n)`.
+///
+/// # Panics
+///
+/// Panics if `out.len() != i32_decimal_len(n)`.
 #[inline(always)]
 pub fn write_i32_exact(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
     let mut pos = out.len();
-    debug_assert_eq!(pos, i32_decimal_len(n));
+    assert_eq!(pos, i32_decimal_len(n));
     let mut mag = n.unsigned_abs();
     let ptr = out.as_mut_ptr().cast::<u8>();
 
