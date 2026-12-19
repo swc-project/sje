@@ -3062,7 +3062,9 @@ impl<'a> Matcher<'a> {
         for i in 0..s.len() {
             let target = if reverse { s[s.len() - 1 - i] } else { s[i] };
             let (next_pos, ch) = self.step_char(pos, reverse)?;
-            if !chars_equal(ch, target, ignore_case) {
+            // Class strings only exist with the `v` flag, which canonicalizes by simple
+            // case folding.
+            if ch != target && !(ignore_case && simple_fold(ch) == simple_fold(target)) {
                 return None;
             }
             pos = next_pos;

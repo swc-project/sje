@@ -1507,6 +1507,8 @@ mod tests {
         assert!(regexp_matches(r"^[^[^a]]$", "v", "a"));
 
         assert!(!regexp_matches(r"^[\q{sk}--\q{ſK}]$", "iv", "sk"));
+
+        assert!(regexp_matches(r"^[\q{sk}]$", "iv", "ſK"));
     }
 
     #[test]
