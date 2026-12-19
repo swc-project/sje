@@ -214,4 +214,133 @@ mod tests {
         assert_eq!(large_mod.functions[0].handlers[0].try_end, 141);
         assert_eq!(large_mod.functions[0].handlers[0].catch_pc, 141);
     }
+
+    #[test]
+    fn elides_redundant_moves_and_dead_instructions() {
+        let fn_code = |src: &str| {
+            compile_source(src, "elide.js").unwrap().functions[1]
+                .code
+                .clone()
+        };
+        let has_move = |code: &[Instr]| code.iter().any(|i| matches!(i, Instr::Move { .. }));
+
+        let code = fn_code("function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}");
+        assert!(!has_move(&code));
+        assert!(matches!(code.last(), Some(Instr::Return { val: 1 })));
+
+        let code = fn_code("function f(x) { x = x + 1; return x; }");
+        assert!(!has_move(&code));
+        assert_eq!(
+            code,
+            vec![
+                Instr::AddIntImm {
+                    dst: 0,
+                    lhs: 0,
+                    imm: 1
+                },
+                Instr::Return { val: 0 },
+            ]
+        );
+
+        let code = fn_code("function f(x) { this.x = x; }");
+        assert!(!has_move(&code));
+
+        let code = fn_code("function f(a, i, v) { a[i] = v; return a[i]; }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(
+            i,
+            Instr::SetElem {
+                obj: 0,
+                key: 1,
+                val: 2
+            }
+        )));
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::GetElem { obj: 0, key: 1, .. }))
+        );
+
+        let code = fn_code("function f(flag) { if (!flag) return 1; return 2; }");
+        assert!(!has_move(&code));
+        assert!(!code.iter().any(|i| matches!(i, Instr::Not { .. })));
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::JumpIfTrue { cond: 0, .. }))
+        );
+
+        let code = fn_code("function f(cb) { return cb(); }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(
+            i,
+            Instr::Call {
+                callee: 0,
+                argc: 0,
+                ..
+            }
+        )));
+
+        let code = fn_code("function f(cb, x) { return cb(x); }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(
+            i,
+            Instr::Call {
+                callee: 0,
+                args_start: 1,
+                argc: 1,
+                ..
+            }
+        )));
+
+        let code = fn_code("function f(a, x) { return a.push(x); }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(
+            i,
+            Instr::CallMethod {
+                obj: 0,
+                args_start: 1,
+                argc: 1,
+                ..
+            }
+        )));
+
+        let code = fn_code("function f(cb, x) { return new cb(x); }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(
+            i,
+            Instr::Construct {
+                callee: 0,
+                args_start: 1,
+                argc: 1,
+                ..
+            }
+        )));
+
+        let code = fn_code("function f(a, b) { return { a, b }; }");
+        assert!(!has_move(&code));
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::DefineOwnProp { val: 0, .. }))
+        );
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::DefineOwnProp { val: 1, .. }))
+        );
+
+        let code = fn_code("function f(x) { return -x + ~x + +x + !x; }");
+        assert!(!has_move(&code));
+        assert!(code.iter().any(|i| matches!(i, Instr::Neg { src: 0, .. })));
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::BitNot { src: 0, .. }))
+        );
+        assert!(
+            code.iter()
+                .any(|i| matches!(i, Instr::ToNumber { src: 0, .. }))
+        );
+        assert!(code.iter().any(|i| matches!(i, Instr::Not { src: 0, .. })));
+
+        let code = fn_code("function f(x) { if (x) return 1; }");
+        assert!(code.iter().any(|i| matches!(i, Instr::LoadUndef { .. })));
+        assert!(matches!(code.last(), Some(Instr::Return { .. })));
+    }
 }

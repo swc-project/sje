@@ -386,6 +386,24 @@ impl<'a, B> FunctionBuilder<'a, B> {
         }
     }
 
+    fn is_target_pc(&self, pc: u32) -> bool {
+        self.code.iter().any(|instr| {
+            matches!(
+                *instr,
+                Instr::Jump { target }
+                    | Instr::JumpIfFalse { target, .. }
+                    | Instr::JumpIfTrue { target, .. }
+                    | Instr::JumpIfNullish { target, .. }
+                    | Instr::JumpIfNotNullish { target, .. }
+                    | Instr::LtJumpFalse { target, .. }
+                    | Instr::LeJumpFalse { target, .. }
+                    | Instr::LtIntImmJumpFalse { target, .. }
+                    if target == pc
+            )
+        }) || self.handlers.iter().any(|h| h.catch_pc == pc)
+            || self.return_handlers.iter().any(|rh| rh.handler_pc == pc)
+    }
+
     fn patch_jump(&mut self, jump_pc: usize, target: u32) {
         match &mut self.code[jump_pc] {
             Instr::Jump { target: t }
@@ -2266,23 +2284,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if let Some(comp_reg) = self.cur().completion_reg {
                     self.compile_expr_into(expr, comp_reg)?;
                 } else {
-                    let save = self.cur().next_reg;
-                    let dst = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(expr, dst)?;
-                    self.cur_mut().next_reg = save;
+                    self.compile_expr_discard(expr)?;
                 }
                 Ok(())
             }
             StmtData::Declaration(decl) => self.compile_decl(decl),
             StmtData::IfStatement(if_stmt) => {
-                let save = self.cur().next_reg;
-                let cond_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(if_stmt.test(self.ast), cond_reg)?;
-                let jump_else = self.cur_mut().emit(Instr::JumpIfFalse {
-                    cond: cond_reg,
-                    target: 0,
-                });
-                self.cur_mut().next_reg = save;
+                let jump_else = self.compile_jump_if_false(if_stmt.test(self.ast))?;
 
                 self.compile_stmt(if_stmt.consequent(self.ast))?;
 
@@ -2383,6 +2391,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             StmtData::ReturnStatement(ret) => {
                 let save = self.cur().next_reg;
+                if let Some(arg) = ret.argument(self.ast) {
+                    let can_direct_return = !(self.cur().is_async && self.cur().is_generator)
+                        && self.cur().return_unwind_stack.is_empty()
+                        && self.cur().finally_stack.is_empty()
+                        && self.cur().using_scopes.is_empty()
+                        && self.cur().loops.iter().all(|l| l.iter_close.is_none());
+                    if can_direct_return {
+                        let v = self.compile_operand(arg)?;
+                        self.cur_mut().emit(Instr::Return { val: v });
+                        self.cur_mut().next_reg = save;
+                        return Ok(());
+                    }
+                }
                 let dst = self.cur_mut().alloc_reg();
                 if let Some(arg) = ret.argument(self.ast) {
                     self.compile_expr_into(arg, dst)?;
@@ -2416,9 +2437,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             StmtData::ThrowStatement(thr) => {
                 let save = self.cur().next_reg;
-                let dst = self.cur_mut().alloc_reg();
-                self.compile_expr_into(thr.argument(self.ast), dst)?;
-                self.cur_mut().emit(Instr::Throw { val: dst });
+                let val = self.compile_operand(thr.argument(self.ast))?;
+                self.cur_mut().emit(Instr::Throw { val });
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -2908,14 +2928,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             iter_close: None,
         });
 
-        let save = self.cur().next_reg;
-        let cond_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(w.test(self.ast), cond_reg)?;
-        let exit_jump = self.cur_mut().emit(Instr::JumpIfFalse {
-            cond: cond_reg,
-            target: 0,
-        });
-        self.cur_mut().next_reg = save;
+        let exit_jump = self.compile_jump_if_false(w.test(self.ast))?;
 
         self.compile_stmt(w.body(self.ast))?;
         self.cur_mut().emit(Instr::Jump { target: loop_start });
@@ -2948,14 +2961,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.compile_stmt(dw.body(self.ast))?;
         let cond_pc = self.cur().current_pc();
-        let save = self.cur().next_reg;
-        let cond_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(dw.test(self.ast), cond_reg)?;
-        self.cur_mut().emit(Instr::JumpIfTrue {
-            cond: cond_reg,
-            target: loop_start,
-        });
-        self.cur_mut().next_reg = save;
+        self.compile_cond_jump(dw.test(self.ast), true, loop_start)?;
 
         let loop_end = self.cur().current_pc();
         let ctx = self.cur_mut().loops.pop().unwrap();
@@ -2990,25 +2996,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
                 ForStatementInitData::Expr(e) => {
-                    let save = self.cur().next_reg;
-                    let tmp = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(e, tmp)?;
-                    self.cur_mut().next_reg = save;
+                    self.compile_expr_discard(e)?;
                 }
             }
         }
 
         let test_pc = self.cur().current_pc();
         let exit_jump = if let Some(test) = f.test(self.ast) {
-            let save = self.cur().next_reg;
-            let cond_reg = self.cur_mut().alloc_reg();
-            self.compile_expr_into(test, cond_reg)?;
-            let jp = self.cur_mut().emit(Instr::JumpIfFalse {
-                cond: cond_reg,
-                target: 0,
-            });
-            self.cur_mut().next_reg = save;
-            Some(jp)
+            Some(self.compile_jump_if_false(test)?)
         } else {
             None
         };
@@ -3028,10 +3023,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::ReboxLocalCell { slot });
         }
         if let Some(update) = f.update(self.ast) {
-            let save = self.cur().next_reg;
-            let tmp = self.cur_mut().alloc_reg();
-            self.compile_expr_into(update, tmp)?;
-            self.cur_mut().next_reg = save;
+            self.compile_expr_discard(update)?;
         }
         self.cur_mut().emit(Instr::Jump { target: test_pc });
 
@@ -3626,10 +3618,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_stmt(stmt)?;
         }
 
-        self.emit_using_scope_exit(0);
-        let undef = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
-        self.cur_mut().emit(Instr::Return { val: undef });
+        let no_using = self.cur().using_scopes.is_empty();
+        if !no_using {
+            self.emit_using_scope_exit(0);
+        }
+        let end_pc = self.cur().current_pc();
+        let already_terminated = no_using
+            && matches!(
+                self.cur().code.last(),
+                Some(Instr::Return { .. } | Instr::Throw { .. })
+            )
+            && !self.cur().is_target_pc(end_pc);
+        if !already_terminated {
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            self.cur_mut().emit(Instr::Return { val: undef });
+        }
 
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
@@ -3748,9 +3752,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.bind_formal_params(items, rest)?;
 
-        let dst = self.cur_mut().alloc_reg();
-        self.compile_expr_into(expr, dst)?;
-        self.cur_mut().emit(Instr::Return { val: dst });
+        let val = self.compile_operand(expr)?;
+        self.cur_mut().emit(Instr::Return { val });
 
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
@@ -4555,10 +4558,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let arg = un.argument(self.ast);
                 match op {
                     UnaryOperator::Void => {
-                        let save = self.cur().next_reg;
-                        let tmp = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(arg, tmp)?;
-                        self.cur_mut().next_reg = save;
+                        self.compile_expr_discard(arg)?;
                         self.cur_mut().emit(Instr::LoadUndef { dst });
                         Ok(())
                     }
@@ -4628,15 +4628,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                             return Ok(());
                         }
-                        self.compile_expr_into(arg, dst)?;
+                        let save = self.cur().next_reg;
+                        let src = self.compile_operand(arg)?;
                         let instr = match op {
-                            UnaryOperator::Negate => Instr::Neg { dst, src: dst },
-                            UnaryOperator::Positive => Instr::ToNumber { dst, src: dst },
-                            UnaryOperator::LogicalNot => Instr::Not { dst, src: dst },
-                            UnaryOperator::BitwiseNot => Instr::BitNot { dst, src: dst },
+                            UnaryOperator::Negate => Instr::Neg { dst, src },
+                            UnaryOperator::Positive => Instr::ToNumber { dst, src },
+                            UnaryOperator::LogicalNot => Instr::Not { dst, src },
+                            UnaryOperator::BitwiseNot => Instr::BitNot { dst, src },
                             _ => unreachable!(),
                         };
                         self.cur_mut().emit(instr);
+                        self.cur_mut().next_reg = save;
                         Ok(())
                     }
                 }
@@ -4667,14 +4669,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::ConditionalExpression(cond) => {
-                let save = self.cur().next_reg;
-                let test_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(cond.test(self.ast), test_reg)?;
-                let to_alt = self.cur_mut().emit(Instr::JumpIfFalse {
-                    cond: test_reg,
-                    target: 0,
-                });
-                self.cur_mut().next_reg = save;
+                let to_alt = self.compile_jump_if_false(cond.test(self.ast))?;
                 self.compile_expr_into(cond.consequent(self.ast), dst)?;
                 let to_end = self.cur_mut().emit(Instr::Jump { target: 0 });
                 let alt_pc = self.cur().current_pc();
@@ -4692,16 +4687,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if i + 1 == len {
                         self.compile_expr_into(e, dst)?;
                     } else {
-                        let save = self.cur().next_reg;
-                        let tmp = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(e, tmp)?;
-                        self.cur_mut().next_reg = save;
+                        self.compile_expr_discard(e)?;
                     }
                 }
                 Ok(())
             }
-            ExprData::UpdateExpression(upd) => self.compile_update(upd, dst),
-            ExprData::AssignmentExpression(assign) => self.compile_assignment(assign, dst),
+            ExprData::UpdateExpression(upd) => self.compile_update(upd, Some(dst)),
+            ExprData::AssignmentExpression(assign) => self.compile_assignment(assign, Some(dst)),
             ExprData::MemberExpression(mem) => self.compile_member_get(mem, dst),
             ExprData::ChainExpression(chain) => {
                 self.compile_chain_root(chain.expression(self.ast), dst)
@@ -4917,7 +4909,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let save = self.cur().next_reg;
-        let lhs = self.compile_operand(left_expr)?;
+        if matches!(op, BinaryOperator::Add | BinaryOperator::Subtract)
+            && let Some(imm) = self.expr_i16_literal(right_expr)
+        {
+            let lhs = self.compile_operand(left_expr)?;
+            let instr = if op == BinaryOperator::Add {
+                Instr::AddIntImm { dst, lhs, imm }
+            } else {
+                Instr::SubIntImm { dst, lhs, imm }
+            };
+            self.cur_mut().emit(instr);
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
+
+        let lhs = self.compile_binary_lhs(left_expr, right_expr)?;
         let rhs = self.compile_operand(right_expr)?;
 
         let instr = match op {
@@ -4949,12 +4955,335 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Evaluates `expr` for side effects only, discarding its result value.
+    fn compile_expr_discard(&mut self, expr: Expr<B>) -> Result<(), CompileError> {
+        match self.ast.expr_data(expr) {
+            ExprData::ParenthesizedExpression(p) => {
+                self.compile_expr_discard(p.expression(self.ast))
+            }
+            ExprData::NumericLiteral(_)
+            | ExprData::StringLiteral(_)
+            | ExprData::BooleanLiteral(_)
+            | ExprData::NullLiteral(_)
+            | ExprData::ThisExpression(_) => Ok(()),
+            ExprData::UnaryExpression(un) if un.operator(self.ast) == UnaryOperator::Void => {
+                self.compile_expr_discard(un.argument(self.ast))
+            }
+            ExprData::SequenceExpression(seq) => {
+                for id in seq.expressions(self.ast).iter() {
+                    let e = self.ast.get_node_in_sub_range(id);
+                    self.compile_expr_discard(e)?;
+                }
+                Ok(())
+            }
+            ExprData::UpdateExpression(upd) => self.compile_update(upd, None),
+            ExprData::AssignmentExpression(assign) => self.compile_assignment(assign, None),
+            ExprData::ConditionalExpression(cond) => {
+                let to_alt = self.compile_jump_if_false(cond.test(self.ast))?;
+                self.compile_expr_discard(cond.consequent(self.ast))?;
+                let to_end = self.cur_mut().emit(Instr::Jump { target: 0 });
+                let alt_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(to_alt, alt_pc);
+                self.compile_expr_discard(cond.alternate(self.ast))?;
+                let end_pc = self.cur().current_pc();
+                self.cur_mut().patch_jump(to_end, end_pc);
+                Ok(())
+            }
+            ExprData::LogicalExpression(log) => {
+                let op = log.operator(self.ast);
+                let skip = match op {
+                    LogicalOperator::And => self.compile_jump_if_false(log.left(self.ast))?,
+                    LogicalOperator::Or => self.compile_cond_jump(log.left(self.ast), true, 0)?,
+                    LogicalOperator::NullishCoalescing => {
+                        let save = self.cur().next_reg;
+                        let lhs = self.compile_operand(log.left(self.ast))?;
+                        let jp = self.cur_mut().emit(Instr::JumpIfNotNullish {
+                            val: lhs,
+                            target: 0,
+                        });
+                        self.cur_mut().next_reg = save;
+                        jp
+                    }
+                };
+                self.compile_expr_discard(log.right(self.ast))?;
+                let after = self.cur().current_pc();
+                self.cur_mut().patch_jump(skip, after);
+                Ok(())
+            }
+            _ => {
+                let save = self.cur().next_reg;
+                let dst = self.cur_mut().alloc_reg();
+                self.compile_expr_into(expr, dst)?;
+                self.cur_mut().next_reg = save;
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_jump_if_false(&mut self, expr: Expr<B>) -> Result<usize, CompileError> {
+        self.compile_cond_jump(expr, false, 0)
+    }
+
+    fn compile_cond_jump(
+        &mut self,
+        mut expr: Expr<B>,
+        mut jump_if_true: bool,
+        target: u32,
+    ) -> Result<usize, CompileError> {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::ParenthesizedExpression(p) => {
+                    expr = p.expression(self.ast);
+                }
+                ExprData::UnaryExpression(un)
+                    if un.operator(self.ast) == UnaryOperator::LogicalNot =>
+                {
+                    expr = un.argument(self.ast);
+                    jump_if_true = !jump_if_true;
+                }
+                _ => break,
+            }
+        }
+        let save = self.cur().next_reg;
+        if !jump_if_true && let ExprData::BinaryExpression(bin) = self.ast.expr_data(expr) {
+            let op = bin.operator(self.ast);
+            let left_expr = bin.left(self.ast);
+            let right_expr = bin.right(self.ast);
+            if op == BinaryOperator::LessThan {
+                let jp = if let Some(imm) = self.expr_i16_literal(right_expr) {
+                    let lhs = self.compile_operand(left_expr)?;
+                    self.cur_mut()
+                        .emit(Instr::LtIntImmJumpFalse { lhs, imm, target })
+                } else {
+                    let lhs = self.compile_binary_lhs(left_expr, right_expr)?;
+                    let rhs = self.compile_operand(right_expr)?;
+                    self.cur_mut().emit(Instr::LtJumpFalse { lhs, rhs, target })
+                };
+                self.cur_mut().next_reg = save;
+                return Ok(jp);
+            } else if op == BinaryOperator::LessThanOrEqual {
+                let lhs = self.compile_binary_lhs(left_expr, right_expr)?;
+                let rhs = self.compile_operand(right_expr)?;
+                let jp = self.cur_mut().emit(Instr::LeJumpFalse { lhs, rhs, target });
+                self.cur_mut().next_reg = save;
+                return Ok(jp);
+            }
+        }
+        let cond = self.compile_operand(expr)?;
+        let jp = if jump_if_true {
+            self.cur_mut().emit(Instr::JumpIfTrue { cond, target })
+        } else {
+            self.cur_mut().emit(Instr::JumpIfFalse { cond, target })
+        };
+        self.cur_mut().next_reg = save;
+        Ok(jp)
+    }
+
+    #[inline]
+    fn expr_i16_literal(&self, mut expr: Expr<B>) -> Option<i16> {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+            expr = p.expression(self.ast);
+        }
+        if let ExprData::NumericLiteral(n) = self.ast.expr_data(expr) {
+            let v = n.value(self.ast);
+            let i = v as i32;
+            if (i as f64) == v && !(i == 0 && v.is_sign_negative()) {
+                return i16::try_from(i).ok();
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn compile_binary_lhs(
+        &mut self,
+        left_expr: Expr<B>,
+        right_expr: Expr<B>,
+    ) -> Result<u16, CompileError> {
+        if !matches!(
+            self.ast.expr_data(left_expr),
+            ExprData::IdentifierReference(_)
+        ) || self.expr_cannot_mutate_local_reg(right_expr)
+        {
+            self.compile_operand(left_expr)
+        } else {
+            let r = self.cur_mut().alloc_reg();
+            self.compile_expr_into(left_expr, r)?;
+            Ok(r)
+        }
+    }
+
+    /// Returns `Some(reg)` when `name` resolves to a mutable non-captured local
+    /// register in the current function that is neither shadowed by an inner
+    /// `with` scope nor synced as a live ES module export.
+    fn direct_local_reg_target(&self, name: &str) -> Option<u16> {
+        let fb = self.cur();
+        if fb.inner_with_count(name) != 0 {
+            return None;
+        }
+        let (storage, scope_depth, is_const) = fb.lookup_local_full(name)?;
+        if is_const {
+            return None;
+        }
+        if self.is_module
+            && self.fn_stack.len() == 1
+            && scope_depth == 1
+            && self.exported_locals.contains_key(name)
+        {
+            return None;
+        }
+        match storage {
+            VarStorage::LocalReg(r) => Some(r),
+            VarStorage::LocalCell(_) | VarStorage::Upvalue(_) => None,
+        }
+    }
+
+    /// Returns `true` when `compile_expr_into(expr, dst)` only writes `dst` at
+    /// the very end, after all subexpressions and fallible steps complete.
+    fn expr_writes_dst_only_at_end(&self, mut expr: Expr<B>) -> bool {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+            expr = p.expression(self.ast);
+        }
+        match self.ast.expr_data(expr) {
+            ExprData::NumericLiteral(_)
+            | ExprData::BigIntLiteral(_)
+            | ExprData::StringLiteral(_)
+            | ExprData::BooleanLiteral(_)
+            | ExprData::NullLiteral(_)
+            | ExprData::ThisExpression(_)
+            | ExprData::RegExpLiteral(_)
+            | ExprData::BinaryExpression(_)
+            | ExprData::NewExpression(_)
+            | ExprData::Function(_)
+            | ExprData::ArrowFunctionExpression(_) => true,
+            ExprData::IdentifierReference(ident) => {
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                self.cur().inner_with_count(name) == 0
+                    && (self.imported_bindings.is_empty()
+                        || !self.imported_bindings.contains_key(name))
+            }
+            ExprData::UnaryExpression(un) => matches!(
+                un.operator(self.ast),
+                UnaryOperator::Negate
+                    | UnaryOperator::Positive
+                    | UnaryOperator::LogicalNot
+                    | UnaryOperator::BitwiseNot
+            ),
+            ExprData::MemberExpression(mem) => !mem.optional(self.ast),
+            ExprData::CallExpression(call) => !call.optional(self.ast),
+            ExprData::ArrayExpression(arr) => {
+                let elements = arr.elements(self.ast);
+                elements.len() <= 32
+                    && !elements.iter().any(|id| {
+                        self.ast.get_node_in_sub_range(id).is_some_and(|a| {
+                            matches!(self.ast.argument_data(a), ArgumentData::SpreadElement(_))
+                        })
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn is_simple_member_obj(&self, mut expr: Expr<B>) -> bool {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+            expr = p.expression(self.ast);
+        }
+        matches!(
+            self.ast.expr_data(expr),
+            ExprData::ThisExpression(_) | ExprData::IdentifierReference(_)
+        )
+    }
+
+    fn is_simple_member_key(&self, key: PropertyKey<B>) -> bool {
+        match self.ast.property_key_data(key) {
+            PropertyKeyData::IdentifierName(_) => true,
+            PropertyKeyData::Expr(mut expr) => {
+                while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+                    expr = p.expression(self.ast);
+                }
+                matches!(
+                    self.ast.expr_data(expr),
+                    ExprData::IdentifierReference(_)
+                        | ExprData::NumericLiteral(_)
+                        | ExprData::StringLiteral(_)
+                        | ExprData::BooleanLiteral(_)
+                        | ExprData::NullLiteral(_)
+                        | ExprData::ThisExpression(_)
+                )
+            }
+        }
+    }
+
+    fn expr_cannot_mutate_local_reg(&self, mut expr: Expr<B>) -> bool {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+            expr = p.expression(self.ast);
+        }
+        match self.ast.expr_data(expr) {
+            ExprData::NumericLiteral(_)
+            | ExprData::BigIntLiteral(_)
+            | ExprData::StringLiteral(_)
+            | ExprData::BooleanLiteral(_)
+            | ExprData::NullLiteral(_)
+            | ExprData::ThisExpression(_)
+            | ExprData::IdentifierReference(_)
+            | ExprData::RegExpLiteral(_)
+            | ExprData::Function(_)
+            | ExprData::ArrowFunctionExpression(_) => true,
+            ExprData::UnaryExpression(un) => {
+                self.expr_cannot_mutate_local_reg(un.argument(self.ast))
+            }
+            ExprData::BinaryExpression(bin) => {
+                self.expr_cannot_mutate_local_reg(bin.left(self.ast))
+                    && self.expr_cannot_mutate_local_reg(bin.right(self.ast))
+            }
+            ExprData::LogicalExpression(log) => {
+                self.expr_cannot_mutate_local_reg(log.left(self.ast))
+                    && self.expr_cannot_mutate_local_reg(log.right(self.ast))
+            }
+            ExprData::ConditionalExpression(cond) => {
+                self.expr_cannot_mutate_local_reg(cond.test(self.ast))
+                    && self.expr_cannot_mutate_local_reg(cond.consequent(self.ast))
+                    && self.expr_cannot_mutate_local_reg(cond.alternate(self.ast))
+            }
+            ExprData::MemberExpression(mem) => {
+                self.expr_cannot_mutate_local_reg(mem.object(self.ast))
+                    && (!mem.computed(self.ast)
+                        || match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::IdentifierName(_) => true,
+                            PropertyKeyData::Expr(e) => self.expr_cannot_mutate_local_reg(e),
+                        })
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pure_no_mutate_expr(&self, mut expr: Expr<B>) -> bool {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(expr) {
+            expr = p.expression(self.ast);
+        }
+        match self.ast.expr_data(expr) {
+            ExprData::NumericLiteral(_)
+            | ExprData::StringLiteral(_)
+            | ExprData::BooleanLiteral(_)
+            | ExprData::NullLiteral(_)
+            | ExprData::ThisExpression(_) => true,
+            ExprData::IdentifierReference(ident) => {
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                self.cur().inner_with_count(name) == 0
+                    && matches!(self.cur().lookup_local(name), Some(VarStorage::LocalReg(_)))
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates `expr` into a register, returning an existing local register
     /// directly with zero copy when `expr` is a non-captured local identifier!
     fn compile_operand(&mut self, expr: Expr<B>) -> Result<u16, CompileError> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
-            if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name) {
+            if self.cur().inner_with_count(name) == 0
+                && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+            {
                 return Ok(r);
             }
         }
@@ -4963,7 +5292,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(r)
     }
 
-    fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_update(
+        &mut self,
+        upd: UpdateExpression<B>,
+        dst: Option<u16>,
+    ) -> Result<(), CompileError> {
         let is_inc = upd.operator(self.ast) == UpdateOperator::Increment;
         let prefix = upd.prefix(self.ast);
         let arg = upd.argument(self.ast);
@@ -4986,12 +5319,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 } else {
                                     Instr::Dec { reg: r }
                                 });
-                                if dst != r {
-                                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                                if let Some(d) = dst
+                                    && d != r
+                                {
+                                    self.cur_mut().emit(Instr::Move { dst: d, src: r });
                                 }
                             } else {
-                                if dst != r {
-                                    self.cur_mut().emit(Instr::Move { dst, src: r });
+                                if let Some(d) = dst
+                                    && d != r
+                                {
+                                    self.cur_mut().emit(Instr::Move { dst: d, src: r });
                                 }
                                 self.cur_mut().emit(if is_inc {
                                     Instr::Inc { reg: r }
@@ -5011,8 +5348,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let save = self.cur().next_reg;
                 let cur_val = self.cur_mut().alloc_reg();
                 self.emit_load_var(cur_val, name);
-                if !prefix {
-                    self.cur_mut().emit(Instr::Move { dst, src: cur_val });
+                if !prefix && let Some(d) = dst {
+                    self.cur_mut().emit(Instr::Move {
+                        dst: d,
+                        src: cur_val,
+                    });
                 }
                 self.cur_mut().emit(if is_inc {
                     Instr::Inc { reg: cur_val }
@@ -5020,8 +5360,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     Instr::Dec { reg: cur_val }
                 });
                 self.emit_store_var(name, cur_val);
-                if prefix {
-                    self.cur_mut().emit(Instr::Move { dst, src: cur_val });
+                if prefix && let Some(d) = dst {
+                    self.cur_mut().emit(Instr::Move {
+                        dst: d,
+                        src: cur_val,
+                    });
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -5035,8 +5378,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
                     self.emit_get_private(val_reg, obj_reg, pname)?;
-                    if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if !prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }
@@ -5044,8 +5390,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         Instr::Dec { reg: val_reg }
                     });
                     self.emit_set_private(obj_reg, pname, val_reg)?;
-                    if prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
@@ -5058,8 +5407,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         key: key_id,
                         ic: ic1,
                     });
-                    if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if !prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }
@@ -5073,8 +5425,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         val: val_reg,
                         ic: ic2,
                     });
-                    if prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                 } else {
                     let key_reg = self.cur_mut().alloc_reg();
@@ -5084,8 +5439,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         obj: obj_reg,
                         key: key_reg,
                     });
-                    if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if !prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }
@@ -5097,8 +5455,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         key: key_reg,
                         val: val_reg,
                     });
-                    if prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                    if prefix && let Some(d) = dst {
+                        self.cur_mut().emit(Instr::Move {
+                            dst: d,
+                            src: val_reg,
+                        });
                     }
                 }
                 self.cur_mut().next_reg = save;
@@ -5113,15 +5474,62 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_assignment(
         &mut self,
         assign: AssignmentExpression<B>,
-        dst: u16,
+        dst: Option<u16>,
     ) -> Result<(), CompileError> {
         let op = assign.operator(self.ast);
         let left = assign.left(self.ast);
         let right = assign.right(self.ast);
 
         if op == AssignmentOperator::Assign {
-            self.compile_expr_into(right, dst)?;
-            self.store_assignment_target(left, dst)?;
+            if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+                self.ast.assignment_target_data(left)
+            {
+                match self.ast.simple_assignment_target_data(simple) {
+                    SimpleAssignmentTargetData::IdentifierReference(ident) => {
+                        let name = self.ast.get_utf8(ident.name(self.ast));
+                        if let Some(r) = self.direct_local_reg_target(name)
+                            && self.expr_writes_dst_only_at_end(right)
+                        {
+                            self.compile_expr_into(right, r)?;
+                            if let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(name)
+                            {
+                                self.cur_mut().emit(Instr::SetLocalCell { slot, src: r });
+                            }
+                            if let Some(d) = dst
+                                && d != r
+                            {
+                                self.cur_mut().emit(Instr::Move { dst: d, src: r });
+                            }
+                            return Ok(());
+                        }
+                        if dst.is_none() {
+                            let save = self.cur().next_reg;
+                            let val_reg = self.compile_operand(right)?;
+                            self.emit_store_var(name, val_reg);
+                            self.cur_mut().next_reg = save;
+                            return Ok(());
+                        }
+                    }
+                    SimpleAssignmentTargetData::MemberExpression(mem)
+                        if dst.is_none()
+                            && self.is_simple_member_obj(mem.object(self.ast))
+                            && (!mem.computed(self.ast)
+                                || self.is_simple_member_key(mem.property(self.ast))) =>
+                    {
+                        let save = self.cur().next_reg;
+                        let val_reg = self.compile_operand(right)?;
+                        self.store_simple_target(simple, val_reg)?;
+                        self.cur_mut().next_reg = save;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            let save = self.cur().next_reg;
+            let res_reg = dst.unwrap_or_else(|| self.cur_mut().alloc_reg());
+            self.compile_expr_into(right, res_reg)?;
+            self.store_assignment_target(left, res_reg)?;
+            self.cur_mut().next_reg = save;
             return Ok(());
         }
 
@@ -5138,6 +5546,35 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 let save = self.cur().next_reg;
+                if let Some(r) = self.direct_local_reg_target(name) {
+                    if let Some(skip) = self.emit_logical_assign_guard(op, r, r) {
+                        if self.expr_writes_dst_only_at_end(right) {
+                            self.compile_expr_into(right, r)?;
+                        } else {
+                            let tmp = self.cur_mut().alloc_reg();
+                            self.compile_expr_into(right, tmp)?;
+                            self.cur_mut().emit(Instr::Move { dst: r, src: tmp });
+                        }
+                        if let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(name) {
+                            self.cur_mut().emit(Instr::SetLocalCell { slot, src: r });
+                        }
+                        let after = self.cur().current_pc();
+                        self.cur_mut().patch_jump(skip, after);
+                    } else {
+                        self.emit_compound_op(op, r, r, right)?;
+                        if let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(name) {
+                            self.cur_mut().emit(Instr::SetLocalCell { slot, src: r });
+                        }
+                    }
+                    if let Some(d) = dst
+                        && d != r
+                    {
+                        self.cur_mut().emit(Instr::Move { dst: d, src: r });
+                    }
+                    self.cur_mut().next_reg = save;
+                    return Ok(());
+                }
+                let res_reg = dst.unwrap_or_else(|| self.cur_mut().alloc_reg());
                 let lhs = if self.cur().inner_with_count(name) == 0
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
                 {
@@ -5147,14 +5584,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.emit_load_var(r, name);
                     r
                 };
-                if let Some(skip) = self.emit_logical_assign_guard(op, dst, lhs) {
-                    self.compile_expr_into(right, dst)?;
-                    self.emit_store_var(name, dst);
+                if let Some(skip) = self.emit_logical_assign_guard(op, res_reg, lhs) {
+                    self.compile_expr_into(right, res_reg)?;
+                    self.emit_store_var(name, res_reg);
                     let after = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip, after);
                 } else {
-                    self.emit_compound_op(op, dst, lhs, right)?;
-                    self.emit_store_var(name, dst);
+                    self.emit_compound_op(op, res_reg, lhs, right)?;
+                    self.emit_store_var(name, res_reg);
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -5163,19 +5600,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let save = self.cur().next_reg;
                 let obj_reg = self.cur_mut().alloc_reg();
                 let cur_reg = self.cur_mut().alloc_reg();
+                let res_reg = dst.unwrap_or(cur_reg);
                 self.compile_expr_into(mem.object(self.ast), obj_reg)?;
                 if !mem.computed(self.ast)
                     && let Some(pname) = self.private_key_name(mem.property(self.ast))
                 {
                     self.emit_get_private(cur_reg, obj_reg, pname)?;
-                    if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
-                        self.compile_expr_into(right, dst)?;
-                        self.emit_set_private(obj_reg, pname, dst)?;
+                    if let Some(skip) = self.emit_logical_assign_guard(op, res_reg, cur_reg) {
+                        self.compile_expr_into(right, res_reg)?;
+                        self.emit_set_private(obj_reg, pname, res_reg)?;
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
-                        self.emit_compound_op(op, dst, cur_reg, right)?;
-                        self.emit_set_private(obj_reg, pname, dst)?;
+                        self.emit_compound_op(op, res_reg, cur_reg, right)?;
+                        self.emit_set_private(obj_reg, pname, res_reg)?;
                     }
                 } else if !mem.computed(self.ast)
                     && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
@@ -5188,24 +5626,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         key: key_id,
                         ic: ic1,
                     });
-                    if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
-                        self.compile_expr_into(right, dst)?;
+                    if let Some(skip) = self.emit_logical_assign_guard(op, res_reg, cur_reg) {
+                        self.compile_expr_into(right, res_reg)?;
                         let ic2 = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::SetProp {
                             obj: obj_reg,
                             key: key_id,
-                            val: dst,
+                            val: res_reg,
                             ic: ic2,
                         });
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
-                        self.emit_compound_op(op, dst, cur_reg, right)?;
+                        self.emit_compound_op(op, res_reg, cur_reg, right)?;
                         let ic2 = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::SetProp {
                             obj: obj_reg,
                             key: key_id,
-                            val: dst,
+                            val: res_reg,
                             ic: ic2,
                         });
                     }
@@ -5217,21 +5655,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         obj: obj_reg,
                         key: key_reg,
                     });
-                    if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
-                        self.compile_expr_into(right, dst)?;
+                    if let Some(skip) = self.emit_logical_assign_guard(op, res_reg, cur_reg) {
+                        self.compile_expr_into(right, res_reg)?;
                         self.cur_mut().emit(Instr::SetElem {
                             obj: obj_reg,
                             key: key_reg,
-                            val: dst,
+                            val: res_reg,
                         });
                         let after = self.cur().current_pc();
                         self.cur_mut().patch_jump(skip, after);
                     } else {
-                        self.emit_compound_op(op, dst, cur_reg, right)?;
+                        self.emit_compound_op(op, res_reg, cur_reg, right)?;
                         self.cur_mut().emit(Instr::SetElem {
                             obj: obj_reg,
                             key: key_reg,
-                            val: dst,
+                            val: res_reg,
                         });
                     }
                 }
@@ -5329,6 +5767,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             _ => {}
         }
 
+        if matches!(
+            op,
+            AssignmentOperator::AddAssign | AssignmentOperator::SubtractAssign
+        ) && let Some(imm) = self.expr_i16_literal(right)
+        {
+            let instr = if op == AssignmentOperator::AddAssign {
+                Instr::AddIntImm { dst, lhs, imm }
+            } else {
+                Instr::SubIntImm { dst, lhs, imm }
+            };
+            self.cur_mut().emit(instr);
+            return Ok(());
+        }
+
         let rhs = self.compile_operand(right)?;
         let instr = match op {
             AssignmentOperator::AddAssign => Instr::Add { dst, lhs, rhs },
@@ -5397,8 +5849,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         ic,
                     });
                 } else {
-                    let key_reg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                    let key_reg = self.compile_property_key_operand(mem.property(self.ast))?;
                     self.cur_mut().emit(Instr::SetElem {
                         obj: obj_reg,
                         key: key_reg,
@@ -5428,8 +5879,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut()
                     .emit(Instr::GetSuperProp { dst, key: key_id });
             } else {
-                let key_reg = self.cur_mut().alloc_reg();
-                self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                let key_reg = self.compile_property_key_operand(mem.property(self.ast))?;
                 self.cur_mut()
                     .emit(Instr::GetSuperElem { dst, key: key_reg });
             }
@@ -5464,8 +5914,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 ic,
             });
         } else {
-            let key_reg = self.cur_mut().alloc_reg();
-            self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+            let key_reg = self.compile_property_key_operand(mem.property(self.ast))?;
             self.cur_mut().emit(Instr::GetElem {
                 dst,
                 obj: obj_reg,
@@ -5638,14 +6087,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         args_arr: arr_reg,
                     });
                 } else {
-                    let argc = args.len() as u16;
-                    let args_start = self.cur_mut().alloc_regs(argc);
-                    for (i, id) in args.iter().enumerate() {
-                        let arg = self.ast.get_node_in_sub_range(id);
-                        if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                            self.compile_expr_into(e, args_start + i as u16)?;
-                        }
-                    }
+                    let (args_start, argc) = self.compile_call_args(args)?;
                     self.cur_mut().emit(Instr::CallWithThis {
                         dst,
                         callee: callee_reg,
@@ -5735,6 +6177,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    fn compile_call_args(
+        &mut self,
+        args: SubRange<Argument<B>>,
+    ) -> Result<(u16, u16), CompileError> {
+        let argc = args.len() as u16;
+        if argc == 0 {
+            return Ok((0, 0));
+        }
+        if argc == 1 {
+            let arg = self.ast.get_node_in_sub_range(args.iter().next().unwrap());
+            if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
+                let reg = self.compile_operand(e)?;
+                return Ok((reg, 1));
+            }
+        }
+        let args_start = self.cur_mut().alloc_regs(argc);
+        for (i, id) in args.iter().enumerate() {
+            let arg = self.ast.get_node_in_sub_range(id);
+            if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
+                self.compile_expr_into(e, args_start + i as u16)?;
+            }
+        }
+        Ok((args_start, argc))
+    }
+
     fn compile_call(&mut self, call: CallExpression<B>, dst: u16) -> Result<(), CompileError> {
         let args = call.arguments(self.ast);
         let has_spread = args.iter().any(|id| {
@@ -5781,14 +6248,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     argc: u16::MAX,
                 });
             } else {
-                let argc = args.len() as u16;
-                let args_start = self.cur_mut().alloc_regs(argc);
-                for (i, id) in args.iter().enumerate() {
-                    let arg = self.ast.get_node_in_sub_range(id);
-                    if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                        self.compile_expr_into(e, args_start + i as u16)?;
-                    }
-                }
+                let (args_start, argc) = self.compile_call_args(args)?;
                 self.cur_mut().emit(Instr::SuperCall {
                     dst,
                     args_start,
@@ -5885,14 +6345,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     .or_else(|| self.known_functions.get_by_name(name));
                 if let Some(proto_id) = known_proto {
                     let save = self.cur().next_reg;
-                    let argc = args.len() as u16;
-                    let args_start = self.cur_mut().alloc_regs(argc);
-                    for (i, id) in args.iter().enumerate() {
-                        let arg = self.ast.get_node_in_sub_range(id);
-                        if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                            self.compile_expr_into(e, args_start + i as u16)?;
-                        }
-                    }
+                    let (args_start, argc) = self.compile_call_args(args)?;
                     self.cur_mut().emit(Instr::CallKnown {
                         dst,
                         proto_id,
@@ -5915,14 +6368,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         {
             let save = self.cur().next_reg;
             let obj_reg = self.compile_operand(mem.object(self.ast))?;
-            let argc = args.len() as u16;
-            let args_start = self.cur_mut().alloc_regs(argc);
-            for (i, id) in args.iter().enumerate() {
-                let arg = self.ast.get_node_in_sub_range(id);
-                if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                    self.compile_expr_into(e, args_start + i as u16)?;
-                }
-            }
+            let (args_start, argc) = self.compile_call_args(args)?;
             let key_id = self.intern_cow(key_name);
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::CallMethod {
@@ -5987,14 +6433,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                 }
             }
-            let argc = args.len() as u16;
-            let args_start = self.cur_mut().alloc_regs(argc);
-            for (i, id) in args.iter().enumerate() {
-                let arg = self.ast.get_node_in_sub_range(id);
-                if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                    self.compile_expr_into(e, args_start + i as u16)?;
-                }
-            }
+            let (args_start, argc) = self.compile_call_args(args)?;
             self.cur_mut().emit(Instr::CallWithThis {
                 dst,
                 callee: callee_reg,
@@ -6008,8 +6447,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // General call path
         let save = self.cur().next_reg;
-        let callee_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(callee, callee_reg)?;
+        let can_operand_callee = !call.optional(self.ast)
+            && args.iter().all(|id| {
+                matches!(
+                    self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                    ArgumentData::Expr(e) if self.is_pure_no_mutate_expr(e)
+                )
+            });
+        let callee_reg = if can_operand_callee {
+            self.compile_operand(callee)?
+        } else {
+            let r = self.cur_mut().alloc_reg();
+            self.compile_expr_into(callee, r)?;
+            r
+        };
         let opt_jump = if call.optional(self.ast) {
             self.cur_mut().emit(Instr::LoadUndef { dst });
             Some(self.cur_mut().emit(Instr::JumpIfNullish {
@@ -6020,14 +6471,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None
         };
 
-        let argc = args.len() as u16;
-        let args_start = self.cur_mut().alloc_regs(argc);
-        for (i, id) in args.iter().enumerate() {
-            let arg = self.ast.get_node_in_sub_range(id);
-            if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                self.compile_expr_into(e, args_start + i as u16)?;
-            }
-        }
+        let (args_start, argc) = self.compile_call_args(args)?;
         self.cur_mut().emit(Instr::Call {
             dst,
             callee: callee_reg,
@@ -6044,18 +6488,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn compile_new(&mut self, new_expr: NewExpression<B>, dst: u16) -> Result<(), CompileError> {
         let save = self.cur().next_reg;
-        let callee_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(new_expr.callee(self.ast), callee_reg)?;
-
         let args = new_expr.arguments(self.ast);
-        let argc = args.len() as u16;
-        let args_start = self.cur_mut().alloc_regs(argc);
-        for (i, id) in args.iter().enumerate() {
-            let arg = self.ast.get_node_in_sub_range(id);
-            if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
-                self.compile_expr_into(e, args_start + i as u16)?;
-            }
-        }
+        let can_operand_callee = args.iter().all(|id| {
+            matches!(
+                self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                ArgumentData::Expr(e) if self.is_pure_no_mutate_expr(e)
+            )
+        });
+        let callee_reg = if can_operand_callee {
+            self.compile_operand(new_expr.callee(self.ast))?
+        } else {
+            let r = self.cur_mut().alloc_reg();
+            self.compile_expr_into(new_expr.callee(self.ast), r)?;
+            r
+        };
+
+        let (args_start, argc) = self.compile_call_args(args)?;
         self.cur_mut().emit(Instr::Construct {
             dst,
             callee: callee_reg,
@@ -6143,66 +6591,67 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
 
         let save = self.cur().next_reg;
-        let val_reg = self.cur_mut().alloc_reg();
         for id in props.iter() {
             let prop = self.ast.get_node_in_sub_range(id);
             match self.ast.object_property_kind_data(prop) {
                 ObjectPropertyKindData::SpreadElement(sp) => {
-                    self.compile_expr_into(sp.argument(self.ast), val_reg)?;
+                    let val_reg = self.compile_operand(sp.argument(self.ast))?;
                     self.cur_mut().emit(Instr::ObjectSpread {
                         obj: dst,
                         src: val_reg,
                     });
+                    self.cur_mut().next_reg = save;
                 }
                 ObjectPropertyKindData::ObjectProperty(p) => {
-                    self.compile_expr_into(p.value(self.ast), val_reg)?;
                     let kind = p.kind(self.ast);
-                    if kind == PropertyKind::Get || kind == PropertyKind::Set {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        if p.computed(self.ast) {
-                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
-                            let sid = self.intern_cow(kname);
-                            let cid = self.add_const(ConstValue::Str(sid));
-                            self.cur_mut().emit(Instr::LoadConst {
-                                dst: key_reg,
-                                idx: cid,
-                            });
-                        } else {
-                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        }
-                        self.cur_mut().emit(Instr::DefineAccessor {
-                            obj: dst,
-                            key: key_reg,
-                            func: val_reg,
-                            is_setter: kind == PropertyKind::Set,
-                        });
-                        self.cur_mut().next_reg = val_reg + 1;
-                    } else if p.computed(self.ast) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
-                            key: key_reg,
-                            val: val_reg,
-                        });
-                        self.cur_mut().next_reg = val_reg + 1;
-                    } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
+                    if kind != PropertyKind::Get
+                        && kind != PropertyKind::Set
+                        && !p.computed(self.ast)
+                        && let Some(kname) = self.static_property_key_name(p.key(self.ast))
+                    {
+                        let val_reg = self.compile_operand(p.value(self.ast))?;
                         let key_id = self.intern_cow(kname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
                         });
+                        self.cur_mut().next_reg = save;
                     } else {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
-                            key: key_reg,
-                            val: val_reg,
-                        });
-                        self.cur_mut().next_reg = val_reg + 1;
+                        let val_reg = self.cur_mut().alloc_reg();
+                        self.compile_expr_into(p.value(self.ast), val_reg)?;
+                        if kind == PropertyKind::Get || kind == PropertyKind::Set {
+                            let key_reg = self.cur_mut().alloc_reg();
+                            if p.computed(self.ast) {
+                                self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                            } else if let Some(kname) =
+                                self.static_property_key_name(p.key(self.ast))
+                            {
+                                let sid = self.intern_cow(kname);
+                                let cid = self.add_const(ConstValue::Str(sid));
+                                self.cur_mut().emit(Instr::LoadConst {
+                                    dst: key_reg,
+                                    idx: cid,
+                                });
+                            } else {
+                                self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                            }
+                            self.cur_mut().emit(Instr::DefineAccessor {
+                                obj: dst,
+                                key: key_reg,
+                                func: val_reg,
+                                is_setter: kind == PropertyKind::Set,
+                            });
+                        } else {
+                            let key_reg = self.cur_mut().alloc_reg();
+                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                            self.cur_mut().emit(Instr::DefineDataProp {
+                                obj: dst,
+                                key: key_reg,
+                                val: val_reg,
+                            });
+                        }
+                        self.cur_mut().next_reg = save;
                     }
                 }
             }
@@ -6225,6 +6674,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 _ => None,
             },
+        }
+    }
+
+    fn compile_property_key_operand(&mut self, key: PropertyKey<B>) -> Result<u16, CompileError> {
+        match self.ast.property_key_data(key) {
+            PropertyKeyData::IdentifierName(id) => {
+                let dst = self.cur_mut().alloc_reg();
+                let s = self.ast.get_utf8(id.name(self.ast));
+                let sid = self.intern_str(s);
+                let cid = self.add_const(ConstValue::Str(sid));
+                self.cur_mut().emit(Instr::LoadConst { dst, idx: cid });
+                Ok(dst)
+            }
+            PropertyKeyData::Expr(e) => self.compile_operand(e),
         }
     }
 

@@ -4061,6 +4061,145 @@ mod tests {
     }
 
     #[test]
+    fn move_elision_aliasing_and_evaluation_order() {
+        let out = run_js("function f() { let x = 5; x = x + 1; return x; }\nf();");
+        assert_eq!(out, "6");
+
+        let out = run_js("function f() { let x = 5; x = -x; return x; }\nf();");
+        assert_eq!(out, "-5");
+
+        let out = run_js("function f(){let x={a:1};x={a:x.a+1};return x.a}\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f() { let x = 'hi'; x = `${x}!`; return x; }\nf();");
+        assert_eq!(out, "hi!");
+
+        let out = run_js("function f() { let x = 1; x = x++; return x; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { let x = 1; x = [x, x + 1]; return x.join(','); }\nf();");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function f() { let x = 1; let a = [10, 20]; x = a[x]; return x; }\nf();");
+        assert_eq!(out, "20");
+
+        let out = run_js("function f() { let x = 0; x = x || (x = 5, 10); return x; }\nf();");
+        assert_eq!(out, "10");
+
+        let out = run_js("function f(){let x=1;try{x=[x,u()]}catch(e){}return x}\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(){let x=1;try{x+=u()}catch(e){}return x}\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(){let x=[10,20],b=0;[x,b]=x;return `${x},${b}`}\nf();");
+        assert_eq!(out, "10,20");
+
+        let err = run_js_err_name("function f() { const c = 1; c = 2; }\nf();");
+        assert_eq!(err, "TypeError");
+
+        let err = run_js_err_name("function f() { const c = 1; c += 2; }\nf();");
+        assert_eq!(err, "TypeError");
+
+        let err = run_js_err_name("function f() { const c = 1; c++; }\nf();");
+        assert_eq!(err, "TypeError");
+
+        let err = run_js_err_name("function f() { const c = 1; c &&= 2; }\nf();");
+        assert_eq!(err, "TypeError");
+
+        let out = run_js("function f() { const c = 0; c &&= 2; return c; }\nf();");
+        assert_eq!(out, "0");
+
+        let out = run_js("function f(){let x=1,o={x:10};with(o){x=20}return `${x},${o.x}`}\nf();");
+        assert_eq!(out, "1,20");
+
+        let out = run_js("function f(){let x=1,o={x:10};with(o){x+=5}return `${x},${o.x}`}\nf();");
+        assert_eq!(out, "1,15");
+
+        let out = run_js("function f(){let x=1,o={x:10};with(o){x++}return `${x},${o.x}`}\nf();");
+        assert_eq!(out, "1,11");
+
+        let out = run_js("function f(){let x=1,o={x:0},h=0;with(o){if(!x)h=1}return x+','+h}\nf()");
+        assert_eq!(out, "1,1");
+
+        let out = run_js("function f() { let x = 1; try { return x; } finally { x = 2; } }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(){let p=()=>1,g=()=>2;return p(p=g)}\nf();");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("function C(){this.k=1}\nfunction f(){let c=C;return new c(c=Object).k}\nf()");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(){let g=x=>x===g?1:0;g=g(g);return g}\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(){let a=[0,0],i=0;a[i++]=i;return a+','+i}\nf()");
+        assert_eq!(out, "0,0,1");
+
+        let out = run_js("function f(){let a=[10,20],i=0;a[i]+=(i=1,5);return a+','+i}\nf()");
+        assert_eq!(out, "15,20,1");
+
+        let out = run_js("function f(){let x=1,o={p:0};(x=2,o).p=x;return `${o.p},${x}`}\nf();");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function f(){let i=0;do{i++}while(!(i>=3));return i}\nf();");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f(x) { if (!!x) return 1; return 0; }\n`${f(3)},${f(0)}`;");
+        assert_eq!(out, "1,0");
+
+        let out = run_js("function f(c){let n=0;!c&&n++;return n}\n`${f(0)},${f(1)}`;");
+        assert_eq!(out, "1,0");
+
+        let out = run_js("function f(c){let n=0;!c||n++;return n}\n`${f(1)},${f(0)}`;");
+        assert_eq!(out, "1,0");
+
+        let out = run_js("function f(x) { if (x) return 1; }\n`${f(true)},${f(false)}`;");
+        assert_eq!(out, "1,undefined");
+
+        let out = run_js("function m(){let c=1;return()=>{c=c+2;return c}}\nm()();");
+        assert_eq!(out, "3");
+
+        let out = run_js("function m(){let c=1;return()=>{c+=3;return c}}\nm()();");
+        assert_eq!(out, "4");
+
+        let out = run_js("function m(){let c=1;return()=>{c++;return c}}\nm()();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(x, y) { x = 1; let z = y + x; return x; }\nf(9, 2);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(x, y) { x = 2; let z = y - x; return x; }\nf(9, 5);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(x,y){let a=x<y;if(a)return a;return a}\n[f(1,2),f(2,1)]+''");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("function f(x,y){let a=x<=y;if(a)return a;return a}\n[f(2,2),f(3,2)]+''");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("function f(x,y){x=2;let a=y<x;if(a)return x;return x}\nf(9,1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(x,o){try{x=1;return o+x}catch(e){return x}}\nf(9,Symbol())");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(x){x=function x(){return x};return typeof x}\nf(1);");
+        assert_eq!(out, "function");
+
+        let out = run_js("function f(x){x||=function x(){return x};return typeof x}\nf(0);");
+        assert_eq!(out, "function");
+
+        let out = run_js("function f(){let x=1;return (x)+(x=2)}\nf();");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f(){let x=1;return x+(x=2)}\nf();");
+        assert_eq!(out, "3");
+    }
+
+    #[test]
     fn vm_register_window_top_frame_and_call_self() {
         use crate::packed::{OP_CALL_SELF, OP_ORIG};
 
