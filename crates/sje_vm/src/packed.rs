@@ -20,7 +20,7 @@ pub(crate) struct PackedInstr(u64);
 
 const _: () = assert!(std::mem::size_of::<PackedInstr>() == 8);
 
-// Dense contiguous fast opcodes (0..=80) for a compact jump table.
+// Dense contiguous fast opcodes (0..=88) for a compact jump table.
 pub(crate) const OP_NOP: u8 = 0;
 pub(crate) const OP_LOAD_CONST: u8 = 1;
 pub(crate) const OP_LOAD_INT: u8 = 2;
@@ -107,7 +107,15 @@ pub(crate) const OP_CALL_METHOD: u8 = 76;
 pub(crate) const OP_CONSTRUCT: u8 = 77;
 pub(crate) const OP_RETURN: u8 = 78;
 pub(crate) const OP_SLOW: u8 = 79;
-pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 80;
+pub(crate) const OP_MUL_INT_IMM: u8 = 80;
+pub(crate) const OP_REM_INT_IMM: u8 = 81;
+pub(crate) const OP_SHR_INT_IMM: u8 = 82;
+pub(crate) const OP_BIT_OR_INT_IMM: u8 = 83;
+pub(crate) const OP_INC_LT_BACK: u8 = 84;
+pub(crate) const OP_INC_LE_BACK: u8 = 85;
+pub(crate) const OP_INC_LT_INT_IMM_BACK: u8 = 86;
+pub(crate) const OP_ADD_LE_BACK: u8 = 87;
+pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 88;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -258,6 +266,301 @@ pub(crate) fn lower_function(
             out.push(PackedInstr::nop());
             i += 3;
             continue;
+        }
+
+        // Immediate integer arithmetic fusion from `LoadInt { dst: tmp, imm }`:
+        //   LoadInt + {Mul, Rem, Shr, BitOr} (and optional dead-dst Move after BitOr)
+        if let Instr::LoadInt { dst: tmp, imm } = code[i]
+            && i + 1 < len
+            && !is_target[i + 1]
+        {
+            match code[i + 1] {
+                Instr::Mul { dst, lhs, rhs }
+                    if (rhs == tmp && lhs != tmp) || (lhs == tmp && rhs != tmp) =>
+                {
+                    let other = if rhs == tmp { lhs } else { rhs };
+                    if let (Some(dst_u8), Some(other_u8)) =
+                        (fit_reg(dst, num_regs), fit_reg(other, num_regs))
+                        && (tmp == dst || dead_query.is_reg_dead_from(func, tmp, i + 2, i + 2))
+                    {
+                        out.push(PackedInstr::new(
+                            OP_MUL_INT_IMM,
+                            dst_u8,
+                            other_u8,
+                            0,
+                            imm as u32,
+                        ));
+                        out.push(PackedInstr::nop());
+                        i += 2;
+                        continue;
+                    }
+                }
+                Instr::Rem { dst, lhs, rhs } if rhs == tmp && lhs != tmp && imm > 0 => {
+                    if let (Some(dst_u8), Some(lhs_u8)) =
+                        (fit_reg(dst, num_regs), fit_reg(lhs, num_regs))
+                        && (tmp == dst || dead_query.is_reg_dead_from(func, tmp, i + 2, i + 2))
+                    {
+                        out.push(PackedInstr::new(
+                            OP_REM_INT_IMM,
+                            dst_u8,
+                            lhs_u8,
+                            0,
+                            imm as u32,
+                        ));
+                        out.push(PackedInstr::nop());
+                        i += 2;
+                        continue;
+                    }
+                }
+                Instr::Shr { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
+                    if let (Some(dst_u8), Some(lhs_u8)) =
+                        (fit_reg(dst, num_regs), fit_reg(lhs, num_regs))
+                        && (tmp == dst || dead_query.is_reg_dead_from(func, tmp, i + 2, i + 2))
+                    {
+                        out.push(PackedInstr::new(
+                            OP_SHR_INT_IMM,
+                            dst_u8,
+                            lhs_u8,
+                            0,
+                            (imm as u32) & 0x1f,
+                        ));
+                        out.push(PackedInstr::nop());
+                        i += 2;
+                        continue;
+                    }
+                }
+                Instr::BitOr { dst, lhs, rhs }
+                    if (rhs == tmp && lhs != tmp) || (lhs == tmp && rhs != tmp) =>
+                {
+                    let other = if rhs == tmp { lhs } else { rhs };
+                    // Try 3-instruction fusion first: LoadInt + BitOr + Move (dead tmp & dst).
+                    if i + 2 < len
+                        && !is_target[i + 2]
+                        && let Instr::Move {
+                            dst: move_dst,
+                            src: move_src,
+                        } = code[i + 2]
+                        && move_src == dst
+                        && let (Some(dst_u8), Some(other_u8)) =
+                            (fit_reg(move_dst, num_regs), fit_reg(other, num_regs))
+                        && (tmp == move_dst || dead_query.is_reg_dead_from(func, tmp, i + 3, i + 3))
+                        && (dst == move_dst || dead_query.is_reg_dead_from(func, dst, i + 3, i + 3))
+                    {
+                        out.push(PackedInstr::new(
+                            OP_BIT_OR_INT_IMM,
+                            dst_u8,
+                            other_u8,
+                            2,
+                            imm as u32,
+                        ));
+                        out.push(PackedInstr::nop());
+                        out.push(PackedInstr::nop());
+                        i += 3;
+                        continue;
+                    }
+                    if let (Some(dst_u8), Some(other_u8)) =
+                        (fit_reg(dst, num_regs), fit_reg(other, num_regs))
+                        && (tmp == dst || dead_query.is_reg_dead_from(func, tmp, i + 2, i + 2))
+                    {
+                        out.push(PackedInstr::new(
+                            OP_BIT_OR_INT_IMM,
+                            dst_u8,
+                            other_u8,
+                            1,
+                            imm as u32,
+                        ));
+                        out.push(PackedInstr::nop());
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Loop-tail superinstructions:
+        // 3-instruction inc-tail (`Move(dead) + Inc + Jump(header)` or `Inc + Move(dead) + Jump(header)`)
+        // fused with loop header `LtJumpFalse`, `LeJumpFalse`, or `LtIntImmJumpFalse`.
+        if i + 2 < len
+            && !is_target[i + 1]
+            && !is_target[i + 2]
+            && let Instr::Jump { target: header } = code[i + 2]
+            && (header as usize) < i
+            && (header as usize) + 1 < len
+        {
+            let inc_tail = match (code[i], code[i + 1]) {
+                (Instr::Move { dst: tmp, src }, Instr::Inc { reg }) if src == reg && tmp != reg => {
+                    Some((reg, tmp))
+                }
+                (Instr::Inc { reg }, Instr::Move { dst: tmp, src }) if src == reg && tmp != reg => {
+                    Some((reg, tmp))
+                }
+                _ => None,
+            };
+            if let Some((reg, tmp)) = inc_tail {
+                let exit_pc = i + 3;
+                let header_idx = header as usize;
+                match code[header_idx] {
+                    Instr::LtJumpFalse { lhs, rhs, target }
+                        if lhs == reg
+                            && rhs != reg
+                            && tmp != rhs
+                            && target as usize == exit_pc
+                            && let (Some(reg_u8), Some(rhs_u8)) =
+                                (fit_reg(reg, num_regs), fit_reg(rhs, num_regs))
+                            && dead_query.is_reg_dead_from(func, tmp, exit_pc, header_idx) =>
+                    {
+                        out.push(PackedInstr::new(
+                            OP_INC_LT_BACK,
+                            reg_u8,
+                            rhs_u8,
+                            2,
+                            header + 1,
+                        ));
+                        out.push(PackedInstr::nop());
+                        out.push(PackedInstr::nop());
+                        i += 3;
+                        continue;
+                    }
+                    Instr::LeJumpFalse { lhs, rhs, target }
+                        if lhs == reg
+                            && rhs != reg
+                            && tmp != rhs
+                            && target as usize == exit_pc
+                            && let (Some(reg_u8), Some(rhs_u8)) =
+                                (fit_reg(reg, num_regs), fit_reg(rhs, num_regs))
+                            && dead_query.is_reg_dead_from(func, tmp, exit_pc, header_idx) =>
+                    {
+                        out.push(PackedInstr::new(
+                            OP_INC_LE_BACK,
+                            reg_u8,
+                            rhs_u8,
+                            2,
+                            header + 1,
+                        ));
+                        out.push(PackedInstr::nop());
+                        out.push(PackedInstr::nop());
+                        i += 3;
+                        continue;
+                    }
+                    Instr::LtIntImmJumpFalse { lhs, imm, target }
+                        if lhs == reg
+                            && target as usize == exit_pc
+                            && let Some(reg_u8) = fit_reg(reg, num_regs)
+                            && dead_query.is_reg_dead_from(func, tmp, exit_pc, header_idx) =>
+                    {
+                        out.push(PackedInstr::with_bc_i16(
+                            OP_INC_LT_INT_IMM_BACK,
+                            reg_u8,
+                            imm,
+                            header + 1,
+                        ));
+                        out.push(PackedInstr::nop());
+                        out.push(PackedInstr::nop());
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // 3-instruction add-tail:
+            //   Add { dst: tmp, lhs, rhs } + Move { dst: var, src: tmp } + Jump { target: header }
+            // fused with loop header `LeJumpFalse { lhs: var, rhs: limit, target: i + 3 }`.
+            if let (
+                Instr::Add { dst: tmp, lhs, rhs },
+                Instr::Move {
+                    dst: var,
+                    src: move_src,
+                },
+            ) = (code[i], code[i + 1])
+                && move_src == tmp
+                && (lhs == var || rhs == var)
+            {
+                let step = if lhs == var { rhs } else { lhs };
+                let exit_pc = i + 3;
+                let header_idx = header as usize;
+                if let Instr::LeJumpFalse {
+                    lhs: cmp_lhs,
+                    rhs: limit,
+                    target,
+                } = code[header_idx]
+                    && cmp_lhs == var
+                    && limit != var
+                    && tmp != step
+                    && tmp != limit
+                    && target as usize == exit_pc
+                    && let (Some(var_u8), Some(step_u8), Some(limit_u8)) = (
+                        fit_reg(var, num_regs),
+                        fit_reg(step, num_regs),
+                        fit_reg(limit, num_regs),
+                    )
+                    && (tmp == var || dead_query.is_reg_dead_from(func, tmp, exit_pc, header_idx))
+                {
+                    out.push(PackedInstr::new(
+                        OP_ADD_LE_BACK,
+                        var_u8,
+                        step_u8,
+                        limit_u8,
+                        header + 1,
+                    ));
+                    out.push(PackedInstr::nop());
+                    out.push(PackedInstr::nop());
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+
+        // 2-instruction inc-tail (`Inc + Jump(header)`) fused with `LtJumpFalse` / `LeJumpFalse`.
+        if let Instr::Inc { reg } = code[i]
+            && i + 1 < len
+            && !is_target[i + 1]
+            && let Instr::Jump { target: header } = code[i + 1]
+            && (header as usize) < i
+            && (header as usize) + 1 < len
+        {
+            let exit_pc = i + 2;
+            let header_idx = header as usize;
+            match code[header_idx] {
+                Instr::LtJumpFalse { lhs, rhs, target }
+                    if lhs == reg
+                        && rhs != reg
+                        && target as usize == exit_pc
+                        && let (Some(reg_u8), Some(rhs_u8)) =
+                            (fit_reg(reg, num_regs), fit_reg(rhs, num_regs)) =>
+                {
+                    out.push(PackedInstr::new(
+                        OP_INC_LT_BACK,
+                        reg_u8,
+                        rhs_u8,
+                        1,
+                        header + 1,
+                    ));
+                    out.push(PackedInstr::nop());
+                    i += 2;
+                    continue;
+                }
+                Instr::LeJumpFalse { lhs, rhs, target }
+                    if lhs == reg
+                        && rhs != reg
+                        && target as usize == exit_pc
+                        && let (Some(reg_u8), Some(rhs_u8)) =
+                            (fit_reg(reg, num_regs), fit_reg(rhs, num_regs)) =>
+                {
+                    out.push(PackedInstr::new(
+                        OP_INC_LE_BACK,
+                        reg_u8,
+                        rhs_u8,
+                        1,
+                        header + 1,
+                    ));
+                    out.push(PackedInstr::nop());
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
         }
 
         // 2-instruction fusion:

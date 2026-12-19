@@ -3676,8 +3676,10 @@ mod tests {
     #[test]
     fn packed_bytecode_lowering_and_specialization() {
         use crate::packed::{
-            OP_CALL_PUSH_1, OP_GE_JUMP_FALSE_FWD, OP_GET_LENGTH, OP_GT_INT_IMM_JUMP_FALSE_FWD,
-            OP_GT_JUMP_FALSE_FWD, OP_JUMP_BACK, OP_JUMP_FWD, OP_ORIG, PackedInstr,
+            OP_ADD_LE_BACK, OP_BIT_OR_INT_IMM, OP_CALL_PUSH_1, OP_GE_JUMP_FALSE_FWD, OP_GET_LENGTH,
+            OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_FWD, OP_INC_LE_BACK, OP_INC_LT_BACK,
+            OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD, OP_MUL_INT_IMM, OP_ORIG,
+            OP_REM_INT_IMM, OP_SHR_INT_IMM, PackedInstr,
         };
 
         assert_eq!(std::mem::size_of::<PackedInstr>(), 8);
@@ -3709,7 +3711,35 @@ mod tests {
         );
         assert!(aligned);
         assert!(has_op(&ops, OP_GT_INT_IMM_JUMP_FALSE_FWD));
+        assert!(has_op(&ops, OP_INC_LT_INT_IMM_BACK));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(x) { let s = 0; while (x > 0) { s += x; x -= 2; } return s; }\nf(6);",
+        );
+        assert!(aligned);
         assert!(has_op(&ops, OP_JUMP_BACK));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + ((i * 3) ^ (i >> 1))) | 0; return s; }\nf(10);",
+        );
+        assert!(aligned);
+        assert!(has_op(&ops, OP_MUL_INT_IMM));
+        assert!(has_op(&ops, OP_SHR_INT_IMM));
+        assert!(has_op(&ops, OP_BIT_OR_INT_IMM));
+        assert!(has_op(&ops, OP_INC_LT_BACK));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(n) { let c = 0; for (let i = 0; i <= n; i++) c += i % 97; return c; }\nf(10);",
+        );
+        assert!(aligned);
+        assert!(has_op(&ops, OP_REM_INT_IMM));
+        assert!(has_op(&ops, OP_INC_LE_BACK));
+
+        let (ops, aligned) = prepare_ops(
+            "function f(n, step) { let s = 0; for (let j = 2; j <= n; j += step) s += j; return s; }\nf(10, 2);",
+        );
+        assert!(aligned);
+        assert!(has_op(&ops, OP_ADD_LE_BACK));
 
         let (ops, aligned) = prepare_ops(
             "function f(a, b) { let r = 0; if (a > b) r = 1; else r = 2; return r; }\nf(3, 2);",
@@ -4403,6 +4433,89 @@ mod tests {
             "const a = [1, 2]; a.extra = 7; a[0] = 9; a[-1] = 3; [a[0], a.extra, a[-1]].join(',');",
         );
         assert_eq!(out, "9,7,3");
+    }
+
+    #[test]
+    fn packed_loop_tail_and_int_imm_superinstructions() {
+        let out = run_js(
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\n[f(-3), f(0), f(1), f(5), f(3.5), f('4')].join(',');",
+        );
+        assert_eq!(out, "0,0,0,10,6,6");
+
+        let out = run_js(
+            "function f(n) { let s = 0; for (let i = 0; i < n; ++i) { if (i === 2) continue; if (i === 5) break; s += i; } return s; }\nf(10);",
+        );
+        assert_eq!(out, "8");
+
+        let out = run_js(
+            "function f(start, lim) { let c = 0; for (let i = start; i < lim; i++) c++; return c; }\n[f(2147483645, 2147483647), f(2147483646, 2147483649), f(-3, 2)].join(',');",
+        );
+        assert_eq!(out, "2,3,5");
+
+        let out = run_js(
+            "function f(start, lim) { let c = 0; for (let i = start; i <= lim; i++) c++; return c; }\n[f(5, 4), f(5, 5), f(2147483646, 2147483647), f(2147483646, 2147483648), f(0.5, 2.5)].join(',');",
+        );
+        assert_eq!(out, "0,1,2,3,3");
+
+        let out = run_js(
+            "function f(start) { let c = 0; for (let i = start; i < 5; i++) c++; return c; }\n[f(5), f(4), f(0), f(2.5), f('3')].join(',');",
+        );
+        assert_eq!(out, "0,1,5,3,2");
+
+        let out = run_js(
+            "function f(start, lim, step) { let s = 0; for (let j = start; j <= lim; j += step) s += j; return s; }\n[f(10, 5, 2), f(2, 10, 3), f(2147483640, 2147483647, 5), f(0.5, 2.5, 1), f(0, 4, 1.5)].join(',');",
+        );
+        assert_eq!(out, "0,15,4294967285,4.5,4.5");
+
+        let out = run_js(
+            "function f(start, lim, step) { let s = 0; for (let j = start; j <= lim; j = step + j) s += j; return s; }\nf(1, 7, 2);",
+        );
+        assert_eq!(out, "16");
+
+        let out = run_js(
+            "function f(x) { return [x * 3, 2 * x, x * -1, x * 0]; }\nconst a = f(0); const b = f(2147483647); const c = f(1.5); const d = f('4');\n[Object.is(a[2], -0), Object.is(f(-2)[3], -0), b[1], c[0], c[1], d[0], d[1]].join(',');",
+        );
+        assert_eq!(out, "true,true,4294967294,4.5,3,12,8");
+
+        let out = run_js(
+            "function f(x) { return [x % 2, x % 97]; }\n[Object.is(f(-4)[0], -0), f(-5)[0], f(100)[1], f(5.5)[0], f('10')[1], f(NaN)[0]].join(',');",
+        );
+        assert_eq!(out, "true,-1,3,1.5,10,NaN");
+
+        let out = run_js(
+            "function f(x) { return [x >> 1, x >> 33, x >> -1]; }\n[f(10)[0], f(-8)[0], f(10)[1], f(-1)[2], f(10.9)[0], f('16')[0]].join(',');",
+        );
+        assert_eq!(out, "5,-4,5,-1,5,8");
+
+        let out = run_js(
+            "function f(x) { let r = x | 0; return [r, x | 3, 4 | x]; }\n[f(5)[0], f(2147483648)[0], f(3.9)[0], f(NaN)[0], f('7')[1], f(1)[2]].join(',');",
+        );
+        assert_eq!(out, "5,-2147483648,3,0,7,5");
+
+        let out = run_js(
+            "function f(x) { try { return x * 3; } catch (e) { return 'caught:' + e; } }\nconst bad = { valueOf() { throw 'boom'; } };\n[f(bad), f(Symbol('s'))].join(',');",
+        );
+        assert_eq!(
+            out,
+            "caught:boom,caught:TypeError: Cannot convert a Symbol value to a number"
+        );
+
+        let out = run_js(
+            "function f(n) { try { let c = 0; for (let i = 0; i < n; i++) { if (i === 1) i = { valueOf() { throw 'inc'; } }; c++; } return c; } catch (e) { return 'caught:' + e; } }\nf(5);",
+        );
+        assert_eq!(out, "caught:inc");
+
+        let out = run_js(
+            "function f(n) { let i = 0; for (; i <= i; i++) { if (i > 2) break; } return i; }\nf(0);",
+        );
+        assert_eq!(out, "3");
+
+        let (out, gcs) = run_js_gc(
+            "function run(n) { let arr = []; for (let i = 0; i < n; i++) arr.push({ v: i * 3, r: i % 7 }); let s = 0; for (let j = 0; j <= n - 1; j += 2) s = (s + arr[j].v + (j >> 1)) | 0; return s; }\nrun(40);",
+            2,
+        );
+        assert_eq!(out, "1330");
+        assert!(gcs > 0);
     }
 
     #[test]
