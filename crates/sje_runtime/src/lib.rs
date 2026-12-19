@@ -1501,6 +1501,12 @@ mod tests {
         assert!(!regexp_matches(r"^[\q{sk}--\q{ſK}]$", "iv", "sk"));
 
         assert!(regexp_matches(r"^[\q{sk}]$", "iv", "ſK"));
+
+        assert!(regexp_matches(r"^[\q{ſ}]$", "iv", "s"));
+
+        assert!(regexp_matches(r"^[\q{ſ}&&\p{ASCII}]$", "iv", "s"));
+
+        assert!(!regexp_matches(r"^[\q{ſ}]$", "v", "s"));
     }
 
     #[test]

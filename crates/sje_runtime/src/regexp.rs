@@ -101,6 +101,9 @@ struct ModFlags {
 #[derive(Clone, Debug)]
 enum CharClassAtom {
     Single(u32),
+    /// A one-code-point alternative of `\q{...}`. Class strings only exist with the `v`
+    /// flag, so it matches by simple case folding under `i`, like longer class strings.
+    StringChar(u32),
     Range(u32, u32),
     Digit(bool), // true = \d, false = \D
     Word(bool),  // true = \w, false = \W
@@ -1645,7 +1648,7 @@ impl Parser {
                 self.pos += 1;
                 let s = std::mem::take(&mut current);
                 if s.len() == 1 {
-                    singles.push(CharClassAtom::Single(s[0]));
+                    singles.push(CharClassAtom::StringChar(s[0]));
                 } else if !strings.contains(&s) {
                     strings.push(s);
                 }
@@ -3181,6 +3184,9 @@ fn eval_class_expr(expr: &ClassExpr, ch: u32, ignore_case: bool) -> bool {
 fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
     match atom {
         CharClassAtom::Single(c) => chars_equal(ch, *c, ignore_case),
+        CharClassAtom::StringChar(c) => {
+            ch == *c || (ignore_case && simple_fold(ch) == simple_fold(*c))
+        }
         CharClassAtom::Range(lo, hi) => {
             if ch >= *lo && ch <= *hi {
                 true
