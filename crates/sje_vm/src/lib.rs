@@ -2124,6 +2124,20 @@ mod tests {
             "gy"
         );
 
+        assert_eq!(
+            run_js(
+                "const a = []; a.global = true; Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(a)"
+            ),
+            "g"
+        );
+
+        assert_eq!(
+            run_js(
+                "function f() {} f.sticky = true; Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(f)"
+            ),
+            "y"
+        );
+
         assert_eq!(run_js("String(RegExp.prototype.global)"), "undefined");
 
         assert_eq!(run_js("RegExp.prototype.source"), "(?:)");

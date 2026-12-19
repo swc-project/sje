@@ -3012,7 +3012,7 @@ fn regexp_get_flags(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    if this_val.as_obj_id().is_none() {
+    if !this_val.is_object_like() {
         return Err(JsError::type_error(
             "RegExp.prototype.flags getter called on non-object",
         ));
