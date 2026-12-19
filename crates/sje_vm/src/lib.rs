@@ -3481,6 +3481,27 @@ mod tests {
     }
 
     #[test]
+    fn builtin_function_constructors() {
+        let out = run_js("try { new Math.max(); } catch (e) { e instanceof TypeError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js("try { new Date.prototype.getYear(); } catch (e) { e.name; }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "try { Reflect.construct(function() {}, [], Array.prototype.map); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("typeof Reflect.construct(function() {}, [], Boolean);");
+        assert_eq!(out, "object");
+
+        let out =
+            run_js("[new Error('x').message, new Uint8Array(2).length, new Map().size].join();");
+        assert_eq!(out, "x,2,0");
+    }
+
+    #[test]
     fn module_sources() {
         let mut modules = MemoryLoader::default();
         let src = "import {answer} from 'host'; export default answer();";
