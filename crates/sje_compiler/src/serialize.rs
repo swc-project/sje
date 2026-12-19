@@ -5866,131 +5866,14 @@ mod tests {
 
     #[test]
     fn decode_code_tail_boundaries() {
-        let samples = [
-            // empty (1)
-            Instr::Nop,
-            Instr::PopWith,
-            // u16 (3)
-            Instr::Return { val: 0x1234 },
-            // u32 (5) & u16x2 (5)
-            Instr::Jump {
-                target: 0x1234_5678,
-            },
-            Instr::Move {
-                dst: 0x1234,
-                src: 0x5678,
-            },
-            // u16x3 (7) & u32_u16 (7)
-            Instr::Add {
-                dst: 0x1234,
-                lhs: 0x5678,
-                rhs: 0x9abc,
-            },
-            Instr::SetGlobal {
-                name: 0x1234_5678,
-                src: 0x9abc,
-            },
-            // u16_u32 (7)
-            Instr::LoadConst {
-                dst: 0x1234,
-                idx: 0x5678_9abc,
-            },
-            // u16x2_u32 (9) & u16x4 (9)
-            Instr::LtJumpFalse {
-                lhs: 0x1234,
-                rhs: 0x5678,
-                target: 0x9abc_def0,
-            },
-            Instr::Call {
-                dst: 0x1234,
-                callee: 0x5678,
-                args_start: 0x9abc,
-                argc: 0xdef0,
-            },
-            // u16_u32_u16 (9)
-            Instr::DefineOwnProp {
-                obj: 0x1234,
-                key: 0x5678_9abc,
-                val: 0xdef0,
-            },
-            // u16_u32_u16x2 (11)
-            Instr::CallKnown {
-                dst: 0x1234,
-                proto_id: 0x5678_9abc,
-                args_start: 0xdef0,
-                argc: 0x1357,
-            },
-            // >11-byte shapes: get_prop (13), set_prop (13), call_method (17)
-            Instr::GetProp {
-                dst: 0x1234,
-                obj: 0x5678,
-                key: 0x9abc_def0,
-                ic: 0x1357_9bdf,
-            },
-            Instr::SetProp {
-                obj: 0x1234,
-                key: 0x5678_9abc,
-                val: 0xdef0,
-                ic: 0x1357_9bdf,
-            },
-            Instr::CallMethod {
-                dst: 0x1234,
-                obj: 0x5678,
-                key: 0x9abc_def0,
-                args_start: 0x1357,
-                argc: 0x9bdf,
-                ic: 0x2468_ace0,
-            },
-            // rare shapes across wire lengths 4, 6, 8, 10, 11, 12, 13
-            Instr::Dispose {
-                reg: 0x1234,
-                is_async: true,
-            },
-            Instr::GetIterator {
-                dst: 0x1234,
-                src: 0x5678,
-                is_async: true,
-            },
-            Instr::DefineAccessor {
-                obj: 0x1234,
-                key: 0x5678,
-                func: 0x9abc,
-                is_setter: true,
-            },
-            Instr::GetWithVar {
-                dst: 0x1234,
-                name: 0x5678_9abc,
-                limit: 0xdef0,
-                has_lexical: true,
-            },
-            Instr::NewRegExp {
-                dst: 0x1234,
-                pattern: 0x5678_9abc,
-                flags: 0xdef0_1357,
-            },
-            Instr::DefinePrivate {
-                obj: 0x1234,
-                brand: 0x5678,
-                slot_id: 0x9abc_def0,
-                val: 0x1357,
-                kind: 2,
-            },
-            Instr::DirectEval {
-                dst: 0x1234,
-                callee: 0x5678,
-                args_start: 0x9abc,
-                argc: 0xdef0,
-                ctx: 0x1357_9bdf,
-            },
-        ];
-
-        let prefix = Instr::LoadInt {
+        const PREFIX: Instr = Instr::LoadInt {
             dst: 7,
             imm: -123_456,
         };
-        let prefix_bytes = encode_single_instr(prefix);
+        const TAIL_RET: Instr = Instr::Return { val: 42 };
 
-        for sample in samples {
+        fn assert_instr_boundaries(sample: Instr) {
+            let prefix_bytes = encode_single_instr(PREFIX);
             let encoded = encode_single_instr(sample);
             for rem in 0..=20 {
                 // Standalone instruction with exact remaining byte count `rem`.
@@ -6018,62 +5901,16 @@ mod tests {
                     prefixed.extend_from_slice(&encoded);
                     prefixed.resize(prefix_bytes.len() + rem, 0xff);
                     let mut cur = Reader { rest: &prefixed };
-                    assert_eq!(decode_code(&mut cur, 2), Ok(vec![prefix, sample]));
+                    assert_eq!(decode_code(&mut cur, 2), Ok(vec![PREFIX, sample]));
                     assert_eq!(cur.rest.len(), rem - encoded.len());
                 }
             }
         }
 
-        // Wide/rare instruction breaking out of fast loop at `rem` in `11..=16` followed by
-        // another instruction decoded in `decode_instr_tail_loop`.
-        let tail_ret = Instr::Return { val: 42 };
-        let tail_ret_bytes = encode_single_instr(tail_ret);
-        let wide_then_ret = [
-            Instr::GetProp {
-                dst: 1,
-                obj: 2,
-                key: 3,
-                ic: 4,
-            },
-            Instr::SetProp {
-                obj: 1,
-                key: 2,
-                val: 3,
-                ic: 4,
-            },
-            Instr::Dispose {
-                reg: 9,
-                is_async: false,
-            },
-            Instr::DefineAccessor {
-                obj: 1,
-                key: 2,
-                func: 3,
-                is_setter: true,
-            },
-            Instr::NewRegExp {
-                dst: 1,
-                pattern: 2,
-                flags: 3,
-            },
-            Instr::DefinePrivate {
-                obj: 1,
-                brand: 2,
-                slot_id: 3,
-                val: 4,
-                kind: 1,
-            },
-            Instr::DirectEval {
-                dst: 1,
-                callee: 2,
-                args_start: 3,
-                argc: 4,
-                ctx: 5,
-            },
-        ];
-        for wide in wide_then_ret {
+        fn assert_wide_then_ret_boundaries(wide: Instr) {
+            let prefix_bytes = encode_single_instr(PREFIX);
             let mut pair = encode_single_instr(wide);
-            pair.extend_from_slice(&tail_ret_bytes);
+            pair.extend_from_slice(&encode_single_instr(TAIL_RET));
             for rem in 0..=20 {
                 let mut buf = Vec::with_capacity(prefix_bytes.len() + rem);
                 buf.extend_from_slice(&prefix_bytes);
@@ -6085,17 +5922,14 @@ mod tests {
                     buf.extend_from_slice(&pair);
                     buf.resize(prefix_bytes.len() + rem, 0xaa);
                     let mut cur = Reader { rest: &buf };
-                    assert_eq!(decode_code(&mut cur, 3), Ok(vec![prefix, wide, tail_ret]));
+                    assert_eq!(decode_code(&mut cur, 3), Ok(vec![PREFIX, wide, TAIL_RET]));
                     assert_eq!(cur.rest.len(), rem - pair.len());
                 }
             }
         }
 
-        // Unknown opcodes across every remaining length `0..=20` (fast path and tail path).
-        let mut empty_cur = Reader { rest: &[] };
-        assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
-
-        for bad_op in [120u8, 121, 200, 255] {
+        fn assert_unknown_opcode_boundaries(bad_op: u8) {
+            let prefix_bytes = encode_single_instr(PREFIX);
             for rem in 1..=20 {
                 let mut buf = vec![0xffu8; rem];
                 buf[0] = bad_op;
@@ -6114,5 +5948,204 @@ mod tests {
                 );
             }
         }
+
+        // empty (1)
+        assert_instr_boundaries(Instr::Nop);
+
+        assert_instr_boundaries(Instr::PopWith);
+
+        // u16 (3)
+        assert_instr_boundaries(Instr::Return { val: 0x1234 });
+
+        // u32 (5) & u16x2 (5)
+        assert_instr_boundaries(Instr::Jump {
+            target: 0x1234_5678,
+        });
+
+        assert_instr_boundaries(Instr::Move {
+            dst: 0x1234,
+            src: 0x5678,
+        });
+
+        // u16x3 (7) & u32_u16 (7)
+        assert_instr_boundaries(Instr::Add {
+            dst: 0x1234,
+            lhs: 0x5678,
+            rhs: 0x9abc,
+        });
+
+        assert_instr_boundaries(Instr::SetGlobal {
+            name: 0x1234_5678,
+            src: 0x9abc,
+        });
+
+        // u16_u32 (7)
+        assert_instr_boundaries(Instr::LoadConst {
+            dst: 0x1234,
+            idx: 0x5678_9abc,
+        });
+
+        // u16x2_u32 (9) & u16x4 (9)
+        assert_instr_boundaries(Instr::LtJumpFalse {
+            lhs: 0x1234,
+            rhs: 0x5678,
+            target: 0x9abc_def0,
+        });
+
+        assert_instr_boundaries(Instr::Call {
+            dst: 0x1234,
+            callee: 0x5678,
+            args_start: 0x9abc,
+            argc: 0xdef0,
+        });
+
+        // u16_u32_u16 (9)
+        assert_instr_boundaries(Instr::DefineOwnProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+        });
+
+        // u16_u32_u16x2 (11)
+        assert_instr_boundaries(Instr::CallKnown {
+            dst: 0x1234,
+            proto_id: 0x5678_9abc,
+            args_start: 0xdef0,
+            argc: 0x1357,
+        });
+
+        // >11-byte shapes: get_prop (13), set_prop (13), call_method (17)
+        assert_instr_boundaries(Instr::GetProp {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            ic: 0x1357_9bdf,
+        });
+
+        assert_instr_boundaries(Instr::SetProp {
+            obj: 0x1234,
+            key: 0x5678_9abc,
+            val: 0xdef0,
+            ic: 0x1357_9bdf,
+        });
+
+        assert_instr_boundaries(Instr::CallMethod {
+            dst: 0x1234,
+            obj: 0x5678,
+            key: 0x9abc_def0,
+            args_start: 0x1357,
+            argc: 0x9bdf,
+            ic: 0x2468_ace0,
+        });
+
+        // rare shapes across wire lengths 4, 6, 8, 10, 11, 12, 13
+        assert_instr_boundaries(Instr::Dispose {
+            reg: 0x1234,
+            is_async: true,
+        });
+
+        assert_instr_boundaries(Instr::GetIterator {
+            dst: 0x1234,
+            src: 0x5678,
+            is_async: true,
+        });
+
+        assert_instr_boundaries(Instr::DefineAccessor {
+            obj: 0x1234,
+            key: 0x5678,
+            func: 0x9abc,
+            is_setter: true,
+        });
+
+        assert_instr_boundaries(Instr::GetWithVar {
+            dst: 0x1234,
+            name: 0x5678_9abc,
+            limit: 0xdef0,
+            has_lexical: true,
+        });
+
+        assert_instr_boundaries(Instr::NewRegExp {
+            dst: 0x1234,
+            pattern: 0x5678_9abc,
+            flags: 0xdef0_1357,
+        });
+
+        assert_instr_boundaries(Instr::DefinePrivate {
+            obj: 0x1234,
+            brand: 0x5678,
+            slot_id: 0x9abc_def0,
+            val: 0x1357,
+            kind: 2,
+        });
+
+        assert_instr_boundaries(Instr::DirectEval {
+            dst: 0x1234,
+            callee: 0x5678,
+            args_start: 0x9abc,
+            argc: 0xdef0,
+            ctx: 0x1357_9bdf,
+        });
+
+        // Wide/rare instruction breaking out of fast loop at `rem` in `11..=16` followed by
+        // another instruction decoded in `decode_instr_tail_loop`.
+        assert_wide_then_ret_boundaries(Instr::GetProp {
+            dst: 1,
+            obj: 2,
+            key: 3,
+            ic: 4,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::SetProp {
+            obj: 1,
+            key: 2,
+            val: 3,
+            ic: 4,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::Dispose {
+            reg: 9,
+            is_async: false,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DefineAccessor {
+            obj: 1,
+            key: 2,
+            func: 3,
+            is_setter: true,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::NewRegExp {
+            dst: 1,
+            pattern: 2,
+            flags: 3,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DefinePrivate {
+            obj: 1,
+            brand: 2,
+            slot_id: 3,
+            val: 4,
+            kind: 1,
+        });
+
+        assert_wide_then_ret_boundaries(Instr::DirectEval {
+            dst: 1,
+            callee: 2,
+            args_start: 3,
+            argc: 4,
+            ctx: 5,
+        });
+
+        // Unknown opcodes across every remaining length `0..=20` (fast path and tail path).
+        let mut empty_cur = Reader { rest: &[] };
+        assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
+
+        assert_unknown_opcode_boundaries(120);
+
+        assert_unknown_opcode_boundaries(121);
+
+        assert_unknown_opcode_boundaries(200);
+
+        assert_unknown_opcode_boundaries(255);
     }
 }
