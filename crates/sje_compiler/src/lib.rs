@@ -4,6 +4,9 @@ pub mod compiler;
 pub mod ir;
 pub mod optimizer;
 pub mod serialize;
+mod source;
+
+pub use source::{CompileDiagnostic, FunctionSource, SourcePosition};
 
 pub use compiler::{CompileError, compile_module_source, compile_source};
 pub use ir::{
@@ -96,6 +99,89 @@ mod tests {
     }
 
     #[test]
+    fn source_diagnostics() {
+        let err = compile_source("\r\n/*😀*/ const x = ;", "broken.js").unwrap_err();
+        assert_eq!(&*err.filename, "broken.js");
+        assert_eq!(err.diagnostics[0].span.start, 21);
+        assert!(err.to_string().contains("broken.js:2:18"));
+
+        let err = compile_module_source("let x;\nlet x;", "duplicate.mjs").unwrap_err();
+        assert_eq!(err.diagnostics[0].span, 11..12);
+        assert!(err.to_string().contains("duplicate.mjs:2:5"));
+
+        let err = compile_source("\u{2028}\r  break;", "jump.js").unwrap_err();
+        assert!(err.to_string().contains("jump.js:3:3"));
+    }
+
+    #[test]
+    fn instruction_positions() {
+        let module = compile_source(
+            "function f(x) {\n  if (x < 1) return x;\n  return x + 2;\n}",
+            "f.js",
+        )
+        .unwrap();
+        let func = &module.functions[1];
+        let positions = &func.source.as_ref().unwrap().positions;
+        assert_eq!(positions.len(), func.code.len());
+        let pc = func
+            .code
+            .iter()
+            .position(|i| matches!(i, Instr::LtIntImmJumpFalse { .. }))
+            .unwrap();
+        assert_eq!(positions[pc], SourcePosition { line: 2, column: 7 });
+        let pc = func
+            .code
+            .iter()
+            .position(|i| matches!(i, Instr::AddIntImm { .. }))
+            .unwrap();
+        assert_eq!(
+            positions[pc],
+            SourcePosition {
+                line: 3,
+                column: 10
+            }
+        );
+
+        let module =
+            compile_source("function f(x) {\n  return x - 1;\n  f();\n}", "dead.js").unwrap();
+        let func = &module.functions[1];
+        let positions = &func.source.as_ref().unwrap().positions;
+        assert_eq!(positions.len(), func.code.len());
+        assert_eq!(
+            positions[0],
+            SourcePosition {
+                line: 2,
+                column: 10
+            }
+        );
+        assert!(positions.iter().all(|p| p.line != 3));
+    }
+
+    #[test]
+    fn bytecode_source_tables() {
+        let mut module =
+            compile_module_source("export function f() {\n  throw 1;\n}", "src/dep.mjs").unwrap();
+        let bytes = encode_module(&module);
+        assert_eq!(&bytes[4..8], &2u32.to_le_bytes());
+        let decoded = decode_module(&bytes).unwrap();
+        for (before, after) in module.functions.iter().zip(&decoded.functions) {
+            assert_eq!(before.source, after.source);
+        }
+        assert!(decode_module(&bytes[..bytes.len() - 1]).is_err());
+        let mut invalid = bytes.clone();
+        invalid[bytes.len() - 4..].fill(0);
+        assert!(decode_module(&invalid).is_err());
+
+        module.strip_debug();
+        let stripped = encode_module(&module);
+        assert_eq!(&stripped[4..8], &1u32.to_le_bytes());
+        assert!(!stripped.windows(11).any(|w| w == b"src/dep.mjs"));
+        let legacy = decode_module(&stripped).unwrap();
+        assert!(legacy.functions.iter().all(|f| f.source.is_none()));
+        assert_eq!(legacy.functions[1].code, decoded.functions[1].code);
+    }
+
+    #[test]
     fn deduplicates_constant_pool_with_bit_exact_floats() {
         let str_mod = compile_source("const a = 'dup'; const b = 'dup';", "str.js").unwrap();
         assert_eq!(str_mod.constants.len(), 1);
@@ -128,6 +214,7 @@ mod tests {
     fn optimizes_small_and_large_functions_in_place() {
         fn make_proto(code: Vec<Instr>, handlers: Vec<ExceptionHandler>) -> FunctionProto {
             FunctionProto {
+                source: None,
                 name_str: 0,
                 arity: 0,
                 has_rest: false,

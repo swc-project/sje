@@ -17,19 +17,8 @@ use crate::{
     optimizer::optimize_module,
 };
 
-/// Compilation error with source diagnostic messages.
-#[derive(Clone, Debug)]
-pub struct CompileError {
-    pub message: String,
-}
-
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CompileError {}
+pub use crate::source::CompileError;
+use crate::source::{FunctionSource, SourceIndex};
 
 /// Parses, semantically checks, compiles, and optimizes JavaScript script source code
 /// into a [`CompiledModule`].
@@ -92,9 +81,21 @@ fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
 
 fn compile_with_source_type(
     source: &str,
-    _filename: &str,
+    filename: &str,
     source_type: SourceType,
 ) -> Result<CompiledModule, CompileError> {
+    compile_with_original_source(source, source, filename, source_type)
+}
+
+// A frontend can erase syntax with byte-width-preserving spaces. Use the
+// original text to count columns even when a multibyte character was erased.
+fn compile_with_original_source(
+    code: &str,
+    source: &str,
+    filename: &str,
+    source_type: SourceType,
+) -> Result<CompiledModule, CompileError> {
+    let index = SourceIndex::new(filename, source);
     let mut module = with_parser_allocator(|allocator| {
         let options = Options {
             source_type,
@@ -104,16 +105,9 @@ fn compile_with_source_type(
             decode_jsx_html_entities: false,
         };
 
-        let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+        let parsed = Parser::init(allocator, code, options, NoTokenParserConfig).parse();
         if !parsed.diagnostics.is_empty() {
-            let msgs: Vec<String> = parsed
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
-            return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
-            });
+            return Err(index.syntax_errors(&parsed.diagnostics));
         }
 
         let sem_ret = swc_next_ecma_semantic::analyze(
@@ -123,20 +117,13 @@ fn compile_with_source_type(
             },
         );
         if !sem_ret.diagnostics.is_empty() {
-            let msgs: Vec<String> = sem_ret
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
-            return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
-            });
+            return Err(index.syntax_errors(&sem_ret.diagnostics));
         }
 
         let is_module = source_type == SourceType::Module;
         let semantic = sem_ret.semantic.semantic();
         parsed.ast.with(|ast| {
-            let mut ctx = ModuleCompiler::new(ast, semantic, is_module);
+            let mut ctx = ModuleCompiler::new(ast, semantic, is_module, &index);
             ctx.compile_program(ast.root_program())?;
             Ok(ctx.finish())
         })
@@ -210,6 +197,8 @@ struct FunctionBuilder<'a, B> {
     uses_arguments: bool,
     is_top_level: bool,
     code: Vec<Instr>,
+    span: Span,
+    offsets: Vec<u32>,
     handlers: Vec<ExceptionHandler>,
     return_handlers: Vec<ReturnHandler>,
     ic_count: u32,
@@ -264,6 +253,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             uses_arguments: false,
             is_top_level,
             code: Vec::with_capacity(24),
+            span: DUMMY_SP,
+            offsets: Vec::with_capacity(24),
             handlers: Vec::new(),
             return_handlers: Vec::new(),
             ic_count: 0,
@@ -315,6 +306,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     #[inline]
     fn emit(&mut self, instr: Instr) -> usize {
         let pc = self.code.len();
+        self.offsets.push(self.span.start);
         self.code.push(instr);
         pc
     }
@@ -492,8 +484,16 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    fn finish(self) -> FunctionProto {
+    fn finish(self, index: &SourceIndex) -> FunctionProto {
         FunctionProto {
+            source: Some(FunctionSource {
+                filename: index.filename.clone(),
+                positions: self
+                    .offsets
+                    .into_iter()
+                    .map(|offset| index.position(offset))
+                    .collect(),
+            }),
             name_str: self.name_str,
             arity: self.arity,
             has_rest: self.has_rest,
@@ -515,6 +515,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
 fn placeholder_proto() -> FunctionProto {
     FunctionProto {
+        source: None,
         name_str: 0,
         arity: 0,
         has_rest: false,
@@ -776,6 +777,7 @@ impl<'a> ConstGlobals<'a> {
 
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
+    index: &'s SourceIndex,
     semantic: &'s Semantic<'a>,
     strings: Vec<String>,
     string_map: FxHashMap<Cow<'a, str>, u32>,
@@ -815,7 +817,12 @@ struct ModuleCompiler<'a, 's, B> {
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
-    fn new(ast: &'a Ast<'a, B>, semantic: &'s Semantic<'a>, is_module: bool) -> Self {
+    fn new(
+        ast: &'a Ast<'a, B>,
+        semantic: &'s Semantic<'a>,
+        is_module: bool,
+        index: &'s SourceIndex,
+    ) -> Self {
         let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
         let fn_scope_count = semantic
             .iter_scopes()
@@ -823,6 +830,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .count();
         Self {
             ast,
+            index,
             semantic,
             strings: Vec::with_capacity(16),
             string_map: FxHashMap::default(),
@@ -875,7 +883,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> &mut FunctionBuilder<'a, B> {
         let locals = std::mem::take(&mut self.recycled_locals);
         let loops = std::mem::take(&mut self.recycled_loops);
-        let builder = FunctionBuilder::with_buffers(
+        let mut builder = FunctionBuilder::with_buffers(
             name_str,
             arity,
             has_rest,
@@ -884,6 +892,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             locals,
             loops,
         );
+        if let Some(parent) = self.fn_stack.last() {
+            builder.span = parent.span;
+        }
         self.fn_stack.push(builder);
         self.fn_stack.last_mut().unwrap()
     }
@@ -898,7 +909,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             builder.loops.clear();
             self.recycled_loops = std::mem::take(&mut builder.loops);
         }
-        builder.finish()
+        builder.finish(self.index)
     }
 
     fn resolve_private_slot(&self, name: &str) -> Option<(String, u32)> {
@@ -911,12 +922,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn resolve_private_or_err(&self, pname: &str) -> Result<(String, u32), CompileError> {
-        self.resolve_private_slot(pname)
-            .ok_or_else(|| CompileError {
-                message: format!(
+        self.resolve_private_slot(pname).ok_or_else(|| {
+            self.index.error(
+                self.cur().span,
+                format!(
                     "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
                 ),
-            })
+            )
+        })
     }
 
     fn alloc_private_slot(&mut self, name: &'a str) -> u32 {
@@ -1185,6 +1198,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if self.is_module {
             for id in body_stmts.iter() {
                 let stmt = self.ast.get_node_in_sub_range(id);
+                self.cur_mut().span = stmt.span(self.ast);
                 match self.ast.stmt_data(stmt) {
                     StmtData::ImportDeclaration(imp) => {
                         self.compile_import_decl(imp)?;
@@ -1212,6 +1226,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Compile hoisted top-level functions and bind them to globals (script) or module locals.
         for (func, proto_id, name, default_exp) in hoisted_fns {
+            self.cur_mut().span = func.span(self.ast);
             self.compile_function_into(func, Some(proto_id), false)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
@@ -2250,6 +2265,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_stmt(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
+        let previous = self.cur().span;
+        self.cur_mut().span = stmt.span(self.ast);
+        let result = self.compile_stmt_inner(stmt);
+        if result.is_ok() {
+            self.cur_mut().span = previous;
+        }
+        result
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
         match self.ast.stmt_data(stmt) {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
             StmtData::BlockStatement(block) => {
@@ -2353,9 +2378,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
                 } else {
-                    Err(CompileError {
-                        message: "SyntaxError: Illegal break statement".to_owned(),
-                    })
+                    Err(self.index.error(
+                        self.cur().span,
+                        "SyntaxError: Illegal break statement".to_owned(),
+                    ))
                 }
             }
             StmtData::ContinueStatement(cont) => {
@@ -2376,9 +2402,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
                 } else {
-                    Err(CompileError {
-                        message: "SyntaxError: Illegal continue statement".to_owned(),
-                    })
+                    Err(self.index.error(
+                        self.cur().span,
+                        "SyntaxError: Illegal continue statement".to_owned(),
+                    ))
                 }
             }
             StmtData::ReturnStatement(ret) => {
@@ -2440,9 +2467,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::ExportNamedDeclaration(exp) => self.compile_export_named(exp),
             StmtData::ExportDefaultDeclaration(exp) => self.compile_export_default(exp),
             StmtData::ExportAllDeclaration(exp) => self.compile_export_all(exp),
-            _ => Err(CompileError {
-                message: "Unsupported statement syntax in SJE v1".to_owned(),
-            }),
+            _ => Err(self.index.error(
+                self.cur().span,
+                "Unsupported statement syntax in SJE v1".to_owned(),
+            )),
         }
     }
 
@@ -4069,6 +4097,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let cname = self.intern_str(name.unwrap_or("<class>"));
             let mut fb: FunctionBuilder<'a, B> =
                 FunctionBuilder::new(cname, 0, has_super, false, false);
+            fb.span = self.cur().span;
             if has_super {
                 // Default derived constructor forwards arguments via `super(...args)`.
                 let r = fb.alloc_reg();
@@ -4083,7 +4112,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 fb.emit(Instr::LoadUndef { dst: r });
                 fb.emit(Instr::Return { val: r });
             }
-            self.functions.push(fb.finish());
+            self.functions.push(fb.finish(self.index));
             id
         };
 
@@ -4440,6 +4469,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_expr_into(&mut self, expr: Expr<B>, dst: u16) -> Result<(), CompileError> {
+        let previous = self.cur().span;
+        self.cur_mut().span = expr.span(self.ast);
+        let result = self.compile_expr_into_inner(expr, dst);
+        if result.is_ok() {
+            self.cur_mut().span = previous;
+        }
+        result
+    }
+
+    fn compile_expr_into_inner(&mut self, expr: Expr<B>, dst: u16) -> Result<(), CompileError> {
         match self.ast.expr_data(expr) {
             ExprData::ParenthesizedExpression(p) => {
                 self.compile_expr_into(p.expression(self.ast), dst)
@@ -4458,8 +4497,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::BigIntLiteral(bi) => {
                 let val = bi
                     .value(self.ast)
-                    .ok_or_else(|| CompileError {
-                        message: "SyntaxError: Invalid BigInt literal".to_owned(),
+                    .ok_or_else(|| {
+                        self.index.error(
+                            self.cur().span,
+                            "SyntaxError: Invalid BigInt literal".to_owned(),
+                        )
                     })?
                     .to_string();
                 let str_id = self.intern_cow(Cow::Owned(val));
@@ -4865,9 +4907,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 });
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported expression syntax in SJE v1".to_owned(),
-            }),
+            _ => Err(self.index.error(
+                self.cur().span,
+                "Unsupported expression syntax in SJE v1".to_owned(),
+            )),
         }
     }
 
@@ -5104,9 +5147,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported update target".to_owned(),
-            }),
+            _ => Err(self
+                .index
+                .error(self.cur().span, "Unsupported update target".to_owned())),
         }
     }
 
@@ -5129,9 +5172,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let AssignmentTargetData::SimpleAssignmentTarget(simple) =
             self.ast.assignment_target_data(left)
         else {
-            return Err(CompileError {
-                message: "Invalid left-hand side in compound assignment".to_owned(),
-            });
+            return Err(self.index.error(
+                self.cur().span,
+                "Invalid left-hand side in compound assignment".to_owned(),
+            ));
         };
 
         match self.ast.simple_assignment_target_data(simple) {
@@ -5238,9 +5282,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported compound assignment target".to_owned(),
-            }),
+            _ => Err(self.index.error(
+                self.cur().span,
+                "Unsupported compound assignment target".to_owned(),
+            )),
         }
     }
 
@@ -5408,9 +5453,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported assignment target".to_owned(),
-            }),
+            _ => Err(self
+                .index
+                .error(self.cur().span, "Unsupported assignment target".to_owned())),
         }
     }
 

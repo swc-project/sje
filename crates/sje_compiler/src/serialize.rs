@@ -12,19 +12,11 @@ use crate::ir::{
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
+// Version 1 has no source table. Keep writing it for stripped modules.
 const FORMAT_VERSION: u32 = 1;
+const WITH_SOURCE: u32 = 2;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
-const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
-    MAGIC[0],
-    MAGIC[1],
-    MAGIC[2],
-    MAGIC[3],
-    FORMAT_VERSION.to_le_bytes()[0],
-    FORMAT_VERSION.to_le_bytes()[1],
-    FORMAT_VERSION.to_le_bytes()[2],
-    FORMAT_VERSION.to_le_bytes()[3],
-];
 const BUF_SLACK_BYTES: usize = 8;
 const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
@@ -112,7 +104,74 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
     unsafe {
         out.set_len(written);
     }
+    if module.functions.iter().any(|f| f.source.is_some()) {
+        out[4..8].copy_from_slice(&WITH_SOURCE.to_le_bytes());
+        encode_sources(&mut out, &module.functions);
+    }
     out
+}
+
+// Version 2 appends one record per prototype. Reuse repeated filenames and
+// derive the position count from code length so the tables cannot diverge.
+fn encode_sources(out: &mut Vec<u8>, functions: &[FunctionProto]) {
+    let mut previous = None;
+    for func in functions {
+        let Some(source) = &func.source else {
+            out.push(0);
+            continue;
+        };
+        if previous == Some(&source.filename) {
+            out.push(1);
+        } else {
+            out.push(2);
+            out.extend_from_slice(&(source.filename.len() as u32).to_le_bytes());
+            out.extend_from_slice(source.filename.as_bytes());
+            previous = Some(&source.filename);
+        }
+        assert_eq!(source.positions.len(), func.code.len());
+        for position in &source.positions {
+            out.extend_from_slice(&position.line.to_le_bytes());
+            out.extend_from_slice(&position.column.to_le_bytes());
+        }
+    }
+}
+
+fn decode_sources(cur: &mut Reader<'_>, functions: &mut [FunctionProto]) -> Result<(), DecodeErr> {
+    let mut previous = None;
+    for func in functions {
+        match cur.read_chunk::<1>()?[0] {
+            0 => continue,
+            1 => {}
+            2 => {
+                let len = cur.read_u32()? as usize;
+                let name = std::str::from_utf8(cur.read_bytes(len)?)
+                    .map_err(|_| DecodeErr::InvalidUtf8)?;
+                previous = Some(std::sync::Arc::<str>::from(name));
+            }
+            _ => return Err(DecodeErr::InvalidSource),
+        }
+        let filename = previous.clone().ok_or(DecodeErr::InvalidSource)?;
+        if func.code.len() > cur.rest.len() / 8 {
+            return Err(DecodeErr::Eof);
+        }
+        let mut positions = Vec::with_capacity(func.code.len());
+        for _ in &func.code {
+            let line = cur.read_u32()?;
+            let column = cur.read_u32()?;
+            if line == 0 || column == 0 {
+                return Err(DecodeErr::InvalidSource);
+            }
+            positions.push(crate::SourcePosition { line, column });
+        }
+        func.source = Some(crate::FunctionSource {
+            filename,
+            positions,
+        });
+    }
+    if !cur.rest.is_empty() {
+        return Err(DecodeErr::InvalidSource);
+    }
+    Ok(())
 }
 
 /// Computes an O(num_strings + num_funcs + num_templates) upper bound on the encoded byte length
@@ -162,12 +221,12 @@ pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
 
 fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let mut cur = Reader { rest: bytes };
-    if let Some((hdr, tail)) = cur.rest.split_first_chunk::<HEADER_BYTES>()
-        && *hdr == MAGIC_AND_VERSION
-    {
-        cur.rest = tail;
-    } else {
-        return Err(decode_header_err(&mut cur));
+    if cur.read_chunk::<4>()? != MAGIC {
+        return Err(DecodeErr::InvalidMagic);
+    }
+    let version = cur.read_u32()?;
+    if !matches!(version, FORMAT_VERSION | WITH_SOURCE) {
+        return Err(DecodeErr::UnsupportedVersion(version));
     }
 
     let strings = decode_string_pool(&mut cur)?;
@@ -232,7 +291,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     if cur.rest.len() / FUNC_MIN_BYTES < fn_count {
         return Err(DecodeErr::Eof);
     }
-    let functions = if fn_count == 0 {
+    let mut functions = if fn_count == 0 {
         Vec::new()
     } else {
         let mut functions = Vec::with_capacity(fn_count);
@@ -245,10 +304,15 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
         && u64::from_ne_bytes(*counts) == 0
     {
+        cur.rest = &cur.rest[8..];
         (Vec::new(), Vec::new())
     } else {
         decode_template_sites_and_deps(&mut cur)?
     };
+
+    if version == WITH_SOURCE {
+        decode_sources(&mut cur, &mut functions)?;
+    }
 
     Ok(CompiledModule {
         strings,
@@ -257,19 +321,6 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         template_sites,
         module_deps,
     })
-}
-
-#[cold]
-#[inline(never)]
-fn decode_header_err(cur: &mut Reader<'_>) -> DecodeErr {
-    match cur.read_chunk::<4>() {
-        Err(err) => err,
-        Ok(magic) if magic != MAGIC => DecodeErr::InvalidMagic,
-        Ok(_) => match cur.read_u32() {
-            Err(err) => err,
-            Ok(version) => DecodeErr::UnsupportedVersion(version),
-        },
-    }
 }
 
 fn decode_string_pool(cur: &mut Reader<'_>) -> Result<Vec<String>, DecodeErr> {
@@ -582,6 +633,7 @@ fn build_function_proto(
     code: Vec<Instr>,
 ) -> FunctionProto {
     FunctionProto {
+        source: None,
         name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
         arity: u16::from_le_bytes([prefix[4], prefix[5]]),
         has_rest: prefix[6] != 0,
@@ -2424,6 +2476,7 @@ impl<'a> BufWriter<'a> {
 enum DecodeErr {
     Eof,
     InvalidMagic,
+    InvalidSource,
     UnsupportedVersion(u32),
     InvalidUtf8,
     UnknownConstTag(u8),
@@ -2436,6 +2489,7 @@ impl DecodeErr {
     fn into_string(self) -> String {
         match self {
             Self::Eof => "unexpected EOF in .sjec stream".to_owned(),
+            Self::InvalidSource => "invalid .sjec source table".to_owned(),
             Self::InvalidMagic => "invalid .sjec magic header".to_owned(),
             Self::UnsupportedVersion(version) => {
                 format!("unsupported .sjec format version {version}")
@@ -2520,6 +2574,7 @@ mod tests {
 
     fn minimal_function(code: Vec<Instr>) -> FunctionProto {
         FunctionProto {
+            source: None,
             name_str: 0,
             arity: 2,
             has_rest: true,
@@ -3872,6 +3927,7 @@ mod tests {
 
     fn empty_tables_function(code: Vec<Instr>) -> FunctionProto {
         FunctionProto {
+            source: None,
             name_str: 0,
             arity: 1,
             has_rest: false,
@@ -3892,6 +3948,7 @@ mod tests {
 
     fn empty_metadata_function(code: Vec<Instr>) -> FunctionProto {
         FunctionProto {
+            source: None,
             name_str: 0x1122_3344,
             arity: 0x5566,
             has_rest: true,
@@ -4484,8 +4541,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x02\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(2)), true));
+        let res = decode_rejection(b"SJEC\x03\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(3)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));

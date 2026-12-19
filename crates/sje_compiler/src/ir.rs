@@ -588,6 +588,8 @@ pub enum Instr {
 /// Compiled prototype for a single JavaScript function (or top-level script).
 #[derive(Clone, Debug)]
 pub struct FunctionProto {
+    /// Absent in stripped and legacy bytecode.
+    pub source: Option<crate::FunctionSource>,
     /// Index into `CompiledModule::strings`.
     pub name_str: u32,
     /// Declared parameter count (excluding rest parameter).
@@ -644,4 +646,13 @@ pub struct CompiledModule {
     pub template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     /// Static ES module dependencies in source order (empty for scripts).
     pub module_deps: Vec<ModuleDep>,
+}
+
+impl CompiledModule {
+    /// Removes source filenames and positions. Function names remain observable in JavaScript.
+    pub fn strip_debug(&mut self) {
+        for func in &mut self.functions {
+            func.source = None;
+        }
+    }
 }
