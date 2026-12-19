@@ -3582,7 +3582,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     declare,
                     is_var,
                 )?;
-                self.cur_mut().next_reg = save;
+                // Registers that the target allocated for new local bindings must stay
+                // reserved.
+                if !declare {
+                    self.cur_mut().next_reg = save;
+                }
                 Ok(())
             }
             BindingPatternData::ArrayPattern(arr_pat) => {
@@ -3677,6 +3681,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             BindingPatternData::ObjectPattern(obj_pat) => {
+                let save_outer = self.cur().next_reg;
                 for id in obj_pat.properties(self.ast).iter() {
                     let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
@@ -3715,7 +3720,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         declare,
                         is_var,
                     )?;
-                    self.cur_mut().next_reg = save;
+                    // Registers that the nested pattern allocated for new local bindings
+                    // must stay reserved.
+                    if !declare {
+                        self.cur_mut().next_reg = save;
+                    }
+                }
+                if !declare {
+                    self.cur_mut().next_reg = save_outer;
                 }
                 Ok(())
             }

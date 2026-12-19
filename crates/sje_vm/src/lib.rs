@@ -990,6 +990,26 @@ mod tests {
     }
 
     #[test]
+    fn destructuring_binding_patterns() {
+        let out = run_js("function f([...{ length }]) { return length; }\nf([1, 2, 3]);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f({ a, b }) { return [a, b].join(','); }\nf({ a: 1, b: 2 });");
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "function f({ w: { x, z } }) { return [x, z].join(','); }\nf({ w: { x: 1, z: 7 } });",
+        );
+        assert_eq!(out, "1,7");
+
+        let out = run_js("function f([a = 1, b = 2]) { return [a, b].join(','); }\nf([]);");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("let [fn = function () {}] = [];\nfn.name;");
+        assert_eq!(out, "fn");
+    }
+
+    #[test]
     fn classes_private_fields_and_semantics() {
         let out = run_js(
             "class Base { #secret = 10; constructor(x) { this.x = x; } getSecret() { return this.#secret; } static check(o) { return #secret in o; } greet() { return 'hi:' + this.x; } }\nclass Sub extends Base { static tag = 'S'; static { Sub.tag += '!'; } constructor(x, y) { super(x); this.y = y; } greet() { return super.greet() + '+' + this.y; } }\nconst s = new Sub(2, 3); [s.greet(), s.getSecret(), Base.check(s), Base.check({}), Sub.tag, s instanceof Base, s instanceof Sub].join(',');",
