@@ -956,6 +956,18 @@ mod tests {
         let out = run_js("typeof neverDeclaredBefore;");
         assert_eq!(out, "undefined");
 
+        let out = run_js("{ var x = 1; }\nx;");
+        assert_eq!(out, "1");
+
+        let out = run_js("for (var i = 0; i < 2; i++) {}\ni;");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f() { return x; }\nif (true) { var x = 1; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("var x = 1;\n{ var x; }\nx;");
+        assert_eq!(out, "1");
+
         let out =
             run_js("const x = 1; let err = ''; try { x = 2; } catch (e) { err = e.name; }\nerr;");
         assert_eq!(out, "TypeError");

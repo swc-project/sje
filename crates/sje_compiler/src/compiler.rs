@@ -3308,6 +3308,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Whether a `var` declaration of `name` in the current scope binds a global: in script
+    /// code outside functions, unless a binding such as a catch parameter shadows the name.
+    fn script_var_is_global(&self, name: &str) -> bool {
+        !self.is_module
+            && self.fn_stack.len() == 1
+            && self.cur().is_top_level
+            && self.cur().lookup_local(name).is_none()
+    }
+
     fn emit_store_storage(&mut self, storage: VarStorage, src: u16) {
         match storage {
             VarStorage::LocalReg(r) => {
@@ -3344,15 +3353,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 let binding_fn_name = Some(FnName::Static(Cow::Borrowed(name)));
-                if is_global_top && !is_using {
+                let is_global =
+                    is_global_top || (kind == VariableKind::Var && self.script_var_is_global(name));
+                if is_global && !is_using {
                     let save = self.cur().next_reg;
                     let tmp = self.cur_mut().alloc_reg();
+                    let name_id = self.intern_str(name);
                     if let Some(expr) = init {
                         self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
+                    } else if kind == VariableKind::Var {
+                        // `var x;` keeps the value of an existing global.
+                        self.cur_mut().emit(Instr::GetGlobalOrUndef {
+                            dst: tmp,
+                            name: name_id,
+                        });
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    let name_id = self.intern_str(name);
                     self.cur_mut().emit(Instr::SetGlobal {
                         name: name_id,
                         src: tmp,
@@ -3517,7 +3534,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             BindingPatternData::BindingIdentifier(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 if declare {
-                    if is_global_top {
+                    if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
                         self.cur_mut().emit(Instr::SetGlobal {
                             name: name_id,
@@ -7624,8 +7641,14 @@ mod tests {
         assert_eq!(block_lexical.functions[1].upvalues.len(), 2);
 
         let block_var = compile("{ var x = 1; const f = () => x; }");
-        assert_eq!(block_var.functions[0].num_local_cells, 1);
-        assert_eq!(block_var.functions[1].upvalues.len(), 1);
+        assert_eq!(block_var.functions[0].num_local_cells, 0);
+        assert!(block_var.functions[1].upvalues.is_empty());
+        assert!(
+            block_var.functions[1]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::GetGlobal { .. }))
+        );
 
         let overflow = compile(&overflow_capture_src());
         assert!(overflow.functions[1].num_local_cells >= 1);
