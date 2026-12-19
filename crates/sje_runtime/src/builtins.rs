@@ -2923,7 +2923,7 @@ fn array_join(
             }
         }
     };
-    if heap.active_array_joins.contains(&aid) {
+    if heap.active_array_joins.contains(&this_val) {
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
     if len == 0 {
@@ -3118,7 +3118,7 @@ fn array_join(
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
-    heap.active_array_joins.push(aid);
+    heap.active_array_joins.push(this_val);
     let res = (|| -> JsResult<String> {
         let mut out = String::new();
         for idx in 0..len {

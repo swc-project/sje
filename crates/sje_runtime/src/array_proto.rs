@@ -1790,18 +1790,47 @@ pub(crate) fn join(
         let sid = heap.to_string_checked(inv, sep_val)?;
         heap.get_str(sid).to_owned()
     };
-    let mut out = String::new();
-    for k in 0..len {
-        if k > 0 {
-            out.push_str(&sep);
+    let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
+        let mut out = String::new();
+        for k in 0..len {
+            if k > 0 {
+                out.push_str(&sep);
+            }
+            let v = get_index(heap, inv, o, k)?;
+            if !v.is_nullish() {
+                let sid = heap.to_string_checked(inv, v)?;
+                out.push_str(heap.get_str(sid));
+            }
         }
-        let v = get_index(heap, inv, o, k)?;
-        if !v.is_nullish() {
-            let sid = heap.to_string_checked(inv, v)?;
-            out.push_str(heap.get_str(sid));
-        }
-    }
+        Ok(out)
+    })?
+    else {
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
+    };
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+/// Runs `f` while `o` is on the cycle guard of `join` and `toLocaleString`,
+/// which is shared with the dense-array `join`. Returns `None` without
+/// calling `f` when `o` is already being converted, so a cyclic structure
+/// converts its inner occurrence to the empty string.
+fn with_join_guard<R>(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    o: JsValue,
+    f: impl FnOnce(&mut Heap, &mut dyn JsInvoker) -> JsResult<R>,
+) -> JsResult<Option<R>> {
+    if !o.is_object_like() {
+        return f(heap, inv).map(Some);
+    }
+    if heap.active_array_joins.contains(&o) {
+        return Ok(None);
+    }
+    let depth = heap.active_array_joins.len();
+    heap.active_array_joins.push(o);
+    let res = f(heap, inv);
+    heap.active_array_joins.truncate(depth);
+    res.map(Some)
 }
 
 /// `Array.prototype.toLocaleString`.
@@ -1814,26 +1843,32 @@ pub(crate) fn to_locale_string(
     let o = to_object(this, "toLocaleString")?;
     let len = length_of_array_like(heap, inv, o)?;
     let k_method = heap.intern("toLocaleString");
-    let mut out = String::new();
-    for k in 0..len {
-        if k > 0 {
-            out.push(',');
-        }
-        let v = get_index(heap, inv, o, k)?;
-        if v.is_nullish() {
-            continue;
-        }
-        let s = rooted(heap, inv, |heap, inv| {
-            heap.push_temp_root(v);
-            let f = heap.get_property_invoker(inv, v, k_method)?;
-            if !heap.is_callable_val(f) {
-                return Err(JsError::type_error("toLocaleString is not a function"));
+    let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
+        let mut out = String::new();
+        for k in 0..len {
+            if k > 0 {
+                out.push(',');
             }
-            let res = inv.invoke(heap, f, v, &[])?;
-            heap.to_string_checked(inv, res)
-        })?;
-        out.push_str(heap.get_str(s));
-    }
+            let v = get_index(heap, inv, o, k)?;
+            if v.is_nullish() {
+                continue;
+            }
+            let s = rooted(heap, inv, |heap, inv| {
+                heap.push_temp_root(v);
+                let f = heap.get_property_invoker(inv, v, k_method)?;
+                if !heap.is_callable_val(f) {
+                    return Err(JsError::type_error("toLocaleString is not a function"));
+                }
+                let res = inv.invoke(heap, f, v, &[])?;
+                heap.to_string_checked(inv, res)
+            })?;
+            out.push_str(heap.get_str(s));
+        }
+        Ok(out)
+    })?
+    else {
+        return Ok(JsValue::from_str_id(heap.well_known.empty));
+    };
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
 }
 

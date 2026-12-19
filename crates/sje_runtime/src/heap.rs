@@ -992,8 +992,9 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
-    /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
-    pub(crate) active_array_joins: Vec<ArrId>,
+    /// Receivers currently being converted by `Array.prototype.join` or
+    /// `Array.prototype.toLocaleString` (cycle guard).
+    pub(crate) active_array_joins: Vec<JsValue>,
     /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
     pub(crate) error_to_string_depth: u32,
 
@@ -4000,9 +4001,7 @@ impl Heap {
                 marked.strs.insert(desc.0);
             }
         }
-        for &aid in &self.active_array_joins {
-            worklist.push(JsValue::from_arr_id(aid));
-        }
+        worklist.extend_from_slice(&self.active_array_joins);
         for nf in &self.native_fns {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));

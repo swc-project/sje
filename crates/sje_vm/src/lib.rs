@@ -3749,6 +3749,24 @@ mod tests {
 
         let out = run_js_err_name("Object.prototype.toLocaleString.call(undefined);");
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const a = [1]; const p = new Proxy(a, {}); a.push(p); `${p.join()}|${a.join()}`;",
+        );
+        assert_eq!(out, "1,|1,1,");
+
+        let out = run_js(
+            "const o = { length: 2, 0: 'x' }; o[1] = o; o.toString = Array.prototype.toString; o.join = Array.prototype.join; Array.prototype.join.call(o);",
+        );
+        assert_eq!(out, "x,");
+
+        let out = run_js("const a = [1]; a.push(a); a.toLocaleString();");
+        assert_eq!(out, "1,");
+
+        let out = run_js(
+            "let t = true; const o = { length: 1, get 0() { if (t) { t = false; throw 1; } return 'x'; } }; try { Array.prototype.join.call(o); } catch {} Array.prototype.join.call(o);",
+        );
+        assert_eq!(out, "x");
     }
 
     #[test]
