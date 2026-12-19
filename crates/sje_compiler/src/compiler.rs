@@ -7253,17 +7253,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let save = self.cur().next_reg;
-        let mut lhs = self.compile_operand(left_expr)?;
-        if lhs < save && self.expr_may_write_local_reg(right_expr) {
-            // `lhs` is the live register of a local. Copy its value so that a write to the
-            // local in the right operand, as in `a + a++`, does not change the left operand.
-            let copy = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::Move {
-                dst: copy,
-                src: lhs,
-            });
-            lhs = copy;
-        }
+        // A write to the local in the right operand, as in `a + a++`, must not change the
+        // left operand.
+        let lhs =
+            self.compile_operand_kept(left_expr, |c| c.expr_may_write_local_reg(right_expr))?;
         let rhs = self.compile_operand(right_expr)?;
 
         let instr = match op {
@@ -7297,6 +7290,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Evaluates `expr` into a register, returning an existing local register
     /// directly with zero copy when `expr` is a non-captured local identifier!
+    ///
+    /// A later write to the local changes the returned register. If more code runs before
+    /// the caller reads the result, use [`Self::compile_operand_kept`] instead.
     fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
@@ -7310,6 +7306,41 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let r = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, r)?;
         Ok(r)
+    }
+
+    /// Evaluates `expr` like [`Self::compile_operand`] for an operand that is read only after
+    /// more code runs. When the result is the live register of a local and `later_may_write`
+    /// reports that the later code can write a register-backed local, copies the value to a
+    /// new register, so that the operand keeps the value that `expr` had.
+    ///
+    /// `later_may_write` runs only for a local register, so a temporary operand costs nothing.
+    fn compile_operand_kept(
+        &mut self,
+        expr: Expr<B>,
+        later_may_write: impl FnOnce(&Self) -> bool,
+    ) -> CompileResult<u16> {
+        let save = self.cur().next_reg;
+        let r = self.compile_operand(expr)?;
+        // `compile_operand` allocates a temporary at or above `save`, so a register below
+        // `save` belongs to a local.
+        if r >= save || !later_may_write(self) {
+            return Ok(r);
+        }
+        let copy = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::Move { dst: copy, src: r });
+        Ok(copy)
+    }
+
+    /// Returns `false` only when evaluating the property part of `mem` cannot write a
+    /// register-backed local. A non-computed property evaluates no code.
+    fn member_key_may_write_local_reg(&self, mem: MemberExpression<B>) -> bool {
+        if !mem.computed(self.ast) {
+            return false;
+        }
+        match self.ast.property_key_data(mem.property(self.ast)) {
+            PropertyKeyData::Expr(e) => self.expr_may_write_local_reg(e),
+            PropertyKeyData::IdentifierName(_) => true,
+        }
     }
 
     /// Returns `false` only when evaluating `expr` cannot write a register-backed local.
@@ -7352,15 +7383,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     expr = cond.alternate(self.ast);
                 }
                 ExprData::MemberExpression(mem) => {
-                    if mem.computed(self.ast) {
-                        match self.ast.property_key_data(mem.property(self.ast)) {
-                            PropertyKeyData::Expr(e) => {
-                                if self.expr_may_write_local_reg(e) {
-                                    return true;
-                                }
-                            }
-                            PropertyKeyData::IdentifierName(_) => return true,
-                        }
+                    if self.member_key_may_write_local_reg(mem) {
+                        return true;
                     }
                     expr = mem.object(self.ast);
                 }
@@ -7842,7 +7866,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
-                let obj_reg = self.compile_operand(mem.object(self.ast))?;
+                // A write to the local in the key, as in `a[(a = b, "k")] = v`, must not change
+                // the object to store to.
+                let obj_reg = self.compile_operand_kept(mem.object(self.ast), |c| {
+                    c.member_key_may_write_local_reg(mem)
+                })?;
                 let key = self.compile_member_target_key(mem)?;
                 self.emit_member_store(obj_reg, key, val_reg)?;
                 self.cur_mut().next_reg = save;
@@ -7939,7 +7967,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
-        let obj_reg = self.compile_operand(mem.object(self.ast))?;
+        // A write to the local in the key, as in `a[(a = b, 0)]`, must not change the object
+        // to read from.
+        let obj_reg = self.compile_operand_kept(mem.object(self.ast), |c| {
+            c.member_key_may_write_local_reg(mem)
+        })?;
         let opt_jump = if mem.optional(self.ast) {
             self.cur_mut().emit(Instr::LoadUndef { dst });
             Some(self.cur_mut().emit(Instr::JumpIfNullish {
@@ -8430,25 +8462,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
         {
             let save = self.cur().next_reg;
-            let mut obj_reg = self.compile_operand(mem.object(self.ast))?;
-            if obj_reg < save
-                && args.iter().any(|id| {
-                    match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
-                        ArgumentData::Expr(e) => self.expr_may_write_local_reg(e),
+            // A write to the local in an argument, as in `a.concat(a = [2])`, must not change
+            // the receiver.
+            let obj_reg = self.compile_operand_kept(mem.object(self.ast), |c| {
+                args.iter().any(
+                    |id| match c.ast.argument_data(c.ast.get_node_in_sub_range(id)) {
+                        ArgumentData::Expr(e) => c.expr_may_write_local_reg(e),
                         ArgumentData::SpreadElement(_) => true,
-                    }
-                })
-            {
-                // `obj_reg` is the live register of a local. Copy its value so that a write to
-                // the local in an argument, as in `a.concat(a = [2])`, does not change the
-                // receiver.
-                let copy = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::Move {
-                    dst: copy,
-                    src: obj_reg,
-                });
-                obj_reg = copy;
-            }
+                    },
+                )
+            })?;
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
             for (i, id) in args.iter().enumerate() {

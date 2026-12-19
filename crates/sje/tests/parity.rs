@@ -305,6 +305,12 @@ fn executable() {
     );
 
     check(
+        "computed_member_operand_write",
+        "function f(a, b = 0) { return a[(a = [9], 0)]; }\nfunction g(a, b = 0) { var o = a; a[(a = {}, \"k\")] = 5; return o.k; }\nconsole.log(f([1]), g({}));",
+        "1 5\n",
+    );
+
+    check(
         "with_shadows_register_local",
         "function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nconsole.log(f(1));",
         "2\n",

@@ -1206,6 +1206,27 @@ mod tests {
         let out = run_js("function f(a, b = 0) { return a.concat(a = [2]).join(); }\nf([1]);");
         assert_eq!(out, "1,2");
 
+        let out = run_js("function f(a, b = 0) { return a[(a = [9], 0)]; }\nf([1]);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { let a = [1]; return a[(a = [9], 0)]; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; a[(a = {}, \"k\")] = 5; return o.k; }\nf({});",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; [a[(a = {}, \"k\")]] = [9]; return o.k; }\nf({});",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; for (a[(a = {}, \"k\")] of [9]); return o.k; }\nf({});",
+        );
+        assert_eq!(out, "9");
+
         let out =
             run_js("function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nf(1);");
         assert_eq!(out, "2");
