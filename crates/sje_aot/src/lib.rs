@@ -2968,16 +2968,16 @@ mod tests {
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         let out = heap.value_to_string(val);
         let fn_idx = vm
-            .prepared
-            .module
+            .prepared()
+            .module()
             .functions
             .iter()
-            .position(|proto| vm.prepared.module.strings[proto.name_str as usize] == ctor_name)
+            .position(|proto| vm.prepared().module().strings[proto.name_str as usize] == ctor_name)
             .unwrap();
-        let ctor_idx = vm.prepared.func_meta[fn_idx].pure_ctor_idx;
+        let ctor_idx = vm.prepared().pure_ctor_idx(fn_idx);
         let recognized = ctor_idx != sje_vm::NO_PURE_CTOR;
         let cached = recognized
-            && vm.prepared.pure_ctors[ctor_idx as usize].proto_set_version
+            && vm.prepared().pure_ctors()[ctor_idx as usize].proto_set_version
                 == heap.proto_set_version;
         (out, recognized, cached, heap)
     }

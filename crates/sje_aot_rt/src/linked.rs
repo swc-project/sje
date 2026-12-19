@@ -180,12 +180,11 @@ pub unsafe fn execute_native(
         ));
     }
 
-    vm.prepared.init_pure_ctors(heap.well_known.proto_key);
+    vm.init_pure_ctors(heap.well_known.proto_key);
 
-    let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
-    let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
-    let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
-        vm.prepared.ics.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
+    let str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
+    let ics_ptrs_vec = vm.ic_table_ptrs();
     let fast_arrays_ptr = heap.fast_arrays.as_ptr();
     let fast_objects_ptr = heap.fast_objects.as_ptr();
     let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
