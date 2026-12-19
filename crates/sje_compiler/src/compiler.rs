@@ -4693,24 +4693,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Hoist inner function declarations
         let stmts = body.body(self.ast);
 
-        // Hoist inner `var` declarations (shallow/nested in blocks/ifs/loops) initialized to undefined
-        if self.has_any_var {
-            let mut hoisted_vars = Vec::new();
-            self.collect_hoisted_vars(stmts, &mut hoisted_vars);
-            for HoistedVar {
-                name: vname,
-                captured,
-                ..
-            } in hoisted_vars
-            {
-                if self.cur().lookup_local(vname).is_none() {
-                    let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
-                    if let VarStorage::LocalReg(r) = storage {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: r });
-                    }
-                }
-            }
-        }
+        self.hoist_var_declarations(stmts);
 
         let mut hoisted = Vec::new();
         for id in stmts.iter() {
@@ -4772,6 +4755,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Binds the `var` names that `stmts` declares, also in nested blocks, `if` statements,
+    /// and loops, in the current function and initializes them to `undefined`, so functions
+    /// compiled before a declaration runs resolve the names to these bindings.
+    fn hoist_var_declarations(&mut self, stmts: SubRange<Stmt<B>>) {
+        if !self.has_any_var {
+            return;
+        }
+        let mut hoisted_vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for HoistedVar {
+            name: vname,
+            captured,
+            ..
+        } in hoisted_vars
+        {
+            if self.cur().lookup_local(vname).is_none() {
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
+                if let VarStorage::LocalReg(r) = storage {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: r });
+                }
+            }
+        }
     }
 
     fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
@@ -5564,6 +5571,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let sb_id = self.reserve_proto();
                     let sb_name = self.intern_str("<static_block>");
                     self.push_builder(sb_name, 0, false, false, false);
+                    self.hoist_var_declarations(sb.body(self.ast));
                     self.instantiate_block_declarations(sb.body(self.ast))?;
                     for id in sb.body(self.ast).iter() {
                         let s = self.ast.get_node_in_sub_range(id);

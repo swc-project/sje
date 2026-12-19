@@ -1100,6 +1100,11 @@ mod tests {
         );
         assert_eq!(out, "null");
 
+        let out = run_js(
+            "class C { static { var x = 1; function f() { return x; } this.x = f(); } }\nC.x;",
+        );
+        assert_eq!(out, "1");
+
         let out = run_js("(function () { 'use strict'; { function f() {} } return typeof f; })();");
         assert_eq!(out, "undefined");
 
