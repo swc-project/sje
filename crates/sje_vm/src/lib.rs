@@ -4400,6 +4400,16 @@ mod tests {
         );
         assert_eq!(out, "inherited");
 
+        let out = run_js(
+            "const r = Array.prototype.slice.call({ length: 2, 1: 'b' }); `${r.length}:${0 in r}:${r[1]}`;",
+        );
+        assert_eq!(out, "2:false:b");
+
+        let out = run_js(
+            "const r = Array.prototype.splice.call({ length: 2, 1: 'b' }, 0, 2); `${r.length}:${0 in r}:${r[1]}`;",
+        );
+        assert_eq!(out, "2:false:b");
+
         let out = run_js_err_name("Array.prototype.forEach.call({ length: 1 }, 1);");
         assert_eq!(out, "TypeError");
 

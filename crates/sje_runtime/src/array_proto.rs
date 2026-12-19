@@ -462,9 +462,11 @@ fn array_species_create(
     match species_target(heap, inv, orig, len)? {
         SpeciesTarget::Fresh(aid) => {
             heap.charge_array_growth(len as usize)?;
+            // `ArrayCreate(len)` has no own index properties, so the slots
+            // start as holes.
             heap.get_array_mut(aid)
                 .elements
-                .resize(len as usize, JsValue::UNDEFINED);
+                .resize(len as usize, JsValue::EMPTY);
             heap.sync_array_view(aid);
             Ok(JsValue::from_arr_id(aid))
         }
