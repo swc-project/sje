@@ -987,6 +987,27 @@ mod tests {
             "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
         );
         assert_eq!(out, "outer-fin,caught:err");
+
+        let out = run_js("function f(x) { try { return x; } finally { x = 2; } }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(x, o) { with (o) { return x; } }\nf(1, { x: 9 });");
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "function f() { let fn = () => 1; const other = () => 2; return fn(fn = other); }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { let C = class { constructor() { this.v = 1; } }; const D = class { constructor() { this.v = 2; } }; return new C(C = D).v; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f(a, b) { let n = 0; if (!a) n += 1; if (!!b) n += 2; while (!a) { a = 1; n += 4; } do { b = 0; n += 8; } while (!!b); return n + (!b ? 16 : 0); }\nf(0, 1);",
+        );
+        assert_eq!(out, "31");
     }
 
     #[test]
