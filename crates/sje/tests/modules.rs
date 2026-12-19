@@ -44,3 +44,31 @@ fn extensionless_imports() {
     );
     assert_eq!(out, "exact\n");
 }
+
+#[test]
+fn memory_only_imports() {
+    use sje_compiler::compile_module_source;
+    use sje_runtime::Heap;
+    use sje_vm::{MemoryLoader, Vm};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("memory_only");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("disk.js"), "export default 42;").unwrap();
+    let entry = dir.join("main.mjs");
+    let name = entry.to_str().unwrap();
+    let src = "import n from './disk.js'; console.log(n);";
+    assert_eq!(run_module(&dir, src), "42\n");
+
+    let mut heap = Heap::new();
+    let module = compile_module_source(src, name).unwrap();
+    let mut vm = Vm::with_module_loader(module, &mut heap, MemoryLoader::default());
+    assert!(vm.run_module(&mut heap, name).is_err());
+
+    let mut heap = Heap::new();
+    heap.enable_output_capture();
+    let src = "import('./disk.js').then(m => console.log(m.default), e => console.log(e.name));";
+    let module = compile_module_source(src, name).unwrap();
+    let mut vm = Vm::with_module_loader(module, &mut heap, MemoryLoader::default());
+    vm.run_module(&mut heap, name).unwrap();
+    assert_eq!(heap.captured_output(), ["Error"]);
+}
