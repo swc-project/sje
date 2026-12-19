@@ -6,11 +6,11 @@
 
 # SJE
 
-SJE is a JavaScript runtime with ahead-of-time compilation built on [SWC Next](https://github.com/swc-project/swc-next). It is part of the [SWC](https://swc.rs/) project.
+SJE is a JavaScript engine with ahead-of-time compilation, built on [SWC Next](https://github.com/swc-project/swc-next). It is part of the [SWC](https://swc.rs/) project.
 
 Say SJE as one word: [sɯ.dʑe] in IPA (Korean: 스제), roughly "suh-jeh" in English with unrounded lips. Do not say "soo-jeh", and do not spell out the letters.
 
-- **JavaScript runtime:** Executes ECMAScript (BigInt, Symbols, classes, private fields, iterators, generators, `async`/`await`, Promises, `RegExp`, `Proxy`/`Reflect`, weak collections, `ArrayBuffer`/`TypedArray`/`DataView`/`Atomics`, ES modules, and standard built-ins) with a 64-bit NaN-boxed value representation, hidden-class shapes with inline caches, mark-and-sweep GC, `fearless_simd`-accelerated string kernels, and mimalloc v3 as the global allocator.
+- **JavaScript engine:** Executes ECMAScript (BigInt, Symbols, classes, private fields, iterators, generators, `async`/`await`, Promises, `RegExp`, `Proxy`/`Reflect`, weak collections, `ArrayBuffer`/`TypedArray`/`DataView`/`Atomics`, ES modules, and standard built-ins) with a 64-bit NaN-boxed value representation, hidden-class shapes with inline caches, mark-and-sweep GC, `fearless_simd`-accelerated string kernels, and mimalloc v3 as the global allocator.
 - **Ahead-of-time compilation:** Compiles SWC Next ASTs into optimized register bytecode (`.sjec`), and into native executables and object files with Cranelift. The default build generates no machine code at run time; the optional `jit` feature adds in-memory Cranelift compilation.
 
 ## Usage
