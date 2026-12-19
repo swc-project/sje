@@ -233,7 +233,9 @@ impl Heap {
             detached: false,
             shared,
         };
-        Ok(self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state))))
+        let id = self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state)));
+        self.charge_alloc_bytes(byte_len);
+        Ok(id)
     }
 
     /// Allocates a `TypedArray` viewing `buffer`.
@@ -1104,7 +1106,9 @@ fn ab_resize(
     if new_len > max_len {
         return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
     }
+    let old_len = ab.data.len();
     ab.data.resize(new_len, 0);
+    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1136,7 +1140,9 @@ fn sab_grow(
             "New byteLength must be between current byteLength and maxByteLength",
         ));
     }
+    let old_len = ab.data.len();
     ab.data.resize(new_len, 0);
+    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1176,11 +1182,13 @@ fn ab_transfer_impl(
         ab.detached = true;
         (std::mem::take(&mut ab.data), new_len, new_max)
     };
+    let old_len = old_data.len();
     old_data.resize(new_len, 0);
     let dst = heap.alloc_array_buffer(0, new_max, false)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data = old_data;
     }
+    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
     Ok(JsValue::from_obj_id(dst))
 }
 
