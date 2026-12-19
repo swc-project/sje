@@ -1502,6 +1502,11 @@ mod tests {
         assert_eq!(out, "5:true:inner");
 
         let out = run_js(
+            "const log = []; function mk(name) { return { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push(name); return {}; } }; } }; }\nfunction f() { for (const a of mk('A')) { try { for (const b of mk('B')) { try { return; } finally { log.push('f1'); } } } finally { log.push('f2'); } } }\nf(); log.join(',');",
+        );
+        assert_eq!(out, "f1,B,f2,A");
+
+        let out = run_js(
             "function* catcher() { try { yield 1; } catch (e) { yield 'caught:' + e; } }\nconst g = catcher(); [g.next().value, g.throw('err').value, g.next().done].join(',');",
         );
         assert_eq!(out, "1,caught:err,true");
@@ -1626,6 +1631,21 @@ mod tests {
             "let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { n++; throw new Error('x'); } }; } };\n(async () => { try { for await (const x of it) { try { break; } catch (e) { console.log('inner'); } } } catch (e) { console.log('caught:' + n); } })();",
         );
         assert_eq!(out, "caught:1");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { for await (const x of it) { try { break; } finally { log.push('finally'); } } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "finally,close");
+
+        let out = run_js(
+            "const log = []; let i = 0; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: i++ > 1 }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { for await (const x of it) { try { break; } finally { log.push('finally'); continue; } } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "finally,finally");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };\n(async () => { try { for await (const x of it) { try { return; } finally { log.push('inner'); } } } finally { log.push('outer'); } })().then(() => console.log(log.join(',')));",
+        );
+        assert_eq!(out, "inner,close,outer");
 
         let out = run_js(
             "async function* g() { yield 1; }\nconst i = g(); i.return(Promise.resolve(88)).then(r => console.log(r.value + ':' + r.done));",

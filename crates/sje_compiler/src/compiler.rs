@@ -955,6 +955,14 @@ struct UsingScope {
     exclusions: Vec<(u32, u32)>,
 }
 
+/// Compiler state that `emit_abrupt_cleanup` removes while it emits cleanup code
+/// and restores afterwards.
+struct PoppedCleanup<'a, B> {
+    finallies: Vec<FinallyEntry<B>>,
+    unwinds: Vec<ReturnUnwindEntry>,
+    loops: Vec<LoopContext<'a>>,
+}
+
 struct ReturnUnwindEntry {
     ret_reg: u16,
     scope_depth: u32,
@@ -3002,18 +3010,73 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn emit_enclosing_finallies(&mut self, min_loop_depth: usize) -> Result<(), CompileError> {
-        if self
-            .cur()
-            .finally_stack
-            .last()
-            .is_none_or(|top| top.loop_depth < min_loop_depth)
-        {
-            return Ok(());
+    /// Emits the cleanup code for an abrupt completion that leaves the loops at
+    /// `loops[loop_from..]` and the `finally` blocks at loop depth `min_loop_depth`
+    /// or deeper. The cleanup runs innermost first: the `finally` blocks inside a
+    /// loop run before its iterator is closed. With `dispose`, the active `using`
+    /// disposals run after all loops are left and before the remaining `finally`
+    /// blocks.
+    fn emit_abrupt_cleanup(
+        &mut self,
+        loop_from: usize,
+        min_loop_depth: usize,
+        dispose: bool,
+    ) -> Result<(), CompileError> {
+        let mut popped = PoppedCleanup {
+            finallies: Vec::new(),
+            unwinds: Vec::new(),
+            loops: Vec::new(),
+        };
+        let result =
+            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose, &mut popped);
+        let cur = self.cur_mut();
+        cur.loops.extend(popped.loops.into_iter().rev());
+        cur.return_unwind_stack
+            .extend(popped.unwinds.into_iter().rev());
+        cur.finally_stack.extend(popped.finallies.into_iter().rev());
+        result
+    }
+
+    fn emit_abrupt_cleanup_steps(
+        &mut self,
+        loop_from: usize,
+        min_loop_depth: usize,
+        dispose: bool,
+        popped: &mut PoppedCleanup<'a, B>,
+    ) -> Result<(), CompileError> {
+        // Leave each loop with the loop stack of its own nesting level, so that the
+        // `finally` blocks compiled here see only the loops that enclose them.
+        while self.cur().loops.len() > loop_from {
+            let depth = self.cur().loops.len();
+            self.emit_popped_finallies(depth, popped)?;
+            let ctx = self.cur_mut().loops.pop().unwrap();
+            if let Some(close) = ctx.iter_close {
+                self.emit_loop_iter_close(close);
+            }
+            popped.loops.push(ctx);
         }
-        let mut popped_finallies: Vec<FinallyEntry<B>> = Vec::new();
-        let mut popped_unwinds: Vec<ReturnUnwindEntry> = Vec::new();
-        let mut result = Ok(());
+        if !dispose {
+            return self.emit_popped_finallies(min_loop_depth, popped);
+        }
+        self.emit_active_disposals_above(0);
+        let fin_start = self.cur().current_pc();
+        self.emit_popped_finallies(min_loop_depth, popped)?;
+        let fin_end = self.cur().current_pc();
+        if fin_start < fin_end {
+            for scope in &mut self.cur_mut().using_scopes {
+                scope.exclusions.push((fin_start, fin_end));
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits the `finally` blocks at loop depth `min_loop_depth` or deeper,
+    /// innermost first, and moves their entries to `popped`.
+    fn emit_popped_finallies(
+        &mut self,
+        min_loop_depth: usize,
+        popped: &mut PoppedCleanup<'a, B>,
+    ) -> Result<(), CompileError> {
         while self
             .cur()
             .finally_stack
@@ -3024,20 +3087,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if self.cur().is_generator {
                 while let Some(unwind) = self.cur_mut().return_unwind_stack.pop() {
                     let is_finally = unwind.is_finally;
-                    popped_unwinds.push(unwind);
+                    popped.unwinds.push(unwind);
                     if is_finally {
                         break;
                     }
                 }
             }
+            popped.finallies.push(entry);
             let fin_start = self.cur().current_pc();
             self.enter_scope();
             for id in entry.stmts.iter() {
                 let s = self.ast.get_node_in_sub_range(id);
-                if let Err(e) = self.compile_stmt(s) {
-                    result = Err(e);
-                    break;
-                }
+                self.compile_stmt(s)?;
             }
             self.leave_scope();
             let fin_end = self.cur().current_pc();
@@ -3045,18 +3106,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for ex in &mut cur.try_exclusions[entry.try_depth..] {
                 ex.push((fin_start, fin_end));
             }
-            popped_finallies.push(entry);
-            if result.is_err() {
-                break;
-            }
         }
-        for unwind in popped_unwinds.into_iter().rev() {
-            self.cur_mut().return_unwind_stack.push(unwind);
-        }
-        for entry in popped_finallies.into_iter().rev() {
-            self.cur_mut().finally_stack.push(entry);
-        }
-        result
+        Ok(())
     }
 
     fn emit_generator_return_exit(&mut self, ret_reg: u16) {
@@ -3088,39 +3139,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_generator_return_exit(val);
             return Ok(());
         }
-        self.emit_loop_iter_closes(0);
-        self.emit_active_disposals_above(0);
-        let fin_start = self.cur().current_pc();
-        self.emit_enclosing_finallies(0)?;
-        let fin_end = self.cur().current_pc();
-        if fin_start < fin_end {
-            for scope in &mut self.cur_mut().using_scopes {
-                scope.exclusions.push((fin_start, fin_end));
-            }
-        }
+        self.emit_abrupt_cleanup(0, 0, true)?;
         self.cur_mut().emit(Instr::Return { val });
         Ok(())
     }
 
-    /// Closes the iterators of the loops at `loops[from..]`, innermost first.
+    /// Closes the iterator of a loop that control leaves early.
     ///
-    /// The closing code is excluded from the exception handlers inside each closed
-    /// loop, so an error from closing does not close the same iterator again.
-    fn emit_loop_iter_closes(&mut self, from: usize) {
-        for i in (from..self.cur().loops.len()).rev() {
-            let Some(close) = self.cur().loops[i].iter_close else {
-                continue;
-            };
-            let close_start = self.cur().current_pc();
-            if close.is_async {
-                self.emit_async_iterator_close(close.iter);
-            } else {
-                self.cur_mut().emit(Instr::IterClose { iter: close.iter });
-            }
-            let close_end = self.cur().current_pc();
-            for ex in &mut self.cur_mut().try_exclusions[close.try_depth..] {
-                ex.push((close_start, close_end));
-            }
+    /// The closing code is excluded from the exception handlers inside the loop,
+    /// so an error from closing does not close the same iterator again.
+    fn emit_loop_iter_close(&mut self, close: LoopIterClose) {
+        let close_start = self.cur().current_pc();
+        if close.is_async {
+            self.emit_async_iterator_close(close.iter);
+        } else {
+            self.cur_mut().emit(Instr::IterClose { iter: close.iter });
+        }
+        let close_end = self.cur().current_pc();
+        for ex in &mut self.cur_mut().try_exclusions[close.try_depth..] {
+            ex.push((close_start, close_end));
         }
     }
 
@@ -3499,8 +3536,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_loop_iter_closes(idx);
-                    self.emit_enclosing_finallies(idx + 1)?;
+                    self.emit_abrupt_cleanup(idx, idx + 1, false)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
@@ -3523,8 +3559,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_loop_iter_closes(idx + 1);
-                    self.emit_enclosing_finallies(idx + 1)?;
+                    self.emit_abrupt_cleanup(idx + 1, idx + 1, false)?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
