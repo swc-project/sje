@@ -12,53 +12,63 @@ pub enum JsError {
     Runtime { kind: &'static str, message: String },
 }
 
-impl JsError {
-    #[inline]
-    pub fn type_error(message: impl Into<String>) -> Self {
-        Self::Runtime {
-            kind: "TypeError",
-            message: message.into(),
-        }
-    }
+/// Conversion trait routing error message arguments to cold out-of-line
+/// constructors so error call sites do not inline `String::from`.
+pub trait IntoErrorMessage {
+    fn into_js_error(self, kind: &'static str) -> JsError;
+}
 
-    #[inline]
-    pub fn reference_error(message: impl Into<String>) -> Self {
-        Self::Runtime {
-            kind: "ReferenceError",
-            message: message.into(),
-        }
-    }
-
-    #[inline]
-    pub fn range_error(message: impl Into<String>) -> Self {
-        Self::Runtime {
-            kind: "RangeError",
-            message: message.into(),
-        }
-    }
-
-    #[inline]
-    pub fn syntax_error(message: impl Into<String>) -> Self {
-        Self::Runtime {
-            kind: "SyntaxError",
-            message: message.into(),
-        }
-    }
-
-    #[inline]
-    pub fn error(message: impl Into<String>) -> Self {
-        Self::Runtime {
-            kind: "Error",
-            message: message.into(),
-        }
-    }
-
-    #[inline]
-    pub fn runtime(kind: &'static str, message: impl Into<String>) -> Self {
-        Self::Runtime {
+impl IntoErrorMessage for &str {
+    #[cold]
+    #[inline(never)]
+    fn into_js_error(self, kind: &'static str) -> JsError {
+        JsError::Runtime {
             kind,
-            message: message.into(),
+            message: self.to_owned(),
         }
+    }
+}
+
+impl IntoErrorMessage for String {
+    #[cold]
+    #[inline(never)]
+    fn into_js_error(self, kind: &'static str) -> JsError {
+        JsError::Runtime {
+            kind,
+            message: self,
+        }
+    }
+}
+
+impl JsError {
+    #[cold]
+    pub fn type_error(message: impl IntoErrorMessage) -> Self {
+        message.into_js_error("TypeError")
+    }
+
+    #[cold]
+    pub fn reference_error(message: impl IntoErrorMessage) -> Self {
+        message.into_js_error("ReferenceError")
+    }
+
+    #[cold]
+    pub fn range_error(message: impl IntoErrorMessage) -> Self {
+        message.into_js_error("RangeError")
+    }
+
+    #[cold]
+    pub fn syntax_error(message: impl IntoErrorMessage) -> Self {
+        message.into_js_error("SyntaxError")
+    }
+
+    #[cold]
+    pub fn error(message: impl IntoErrorMessage) -> Self {
+        message.into_js_error("Error")
+    }
+
+    #[cold]
+    pub fn runtime(kind: &'static str, message: impl IntoErrorMessage) -> Self {
+        message.into_js_error(kind)
     }
 }
 
