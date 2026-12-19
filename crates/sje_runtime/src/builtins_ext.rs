@@ -2430,6 +2430,69 @@ fn set_is_subset_of(
     ))
 }
 
+/// `GetSetRecord(val)`: returns the size, `has`, and `keys` of a set-like object.
+fn get_set_record(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    val: JsValue,
+) -> JsResult<(f64, JsValue, JsValue)> {
+    if !val.is_object_like() {
+        return Err(JsError::type_error(
+            "Set method argument must be a Set-like object",
+        ));
+    }
+    let k_size = h.intern("size");
+    let raw_size = h.get_property_invoker(inv, val, k_size)?;
+    let num_size = h.to_number_checked(inv, raw_size)?;
+    if num_size.is_nan() {
+        return Err(JsError::type_error("Set-like size must not be NaN"));
+    }
+    let size = num_size.trunc();
+    if size < 0.0 {
+        return Err(JsError::range_error("Set-like size must be non-negative"));
+    }
+    let k_has = h.intern("has");
+    let has_fn = h.get_property_invoker(inv, val, k_has)?;
+    if !h.is_callable_val(has_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a has() method",
+        ));
+    }
+    h.push_gc_root(has_fn);
+    let k_keys = h.intern("keys");
+    let keys_fn = h.get_property_invoker(inv, val, k_keys)?;
+    if !h.is_callable_val(keys_fn) {
+        return Err(JsError::type_error(
+            "Set-like object must have a keys() method",
+        ));
+    }
+    h.push_gc_root(keys_fn);
+    Ok((size, has_fn, keys_fn))
+}
+
+/// Iterates the `keys()` iterator of a set-like object and returns `true` as soon
+/// as `stop(value)` is `true`, closing the iterator.
+fn set_like_keys_any(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    other: JsValue,
+    keys_fn: JsValue,
+    stop: impl Fn(&Heap, JsValue) -> bool,
+) -> JsResult<bool> {
+    let iter = inv.invoke(h, keys_fn, other, &[])?;
+    h.push_gc_root(iter);
+    loop {
+        let (v, done) = h.iterator_step(inv, iter)?;
+        if done {
+            return Ok(false);
+        }
+        if stop(h, v) {
+            h.iterator_close(inv, iter)?;
+            return Ok(true);
+        }
+    }
+}
+
 fn set_is_superset_of(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -2441,10 +2504,18 @@ fn set_is_superset_of(
             "Set.prototype.isSupersetOf requires a Set",
         ));
     };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    Ok(JsValue::from_bool(
-        other.into_iter().all(|v| set_has_elem(h, sid, v)),
-    ))
+    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root_mark = h.temp_roots_mark();
+    let res = (|| -> JsResult<bool> {
+        let (other_size, _, keys_fn) = get_set_record(h, inv, other)?;
+        if (h.get_set(sid).len as f64) < other_size {
+            return Ok(false);
+        }
+        let missing = set_like_keys_any(h, inv, other, keys_fn, |h, v| !set_has_elem(h, sid, v))?;
+        Ok(!missing)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_bool(res?))
 }
 
 fn set_is_disjoint_from(
@@ -2458,10 +2529,30 @@ fn set_is_disjoint_from(
             "Set.prototype.isDisjointFrom requires a Set",
         ));
     };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    Ok(JsValue::from_bool(
-        other.into_iter().all(|v| !set_has_elem(h, sid, v)),
-    ))
+    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root_mark = h.temp_roots_mark();
+    let res = (|| -> JsResult<bool> {
+        let (other_size, has_fn, keys_fn) = get_set_record(h, inv, other)?;
+        if (h.get_set(sid).len as f64) <= other_size {
+            let mut idx = 0;
+            while idx < h.get_set(sid).entries.len() {
+                if let Some(v) = h.get_set(sid).entries[idx] {
+                    let elem_mark = h.push_gc_root(v);
+                    let in_other = inv.invoke(h, has_fn, other, &[v])?;
+                    h.truncate_gc_roots(elem_mark);
+                    if h.to_boolean(in_other) {
+                        return Ok(false);
+                    }
+                }
+                idx += 1;
+            }
+            return Ok(true);
+        }
+        let shared = set_like_keys_any(h, inv, other, keys_fn, |h, v| set_has_elem(h, sid, v))?;
+        Ok(!shared)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_bool(res?))
 }
 
 // ============================================================================
