@@ -161,8 +161,8 @@ impl AotContext {
     pub(crate) unsafe fn refresh_views(&mut self) {
         let heap = unsafe { &*self.heap };
         let vm = unsafe { &*self.vm };
-        self.consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
-        self.str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
+        self.consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
+        self.str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
     }
@@ -667,10 +667,10 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let key = vm.prepared.str_ids[idx];
+        let key = vm.prepared().str_ids()[idx];
         match heap.get_global(key) {
             Some(val) => {
-                vm.prepared.global_cache[idx] = (ver, val);
+                vm.global_cache_mut()[idx] = (ver, val);
                 val.raw_bits()
             }
             None => {
@@ -691,7 +691,7 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
         let vm = (*ctx).vm();
         let idx = name_idx as usize;
         let ver = heap.globals_version;
-        let entry = vm.prepared.global_cache[idx];
+        let entry = vm.prepared().global_cache()[idx];
         if entry.0 == ver {
             return entry.1.raw_bits();
         }
@@ -919,10 +919,11 @@ unsafe fn sje_rt_get_prop_slow(
             let mut ic = ShapeIc::new();
             let res = heap.get_property_ic_invoker(vm, recv, key, &mut ic);
             if res.is_ok() {
+                let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
-                    vm.prepared.ics[pid][ic_i] = ic;
+                    ics[ic_i] = ic;
                 }
-                vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
+                vm_ics[ic_i].update_read(heap, oid, key, &ic);
             }
             (*ctx).refresh_views();
             return (*ctx).finish(res);
@@ -946,7 +947,7 @@ unsafe extern "C" fn sje_rt_get_prop(
         let heap = (*ctx).heap();
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
-            if let Some(val) = vm.prepared.vm_ics[proto_id as usize][ic_idx as usize]
+            if let Some(val) = vm.prepared().vm_ics(proto_id as usize)[ic_idx as usize]
                 .get_proto_prop_fast(heap, oid)
             {
                 return val.raw_bits();
@@ -992,11 +993,12 @@ unsafe fn sje_rt_set_prop_slow(
                 .set_property_ic_invoker(vm, target, key, value, &mut ic)
                 .map(|()| JsValue::UNDEFINED);
             if res.is_ok() {
+                let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
-                    vm.prepared.ics[pid][ic_i] = ic;
+                    ics[ic_i] = ic;
                 }
                 if let Some(from_shape) = pre_state {
-                    vm.prepared.vm_ics[pid][ic_i].update_write(heap, oid, from_shape, key, &ic);
+                    vm_ics[ic_i].update_write(heap, oid, from_shape, key, &ic);
                 }
             }
             (*ctx).refresh_views();
@@ -1025,7 +1027,7 @@ unsafe extern "C" fn sje_rt_set_prop(
         if let Some(oid) = target.as_obj_id() {
             let heap = (*ctx).heap();
             let vm = (*ctx).vm();
-            if vm.prepared.vm_ics[proto_id as usize][ic_idx as usize]
+            if vm.vm_ics_mut(proto_id as usize)[ic_idx as usize]
                 .set_transition_prop_fast(heap, oid, value)
             {
                 return JsValue::UNDEFINED.raw_bits();
@@ -1190,8 +1192,8 @@ unsafe extern "C" fn sje_rt_make_closure(
 ) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
-        let child = &vm.prepared.module.functions[proto_id as usize];
-        let name = vm.prepared.str_ids[child.name_str as usize];
+        let child = &vm.prepared().module().functions[proto_id as usize];
+        let name = vm.prepared().str_ids()[child.name_str as usize];
         let arity = child.arity;
         let is_arrow = child.is_arrow;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
@@ -1495,10 +1497,11 @@ unsafe fn sje_rt_call_method_slow(
             let mut ic = ShapeIc::new();
             match heap.get_property_ic_invoker(vm, recv, key, &mut ic) {
                 Ok(m) => {
+                    let (ics, vm_ics) = vm.ic_slots_mut(pid);
                     if ic.shape_id != IC_UNINITIALIZED {
-                        vm.prepared.ics[pid][ic_i] = ic;
+                        ics[ic_i] = ic;
                     }
-                    vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
+                    vm_ics[ic_i].update_read(heap, oid, key, &ic);
                     m
                 }
                 Err(e) => {
@@ -1537,7 +1540,7 @@ unsafe extern "C" fn sje_rt_call_method(
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
             if let Some(method) =
-                vm.prepared.vm_ics[proto_id as usize][ic_idx as usize].get_prop_fast(heap, oid)
+                vm.prepared().vm_ics(proto_id as usize)[ic_idx as usize].get_prop_fast(heap, oid)
             {
                 if let Some(fid) = method.as_func_id()
                     && let Some(entry) = lookup_native_entry(ctx, fid)

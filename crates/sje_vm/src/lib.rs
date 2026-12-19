@@ -4154,12 +4154,14 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1 && p.last().is_some_and(|i| i.op() == OP_ORIG)
+                    });
             let ops = vm
                 .prepared
                 .packed_code
                 .iter()
-                .map(|code| code.iter().map(|i| i.op()).collect())
+                .map(|code| code[..code.len() - 1].iter().map(|i| i.op()).collect())
                 .collect();
             (ops, aligned)
         };
@@ -4460,7 +4462,10 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1
+                            && p.last().is_some_and(|i| i.op() == crate::packed::OP_ORIG)
+                    });
             (heap.value_to_string(val), aligned)
         };
 
@@ -4571,12 +4576,15 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1
+                            && p.last().is_some_and(|i| i.op() == crate::packed::OP_ORIG)
+                    });
             let ops = vm
                 .prepared
                 .packed_code
                 .iter()
-                .map(|code| code.iter().map(|i| i.op()).collect())
+                .map(|code| code[..code.len() - 1].iter().map(|i| i.op()).collect())
                 .collect();
             (ops, aligned)
         };
@@ -4608,7 +4616,7 @@ mod tests {
                 return_handlers: Vec::new(),
                 code,
             };
-            lower_function(&func, 0, false, &[], 0, StrId(0), StrId(1))
+            lower_function(&func, 0, false, num_regs, 1, &[], 0, StrId(0), StrId(1))
                 .into_iter()
                 .map(|i| i.op())
                 .collect()
@@ -4991,7 +4999,7 @@ mod tests {
                 .prepared
                 .packed_code
                 .iter()
-                .flat_map(|c| c.iter().map(|i| i.op()))
+                .flat_map(|c| c[..c.len() - 1].iter().map(|i| i.op()))
                 .collect();
             let max_regs = vm
                 .prepared
@@ -5327,5 +5335,199 @@ mod tests {
         );
         assert_eq!(out, "40,3889,400");
         assert!(gcs > 0);
+    }
+
+    #[test]
+    fn vm_skip_reg_init_and_sentinel_fetch() {
+        use sje_compiler::{CompiledModule, ExceptionHandler, FunctionProto, Instr};
+
+        let prepare_meta = |src: &str| -> Vec<PreparedFuncMeta> {
+            let module = compile_source(src, "test_reg_init.js").unwrap();
+            let mut heap = Heap::new();
+            let vm = Vm::new(module, &mut heap);
+            vm.prepared.func_meta.clone()
+        };
+
+        let make_proto = |arity: u16,
+                          num_regs: u16,
+                          handlers: Vec<ExceptionHandler>,
+                          code: Vec<Instr>|
+         -> FunctionProto {
+            FunctionProto {
+                name_str: 0,
+                arity,
+                has_rest: false,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+                uses_arguments: false,
+                num_regs,
+                num_local_cells: 0,
+                captured_params: Vec::new(),
+                upvalues: Vec::new(),
+                ic_count: 0,
+                handlers,
+                return_handlers: Vec::new(),
+                code,
+            }
+        };
+
+        let run_proto_with_poison =
+            |callee: FunctionProto, arg: JsValue| -> (PreparedFuncMeta, JsValue) {
+                let poison = make_proto(
+                    0,
+                    6,
+                    Vec::new(),
+                    vec![
+                        Instr::LoadInt { dst: 0, imm: 111 },
+                        Instr::LoadInt { dst: 1, imm: 222 },
+                        Instr::LoadInt { dst: 2, imm: 333 },
+                        Instr::LoadInt { dst: 3, imm: 444 },
+                        Instr::LoadInt { dst: 4, imm: 555 },
+                        Instr::LoadInt { dst: 5, imm: 666 },
+                        Instr::Return { val: 0 },
+                    ],
+                );
+                let entry = make_proto(
+                    0,
+                    3,
+                    Vec::new(),
+                    vec![
+                        Instr::CallKnown {
+                            dst: 0,
+                            proto_id: 1,
+                            args_start: 0,
+                            argc: 0,
+                        },
+                        Instr::LoadConst { dst: 1, idx: 0 },
+                        Instr::CallKnown {
+                            dst: 2,
+                            proto_id: 2,
+                            args_start: 1,
+                            argc: 1,
+                        },
+                        Instr::Return { val: 2 },
+                    ],
+                );
+                let c = match arg.as_i32() {
+                    Some(n) => sje_compiler::ConstValue::Int(n),
+                    None => sje_compiler::ConstValue::Bool(arg == JsValue::TRUE),
+                };
+                let module = CompiledModule {
+                    strings: vec![String::from("f")],
+                    constants: vec![c],
+                    functions: vec![entry, poison, callee],
+                    template_sites: Vec::new(),
+                    module_deps: Vec::new(),
+                };
+                let mut heap = Heap::new();
+                let mut vm = Vm::new(module, &mut heap);
+                let meta = vm.prepared.func_meta[2];
+                let res = vm.run(&mut heap).unwrap();
+                (meta, res)
+            };
+
+        let meta = prepare_meta(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(15);",
+        );
+        assert!(!meta[1].needs_reg_init);
+        assert_eq!(meta[1].init_regs, meta[1].arity);
+
+        let out = run_js(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(20);",
+        );
+        assert_eq!(out, "6765");
+
+        let out = run_js(
+            "function poison() { let a = 1, b = 2, c = 3, d = 4, e = 5; return a + b + c + d + e; }\nfunction opt(a, b, c) { return [a, b, c].map(v => v === undefined ? 'U' : v).join(':'); }\npoison();\nconst f = opt;\n[opt(1), opt(1, 2), opt(), f(9)].join(',');",
+        );
+        assert_eq!(out, "1:U:U,1:2:U,U:U:U,9:U:U");
+
+        let out = run_js(
+            "function poison() { let a = 10, b = 20, c = 30, d = 40; return a + b + c + d; }\nfunction uninit() { let x; return x === undefined; }\nfunction condUninit(flag) { let x; if (flag) { x = 7; } return x === undefined ? 'U' : x; }\nfunction condInit(flag) { let x; if (flag) { x = 7; } else { x = 8; } return x; }\npoison();\n[uninit(), condUninit(false), condUninit(true), condInit(false), condInit(true)].join(',');",
+        );
+        assert_eq!(out, "true,U,7,8,7");
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                Vec::new(),
+                vec![
+                    Instr::JumpIfFalse { cond: 0, target: 2 },
+                    Instr::LoadInt { dst: 1, imm: 99 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::FALSE,
+        );
+        assert!(meta.needs_reg_init);
+        assert_eq!(res, JsValue::UNDEFINED);
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                Vec::new(),
+                vec![
+                    Instr::JumpIfFalse { cond: 0, target: 3 },
+                    Instr::LoadInt { dst: 1, imm: 99 },
+                    Instr::Jump { target: 4 },
+                    Instr::LoadInt { dst: 1, imm: 42 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::FALSE,
+        );
+        assert!(!meta.needs_reg_init);
+        assert_eq!(res, JsValue::from_i32(42));
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                vec![ExceptionHandler {
+                    try_start: 0,
+                    try_end: 2,
+                    catch_pc: 2,
+                    catch_reg: 2,
+                }],
+                vec![
+                    Instr::LoadInt { dst: 1, imm: 5 },
+                    Instr::Return { val: 1 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::TRUE,
+        );
+        assert!(meta.needs_reg_init);
+        assert_eq!(res, JsValue::from_i32(5));
+
+        let (out, gcs) = run_js_gc(
+            "function deepAlloc(n) { const o = { v: n, s: 'n' + n }; if (n <= 0) return o.v; return o.v + deepAlloc(n - 1); }\nfunction shallowNoAlloc(n) { if (n < 2) return n; return shallowNoAlloc(n - 1) + shallowNoAlloc(n - 2); }\nfunction mix(n) { const a = { k: n }; const r = n > 0 ? mix(n - 1) : 0; const b = { m: n + 1 }; return a.k + b.m + r; }\nconst s1 = deepAlloc(45);\nconst s2 = shallowNoAlloc(14);\nconst s3 = mix(35);\nconst s4 = deepAlloc(30);\n[s1, s2, s3, s4].join(',');",
+            2,
+        );
+        assert_eq!(out, "1035,377,1296,465");
+        assert!(gcs > 0);
+
+        let external_gc_out = {
+            let module = compile_source(
+                "function leaveObjects(n) { const a = { x: n }; const b = { y: n + 1 }; return n <= 0 ? a.x + b.y : leaveObjects(n - 1) + a.x; }\nfunction reuseFrames(n) { if (n <= 0) return { v: 1 }.v; const t = reuseFrames(n - 1); return t + ({ v: n }.v); }\nleaveObjects(20) + reuseFrames(20);",
+                "test_external_gc.js",
+            )
+            .unwrap();
+            let mut heap = Heap::new();
+            heap.gc_threshold = 2;
+            let mut vm = Vm::new(module, &mut heap);
+            let first = vm.run(&mut heap).unwrap();
+            heap.collect_garbage(&[]);
+            let second = vm.run(&mut heap).unwrap();
+            format!(
+                "{},{}",
+                heap.value_to_string(first),
+                heap.value_to_string(second)
+            )
+        };
+        assert_eq!(external_gc_out, "422,422");
     }
 }
