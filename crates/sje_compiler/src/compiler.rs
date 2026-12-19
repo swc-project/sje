@@ -3477,6 +3477,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
             // Destructuring binding pattern
             let save = self.cur().next_reg;
+            let locals_before = self.cur().locals.len();
             let val_reg = self.cur_mut().alloc_reg();
             if let Some(expr) = init {
                 self.compile_expr_into(expr, val_reg)?;
@@ -3490,7 +3491,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 true,
                 kind == VariableKind::Var,
             )?;
-            self.cur_mut().next_reg = save;
+            // Keep the registers when the pattern declared new locals, for example in a
+            // `for (let { a } = o; ...)` head, where the bindings are not hoisted.
+            if self.cur().locals.len() == locals_before {
+                self.cur_mut().next_reg = save;
+            }
         }
         Ok(())
     }

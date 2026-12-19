@@ -1061,6 +1061,10 @@ mod tests {
 
         let out = run_js_err_name("let { ...rest } = null;");
         assert_eq!(out, "TypeError");
+        let out = run_js(
+            "let out; for (let { a, b } = { a: 1, b: 2 }; ; ) { out = [String(a), String(b)].join(','); break; }\nout;",
+        );
+        assert_eq!(out, "1,2");
     }
 
     #[test]
