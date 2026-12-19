@@ -1,6 +1,10 @@
 //! Compact deterministic binary serialization for `.sjec` AOT bytecode modules.
 
-use std::{marker::PhantomData, mem::MaybeUninit, ptr};
+use std::{
+    marker::PhantomData,
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr,
+};
 
 use crate::ir::{
     CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
@@ -45,12 +49,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         w.write_packed_u64(FILE_HEADER, HEADER_BYTES);
 
         // String pool
-        w.write_u32(module.strings.len() as u32);
-        for s in &module.strings {
-            let bytes = s.as_bytes();
-            w.write_u32(bytes.len() as u32);
-            w.write_bytes(bytes);
-        }
+        w.write_strings(&module.strings);
 
         // Constant pool
         w.write_u32(module.constants.len() as u32);
@@ -171,22 +170,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         return Err(decode_header_err(&mut cur));
     }
 
-    let str_count = cur.read_u32()? as usize;
-    if cur.rest.len() / 4 < str_count {
-        return Err(DecodeErr::Eof);
-    }
-    let mut strings = Vec::with_capacity(str_count);
-    for _ in 0..str_count {
-        let len = cur.read_u32()? as usize;
-        let slice = cur.read_bytes(len)?;
-        let s = if slice.is_ascii() {
-            // SAFETY: Every byte in `slice` is `< 0x80`, which is valid UTF-8.
-            unsafe { std::str::from_utf8_unchecked(slice) }
-        } else {
-            validate_non_ascii_utf8(slice)?
-        };
-        strings.push(s.to_owned());
-    }
+    let strings = decode_string_pool(&mut cur)?;
 
     let const_count = cur.read_u32()? as usize;
     if cur.rest.len() < const_count {
@@ -288,10 +272,177 @@ fn decode_header_err(cur: &mut Reader<'_>) -> DecodeErr {
     }
 }
 
+fn decode_string_pool(cur: &mut Reader<'_>) -> Result<Vec<String>, DecodeErr> {
+    let str_count = cur.read_u32()? as usize;
+    if str_count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut rem = cur.rest.len();
+    if rem / 4 < str_count {
+        return Err(DecodeErr::Eof);
+    }
+
+    let mut strings = Vec::<String>::with_capacity(str_count);
+    let mut p = cur.rest.as_ptr();
+    let mut dst = strings.as_mut_ptr();
+
+    for i in 0..str_count {
+        let Some(rem_after_len) = rem.checked_sub(4) else {
+            return Err(DecodeErr::Eof);
+        };
+        // SAFETY: `rem >= 4`, so 4 bytes are readable at `p`.
+        let n = u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }) as usize;
+        let Some(next_rem) = rem_after_len.checked_sub(n) else {
+            return Err(DecodeErr::Eof);
+        };
+        rem = next_rem;
+        // SAFETY: `rem_after_len` was valid, so `p.add(4)` stays within `cur.rest`.
+        p = unsafe { p.add(4) };
+
+        let s = if n == 0 {
+            String::new()
+        } else if n <= 16 {
+            let mut buf = ManuallyDrop::new(Vec::<u8>::with_capacity(n));
+            let cap = buf.capacity();
+            let out = buf.as_mut_ptr();
+            // SAFETY: `p..p + n` lies within `cur.rest` and `out..out + n` lies within `buf`'s
+            // spare capacity. Each bucket performs in-bounds overlapping loads and stores covering
+            // `0..n`, and testing bit 7 (`0x80`) of every copied byte guarantees valid ASCII UTF-8.
+            let is_ascii = unsafe {
+                if n >= 8 {
+                    let lo = p.cast::<u64>().read_unaligned();
+                    let hi = p.add(n - 8).cast::<u64>().read_unaligned();
+                    out.cast::<u64>().write_unaligned(lo);
+                    out.add(n - 8).cast::<u64>().write_unaligned(hi);
+                    ((lo | hi) & 0x8080_8080_8080_8080) == 0
+                } else if n >= 4 {
+                    let lo = p.cast::<u32>().read_unaligned();
+                    let hi = p.add(n - 4).cast::<u32>().read_unaligned();
+                    out.cast::<u32>().write_unaligned(lo);
+                    out.add(n - 4).cast::<u32>().write_unaligned(hi);
+                    ((lo | hi) & 0x8080_8080) == 0
+                } else if n >= 2 {
+                    let lo = p.cast::<u16>().read_unaligned();
+                    let hi = p.add(n - 2).cast::<u16>().read_unaligned();
+                    out.cast::<u16>().write_unaligned(lo);
+                    out.add(n - 2).cast::<u16>().write_unaligned(hi);
+                    ((lo | hi) & 0x8080) == 0
+                } else {
+                    let b = p.read();
+                    out.write(b);
+                    (b & 0x80) == 0
+                }
+            };
+            if is_ascii {
+                // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`, and
+                // its first `n` bytes were initialized above and verified ASCII (valid UTF-8).
+                unsafe { String::from_raw_parts(out, n, cap) }
+            } else {
+                // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`, and
+                // its first `n` bytes were initialized above.
+                unsafe { finish_non_ascii_string(out, n, cap)? }
+            }
+        } else {
+            // SAFETY: `rem_after_len >= n`, so `p..p + n` is readable within `cur.rest`.
+            decode_long_string(unsafe { std::slice::from_raw_parts(p, n) })?
+        };
+
+        // SAFETY: `rem_after_len >= n`, so `p.add(n)` stays within `cur.rest`.
+        p = unsafe { p.add(n) };
+        // SAFETY: `i < str_count <= strings.capacity()`, and updating `len` immediately after
+        // writing ensures every initialized `String` is dropped on any later error or unwind.
+        unsafe {
+            dst.write(s);
+            dst = dst.add(1);
+            strings.set_len(i + 1);
+        }
+    }
+
+    // SAFETY: `p` started at `cur.rest.as_ptr()` and advanced by `cur.rest.len() - rem`, so
+    // `p..p + rem` is a valid suffix of `cur.rest`.
+    cur.rest = unsafe { std::slice::from_raw_parts(p, rem) };
+    Ok(strings)
+}
+
 #[cold]
 #[inline(never)]
-fn validate_non_ascii_utf8(slice: &[u8]) -> Result<&str, DecodeErr> {
-    std::str::from_utf8(slice).map_err(|_| DecodeErr::InvalidUtf8)
+unsafe fn finish_non_ascii_string(
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+) -> Result<String, DecodeErr> {
+    // SAFETY: Caller allocated `ptr` via `Vec::with_capacity` with capacity `cap` and initialized
+    // the first `len` bytes.
+    let buf = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+    String::from_utf8(buf).map_err(|_| DecodeErr::InvalidUtf8)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_long_string(slice: &[u8]) -> Result<String, DecodeErr> {
+    let s = if slice.is_ascii() {
+        // SAFETY: Every byte in `slice` is `< 0x80`, which is valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(slice) }
+    } else {
+        std::str::from_utf8(slice).map_err(|_| DecodeErr::InvalidUtf8)?
+    };
+    Ok(s.to_owned())
+}
+
+#[inline(always)]
+unsafe fn encode_string_pool(mut dst: *mut u8, mut strings: &[String]) -> *mut u8 {
+    while let Some((s, rest)) = strings.split_first() {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        if n > 16 {
+            // SAFETY: Caller guarantees `dst` has space for all remaining strings in `strings`.
+            return unsafe { encode_string_pool_long(dst, strings) };
+        }
+        // SAFETY: Caller guarantees `dst` has at least `4 + n` writable bytes for this string.
+        unsafe {
+            dst.cast::<u32>().write_unaligned((n as u32).to_le());
+            dst = dst.add(4);
+            let src = bytes.as_ptr();
+            if n >= 8 {
+                let lo = src.cast::<u64>().read_unaligned();
+                let hi = src.add(n - 8).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(lo);
+                dst.add(n - 8).cast::<u64>().write_unaligned(hi);
+            } else if n >= 4 {
+                let lo = src.cast::<u32>().read_unaligned();
+                let hi = src.add(n - 4).cast::<u32>().read_unaligned();
+                dst.cast::<u32>().write_unaligned(lo);
+                dst.add(n - 4).cast::<u32>().write_unaligned(hi);
+            } else if n >= 2 {
+                let lo = src.cast::<u16>().read_unaligned();
+                let hi = src.add(n - 2).cast::<u16>().read_unaligned();
+                dst.cast::<u16>().write_unaligned(lo);
+                dst.add(n - 2).cast::<u16>().write_unaligned(hi);
+            } else if n == 1 {
+                dst.write(src.read());
+            }
+            dst = dst.add(n);
+        }
+        strings = rest;
+    }
+    dst
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn encode_string_pool_long(mut dst: *mut u8, strings: &[String]) -> *mut u8 {
+    for s in strings {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        // SAFETY: Caller guarantees `dst` has at least `4 + n` writable bytes for every string.
+        unsafe {
+            dst.cast::<u32>().write_unaligned((n as u32).to_le());
+            dst = dst.add(4);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+            dst = dst.add(n);
+        }
+    }
+    dst
 }
 
 type TemplateSitesAndDeps = (Vec<(Vec<u32>, Vec<u32>)>, Vec<ModuleDep>);
@@ -2234,15 +2385,13 @@ impl<'a> BufWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        let n = bytes.len();
+    fn write_strings(&mut self, strings: &[String]) {
+        self.write_u32(strings.len() as u32);
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes,
+        // which includes `4 + s.len()` for every string in `strings`.
+        self.ptr = unsafe { encode_string_pool(self.ptr, strings) };
         #[cfg(debug_assertions)]
-        debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= n as isize);
-        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, n);
-            self.ptr = self.ptr.add(n);
-        }
+        debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= 0);
     }
 
     #[inline(always)]
@@ -4609,5 +4758,161 @@ mod tests {
         for cut in 0..valid.len() {
             assert_eq!(decode_rejection(&valid[..cut]), (Err(DecodeErr::Eof), true));
         }
+    }
+
+    fn module_with_strings(strings: Vec<String>) -> CompiledModule {
+        CompiledModule {
+            strings,
+            constants: vec![ConstValue::Int(42), ConstValue::Str(0)],
+            functions: vec![empty_tables_function(vec![Instr::Return { val: 0 }])],
+            template_sites: Vec::new(),
+            module_deps: Vec::new(),
+        }
+    }
+
+    fn module_with_raw_string_pool(count: u32, entries: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for entry in entries {
+            bytes.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(entry);
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    fn module_with_bad_byte_at(len: usize, bad_pos: usize) -> Vec<u8> {
+        let mut raw = vec![b'a'; len];
+        raw[bad_pos] = 0x80;
+        module_with_raw_string_pool(1, &[&raw])
+    }
+
+    #[test]
+    fn string_pool_roundtrip_and_boundaries() {
+        let empty_pool = module_with_strings(Vec::new());
+        assert_module_roundtrip(&empty_pool);
+
+        // ASCII lengths 0..=20 (covers empty, 1, 2..=3, 4..=7, 8..=16, and >16 long fallback)
+        for len in 0..=20 {
+            let s: String = (0..len)
+                .map(|i| char::from(b'a' + (i as u8 % 26)))
+                .collect();
+            let module = module_with_strings(vec![s]);
+            assert_module_roundtrip(&module);
+        }
+
+        // Multi-byte UTF-8 across every byte length 2..=20, with non-ASCII at start and end
+        for len in 2..=20 {
+            let prefix_non_ascii = format!("é{}", "x".repeat(len - 2));
+            assert_eq!(prefix_non_ascii.len(), len);
+            assert_module_roundtrip(&module_with_strings(vec![prefix_non_ascii]));
+
+            let suffix_non_ascii = format!("{}é", "x".repeat(len - 2));
+            assert_eq!(suffix_non_ascii.len(), len);
+            assert_module_roundtrip(&module_with_strings(vec![suffix_non_ascii]));
+        }
+
+        let multi_byte_pool = module_with_strings(vec![
+            String::new(),
+            "a".to_owned(),
+            "é".to_owned(),
+            "€".to_owned(),
+            "😀".to_owned(),
+            "a€b".to_owned(),
+            "é€😀".to_owned(),
+            "ab😀cd".to_owned(),
+            "한글테스트".to_owned(),
+            "0123456789abcdef".to_owned(),
+            "0123456789abcdefg".to_owned(),
+            "short_after_long".to_owned(),
+            "x".to_owned(),
+            "😀😀😀😀😀".to_owned(),
+            "tail".to_owned(),
+        ]);
+        assert_module_roundtrip(&multi_byte_pool);
+
+        // Long string first forces immediate transition into `encode_string_pool_long`
+        let long_first_pool = module_with_strings(vec![
+            "0123456789abcdef_long".to_owned(),
+            String::new(),
+            "a".to_owned(),
+            "bc".to_owned(),
+            "defg".to_owned(),
+            "hijklmno".to_owned(),
+            "é€😀".to_owned(),
+        ]);
+        assert_module_roundtrip(&long_first_pool);
+    }
+
+    #[test]
+    fn string_pool_rejects_invalid_and_truncated_inputs() {
+        // Invalid UTF-8 byte at every position across all short-string length buckets (1..=16) and >16
+        for len in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20] {
+            for pos in [0, len / 2, len - 1] {
+                let res = decode_rejection(&module_with_bad_byte_at(len, pos));
+                assert_eq!(res, (Err(DecodeErr::InvalidUtf8), true));
+            }
+        }
+
+        // Mid-pool invalid UTF-8 after valid short ASCII and UTF-8 strings (tests drop safety)
+        let mid_bad_short = module_with_raw_string_pool(3, &[b"ok", "é€".as_bytes(), b"abc\xff"]);
+        assert_eq!(
+            decode_rejection(&mid_bad_short),
+            (Err(DecodeErr::InvalidUtf8), true)
+        );
+
+        let mid_bad_long =
+            module_with_raw_string_pool(3, &[b"ok", "😀".as_bytes(), b"0123456789abcdef\xfeextra"]);
+        assert_eq!(
+            decode_rejection(&mid_bad_long),
+            (Err(DecodeErr::InvalidUtf8), true)
+        );
+
+        // Corrupt huge str_count must return EOF without OOMing
+        let mut huge_count = module_header_prefix();
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_rejection(&huge_count), (Err(DecodeErr::Eof), true));
+
+        // Truncated str_count header
+        let mut trunc_count = module_header_prefix();
+        trunc_count.extend_from_slice(&[1, 0]);
+        assert_eq!(decode_rejection(&trunc_count), (Err(DecodeErr::Eof), true));
+
+        // Mid-pool truncated length prefix (< 4 bytes left for entry 2)
+        let mut mid_trunc_len = module_header_prefix();
+        mid_trunc_len.extend_from_slice(&3u32.to_le_bytes());
+        mid_trunc_len.extend_from_slice(&2u32.to_le_bytes());
+        mid_trunc_len.extend_from_slice(b"hi");
+        mid_trunc_len.extend_from_slice(&4u32.to_le_bytes());
+        mid_trunc_len.extend_from_slice("😀".as_bytes());
+        mid_trunc_len.extend_from_slice(&[5, 0]);
+        assert_eq!(
+            decode_rejection(&mid_trunc_len),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Mid-pool truncated string payload (declared length exceeds remaining bytes)
+        let mut mid_trunc_payload = module_header_prefix();
+        mid_trunc_payload.extend_from_slice(&2u32.to_le_bytes());
+        mid_trunc_payload.extend_from_slice(&5u32.to_le_bytes());
+        mid_trunc_payload.extend_from_slice(b"hello");
+        mid_trunc_payload.extend_from_slice(&12u32.to_le_bytes());
+        mid_trunc_payload.extend_from_slice(b"short");
+        assert_eq!(
+            decode_rejection(&mid_trunc_payload),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Mid-pool huge u32::MAX string length must return EOF without OOMing
+        let mut mid_huge_len = module_header_prefix();
+        mid_huge_len.extend_from_slice(&2u32.to_le_bytes());
+        mid_huge_len.extend_from_slice(&4u32.to_le_bytes());
+        mid_huge_len.extend_from_slice(b"good");
+        mid_huge_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        mid_huge_len.extend_from_slice(b"abcd");
+        assert_eq!(decode_rejection(&mid_huge_len), (Err(DecodeErr::Eof), true));
     }
 }
