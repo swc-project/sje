@@ -1069,6 +1069,105 @@ mod tests {
     }
 
     #[test]
+    fn destructuring_binding_patterns() {
+        let out = run_js("function f([...{ length }]) { return length; }\nf([1, 2, 3]);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f({ a, b }) { return [a, b].join(','); }\nf({ a: 1, b: 2 });");
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "function f({ w: { x, z } }) { return [x, z].join(','); }\nf({ w: { x: 1, z: 7 } });",
+        );
+        assert_eq!(out, "1,7");
+
+        let out = run_js("function f([a = 1, b = 2]) { return [a, b].join(','); }\nf([]);");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("let [fn = function () {}] = [];\nfn.name;");
+        assert_eq!(out, "fn");
+
+        let out = run_js_err_name("function f({}) {}\nf(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("let {} = undefined;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("({} = null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function f({ a, ...rest }) { return JSON.stringify(rest); }\nf({ a: 1, b: 2, c: 3 });",
+        );
+        assert_eq!(out, r#"{"b":2,"c":3}"#);
+
+        let out =
+            run_js("var rest; ({ x: rest, ...rest } = { x: 1, y: 2 });\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"y":2}"#);
+
+        let out = run_js(
+            "let k = 'b'; let { [k]: b, ...rest } = { a: 1, b: 2 };\n[b, JSON.stringify(rest)].join(',');",
+        );
+        assert_eq!(out, r#"2,{"a":1}"#);
+
+        let out = run_js(
+            "let { 1: one, ...rest } = { 1: 'x', 2: 'y' };\n[one, JSON.stringify(rest)].join(',');",
+        );
+        assert_eq!(out, r#"x,{"2":"y"}"#);
+
+        let out = run_js(
+            "let n = 0; let { a, ...rest } = { get a() { n++; }, b: 1 };\n[n, rest.b].join(',');",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "let o = {}; Object.defineProperty(o, 'h', { value: 1 }); let { ...rest } = o;\n'h' in rest;",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js("let s = Symbol(); let { ...rest } = { [s]: 1 };\nrest[s];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let { ...rest } = 'ab';\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"0":"a","1":"b"}"#);
+
+        let out = run_js("let { 0: a, ...rest } = [5, 6];\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"1":6}"#);
+
+        let out =
+            run_js("let { x, ...rest } = new Proxy({ x: 1, y: 2 }, {});\nJSON.stringify(rest);");
+        assert_eq!(out, r#"{"y":2}"#);
+
+        let out = run_js_err_name("let { ...rest } = null;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let src = { a: 1 }; let dst = {}; ({ ...dst[(src.b = 2, 'rest')] } = src);\nJSON.stringify(dst.rest);",
+        );
+        assert_eq!(out, r#"{"a":1,"b":2}"#);
+
+        let out = run_js(
+            "let log = []; let src = { get a() { log.push('get'); return 1; } }; let dst = {}; ({ ...dst[(log.push('key'), 'r')] } = src);\n[log.join(','), dst.r.a].join(';');",
+        );
+        assert_eq!(out, "key,get;1");
+
+        let out = run_js(
+            "let src = { a: 1 }; let dst = {}; let d2 = dst; ({ ...dst.r } = { get g() { dst = {}; return 0; } });\n[typeof d2.r, typeof dst.r].join(',');",
+        );
+        assert_eq!(out, "object,undefined");
+
+        let out = run_js(
+            "class C { #r; m(src) { ({ ...this.#r } = src); return JSON.stringify(this.#r); } }\nnew C().m({ a: 1 });",
+        );
+        assert_eq!(out, r#"{"a":1}"#);
+
+        let out = run_js(
+            "let out; for (let { a, b } = { a: 1, b: 2 }; ; ) { out = [String(a), String(b)].join(','); break; }\nout;",
+        );
+        assert_eq!(out, "1,2");
+    }
+
+    #[test]
     fn classes_private_fields_and_semantics() {
         let out = run_js(
             "class Base { #secret = 10; constructor(x) { this.x = x; } getSecret() { return this.#secret; } static check(o) { return #secret in o; } greet() { return 'hi:' + this.x; } }\nclass Sub extends Base { static tag = 'S'; static { Sub.tag += '!'; } constructor(x, y) { super(x); this.y = y; } greet() { return super.greet() + '+' + this.y; } }\nconst s = new Sub(2, 3); [s.greet(), s.getSecret(), Base.check(s), Base.check({}), Sub.tag, s instanceof Base, s instanceof Sub].join(',');",

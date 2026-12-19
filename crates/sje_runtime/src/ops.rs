@@ -1325,6 +1325,84 @@ impl Heap {
         res
     }
 
+    /// Copies own enumerable properties from `src_val` onto the new ordinary object
+    /// `dst_oid` per ECMA-262 `CopyDataProperties(dst, src, excluded)`, skipping the
+    /// keys in `excluded`.
+    ///
+    /// This creates the rest object of an object destructuring pattern. Unlike
+    /// [`Heap::copy_data_properties`], it also reads proxies, arrays, functions, and
+    /// strings, and it never reads an excluded property.
+    pub fn copy_data_properties_excluding(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        dst_oid: ObjId,
+        src_val: JsValue,
+        excluded: &[PropKey],
+    ) -> JsResult<()> {
+        if src_val.is_nullish() {
+            return Ok(());
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(JsValue::from_obj_id(dst_oid));
+        self.push_temp_root(src_val);
+        let res = (|| -> JsResult<()> {
+            let plain_oid = src_val.as_obj_id().filter(|&oid| !self.is_proxy_obj(oid));
+            let keys = if let Some(oid) = src_val.as_obj_id()
+                && self.is_proxy_obj(oid)
+            {
+                self.proxy_own_keys(invoker, oid)?
+            } else if src_val.is_string() {
+                let len = self.get_property_invoker(invoker, src_val, self.well_known.length)?;
+                let len = self.to_number(len) as usize;
+                (0..len)
+                    .map(|i| PropKey::Str(self.intern(&i.to_string())))
+                    .collect()
+            } else {
+                self.ordinary_own_keys(src_val)?
+            };
+            for &key in &keys {
+                self.push_temp_root(match key {
+                    PropKey::Str(s) => JsValue::from_str_id(s),
+                    PropKey::Sym(s) => JsValue::from_sym_id(s),
+                });
+            }
+            let k_enum = self.intern("enumerable");
+            for key in keys {
+                if excluded.contains(&key) {
+                    continue;
+                }
+                let enumerable = if let Some(oid) = plain_oid {
+                    self.get_own_prop_attrs(oid, key)
+                        .is_some_and(|a| a.enumerable)
+                } else if src_val.is_string() {
+                    // Only the index keys are listed; they are enumerable.
+                    true
+                } else {
+                    let desc = self.get_own_property_descriptor_val(invoker, src_val, key)?;
+                    if desc.is_undefined() {
+                        false
+                    } else {
+                        let is_enum = self.get_property_invoker(invoker, desc, k_enum)?;
+                        self.to_boolean(is_enum)
+                    }
+                };
+                if !enumerable {
+                    continue;
+                }
+                let v = self.get_prop_key_invoker(invoker, src_val, key)?;
+                match key {
+                    PropKey::Str(s) => self.set_object_prop(dst_oid, s, v),
+                    PropKey::Sym(s) => {
+                        self.set_object_symbol_prop(dst_oid, s, v);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
     /// Unified property read for string or symbol keys with accessor getter support.
     pub fn get_prop_key_invoker(
         &mut self,
