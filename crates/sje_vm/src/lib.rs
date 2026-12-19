@@ -2044,6 +2044,54 @@ mod tests {
     }
 
     #[test]
+    fn regexp_prototype_accessors() {
+        assert_eq!(run_js("Object.keys(/a/gimsuy).length"), "0");
+
+        assert_eq!(
+            run_js("Object.getOwnPropertyNames(/a/g).join()"),
+            "lastIndex"
+        );
+
+        assert_eq!(
+            run_js("typeof Object.getOwnPropertyDescriptor(RegExp.prototype, 'global').get"),
+            "function"
+        );
+
+        assert_eq!(run_js("/a/dgimsuy.flags"), "dgimsuy");
+
+        assert_eq!(
+            run_js(
+                "Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call({ global: 1, sticky: 'x' })"
+            ),
+            "gy"
+        );
+
+        assert_eq!(run_js("String(RegExp.prototype.global)"), "undefined");
+
+        assert_eq!(run_js("RegExp.prototype.source"), "(?:)");
+
+        assert_eq!(run_js("new RegExp('').source"), "(?:)");
+
+        assert_eq!(run_js("new RegExp('a/b[/]').source"), "a\\/b[/]");
+
+        assert_eq!(run_js("new RegExp('\\n').source"), "\\n");
+
+        assert_eq!(
+            run_js_err("Object.getOwnPropertyDescriptor(RegExp.prototype, 'global').get.call({})"),
+            "TypeError"
+        );
+
+        assert_eq!(run_js("RegExp[Symbol.species] === RegExp"), "true");
+
+        assert_eq!(
+            run_js(
+                "const d = Object.getOwnPropertyDescriptor(/a/, 'lastIndex'); [d.writable, d.enumerable, d.configurable].join()"
+            ),
+            "true,false,false"
+        );
+    }
+
+    #[test]
     fn regexp_matching_and_string_methods() {
         assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
 
