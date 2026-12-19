@@ -1080,6 +1080,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sje_embed"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sje_compiler",
+ "sje_runtime",
+ "sje_value",
+ "sje_vm",
+]
+
+[[package]]
 name = "sje_malloc"
 version = "0.0.0"
 dependencies = [
