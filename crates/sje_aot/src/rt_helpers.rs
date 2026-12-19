@@ -82,6 +82,20 @@ unsafe fn with_native_root<R>(ctx: *mut AotContext, val: JsValue, f: impl FnOnce
     f()
 }
 
+/// Stack-passed `(data, cap)` pair updated in place by `sje_rt_local_buf_grow`
+/// for unboxed `i32` + local dense-array twins.
+#[repr(C)]
+pub(crate) struct LocalBufState {
+    pub data: *mut u8,
+    pub cap: usize,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(LocalBufState, data) == 0);
+    assert!(core::mem::offset_of!(LocalBufState, cap) == core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<LocalBufState>() == 2 * core::mem::size_of::<usize>());
+};
+
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
@@ -200,6 +214,8 @@ define_runtime_symbols!(
     sje_rt_new_object,
     sje_rt_new_array,
     sje_rt_array_push,
+    sje_rt_local_buf_grow,
+    sje_rt_local_buf_free,
     sje_rt_array_spread,
     sje_rt_object_spread,
     sje_rt_get_prop,
@@ -667,6 +683,55 @@ unsafe extern "C" fn sje_rt_array_push(ctx: *mut AotContext, arr: u64, val: u64)
             heap.sync_array_view(aid);
         }
     }
+}
+
+/// Grows a native twin's non-escaping local dense array buffer (`elem_size` in `{1, 4}`).
+/// Returns `1` on success or `0` if capacity cannot grow within `i32::MAX` (deopt).
+unsafe extern "C" fn sje_rt_local_buf_grow(state: *mut LocalBufState, elem_size: u32) -> u64 {
+    let elem_size = elem_size as usize;
+    debug_assert!(elem_size == 1 || elem_size == 4);
+    let st = unsafe { &mut *state };
+    let old_cap = st.cap;
+    if old_cap >= i32::MAX as usize {
+        return 0;
+    }
+    let new_cap = if old_cap == 0 {
+        16usize
+    } else {
+        old_cap.saturating_mul(2).min(i32::MAX as usize)
+    };
+    let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+        return 0;
+    };
+    let Ok(new_layout) = std::alloc::Layout::from_size_align(new_bytes, elem_size) else {
+        return 0;
+    };
+    let new_ptr = if old_cap == 0 {
+        unsafe { std::alloc::alloc(new_layout) }
+    } else {
+        let old_bytes = old_cap * elem_size;
+        let old_layout =
+            unsafe { std::alloc::Layout::from_size_align_unchecked(old_bytes, elem_size) };
+        unsafe { std::alloc::realloc(st.data, old_layout, new_bytes) }
+    };
+    if new_ptr.is_null() {
+        std::alloc::handle_alloc_error(new_layout);
+    }
+    st.data = new_ptr;
+    st.cap = new_cap;
+    1
+}
+
+/// Frees a native twin's non-escaping local dense array buffer.
+unsafe extern "C" fn sje_rt_local_buf_free(data: *mut u8, cap: usize, elem_size: u32) {
+    if cap == 0 || data.is_null() {
+        return;
+    }
+    let elem_size = elem_size as usize;
+    debug_assert!(elem_size == 1 || elem_size == 4);
+    let bytes = cap * elem_size;
+    let layout = unsafe { std::alloc::Layout::from_size_align_unchecked(bytes, elem_size) };
+    unsafe { std::alloc::dealloc(data, layout) };
 }
 
 unsafe extern "C" fn sje_rt_array_spread(ctx: *mut AotContext, arr: u64, src: u64) -> u64 {
