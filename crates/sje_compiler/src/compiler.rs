@@ -4310,6 +4310,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let len_reg = self.cur_mut().alloc_reg();
         let item_reg = self.cur_mut().alloc_reg();
 
+        // Annex B.3.5: `for (var x = init in obj)` assigns `init` before `obj` is evaluated.
+        let left = fin.left(self.ast);
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(left)
+            && let Some(first) = vd.declarators(self.ast).iter().next()
+            && let decl = self.ast.get_node_in_sub_range(first)
+            && let Some(init) = decl.init(self.ast)
+        {
+            let fn_name = self.binding_target_fn_name(decl.id(self.ast));
+            self.compile_named_expr_into(init, item_reg, fn_name)?;
+            self.bind_for_left(left, item_reg)?;
+        }
+
         self.compile_expr_into(fin.right(self.ast), obj_reg)?;
         self.cur_mut().emit(Instr::ObjectKeys {
             dst: keys_reg,

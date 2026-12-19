@@ -968,6 +968,12 @@ mod tests {
         let out = run_js("var x = 1;\n{ var x; }\nx;");
         assert_eq!(out, "1");
 
+        let out = run_js("function f() { for (var a = 0 in {}); return a; }\nf();");
+        assert_eq!(out, "0");
+
+        let out = run_js("function f() { var s; for (var a = 1 in s = a, {}); return s; }\nf();");
+        assert_eq!(out, "1");
+
         let out =
             run_js("const x = 1; let err = ''; try { x = 2; } catch (e) { err = e.name; }\nerr;");
         assert_eq!(out, "TypeError");
