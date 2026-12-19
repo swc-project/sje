@@ -8029,6 +8029,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         (None, None) => None,
                     };
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
+                    // A method, getter, or setter uses the object as its [[HomeObject]], so that
+                    // `super` in its body refers to the prototype of the object. Only a function
+                    // that reads a `super` property observes its [[HomeObject]].
+                    if (p.method(self.ast) || kind != PropertyKind::Init)
+                        && self.closure_uses_super_property(val_reg)
+                    {
+                        self.cur_mut().emit(Instr::SetHomeObject {
+                            func: val_reg,
+                            home: dst,
+                        });
+                    }
                     if kind == PropertyKind::Get || kind == PropertyKind::Set {
                         let key_reg = match (key_reg, static_key) {
                             (Some(key_reg), _) => key_reg,
@@ -8070,6 +8081,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(())
+    }
+
+    /// Returns `true` if the closure that the current function last created in `reg` reads a
+    /// `super` property, directly or through a nested arrow function.
+    fn closure_uses_super_property(&self, reg: u16) -> bool {
+        fn uses_super(functions: &[FunctionProto], proto_id: u32) -> bool {
+            functions[proto_id as usize]
+                .code
+                .iter()
+                .any(|instr| match *instr {
+                    Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+                    Instr::MakeClosure { proto_id, .. } => {
+                        functions[proto_id as usize].is_arrow && uses_super(functions, proto_id)
+                    }
+                    _ => false,
+                })
+        }
+        self.cur()
+            .code
+            .iter()
+            .rev()
+            .find_map(|instr| match *instr {
+                Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
+                _ => None,
+            })
+            .is_some_and(|proto_id| uses_super(&self.functions, proto_id))
     }
 
     fn static_property_key_name(&self, key: PropertyKey<B>) -> Option<Cow<'a, str>> {

@@ -557,6 +557,12 @@ mod tests {
         assert_eq!(vm, "5,,undefined");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both(
+            "const p = { v: 'p' };\nconst o = { m() { return () => super.v; } };\nObject.setPrototypeOf(o, p);\no.m()();",
+        );
+        assert_eq!(vm, "p");
+        assert_eq!(vm, aot);
+
         // Layer 3 iterators, generators, Promise, and async/await parity
         let (vm, aot) = run_both(
             "function* g() { yield 1; yield 2; yield 3; }\nasync function run() { const s = Iterator.from(g()).map(x => x * 10).reduce((a, b) => a + b, 0); return await Promise.resolve(s); }\nrun().then(v => console.log(v));",

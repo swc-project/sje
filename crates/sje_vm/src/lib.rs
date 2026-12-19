@@ -1421,6 +1421,39 @@ mod tests {
     }
 
     #[test]
+    fn object_method_super_properties() {
+        let out = run_js(
+            "const p = { m() { return 'p' + this.v; } };\nconst o = { v: 1, m() { return super.m(); } };\nObject.setPrototypeOf(o, p);\no.m();",
+        );
+        assert_eq!(out, "p1");
+
+        let out = run_js(
+            "const p = { get g() { return this.v; } };\nconst o = { v: 2, get g() { return super.g; } };\nObject.setPrototypeOf(o, p);\no.g;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "const p = { x: 3 };\nconst o = { m() { return () => super['x']; } };\nObject.setPrototypeOf(o, p);\no.m()();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "const p = { x: 4 };\nconst o = { *g() { yield super.x; } };\nObject.setPrototypeOf(o, p);\no.g().next().value;",
+        );
+        assert_eq!(out, "4");
+
+        let out = run_js_err_name(
+            "const o = { m() { return super.x; } };\nObject.setPrototypeOf(o, null);\no.m();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { static s() { return super.call === Function.prototype.call; } }\nA.s();",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn class_element_descriptors() {
         let out = class_element_attrs("m() {}", "C.prototype", "'m'");
         assert_eq!(out, "true,false,true,undefined,undefined");
