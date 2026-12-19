@@ -1588,6 +1588,48 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_regexp_syntax() {
+        let out = run_js("/\u{1F600}(a)\\1/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\u{1F600}(?<n>a)\\k<n>/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\b(\\w+) \\2\\b/.test('the the')");
+        assert_eq!(out, "false");
+
+        let out = run_js("/\\1(b)/.test('b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\12-\\14]/.test('\\x0b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\101\\8/.test('A8')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\c1/.test('\\\\c1')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c1]/.test('\\x11')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c*]/.test('c')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\cJ/.test('\\n')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\k<a>/.test('k<a>')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/(?<a>x)\\k<a>/.test('xx')");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new RegExp('\\\\c1', 'u');");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",
