@@ -5726,6 +5726,11 @@ mod tests {
         assert_eq!(out, "true,false,0 length");
 
         let out = run_js(
+            "const a = Object.freeze([1]); [Object.seal(a) === a, Object.isFrozen(a), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,1");
+
+        let out = run_js(
             "const m = new Map(); m.a = 1; Object.seal(m); [Object.isExtensible(m), Object.isSealed(m), Object.isFrozen(m), delete m.a, Reflect.set(m, 'b', 1)].join()",
         );
         assert_eq!(out, "false,true,false,false,false");

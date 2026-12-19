@@ -1556,11 +1556,17 @@ impl Heap {
             }
             return Ok(true);
         }
-        if let Some(aid) = target.as_arr_id()
-            && frozen
-        {
-            self.array_freeze(aid);
-            return Ok(true);
+        if let Some(aid) = target.as_arr_id() {
+            // A frozen array already satisfies both levels, and its elements
+            // reject every redefinition, so sealing it must not reach the
+            // generic descriptor loop below.
+            if self.get_array(aid).frozen {
+                return Ok(true);
+            }
+            if frozen {
+                self.array_freeze(aid);
+                return Ok(true);
+            }
         }
         if !target.is_object_like() {
             return Ok(false);
