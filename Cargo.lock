@@ -1077,6 +1077,7 @@ dependencies = [
  "swc_next_ecma_ast",
  "swc_next_ecma_parser",
  "swc_next_ecma_semantic",
+ "swc_next_type_strip",
 ]
 
 [[package]]
@@ -1218,6 +1219,18 @@ name = "swc_next_simd"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8de9d95fcba0d324dd9221fee1ed506d16b67d172d59f38515a5e9c07f3b6825"
+
+[[package]]
+name = "swc_next_type_strip"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0323f646a5782f5670cae14b28b0f02ddaf2e4d8055c5c19cac5820bc5fbc73b"
+dependencies = [
+ "swc_next_allocator",
+ "swc_next_ecma_ast",
+ "swc_next_ecma_parser",
+ "swc_next_simd",
+]
 
 [[package]]
 name = "syn"

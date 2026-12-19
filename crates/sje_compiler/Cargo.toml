@@ -16,3 +16,4 @@ swc_next_allocator     = { workspace = true }
 swc_next_ecma_ast      = { workspace = true }
 swc_next_ecma_parser   = { workspace = true }
 swc_next_ecma_semantic = { workspace = true }
+swc_next_type_strip    = { workspace = true }

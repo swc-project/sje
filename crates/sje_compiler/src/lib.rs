@@ -8,7 +8,7 @@ mod source;
 
 pub use source::{CompileDiagnostic, FunctionSource, SourcePosition};
 
-pub use compiler::{CompileError, compile_module_source, compile_source};
+pub use compiler::{CompileError, compile_module_source, compile_source, is_typescript_path};
 pub use ir::{
     CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
     UpvalueDesc,
@@ -87,6 +87,112 @@ mod tests {
         for (a, b) in esm_decoded.functions.iter().zip(esm.functions.iter()) {
             assert_eq!(a.code, b.code);
         }
+    }
+
+    fn ts(source: &str) -> Result<CompiledModule, CompileError> {
+        compile_module_source(source, "input.ts")
+    }
+
+    #[test]
+    fn typescript_erasure() {
+        let module = ts("import type { Config } from './missing.ts'").unwrap();
+        assert!(module.module_deps.is_empty());
+
+        let module = ts("export type { Config } from './missing.ts'").unwrap();
+        assert!(module.module_deps.is_empty());
+
+        let module = ts("import { type T, value } from './lib.mts'").unwrap();
+        assert_eq!(module.module_deps.len(), 1);
+        assert_eq!(
+            module.strings[module.module_deps[0].spec as usize],
+            "./lib.mts"
+        );
+        assert!(!module.strings.iter().any(|s| s == "T"));
+
+        let module = ts("export const id = <T>(value: T): T => value!").unwrap();
+        assert_eq!(module.functions.last().unwrap().arity, 1);
+
+        let module = ts("export default (42 as const) satisfies number").unwrap();
+        assert!(module.is_es_module());
+        assert!(
+            decode_module(&encode_module(&module))
+                .unwrap()
+                .is_es_module()
+        );
+
+        let module = compile_source("'<module_init>'", "input.js").unwrap();
+        assert!(
+            !decode_module(&encode_module(&module))
+                .unwrap()
+                .is_es_module()
+        );
+    }
+
+    #[test]
+    fn typescript_files() {
+        let source = "export const value: number = 1";
+        assert!(compile_module_source(source, "input.mts").is_ok());
+        assert!(compile_module_source(source, "input.mjs").is_err());
+        assert!(compile_module_source(source, "input.js").is_err());
+
+        assert!(compile_module_source("declare let x: number", "input.d.ts").is_err());
+        assert!(compile_module_source("export {}", "input.d.mts").is_err());
+        assert!(compile_module_source("export {}", "input.tsx").is_err());
+        assert!(compile_module_source("export {}", "input.cts").is_err());
+    }
+
+    #[test]
+    fn typescript_positions() {
+        let source = "let x: '한😀';\nlet x: number;";
+        let err = ts(source).unwrap_err();
+        let span = &err.diagnostics[0].span;
+        assert_eq!(&source[span.start as usize..span.end as usize], "x");
+        assert_eq!(
+            err.diagnostics[0].position,
+            SourcePosition { line: 2, column: 5 }
+        );
+
+        let module = ts("export function f(x: '한😀') { return x + 1 }").unwrap();
+        let decoded = decode_module(&encode_module(&module)).unwrap();
+        let f = &decoded.functions[1];
+        let source = f.source.as_ref().unwrap();
+        assert_eq!(&*source.filename, "input.ts");
+        let pc = f
+            .code
+            .iter()
+            .position(|i| matches!(i, Instr::AddIntImm { .. }))
+            .unwrap();
+        assert_eq!(
+            source.positions[pc],
+            SourcePosition {
+                line: 1,
+                column: 38
+            }
+        );
+    }
+
+    #[test]
+    fn typescript_errors() {
+        let err = ts("// config\r\n/*😀*/ enum Mode { Dev }").unwrap_err();
+        assert!(err.to_string().contains("input.ts:2:8"));
+        assert!(err.message.contains("enum"));
+
+        let err = ts("interface Options {\n  mode: ;\n}").unwrap_err();
+        assert!(err.to_string().contains("input.ts:2:"));
+
+        assert!(ts("namespace M { export const x = 1 }").is_err());
+
+        assert!(ts("class C { constructor(public x: number) {} }").is_err());
+
+        assert!(ts("import x = require('x')").is_err());
+
+        assert!(ts("export = 1").is_err());
+
+        assert!(ts("const x = <number>1").is_err());
+
+        assert!(ts("@sealed class C {}").is_err());
+
+        assert!(ts("export default '@scope/name'").is_ok());
     }
 
     #[test]

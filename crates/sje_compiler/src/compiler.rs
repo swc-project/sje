@@ -1,5 +1,9 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
+mod typescript;
+
+pub use typescript::is_typescript_path;
+
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 
@@ -29,8 +33,27 @@ pub fn compile_source(source: &str, filename: &str) -> Result<CompiledModule, Co
 /// Parses, semantically checks, compiles, and optimizes an ECMAScript module
 /// (supporting `import`/`export`, live bindings, `import.meta`, dynamic `import()`,
 /// JSON import attributes, and top-level `await`) into a [`CompiledModule`].
+///
+/// For `.ts` and `.mts` modules, SWC Next removes erasable types without
+/// type checking. Use explicit `type` imports and exports for type bindings.
 pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
+    if is_typescript_path(filename) {
+        return typescript::compile(source, filename);
+    }
     compile_with_source_type(source, filename, SourceType::Module)
+}
+
+// The entry name survives .sjec serialization even for modules without imports.
+const MODULE_INIT: &str = "<module_init>";
+
+impl CompiledModule {
+    /// Returns whether the entry must run through ES module instantiation.
+    pub fn is_es_module(&self) -> bool {
+        self.functions
+            .first()
+            .and_then(|entry| self.strings.get(entry.name_str as usize))
+            .is_some_and(|name| name == MODULE_INIT)
+    }
 }
 
 /// Maximum retained arena capacity for the thread-local parser allocator.
@@ -1122,7 +1145,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_program(&mut self, program: Program<B>) -> Result<(), CompileError> {
-        let main_name = self.intern_str("<main>");
+        let main_name = self.intern_str(if self.is_module {
+            MODULE_INIT
+        } else {
+            "<main>"
+        });
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
         let builder = self.push_builder(main_name, 0, false, false, true);
