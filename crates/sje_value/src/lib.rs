@@ -128,13 +128,27 @@ mod tests {
 
     #[test]
     fn i32_stack_formatting() {
+        fn exact_i32_str(n: i32) -> String {
+            let len = i32_decimal_len(n);
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 12];
+            write_i32_exact(n, &mut raw[..len]);
+            let bytes: Vec<u8> = raw[..len]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            String::from_utf8(bytes).unwrap()
+        }
+
         let mut buf = [0u8; 12];
 
         assert_eq!(format_i32_buf(0, &mut buf), "0");
         assert_eq!(format_js_i32(0), "0");
+        assert_eq!(exact_i32_str(0), "0");
 
         assert_eq!(format_i32_buf(1, &mut buf), "1");
         assert_eq!(format_i32_buf(-1, &mut buf), "-1");
+        assert_eq!(exact_i32_str(1), "1");
+        assert_eq!(exact_i32_str(-1), "-1");
 
         assert_eq!(format_i32_buf(9, &mut buf), "9");
         assert_eq!(format_i32_buf(-9, &mut buf), "-9");
@@ -145,15 +159,66 @@ mod tests {
         assert_eq!(format_i32_buf(100, &mut buf), "100");
         assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
+        for n in [
+            9,
+            -9,
+            10,
+            -10,
+            99,
+            -99,
+            100,
+            -100,
+            999,
+            -999,
+            1_000,
+            -1_000,
+            9_999,
+            -9_999,
+            10_000,
+            -10_000,
+            999_999,
+            -999_999,
+            1_000_000,
+            -1_000_000,
+            999_999_999,
+            -999_999_999,
+            1_000_000_000,
+            -1_000_000_000,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(i32_decimal_len(n), expected.len());
+            assert_eq!(exact_i32_str(n), expected);
+        }
+
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
 
         assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
         assert_eq!(format_js_i32(i32::MAX), "2147483647");
+        assert_eq!(exact_i32_str(i32::MAX), "2147483647");
 
         assert_eq!(format_i32_buf(i32::MIN + 1, &mut buf), "-2147483647");
         assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
+        assert_eq!(exact_i32_str(i32::MIN), "-2147483648");
+
+        let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#AbCdEfGhIjKlMnOpQrStUvWxY";
+        for len in [0usize, 1, 15, 16, 31, 32, 63, 64] {
+            simd_str::to_ascii_lowercase_into(&sample[..len], &mut into_buf[..len]);
+            let got: Vec<u8> = into_buf[..len]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            assert_eq!(got, simd_str::to_ascii_lowercase(&sample[..len]));
+
+            simd_str::to_ascii_uppercase_into(&sample[..len], &mut into_buf[..len]);
+            let got: Vec<u8> = into_buf[..len]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            assert_eq!(got, simd_str::to_ascii_uppercase(&sample[..len]));
+        }
     }
 
     #[test]

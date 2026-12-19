@@ -799,6 +799,73 @@ const DEC_DIGITS_LUT: &[u8; 200] = b"\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
 
+/// Returns the exact base-10 ASCII byte length of `n` (`1..=11`).
+#[inline(always)]
+pub fn i32_decimal_len(n: i32) -> usize {
+    let neg = usize::from(n < 0);
+    let v = n.unsigned_abs();
+    let digits = if v < 10 {
+        1
+    } else if v < 100 {
+        2
+    } else if v < 1_000 {
+        3
+    } else if v < 10_000 {
+        4
+    } else if v < 100_000 {
+        5
+    } else if v < 1_000_000 {
+        6
+    } else if v < 10_000_000 {
+        7
+    } else if v < 100_000_000 {
+        8
+    } else if v < 1_000_000_000 {
+        9
+    } else {
+        10
+    };
+    neg + digits
+}
+
+/// Writes the base-10 ASCII representation of `n` directly into `out`, which
+/// must have exact length `i32_decimal_len(n)`.
+#[inline(always)]
+pub fn write_i32_exact(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
+    let mut pos = out.len();
+    debug_assert_eq!(pos, i32_decimal_len(n));
+    let mut mag = n.unsigned_abs();
+    let ptr = out.as_mut_ptr().cast::<u8>();
+
+    // SAFETY: `pos == i32_decimal_len(n)` guarantees every decrement stays in `0..out.len()`
+    // and every LUT index `rem..rem + 2` is in `0..200`.
+    unsafe {
+        while mag >= 100 {
+            let rem = ((mag % 100) * 2) as usize;
+            mag /= 100;
+            pos -= 2;
+            *ptr.add(pos) = *DEC_DIGITS_LUT.get_unchecked(rem);
+            *ptr.add(pos + 1) = *DEC_DIGITS_LUT.get_unchecked(rem + 1);
+        }
+
+        if mag < 10 {
+            pos -= 1;
+            *ptr.add(pos) = b'0' + (mag as u8);
+        } else {
+            let rem = (mag * 2) as usize;
+            pos -= 2;
+            *ptr.add(pos) = *DEC_DIGITS_LUT.get_unchecked(rem);
+            *ptr.add(pos + 1) = *DEC_DIGITS_LUT.get_unchecked(rem + 1);
+        }
+
+        if n < 0 {
+            pos -= 1;
+            *ptr.add(pos) = b'-';
+        }
+    }
+    debug_assert_eq!(pos, 0);
+}
+
 /// Formats an `i32` into a caller-provided stack buffer in base 10 without allocating.
 #[inline]
 pub fn format_i32_buf(n: i32, buf: &mut [u8; 12]) -> &str {

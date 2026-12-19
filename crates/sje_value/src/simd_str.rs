@@ -244,7 +244,8 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     dispatch!(level(), simd => find_bytes_simd(simd, haystack, needle))
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn verify_bits(
     haystack: &[u8],
     needle: &[u8],
@@ -503,6 +504,21 @@ unsafe fn write_vec_uninit<S: Simd>(v: S::u8s, dst: *mut MaybeUninit<u8>) {
     }
 }
 
+/// Converts ASCII uppercase bytes (`A..=Z`) to lowercase into `out`.
+///
+/// Panics if `input.len() != out.len()`.
+#[inline]
+pub fn to_ascii_lowercase_into(input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
+    if input.len() < 16 {
+        for (&b, dst) in input.iter().zip(out.iter_mut()) {
+            dst.write(b.to_ascii_lowercase());
+        }
+        return;
+    }
+    dispatch!(level(), simd => to_ascii_lowercase_simd(simd, input, out));
+}
+
 /// Converts ASCII uppercase bytes (`A..=Z`) to lowercase in bulk.
 pub fn to_ascii_lowercase(input: &[u8]) -> Vec<u8> {
     if input.len() < 16 {
@@ -595,6 +611,21 @@ fn to_ascii_lowercase_simd<S: Simd>(simd: S, input: &[u8], out: &mut [MaybeUnini
             dst_ptr = dst_ptr.add(1);
         }
     }
+}
+
+/// Converts ASCII lowercase bytes (`a..=z`) to uppercase into `out`.
+///
+/// Panics if `input.len() != out.len()`.
+#[inline]
+pub fn to_ascii_uppercase_into(input: &[u8], out: &mut [MaybeUninit<u8>]) {
+    assert_eq!(input.len(), out.len());
+    if input.len() < 16 {
+        for (&b, dst) in input.iter().zip(out.iter_mut()) {
+            dst.write(b.to_ascii_uppercase());
+        }
+        return;
+    }
+    dispatch!(level(), simd => to_ascii_uppercase_simd(simd, input, out));
 }
 
 /// Converts ASCII lowercase bytes (`a..=z`) to uppercase in bulk.

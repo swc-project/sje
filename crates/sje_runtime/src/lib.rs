@@ -230,8 +230,8 @@ mod tests {
         let dead_str = heap.alloc_string("non-interned-weakmap-dead-string".to_string());
         let live_bi = heap.alloc_bigint(BigInt::from(9_007_199_254_740_993i64));
         let dead_bi = heap.alloc_bigint(BigInt::from(12_345_678_901_234_567i64));
-        assert!(!heap.get_string(live_str).interned);
-        assert!(!heap.get_string(dead_str).interned);
+        assert!(!heap.get_string(live_str).is_interned());
+        assert!(!heap.get_string(dead_str).is_interned());
         let wm_str = alloc_weak_map(&mut heap);
         let wm_bi = alloc_weak_map(&mut heap);
         weak_map_set(&mut heap, wm_str, live_key, JsValue::from_str_id(live_str));
@@ -494,7 +494,7 @@ mod tests {
             &[JsValue::from_str_id(dash)],
         );
         assert_eq!(single_str, hello);
-        assert!(heap.get_string(single_str).is_ascii);
+        assert!(heap.get_string(single_str).is_ascii());
 
         let single_null = call_array_join(&mut heap, vec![JsValue::NULL], &[]);
         assert_eq!(single_null, heap.well_known.empty);
@@ -507,7 +507,7 @@ mod tests {
 
         let single_int = call_array_join(&mut heap, vec![JsValue::from_i32(i32::MIN)], &[]);
         assert_eq!(heap.get_str(single_int), "-2147483648");
-        assert!(heap.get_string(single_int).is_ascii);
+        assert!(heap.get_string(single_int).is_ascii());
 
         let ints = call_array_join(
             &mut heap,
@@ -521,7 +521,7 @@ mod tests {
             &[],
         );
         assert_eq!(heap.get_str(ints), "0,-1,42,-2147483648,2147483647");
-        assert!(heap.get_string(ints).is_ascii);
+        assert!(heap.get_string(ints).is_ascii());
 
         let with_holes = call_array_join(
             &mut heap,
@@ -536,7 +536,7 @@ mod tests {
             &[],
         );
         assert_eq!(heap.get_str(with_holes), "hello,,,,false,1.5");
-        assert!(heap.get_string(with_holes).is_ascii);
+        assert!(heap.get_string(with_holes).is_ascii());
 
         let empty_str = JsValue::from_str_id(heap.well_known.empty);
         let all_nullish_empty_sep = call_array_join(
@@ -554,7 +554,7 @@ mod tests {
             &[JsValue::from_str_id(sep_pipe)],
         );
         assert_eq!(heap.get_str(custom_sep), "hello | world");
-        assert!(heap.get_string(custom_sep).is_ascii);
+        assert!(heap.get_string(custom_sep).is_ascii());
 
         let undef_sep = call_array_join(
             &mut heap,
@@ -576,7 +576,7 @@ mod tests {
             &[JsValue::from_str_id(dash)],
         );
         assert_eq!(heap.get_str(non_ascii_sep), "hello—world");
-        assert!(!heap.get_string(non_ascii_sep).is_ascii);
+        assert!(!heap.get_string(non_ascii_sep).is_ascii());
 
         let cafe = heap.alloc_string("café".to_owned());
         let non_ascii_elem = call_array_join(
@@ -585,7 +585,7 @@ mod tests {
             &[],
         );
         assert_eq!(heap.get_str(non_ascii_elem), "hello,café");
-        assert!(!heap.get_string(non_ascii_elem).is_ascii);
+        assert!(!heap.get_string(non_ascii_elem).is_ascii());
 
         let all_empty_strs = call_array_join(
             &mut heap,
@@ -597,7 +597,7 @@ mod tests {
         let all_empty_with_comma =
             call_array_join(&mut heap, vec![empty_str, empty_str, empty_str], &[]);
         assert_eq!(heap.get_str(all_empty_with_comma), ",,");
-        assert!(heap.get_string(all_empty_with_comma).is_ascii);
+        assert!(heap.get_string(all_empty_with_comma).is_ascii());
 
         let str_empty_sep = call_array_join(
             &mut heap,
@@ -609,7 +609,7 @@ mod tests {
             &[empty_str],
         );
         assert_eq!(heap.get_str(str_empty_sep), "helloworld");
-        assert!(heap.get_string(str_empty_sep).is_ascii);
+        assert!(heap.get_string(str_empty_sep).is_ascii());
 
         let non_ascii_empty_sep = call_array_join(
             &mut heap,
@@ -617,7 +617,7 @@ mod tests {
             &[empty_str],
         );
         assert_eq!(heap.get_str(non_ascii_empty_sep), "caféworld");
-        assert!(!heap.get_string(non_ascii_empty_sep).is_ascii);
+        assert!(!heap.get_string(non_ascii_empty_sep).is_ascii());
 
         let multi_with_empty = call_array_join(
             &mut heap,
@@ -629,7 +629,7 @@ mod tests {
             &[JsValue::from_str_id(dash)],
         );
         assert_eq!(heap.get_str(multi_with_empty), "hello——café");
-        assert!(!heap.get_string(multi_with_empty).is_ascii);
+        assert!(!heap.get_string(multi_with_empty).is_ascii());
 
         let mixed_empty_sep = call_array_join(
             &mut heap,
@@ -643,7 +643,7 @@ mod tests {
             &[empty_str],
         );
         assert_eq!(heap.get_str(mixed_empty_sep), "hello42true");
-        assert!(heap.get_string(mixed_empty_sep).is_ascii);
+        assert!(heap.get_string(mixed_empty_sep).is_ascii());
     }
 
     #[test]
@@ -665,7 +665,7 @@ mod tests {
         assert_eq!(long_parts.len(), 64);
         assert_eq!(heap.get_str(long_parts[0]), "token-0");
         assert_eq!(heap.get_str(long_parts[63]), "token-63");
-        assert!(heap.get_string(long_parts[0]).is_ascii);
+        assert!(heap.get_string(long_parts[0]).is_ascii());
 
         let limit_zero = call_string_split(&mut heap, short, &[comma, JsValue::ZERO]).unwrap();
         assert!(limit_zero.is_empty());
@@ -733,9 +733,9 @@ mod tests {
             strs_of(&heap, &utf8_by_ascii),
             vec!["café", "world", "über—end"]
         );
-        assert!(!heap.get_string(utf8_by_ascii[0]).is_ascii);
-        assert!(heap.get_string(utf8_by_ascii[1]).is_ascii);
-        assert!(!heap.get_string(utf8_by_ascii[2]).is_ascii);
+        assert!(!heap.get_string(utf8_by_ascii[0]).is_ascii());
+        assert!(heap.get_string(utf8_by_ascii[1]).is_ascii());
+        assert!(!heap.get_string(utf8_by_ascii[2]).is_ascii());
 
         let em_dash = JsValue::from_str_id(heap.alloc_string("—".to_owned()));
         let utf8_by_utf8 = call_string_split(&mut heap, utf8_hay, &[em_dash]).unwrap();
@@ -743,8 +743,8 @@ mod tests {
             strs_of(&heap, &utf8_by_utf8),
             vec!["café,world,über", "end"]
         );
-        assert!(!heap.get_string(utf8_by_utf8[0]).is_ascii);
-        assert!(heap.get_string(utf8_by_utf8[1]).is_ascii);
+        assert!(!heap.get_string(utf8_by_utf8[0]).is_ascii());
+        assert!(heap.get_string(utf8_by_utf8[1]).is_ascii());
 
         let utf8_sample = JsValue::from_str_id(heap.alloc_string("aé😀".to_owned()));
         let utf8_chars = call_string_split(&mut heap, utf8_sample, &[empty_str]).unwrap();
@@ -802,7 +802,7 @@ mod tests {
         );
         assert!(
             heap.get_string(short_many_parts[319].as_str_id().unwrap())
-                .is_ascii
+                .is_ascii()
         );
         assert_eq!(
             heap.alloc_since_gc,
@@ -876,9 +876,9 @@ mod tests {
         let b = heap.alloc_string("item42".to_string());
         let interned = heap.intern("item42");
         assert_ne!(a, b);
-        assert!(!heap.get_string(a).interned);
-        assert!(!heap.get_string(b).interned);
-        assert!(heap.get_string(interned).interned);
+        assert!(!heap.get_string(a).is_interned());
+        assert!(!heap.get_string(b).is_interned());
+        assert!(heap.get_string(interned).is_interned());
         assert!(heap.strings_eq(a, b));
         assert!(heap.strings_eq(a, interned));
         assert!(!heap.strings_eq(a, heap.well_known.empty));
@@ -889,7 +889,7 @@ mod tests {
         let fresh_dyn = heap.alloc_string("freshKey".to_string());
         let promoted = heap.to_property_key(JsValue::from_str_id(fresh_dyn));
         assert_eq!(promoted, fresh_dyn);
-        assert!(heap.get_string(promoted).interned);
+        assert!(heap.get_string(promoted).is_interned());
         assert_eq!(heap.intern("freshKey"), promoted);
 
         let num_key = heap.to_property_key(JsValue::from_i32(-7));
@@ -961,8 +961,8 @@ mod tests {
             JsValue::from_i32(42),
         );
         assert_eq!(heap.get_str(sid), "item42");
-        assert!(heap.get_string(sid).is_ascii);
-        assert!(!heap.get_string(sid).interned);
+        assert!(heap.get_string(sid).is_ascii());
+        assert!(!heap.get_string(sid).is_interned());
 
         let sid = add_str(
             &mut heap,
@@ -970,7 +970,7 @@ mod tests {
             JsValue::from_i32(i32::MIN),
         );
         assert_eq!(heap.get_str(sid), "café-2147483648");
-        assert!(!heap.get_string(sid).is_ascii);
+        assert!(!heap.get_string(sid).is_ascii());
 
         let sid = add_str(
             &mut heap,
@@ -978,7 +978,7 @@ mod tests {
             JsValue::from_str_id(prefix),
         );
         assert_eq!(heap.get_str(sid), "-123item");
-        assert!(heap.get_string(sid).is_ascii);
+        assert!(heap.get_string(sid).is_ascii());
 
         let sid = add_str(
             &mut heap,
@@ -1000,7 +1000,7 @@ mod tests {
             JsValue::from_str_id(utf8),
         );
         assert_eq!(heap.get_str(sid), "itemcafé");
-        assert!(!heap.get_string(sid).is_ascii);
+        assert!(!heap.get_string(sid).is_ascii());
 
         let sid = add_str(
             &mut heap,
@@ -1008,15 +1008,15 @@ mod tests {
             JsValue::from_str_id(prefix),
         );
         assert_eq!(heap.get_str(sid), "itemitem");
-        assert!(heap.get_string(sid).is_ascii);
+        assert!(heap.get_string(sid).is_ascii());
 
         let sid = add_str(&mut heap, JsValue::from_str_id(empty), JsValue::from_i32(0));
         assert_eq!(heap.get_str(sid), "0");
-        assert!(heap.get_string(sid).is_ascii);
+        assert!(heap.get_string(sid).is_ascii());
 
         let sid = add_str(&mut heap, JsValue::from_i32(7), JsValue::from_str_id(utf8));
         assert_eq!(heap.get_str(sid), "7café");
-        assert!(!heap.get_string(sid).is_ascii);
+        assert!(!heap.get_string(sid).is_ascii());
 
         let sym = JsValue::from_sym_id(heap.alloc_symbol(Some(prefix)));
         let sym_err = heap.add_checked(&mut NoopInvoker, JsValue::from_str_id(prefix), sym);
@@ -1579,5 +1579,193 @@ mod tests {
         )
         .unwrap();
         assert_eq!(match_index(&mut reuse_heap, r2_gu), 6);
+    }
+
+    #[test]
+    fn string_arena_gc_compaction_and_edge_cases() {
+        fn call_str_method(
+            heap: &mut Heap,
+            method: &str,
+            this_val: JsValue,
+            args: &[JsValue],
+        ) -> JsResult<JsValue> {
+            let key = heap.intern(method);
+            let nid = *heap.string_methods.get(&key).expect("string method");
+            let func = heap.native_fn(nid).func;
+            let mut invoker = NoopInvoker;
+            func(heap, &mut invoker, this_val, args)
+        }
+
+        // Verify `copy_short_nonoverlapping` across every length from 0 to 64.
+        let src: Vec<u8> = (0u8..64).map(|i| b'a' + (i % 26)).collect();
+        for len in 0..=64 {
+            let mut dst = vec![0xFFu8; len + 4];
+            unsafe {
+                heap::copy_short_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), len);
+            }
+            assert_eq!(&dst[..len], &src[..len]);
+            assert_eq!(&dst[len..], &[0xFFu8; 4]);
+        }
+
+        // Multi-chunk arena allocation, full reclamation, and sparse compaction.
+        let mut heap = Heap::new();
+        let prefix = heap.intern("token-");
+        let mut invoker = NoopInvoker;
+        let mut survivors = Vec::new();
+        for i in 0..20_000i32 {
+            let v = heap
+                .add_checked(
+                    &mut invoker,
+                    JsValue::from_str_id(prefix),
+                    JsValue::from_i32(i),
+                )
+                .unwrap();
+            if i == 0 || i == 7_000 || i == 14_000 || i == 19_999 {
+                survivors.push((i, v));
+            }
+        }
+        assert!(heap.string_arena_active_chunks() >= 3);
+
+        let roots: Vec<JsValue> = survivors.iter().map(|&(_, v)| v).collect();
+        heap.collect_garbage(&roots);
+        assert!(heap.string_arena_active_chunks() <= 2);
+        for &(i, v) in &survivors {
+            let sid = v.as_str_id().unwrap();
+            assert_eq!(heap.get_str(sid), format!("token-{i}"));
+            assert!(heap.get_string(sid).is_ascii());
+        }
+
+        // Dropping all arena roots resets or frees all chunks down to the current one.
+        heap.collect_garbage(&[]);
+        assert!(heap.string_arena_active_chunks() <= 1);
+
+        // Promoting an arena string to interned keeps it pinned across GC.
+        let dyn_arena = heap.alloc_str("arena-promoted-key");
+        let promoted = heap.intern_str_id(dyn_arena);
+        assert_eq!(promoted, dyn_arena);
+        assert!(heap.get_string(promoted).is_interned());
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.get_str(promoted), "arena-promoted-key");
+
+        // Long (> 256 byte) concat, case conversion, split (mixed arena + owned), and join.
+        let long_prefix = heap.alloc_string("a".repeat(300));
+        let long_concat = heap
+            .add_checked(
+                &mut invoker,
+                JsValue::from_str_id(long_prefix),
+                JsValue::from_i32(-42),
+            )
+            .unwrap()
+            .as_str_id()
+            .unwrap();
+        assert_eq!(heap.get_str(long_concat), format!("{}-42", "a".repeat(300)));
+        assert!(heap.get_string(long_concat).is_ascii());
+
+        let long_i32_concat = heap
+            .add_checked(
+                &mut invoker,
+                JsValue::from_i32(i32::MIN),
+                JsValue::from_str_id(long_prefix),
+            )
+            .unwrap()
+            .as_str_id()
+            .unwrap();
+        assert_eq!(
+            heap.get_str(long_i32_concat),
+            format!("-2147483648{}", "a".repeat(300))
+        );
+
+        let short_mixed = JsValue::from_str_id(heap.alloc_str("HeLLo-123"));
+        let short_up = call_str_method(&mut heap, "toUpperCase", short_mixed, &[])
+            .unwrap()
+            .as_str_id()
+            .unwrap();
+        assert_eq!(heap.get_str(short_up), "HELLO-123");
+        let short_lo = call_str_method(
+            &mut heap,
+            "toLowerCase",
+            JsValue::from_str_id(short_up),
+            &[],
+        )
+        .unwrap()
+        .as_str_id()
+        .unwrap();
+        assert_eq!(heap.get_str(short_lo), "hello-123");
+
+        let long_up = call_str_method(
+            &mut heap,
+            "toUpperCase",
+            JsValue::from_str_id(long_prefix),
+            &[],
+        )
+        .unwrap()
+        .as_str_id()
+        .unwrap();
+        assert_eq!(heap.get_str(long_up), "A".repeat(300));
+        let long_lo = call_str_method(&mut heap, "toLowerCase", JsValue::from_str_id(long_up), &[])
+            .unwrap()
+            .as_str_id()
+            .unwrap();
+        assert_eq!(heap.get_str(long_lo), "a".repeat(300));
+
+        let mixed_split_src = heap.alloc_string(format!("short,{},tail", "x".repeat(300)));
+        let comma = JsValue::from_str_id(heap.intern(","));
+        let mixed_parts =
+            call_string_split(&mut heap, JsValue::from_str_id(mixed_split_src), &[comma]).unwrap();
+        assert_eq!(mixed_parts.len(), 3);
+        assert_eq!(heap.get_str(mixed_parts[0]), "short");
+        assert_eq!(heap.get_str(mixed_parts[1]), "x".repeat(300));
+        assert_eq!(heap.get_str(mixed_parts[2]), "tail");
+
+        let joined_long = call_array_join(
+            &mut heap,
+            mixed_parts
+                .iter()
+                .map(|&id| JsValue::from_str_id(id))
+                .collect(),
+            &[comma],
+        );
+        assert_eq!(
+            heap.get_str(joined_long),
+            format!("short,{},tail", "x".repeat(300))
+        );
+
+        // `indexOf` fast path (`argc == 1`) and `fromIndex` / non-ASCII edge cases.
+        let hay = JsValue::from_str_id(heap.alloc_str("token-0,token-1,token-2"));
+        let needle_hit = JsValue::from_str_id(heap.alloc_str("token-2"));
+        let needle_miss = JsValue::from_str_id(heap.alloc_str("token-9"));
+        let empty = JsValue::from_str_id(heap.well_known.empty);
+        assert_eq!(
+            call_str_method(&mut heap, "indexOf", hay, &[needle_hit]).unwrap(),
+            JsValue::from_i32(16)
+        );
+        assert_eq!(
+            call_str_method(&mut heap, "indexOf", hay, &[needle_miss]).unwrap(),
+            JsValue::from_i32(-1)
+        );
+        assert_eq!(
+            call_str_method(&mut heap, "indexOf", hay, &[empty]).unwrap(),
+            JsValue::from_i32(0)
+        );
+        assert_eq!(
+            call_str_method(&mut heap, "indexOf", hay, &[empty, JsValue::from_i32(999)]).unwrap(),
+            JsValue::from_i32(23)
+        );
+        assert_eq!(
+            call_str_method(
+                &mut heap,
+                "indexOf",
+                hay,
+                &[needle_hit, JsValue::from_i32(-10)]
+            )
+            .unwrap(),
+            JsValue::from_i32(16)
+        );
+        let utf8_hay = JsValue::from_str_id(heap.alloc_str("café-token"));
+        let utf8_needle = JsValue::from_str_id(heap.alloc_str("token"));
+        assert_eq!(
+            call_str_method(&mut heap, "indexOf", utf8_hay, &[utf8_needle]).unwrap(),
+            JsValue::from_i32(5)
+        );
     }
 }
