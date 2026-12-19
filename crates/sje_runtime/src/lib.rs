@@ -1438,6 +1438,9 @@ mod tests {
         assert!(regexp_matches(r"^\p{ASCII}$", "iv", "\u{017F}"));
         assert!(!regexp_matches(r"^\P{ASCII}$", "iv", "\u{212A}"));
 
+        assert!(!regexp_matches(r"^\p{ASCII}$", "iu", "\u{0131}"));
+        assert!(regexp_matches(r"^\P{ASCII}$", "iv", "\u{0131}"));
+
         assert!(regexp_matches(r"^\p{L}$", "", "p{L}"));
     }
 

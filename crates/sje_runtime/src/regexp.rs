@@ -3186,41 +3186,22 @@ fn strings_equal(a: &[u32], b: &[u32], ignore_case: bool) -> bool {
             .all(|(&x, &y)| x == y || (ignore_case && simple_fold(x) == simple_fold(y)))
 }
 
-/// Approximates simple case folding as the lowercase of the uppercase of `ch`.
+/// Returns the simple case folding (`scf`) of `ch`.
 fn simple_fold(ch: u32) -> u32 {
-    let single = |mut it: std::char::ToLowercase| {
-        let c = it.next()?;
-        it.next().is_none().then_some(c)
-    };
-    char::from_u32(ch)
-        .and_then(|c| {
-            let mut upper = c.to_uppercase();
-            let u = upper.next()?;
-            if upper.next().is_some() {
-                return None;
-            }
-            single(u.to_lowercase())
-        })
-        .map_or(ch, u32::from)
+    let table = unicode_tables::SIMPLE_CASE_FOLDING;
+    table
+        .binary_search_by_key(&ch, |&(c, _)| c)
+        .map_or(ch, |i| table[i].1)
 }
 
-/// Returns `ch` and the code points that differ from it only by simple case mapping.
-fn case_variants(ch: u32) -> impl Iterator<Item = u32> {
-    fn single(mut it: impl Iterator<Item = char>) -> Option<char> {
-        let c = it.next()?;
-        it.next().is_none().then_some(c)
-    }
-    let c = char::from_u32(ch);
-    let lower = c.and_then(|c| single(c.to_lowercase()));
-    let upper = c.and_then(|c| single(c.to_uppercase()));
-    let lower_of_upper = upper.and_then(|c| single(c.to_lowercase()));
-    let upper_of_lower = lower.and_then(|c| single(c.to_uppercase()));
-    std::iter::once(ch).chain(
-        [lower, upper, lower_of_upper, upper_of_lower]
-            .into_iter()
-            .flatten()
-            .map(u32::from),
-    )
+/// Returns the code points whose simple case folding equals that of `ch`. The result
+/// includes `ch`.
+fn case_fold_class(ch: u32) -> impl Iterator<Item = u32> {
+    let folded = simple_fold(ch);
+    let table = unicode_tables::SIMPLE_CASE_FOLDING_SOURCES;
+    let start = table.partition_point(|&(f, _)| f < folded);
+    let len = table[start..].partition_point(|&(f, _)| f == folded);
+    std::iter::once(folded).chain(table[start..start + len].iter().map(|&(_, c)| c))
 }
 
 fn match_unicode_property(
@@ -3234,11 +3215,11 @@ fn match_unicode_property(
         return set.contains(ch) != negated;
     }
     if negated && !unicode_sets {
-        // `u` flag: the complement is not case-closed, so match when any case variant
-        // of `ch` is outside the set.
-        return case_variants(ch).any(|c| !set.contains(c));
+        // `u` flag: the complement is not closed under case folding, so match when a
+        // code point that folds like `ch` is outside the set.
+        return case_fold_class(ch).any(|c| !set.contains(c));
     }
-    case_variants(ch).any(|c| set.contains(c)) != negated
+    case_fold_class(ch).any(|c| set.contains(c)) != negated
 }
 
 // ============================================================================
