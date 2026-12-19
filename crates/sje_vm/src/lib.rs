@@ -6223,60 +6223,53 @@ mod tests {
 
     #[test]
     fn temporal_year_month_and_month_day() {
-        let out = run_js(
-            "Temporal.PlainYearMonth.from('2019-12-15').toString({ calendarName: 'always' })",
-        );
+        const ALIASES: &str = "const YM = Temporal.PlainYearMonth, MD = Temporal.PlainMonthDay;";
+        let run = |src: &str| run_js(&format!("{ALIASES} {src}"));
+        let run_err = |src: &str| run_js_err_name(&format!("{ALIASES} {src}"));
+
+        let out = run("YM.from('2019-12-15').toString({ calendarName: 'always' })");
         assert_eq!(out, "2019-12-01[u-ca=iso8601]");
 
-        let out =
-            run_js("Temporal.PlainYearMonth.from({ year: 2020, monthCode: 'M02' }).daysInMonth");
+        let out = run("YM.from({ year: 2020, monthCode: 'M02' }).daysInMonth");
         assert_eq!(out, "29");
 
-        let out = run_js("Temporal.PlainYearMonth.from('2019-11').add({ months: 3 }).toString()");
+        let out = run("YM.from('2019-11').add({ months: 3 }).toString()");
         assert_eq!(out, "2020-02");
 
-        let out = run_js(
-            "Temporal.PlainYearMonth.from('2019-11').until('2021-02', { largestUnit: 'year' }).toString()",
-        );
+        let out = run("YM.from('2019-11').until('2021-02', { largestUnit: 'year' }).toString()");
         assert_eq!(out, "P1Y3M");
 
-        let out =
-            run_js("Temporal.PlainYearMonth.from('2020-02').toPlainDate({ day: 31 }).toString()");
+        let out = run("YM.from('2020-02').toPlainDate({ day: 31 }).toString()");
         assert_eq!(out, "2020-02-29");
 
         let out = run_js("Temporal.PlainDate.from('2021-07-04').toPlainYearMonth().toJSON()");
         assert_eq!(out, "2021-07");
 
-        let out =
-            run_js("Temporal.PlainMonthDay.from('--02-29').toPlainDate({ year: 2021 }).toString()");
+        let out = run("MD.from('--02-29').toPlainDate({ year: 2021 }).toString()");
         assert_eq!(out, "2021-02-28");
 
-        let out =
-            run_js("Temporal.PlainMonthDay.from({ year: 2021, month: 2, day: 30 }).toString()");
+        let out = run("MD.from({ year: 2021, month: 2, day: 30 }).toString()");
         assert_eq!(out, "02-28");
 
-        let out = run_js(
-            "Temporal.PlainMonthDay.from({ monthCode: 'M02', day: 29 }).with({ day: 1 }).toString({ calendarName: 'critical' })",
-        );
+        let out = run("MD.from({ monthCode: 'M02', day: 29 }).with({ day: 1 }).toString()");
+        assert_eq!(out, "02-01");
+
+        let out = run("MD.from('--02-01').toString({ calendarName: 'critical' })");
         assert_eq!(out, "1972-02-01[!u-ca=iso8601]");
 
         let out = run_js("Temporal.PlainDate.from('2021-07-04').toPlainMonthDay().equals('07-04')");
         assert_eq!(out, "true");
 
-        let out = run_js_err_name("Temporal.PlainYearMonth.from('2019-11').add({ days: 1 })");
+        let out = run_err("YM.from('2019-11').add({ days: 1 })");
         assert_eq!(out, "RangeError");
 
-        let out = run_js_err_name("Temporal.PlainYearMonth.from('2019-11[u-ca=gregory]')");
+        let out = run_err("YM.from('2019-11[u-ca=gregory]')");
         assert_eq!(out, "RangeError");
 
-        let out = run_js_err_name(
-            "Temporal.PlainMonthDay.from({ month: 2, day: 30 }, { overflow: 'reject' })",
-        );
+        let out = run_err("MD.from({ month: 2, day: 30 }, { overflow: 'reject' })");
         assert_eq!(out, "RangeError");
 
-        let out = run_js_err_name(
-            "Temporal.PlainMonthDay.prototype.toString.call(Temporal.PlainYearMonth.from('2019-11'))",
-        );
+        let out = run_err("MD.prototype.toString.call(YM.from('2019-11'))");
         assert_eq!(out, "TypeError");
     }
 }
