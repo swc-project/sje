@@ -413,6 +413,32 @@ mod tests {
     }
 
     #[test]
+    fn property_microtasks() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let count = Rc::new(Cell::new(0));
+        let notified = count.clone();
+        cx.register("notify", move || notified.set(notified.get() + 1))?;
+
+        let obj = cx.eval("({ get x() { Promise.resolve().then(notify); return 1 } })")?;
+        let value = cx.get(&obj, "x")?;
+        assert_eq!(count.get(), 1);
+        assert_eq!(cx.read::<i32>(&value)?, 1);
+
+        let obj = cx.eval("({ get x() { queueMicrotask(notify); throw 42 } })")?;
+        let result = cx.get(&obj, "x");
+        assert!(matches!(result, Err(Error::Exception { .. })));
+        assert_eq!(count.get(), 2);
+
+        let src = "new Proxy({}, { defineProperty() { queueMicrotask(notify); return true } })";
+        let obj = cx.eval(src)?;
+        cx.define(&obj, "x", 1)?;
+        assert_eq!(count.get(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn objects() -> Result<()> {
         use std::{cell::Cell, rc::Rc};
 

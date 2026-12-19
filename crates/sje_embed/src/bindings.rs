@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use sje_runtime::{ExoticObject, Heap, JsError, JsInvoker, JsResult};
 use sje_value::JsValue;
 
-use crate::{Context, Error, FromJs, IntoJs, Result, Scope, Value, finish};
+use crate::{Context, Error, FromJs, IntoJs, Result, Scope, Value};
 
 /// Rust state shared with a JavaScript object. Each conversion to JavaScript
 /// creates a new object. Only the properties you define are visible to scripts.
@@ -189,12 +189,13 @@ impl Context {
         let result = self
             .heap
             .create_data_property_str(&mut self.vm, target, key, raw);
-        finish(&mut self.heap, result.map(|()| JsValue::UNDEFINED))?;
+        self.finish_execution(result.map(|()| JsValue::UNDEFINED))?;
         Ok(())
     }
 
     /// Reads a property, running its getter if present.
     pub fn get(&mut self, object: &Value, name: &str) -> Result<Value> {
-        self.scope().get(object, name)
+        let result = self.scope().get(object, name);
+        self.checkpoint(result)
     }
 }
