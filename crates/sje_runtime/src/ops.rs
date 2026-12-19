@@ -1950,6 +1950,10 @@ impl Heap {
             {
                 return Ok(());
             }
+            let extra = self.get_closure(fid).extra_props;
+            if self.set_inherited_function_prop(invoker, extra, target, pkey, value)? {
+                return Ok(());
+            }
             let extra = match self.get_closure(fid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2003,6 +2007,10 @@ impl Heap {
             {
                 return Ok(());
             }
+            let extra = self.native_fn(nid).extra_props;
+            if self.set_inherited_function_prop(invoker, extra, target, pkey, value)? {
+                return Ok(());
+            }
             let extra = match self.native_fn(nid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2015,6 +2023,52 @@ impl Heap {
         }
 
         Ok(())
+    }
+
+    /// Applies an inherited setter or non-writable data property for a write of `pkey`
+    /// to the closure or native function `receiver`, whose ordinary own properties are
+    /// in `extra`. The prototype of a function is `Function.prototype`, but `extra`
+    /// inherits from `Object.prototype`, so `Function.prototype` is checked here.
+    /// For example, after `delete f.name`, `f.name = "x"` must respect the
+    /// non-writable `Function.prototype.name`. Returns `true` when the write is done.
+    fn set_inherited_function_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        extra: Option<ObjId>,
+        receiver: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<bool> {
+        if extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some()) {
+            return Ok(false);
+        }
+        let function_proto = self.protos.function_proto;
+        let mut cur = Some(function_proto);
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            let proto = self.get_object(pid);
+            if proto.may_intercept_proto_set_of(pkey) {
+                may_intercept = true;
+                break;
+            }
+            cur = proto.prototype;
+        }
+        if !may_intercept {
+            return Ok(false);
+        }
+        let Some((_, attrs, _)) = self.lookup_prop_in_chain(function_proto, pkey) else {
+            return Ok(false);
+        };
+        match attrs.kind {
+            PropKind::Accessor { set, .. } => {
+                if self.is_callable_val(set) {
+                    invoker.invoke(self, set, receiver, &[value])?;
+                }
+                Ok(true)
+            }
+            PropKind::Data { writable: false } => Ok(true),
+            PropKind::Data { writable: true } => Ok(false),
+        }
     }
 
     /// Indexed / computed property read (`target[key]`) with getter/symbol support.

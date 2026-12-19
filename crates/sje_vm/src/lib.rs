@@ -385,6 +385,16 @@ mod tests {
         assert_eq!(out, r#"true,false,"""#);
 
         let out = run_js(
+            "function f() {}\ndelete f.name; f.name = 'x'; [JSON.stringify(f.name), f.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, r#""",false"#);
+
+        let out = run_js(
+            "const k = Object.keys; delete k.name; k.name = 'x'; [JSON.stringify(k.name), k.hasOwnProperty('name')].join(',');",
+        );
+        assert_eq!(out, r#""",false"#);
+
+        let out = run_js(
             "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'name'); [JSON.stringify(d.value), d.writable, d.enumerable, d.configurable].join(',');",
         );
         assert_eq!(out, r#""",false,false,true"#);
