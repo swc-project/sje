@@ -402,6 +402,27 @@ impl PreparedFuncMeta {
     }
 }
 
+/// Cached global property lookup entry in [`PreparedModule::global_cache`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalCacheEntry {
+    pub version: u64,
+    pub value: JsValue,
+}
+
+impl GlobalCacheEntry {
+    pub const EMPTY: Self = Self {
+        version: 0,
+        value: JsValue::UNDEFINED,
+    };
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GlobalCacheEntry>() == 16);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, version) == 0);
+    assert!(core::mem::offset_of!(GlobalCacheEntry, value) == 8);
+};
+
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
@@ -419,7 +440,7 @@ pub struct PreparedModule {
     pub(crate) pure_ctors: Vec<PureCtorFastPath>,
     pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) global_cache: Vec<GlobalCacheEntry>,
     pub(crate) template_cache: Vec<JsValue>,
 }
 
@@ -444,7 +465,7 @@ impl PreparedModule {
 
     /// Returns the per-name global lookup cache.
     #[inline]
-    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+    pub fn global_cache(&self) -> &[GlobalCacheEntry] {
         &self.global_cache
     }
 
@@ -525,7 +546,7 @@ impl PreparedModule {
                 )
             })
             .collect();
-        let global_cache = vec![(0, JsValue::UNDEFINED); str_ids.len()];
+        let global_cache = vec![GlobalCacheEntry::EMPTY; str_ids.len()];
         let template_cache = vec![JsValue::EMPTY; module.template_sites.len()];
         Self {
             module,
@@ -914,7 +935,7 @@ impl Vm {
 
     /// Returns a fixed-length mutable slice of the global lookup cache.
     #[inline]
-    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+    pub fn global_cache_mut(&mut self) -> &mut [GlobalCacheEntry] {
         &mut self.prepared.global_cache
     }
 
@@ -1387,7 +1408,7 @@ impl Vm {
         self.prepared.str_ids.extend(new_str_ids);
         self.prepared
             .global_cache
-            .resize(self.prepared.str_ids.len(), (0, JsValue::UNDEFINED));
+            .resize(self.prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
         self.prepared.consts.extend(new_consts);
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
@@ -2549,8 +2570,8 @@ impl Vm {
                             // `global_cache.len() == str_ids.len()` only grows.
                             let entry =
                                 unsafe { *prepared.global_cache.get_unchecked(instr.d() as usize) };
-                            if entry.0 == heap.globals_version {
-                                regs[instr.a() as usize] = entry.1;
+                            if entry.version == heap.globals_version {
+                                regs[instr.a() as usize] = entry.value;
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -4304,7 +4325,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         self.regs[base + dst as usize] = v;
                         Ok(())
                     }
@@ -4323,7 +4347,10 @@ impl Vm {
                 let key = self.prepared.str_ids[idx];
                 let val = match heap.get_global(key) {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = (ver, v);
+                        self.prepared.global_cache[idx] = GlobalCacheEntry {
+                            version: ver,
+                            value: v,
+                        };
                         v
                     }
                     None => JsValue::UNDEFINED,
