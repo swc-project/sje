@@ -2309,6 +2309,12 @@ mod tests {
         let out = run_js("Object.prototype.toString.call(new SuppressedError(1, 2));");
         assert_eq!(out, "[object Error]");
 
+        let out = run_js("Object.prototype.toString.call(AggregateError);");
+        assert_eq!(out, "[object Function]");
+
+        let out = run_js("Object.prototype.toString.call(SuppressedError);");
+        assert_eq!(out, "[object Function]");
+
         let run_err_gc = |to_str: &str| {
             run_js_with_gc(&format!(
                 "function mk() {{ const a = [{{ toString() {{ a.length = 0; for (let i = 0; i < 64; i++) {{ const j = {{ i }}; }} {to_str} }} }}, {{ cause: 42 }}]; return a; }}\ntry {{ const e = Reflect.apply(Error, undefined, mk()); e.message + ':' + e.cause; }} catch (e) {{ e.name; }}"

@@ -4826,7 +4826,7 @@ fn object_proto_to_string(
         "[object BigInt]"
     } else if this_val.is_symbol() {
         "[object Symbol]"
-    } else if this_val.is_callable() {
+    } else if heap.is_callable_val(this_val) {
         "[object Function]"
     } else if this_val.is_map() {
         "[object Map]"
