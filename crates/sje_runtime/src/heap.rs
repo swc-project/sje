@@ -396,8 +396,8 @@ const OBJ_FLAG_FROZEN: u8 = 1 << 2;
 const OBJ_FLAG_HAS_DICT: u8 = 1 << 3;
 const OBJ_FLAG_HAS_ATTRS: u8 = 1 << 4;
 const OBJ_FLAG_HAS_EXOTIC: u8 = 1 << 5;
-const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 =
-    OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_ATTRS | OBJ_FLAG_HAS_EXOTIC;
+/// Flags that make an object intercept a child's set of any key.
+const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 = OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_EXOTIC;
 
 /// Heap-allocated JavaScript object backed by a hidden-class `Shape`.
 ///
@@ -573,11 +573,27 @@ impl JsObject {
         self.flags & OBJ_FLAG_HAS_EXOTIC != 0
     }
 
-    /// Returns `true` if this object may carry an inherited setter, non-writable
-    /// data property, or exotic behavior that can intercept a child property set.
+    /// Returns `true` when own properties live in shape slots and reads have no exotic
+    /// behavior. Unlike [`Self::is_fast_shape`], the object may have non-default
+    /// property attributes or integrity flags.
     #[inline(always)]
-    pub fn may_intercept_proto_set(&self) -> bool {
-        self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0
+    pub fn is_slot_backed(&self) -> bool {
+        self.flags & (OBJ_FLAG_HAS_DICT | OBJ_FLAG_HAS_EXOTIC) == 0
+    }
+
+    /// Returns `true` if this object may intercept a child's set of `key`: it is
+    /// frozen or exotic, or it has `key` as an accessor or non-writable data property.
+    ///
+    /// Every change to property attributes bumps [`Heap::proto_set_version`], so
+    /// a cache that relies on this answer stays valid until the next bump.
+    #[inline]
+    pub fn may_intercept_proto_set_of(&self, key: PropKey) -> bool {
+        if self.flags & OBJ_FLAGS_PROTO_SET_INTERCEPT != 0 {
+            return true;
+        }
+        self.attrs()
+            .and_then(|m| m.get(&key))
+            .is_some_and(|a| a.kind != PropKind::Data { writable: true })
     }
 
     #[inline(always)]

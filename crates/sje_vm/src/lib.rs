@@ -4116,6 +4116,38 @@ mod tests {
         });
         assert!(!has_active_transition);
 
+        let (out, vm, heap) = run_js_inspect(
+            "function Holder(v) { this.x = v; }\nObject.defineProperty(Holder.prototype, 'y', { get() { return 0; } });\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
+        );
+        assert_eq!(out, "1,2");
+        let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::TransitionStore {
+                    proto_set_version,
+                    ..
+                } if proto_set_version == heap.proto_set_version
+            )
+        });
+        assert!(has_active_transition);
+
+        let (out, vm, heap) = run_js_inspect(
+            "function getM(o) { return o.m; }\nconst proto = { m: 1 };\nObject.defineProperty(proto, 'y', { get() { return 0; } });\nconst a = Object.create(proto);\n[getM(a), getM(a)].join(',');",
+        );
+        assert_eq!(out, "1,1");
+        let has_attrs_proto_read = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::ProtoRead { attrs_version, .. } if attrs_version == heap.proto_set_version
+            )
+        });
+        assert!(has_attrs_proto_read);
+
+        let out = run_js(
+            "function getM(o) { return o.m; }\nconst proto = { m: 1 };\nObject.defineProperty(proto, 'y', { get() { return 0; } });\nconst a = Object.create(proto);\nconst before = [getM(a), getM(a)];\nObject.defineProperty(proto, 'm', { get() { return 7; } });\n[...before, getM(a)].join(',');",
+        );
+        assert_eq!(out, "1,1,7");
+
         let (out, gcs) = run_js_gc(
             "function init(o, v) { o.x = v; }\nlet sum = 0;\nfor (let i = 0; i < 20; i++) {\n  let p = {};\n  let a = Object.create(p);\n  let b = Object.create(p);\n  init(a, i);\n  init(b, i + 1);\n  sum += a.x + b.x;\n  p = null;\n  a = null;\n  b = null;\n}\nlet intercepted = 0;\nfor (let i = 0; i < 20; i++) {\n  const fp = { x: 100 };\n  Object.freeze(fp);\n  const inst = Object.create(fp);\n  init(inst, i);\n  if (!inst.hasOwnProperty('x') && inst.x === 100) intercepted++;\n}\n[sum, intercepted].join(',');",
             1,
