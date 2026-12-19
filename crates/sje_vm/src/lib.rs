@@ -1611,6 +1611,31 @@ mod tests {
     }
 
     #[test]
+    fn iterator_concat() {
+        let out =
+            run_js("Iterator.concat([1, 2], new Set([3]), [], 'ab'.split('')).toArray().join()");
+        assert_eq!(out, "1,2,3,a,b");
+
+        let out = run_js_err_name("Iterator.concat([1], 'ab')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let opened = 0; const src = { [Symbol.iterator]() { opened++; return [1].values(); } }; const it = Iterator.concat(src, src); const before = opened; it.next(); [before, opened].join()",
+        );
+        assert_eq!(out, "0,1");
+
+        let out = run_js(
+            "let closed = 0; const src = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; const it = Iterator.concat(src); it.return(); const early = closed; it.next(); it.return(); [early, closed].join()",
+        );
+        assert_eq!(out, "0,0");
+
+        let out = run_js(
+            "let closed = 0; const src = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; const it = Iterator.concat(src); it.next(); it.return(); it.return(); closed",
+        );
+        assert_eq!(out, "1");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
