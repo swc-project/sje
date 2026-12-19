@@ -90,7 +90,7 @@ impl Heap {
         let sym = self.well_known_symbols.to_primitive;
         let exotic_fn = self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))?;
         if !exotic_fn.is_nullish() {
-            if !exotic_fn.is_callable() {
+            if !self.is_callable_val(exotic_fn) {
                 return Err(JsError::type_error("@@toPrimitive is not a function"));
             }
             let hint_str = JsValue::from_str_id(self.intern(hint.as_str()));
@@ -111,7 +111,7 @@ impl Heap {
         };
         for key in order {
             let method = self.get_prop_key_invoker(invoker, val, PropKey::Str(key))?;
-            if method.is_callable() {
+            if self.is_callable_val(method) {
                 let res = invoker.invoke(self, method, val, &[])?;
                 if !res.is_object_like() {
                     return Ok(res);
@@ -1903,12 +1903,9 @@ impl Heap {
                         if !arr.length_writable {
                             return Ok(());
                         }
-                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                        self.resize_array_elements(aid, idx.saturating_add(1))?;
                     }
-                    arr.elements[idx] = value;
-                    if grew {
-                        self.sync_array_view(aid);
-                    }
+                    self.get_array_mut(aid).elements[idx] = value;
                     return Ok(());
                 }
             }
@@ -2091,9 +2088,8 @@ impl Heap {
             if i < arr.elements.len() {
                 arr.elements[i] = value;
             } else if arr.length_writable {
-                arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                arr.elements[i] = value;
-                self.sync_array_view(aid);
+                self.resize_array_elements(aid, i + 1)?;
+                self.get_array_mut(aid).elements[i] = value;
             }
             return Ok(());
         }
@@ -2452,7 +2448,7 @@ impl Heap {
             let has_inst_sym = self.well_known_symbols.has_instance;
             let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
             if !has_inst.is_nullish() {
-                if !has_inst.is_callable() {
+                if !self.is_callable_val(has_inst) {
                     return Err(JsError::type_error("@@hasInstance is not a function"));
                 }
                 let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
@@ -2492,7 +2488,7 @@ impl Heap {
             let sync_sym = self.well_known_symbols.dispose;
             method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
         }
-        if !method.is_callable() {
+        if !self.is_callable_val(method) {
             return Err(JsError::type_error(
                 "Object is not disposable (missing Symbol.dispose method)",
             ));

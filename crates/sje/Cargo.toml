@@ -23,3 +23,8 @@ sje_malloc   = { workspace = true }
 sje_runtime  = { workspace = true }
 sje_vm       = { workspace = true }
 target-lexicon = { workspace = true }
+
+# Reuse the test executable as a child process for eager GC runs.
+[[test]]
+name = "parity"
+harness = false

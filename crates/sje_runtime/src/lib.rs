@@ -7,6 +7,7 @@ pub mod error;
 pub mod exotic;
 pub mod heap;
 pub mod json;
+mod limits;
 pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
@@ -28,6 +29,7 @@ pub use heap::{
     NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
     UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
+pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::ProxyState;
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
@@ -910,6 +912,30 @@ mod tests {
             heap.get_str(heap.get_symbol(sym).description.unwrap()),
             "symDesc"
         );
+    }
+
+    #[test]
+    fn heap_allocation_budget() {
+        let mut heap = Heap::with_limits(ExecutionLimits {
+            heap_bytes: Some(size_of::<JsObject>() + 64),
+            ..Default::default()
+        });
+        assert!(heap.alloc_array_buffer(64, None, false).is_ok());
+        assert_eq!(heap.termination_reason(), None);
+        heap.collect_garbage(&[]);
+        assert!(heap.alloc_array_buffer(1, None, false).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::HeapBytes)
+        );
+
+        let mut heap = Heap::with_limits(ExecutionLimits {
+            heap_bytes: Some(1024),
+            ..Default::default()
+        });
+        let id = heap.alloc_array(Vec::new());
+        assert!(heap.resize_array_elements(id, 4096).is_err());
+        assert!(heap.get_array(id).elements.is_empty());
     }
 
     #[test]

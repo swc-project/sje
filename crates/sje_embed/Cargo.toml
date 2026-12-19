@@ -1,0 +1,21 @@
+[package]
+description = "Embed the SJE JavaScript VM in Rust applications"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_embed"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+sje_compiler = { workspace = true }
+sje_runtime  = { workspace = true }
+sje_value    = { workspace = true }
+sje_vm       = { workspace = true }
+serde        = { version = "1", optional = true }
+serde_json   = { version = "1", optional = true }
+
+[features]
+serde = ["dep:serde", "dep:serde_json"]
