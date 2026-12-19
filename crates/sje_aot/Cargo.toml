@@ -1,5 +1,5 @@
 [package]
-description = "Cranelift native AOT and in-memory compiler backend for SJE"
+description = "Cranelift native code generation for SJE"
 edition.workspace = true
 homepage.workspace = true
 keywords.workspace = true
@@ -9,10 +9,14 @@ publish = false
 repository.workspace = true
 version = "0.0.0"
 
+[features]
+# Compiles modules to machine code in memory at run time (`AotEngine`).
+jit = ["dep:cranelift-jit"]
+
 [dependencies]
 cranelift-codegen  = { workspace = true }
 cranelift-frontend = { workspace = true }
-cranelift-jit      = { workspace = true }
+cranelift-jit      = { workspace = true, optional = true }
 cranelift-module   = { workspace = true }
 cranelift-native   = { workspace = true }
 cranelift-object   = { workspace = true }

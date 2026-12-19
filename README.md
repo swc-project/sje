@@ -11,12 +11,12 @@ SJE is a JavaScript runtime with ahead-of-time compilation built on [SWC Next](h
 Say SJE as one word: [sɯ.dʑe] in IPA (Korean: 스제), roughly "suh-jeh" in English with unrounded lips. Do not say "soo-jeh", and do not spell out the letters.
 
 - **JavaScript runtime:** Executes ECMAScript (BigInt, Symbols, classes, private fields, iterators, generators, `async`/`await`, Promises, `RegExp`, `Proxy`/`Reflect`, weak collections, `ArrayBuffer`/`TypedArray`/`DataView`/`Atomics`, ES modules, and standard built-ins) with a 64-bit NaN-boxed value representation, hidden-class shapes with inline caches, mark-and-sweep GC, `fearless_simd`-accelerated string kernels, and mimalloc v3 as the global allocator.
-- **Ahead-of-time compilation:** Compiles SWC Next ASTs into optimized register bytecode (`.sjec`) and Cranelift native machine code (in-memory execution and native `.o` object files).
+- **Ahead-of-time compilation:** Compiles SWC Next ASTs into optimized register bytecode (`.sjec`) and Cranelift native `.o` object files. The default build generates no machine code at run time; the optional `jit` feature adds in-memory Cranelift compilation.
 
 ## Usage
 
 ```bash
-# Run a JavaScript file (Cranelift AOT with automatic VM fallback)
+# Run a JavaScript file in the bytecode VM
 cargo run --release -p sje -- run script.js
 
 # Run an ES module (.mjs is auto-detected, or pass --module)
@@ -33,7 +33,8 @@ cargo run --release -p sje -- run script.sjec
 cargo run --release -p sje -- build script.js -o script.o
 ```
 
-Pass `--engine=vm` or `--engine=aot` to select the execution backend, `--module` to run as an ES module, and `--profile` to print compilation and execution timings.
+Pass `--module` to run as an ES module and `--profile` to print compilation and execution timings.
+A binary built with `--features jit` also accepts `--engine=jit`, which compiles functions to machine code in memory before execution and runs the other functions in the VM.
 
 ## Limitations
 

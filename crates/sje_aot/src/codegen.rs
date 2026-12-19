@@ -3317,7 +3317,7 @@ fn lower_pure_i32_function(
     b.finalize(cl_module.target_config());
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(crate) fn lower_pure_i32_ir(compiled: &CompiledModule, proto_id: usize) -> String {
     use cranelift_object::{ObjectBuilder, ObjectModule};
 
@@ -4600,6 +4600,7 @@ fn max_stack_args(proto: &FunctionProto) -> u32 {
 /// Conservative upper bound on the native host stack bytes consumed by one
 /// activation of `proto` (its `args_slot`, optional `RootFrame`, Cranelift
 /// register spills, and helper-dispatch trampoline frame).
+#[cfg(feature = "jit")]
 pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
     const FIXED_OVERHEAD_BYTES: u32 = 1024;
     let args_slot_bytes = max_stack_args(proto).saturating_mul(8);
@@ -4637,7 +4638,7 @@ fn max_call_roots_for_proto(
 }
 
 /// Returns `true` if lowering `proto` allocates and links a [`RootFrame`].
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(crate) fn needs_root_frame(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
     let may_run_js_any = proto.code.iter().any(|&instr| may_run_js(instr));
     if !may_run_js_any {

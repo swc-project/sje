@@ -1,324 +1,23 @@
-//! Cranelift native AOT compiler and in-memory execution engine for SJE.
+//! Cranelift native code generation for SJE.
+//!
+//! [`emit_object_bytes`] compiles a module ahead of time to a native object
+//! file. With the `jit` feature, `AotEngine` also compiles a module to machine
+//! code in memory at run time.
 
 pub mod codegen;
+#[cfg(feature = "jit")]
+mod dispatch_budget;
+#[cfg(feature = "jit")]
+mod jit;
 mod liveness;
 pub mod rt_helpers;
 
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::FuncId as ClFuncId;
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use sje_compiler::{CompiledModule, FunctionProto, Instr, compile_source};
-use sje_runtime::{Heap, JsError, JsResult};
-use sje_value::JsValue;
-use sje_vm::Vm;
+use sje_compiler::CompiledModule;
 
-use crate::{
-    codegen::{
-        MAX_DIRECT_ARITY, build_host_isa, compile_to_cranelift, estimate_native_frame_bytes,
-        has_backward_jump,
-    },
-    rt_helpers::{
-        AotContext, EXCEPTION_SENTINEL, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES,
-        NativeFnEntry, lookup_runtime_symbol,
-    },
-};
-
-#[derive(Clone, Copy)]
-enum HelperDispatchState {
-    Unvisited,
-    Visiting,
-    Done(Option<(u32, u32)>),
-}
-
-fn may_allocate_without_gc_poll(instr: Instr) -> bool {
-    !matches!(
-        instr,
-        Instr::LoadConst { .. }
-            | Instr::LoadInt { .. }
-            | Instr::LoadUndef { .. }
-            | Instr::LoadNull { .. }
-            | Instr::LoadTrue { .. }
-            | Instr::LoadFalse { .. }
-            | Instr::LoadThis { .. }
-            | Instr::Move { .. }
-            | Instr::Not { .. }
-            | Instr::StrictEq { .. }
-            | Instr::StrictNe { .. }
-            | Instr::Eq { .. }
-            | Instr::Ne { .. }
-            | Instr::Lt { .. }
-            | Instr::Le { .. }
-            | Instr::Gt { .. }
-            | Instr::Ge { .. }
-            | Instr::Jump { .. }
-            | Instr::JumpIfFalse { .. }
-            | Instr::JumpIfTrue { .. }
-            | Instr::JumpIfNullish { .. }
-            | Instr::JumpIfNotNullish { .. }
-            | Instr::LtJumpFalse { .. }
-            | Instr::LeJumpFalse { .. }
-            | Instr::LtIntImmJumpFalse { .. }
-            | Instr::Return { .. }
-            | Instr::Throw { .. }
-            | Instr::Nop
-            | Instr::SetGlobal { .. }
-            | Instr::SetProto { .. }
-            | Instr::ArrayPush { .. }
-            | Instr::Call { .. }
-            | Instr::CallMethod { .. }
-            | Instr::Construct { .. }
-            | Instr::CallSpread { .. }
-            | Instr::CallKnown { .. }
-    )
-}
-
-fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
-    proto
-        .code
-        .iter()
-        .filter(|&&instr| may_allocate_without_gc_poll(instr))
-        .count() as u32
-}
-
-/// Computes the conservative maximum native stack bytes required by each
-/// compiled function for helper native dispatch, returning `None` when a
-/// function is not compiled, contains or directly calls a loop, can reach a
-/// direct native recursion cycle, exceeds `MAX_NATIVE_STACK_BYTES`, or can
-/// execute more than `MAX_HELPER_UNPOLLED_ALLOC_OPS` allocation-capable
-/// instructions without polling GC.
-fn compute_helper_dispatch_budget(
-    module: &CompiledModule,
-    fn_ids: &[Option<ClFuncId>],
-) -> Vec<Option<u32>> {
-    let n = module.functions.len();
-    let own_bytes: Vec<u32> = module
-        .functions
-        .iter()
-        .map(estimate_native_frame_bytes)
-        .collect();
-    let own_allocs: Vec<u32> = module
-        .functions
-        .iter()
-        .map(count_unpolled_alloc_ops)
-        .collect();
-    let eligible_self = |idx: usize| -> bool {
-        fn_ids[idx].is_some()
-            && own_bytes[idx] <= MAX_NATIVE_STACK_BYTES
-            && own_allocs[idx] <= MAX_HELPER_UNPOLLED_ALLOC_OPS
-            && !has_backward_jump(&module.functions[idx])
-    };
-    let mut state = vec![HelperDispatchState::Unvisited; n];
-    let mut stack: Vec<(usize, usize, u32, u32, bool)> = Vec::new();
-
-    for start in 0..n {
-        if !matches!(state[start], HelperDispatchState::Unvisited) {
-            continue;
-        }
-        if !eligible_self(start) {
-            state[start] = HelperDispatchState::Done(None);
-            continue;
-        }
-        state[start] = HelperDispatchState::Visiting;
-        stack.push((start, 0, 0, 0, false));
-
-        while let Some((u, pc, max_callee_bytes, sum_callee_allocs, unsafe_path)) = stack.pop() {
-            if unsafe_path {
-                state[u] = HelperDispatchState::Done(None);
-                if let Some(parent) = stack.last_mut() {
-                    parent.4 = true;
-                }
-                continue;
-            }
-
-            let code = &module.functions[u].code;
-            let mut idx = pc;
-            let mut paused = false;
-            let mut cur_max_bytes = max_callee_bytes;
-            let mut cur_sum_allocs = sum_callee_allocs;
-            let mut cur_unsafe = false;
-
-            while idx < code.len() {
-                let instr = code[idx];
-                idx += 1;
-                let Instr::CallKnown { proto_id, argc, .. } = instr else {
-                    continue;
-                };
-                let v = proto_id as usize;
-                if v >= n || fn_ids[v].is_none() || argc > module.functions[v].arity {
-                    continue;
-                }
-                match state[v] {
-                    HelperDispatchState::Visiting | HelperDispatchState::Done(None) => {
-                        cur_unsafe = true;
-                        break;
-                    }
-                    HelperDispatchState::Done(Some((callee_bytes, callee_allocs))) => {
-                        cur_max_bytes = cur_max_bytes.max(callee_bytes);
-                        cur_sum_allocs = cur_sum_allocs.saturating_add(callee_allocs);
-                        if own_bytes[u].saturating_add(cur_max_bytes) > MAX_NATIVE_STACK_BYTES
-                            || own_allocs[u].saturating_add(cur_sum_allocs)
-                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
-                        {
-                            cur_unsafe = true;
-                            break;
-                        }
-                    }
-                    HelperDispatchState::Unvisited => {
-                        if !eligible_self(v) {
-                            state[v] = HelperDispatchState::Done(None);
-                            cur_unsafe = true;
-                            break;
-                        }
-                        stack.push((u, idx, cur_max_bytes, cur_sum_allocs, false));
-                        state[v] = HelperDispatchState::Visiting;
-                        stack.push((v, 0, 0, 0, false));
-                        paused = true;
-                        break;
-                    }
-                }
-            }
-
-            if paused {
-                continue;
-            }
-
-            let total_bytes = own_bytes[u].saturating_add(cur_max_bytes);
-            let total_allocs = own_allocs[u].saturating_add(cur_sum_allocs);
-            let res = if cur_unsafe
-                || total_bytes > MAX_NATIVE_STACK_BYTES
-                || total_allocs > MAX_HELPER_UNPOLLED_ALLOC_OPS
-            {
-                None
-            } else {
-                Some((total_bytes, total_allocs))
-            };
-            state[u] = HelperDispatchState::Done(res);
-            if let Some(parent) = stack.last_mut() {
-                match res {
-                    None => parent.4 = true,
-                    Some((bytes, allocs)) => {
-                        parent.2 = parent.2.max(bytes);
-                        parent.3 = parent.3.saturating_add(allocs);
-                        if own_bytes[parent.0].saturating_add(parent.2) > MAX_NATIVE_STACK_BYTES
-                            || own_allocs[parent.0].saturating_add(parent.3)
-                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
-                        {
-                            parent.4 = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    state
-        .into_iter()
-        .map(|s| match s {
-            HelperDispatchState::Done(Some((bytes, _))) => Some(bytes),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Native execution engine backed by Cranelift-compiled machine code with
-/// seamless fallback to [`Vm`] for non-native functions.
-pub struct AotEngine {
-    _jit: JITModule,
-    entry_ptr: Option<*const u8>,
-    native_fns: Vec<NativeFnEntry>,
-    pub compiled_count: usize,
-    pub total_count: usize,
-}
-
-impl AotEngine {
-    /// Ahead-of-time compiles all eligible functions in `module` to host machine code.
-    pub fn compile(module: &CompiledModule) -> Result<Self, String> {
-        let isa = build_host_isa(cfg!(target_arch = "x86_64"))?;
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        builder.symbol_lookup_fn(Box::new(lookup_runtime_symbol));
-        let mut jit = JITModule::new(builder);
-        let fn_ids = compile_to_cranelift(module, &mut jit)?;
-        jit.finalize_definitions().map_err(|e| e.to_string())?;
-
-        let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
-        let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
-        let direct_stack_bytes = compute_helper_dispatch_budget(module, &fn_ids);
-        let native_fns: Vec<NativeFnEntry> = fn_ids
-            .iter()
-            .enumerate()
-            .map(|(idx, id)| match (*id, direct_stack_bytes[idx]) {
-                (Some(fid), Some(stack_bytes))
-                    if module.functions[idx].arity <= MAX_DIRECT_ARITY =>
-                {
-                    NativeFnEntry {
-                        ptr: jit.get_finalized_function(fid),
-                        arity: module.functions[idx].arity,
-                        stack_bytes,
-                    }
-                }
-                _ => NativeFnEntry {
-                    ptr: std::ptr::null(),
-                    arity: module.functions[idx].arity,
-                    stack_bytes: 0,
-                },
-            })
-            .collect();
-
-        Ok(Self {
-            _jit: jit,
-            entry_ptr,
-            native_fns,
-            compiled_count,
-            total_count: module.functions.len(),
-        })
-    }
-
-    /// Executes the module entry using native Cranelift code if eligible,
-    /// falling back to the register VM otherwise.
-    pub fn execute(&self, vm: &mut Vm, heap: &mut Heap) -> JsResult<JsValue> {
-        let Some(entry) = self.entry_ptr else {
-            return vm.run(heap);
-        };
-
-        let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
-        let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
-        let ics_ptrs_vec: Vec<*mut sje_runtime::ShapeIc> =
-            vm.prepared.ics.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        let fast_arrays_ptr = heap.fast_arrays.as_ptr();
-        let fast_objects_ptr = heap.fast_objects.as_ptr();
-        let global_this = JsValue::from_obj_id(heap.global_obj).raw_bits();
-        let native_roots_head = heap.native_roots_head();
-
-        let mut ctx = AotContext {
-            heap: heap as *mut Heap,
-            vm: vm as *mut Vm,
-            consts_ptr,
-            str_ids_ptr,
-            fast_arrays_ptr,
-            fast_objects_ptr,
-            ics_ptrs: ics_ptrs_vec.as_ptr(),
-            native_roots_head,
-            last_error: None,
-            native_fns_ptr: self.native_fns.as_ptr(),
-            native_fns_len: self.native_fns.len(),
-            native_stack_bytes: 0,
-        };
-
-        let entry_fn: extern "C" fn(*mut AotContext, u64) -> u64 =
-            unsafe { std::mem::transmute(entry) };
-        let raw = entry_fn(&mut ctx as *mut AotContext, global_this);
-        if raw == EXCEPTION_SENTINEL {
-            Err(ctx
-                .last_error
-                .unwrap_or_else(|| JsError::error("Unknown native exception")))
-        } else {
-            if heap.has_pending_microtask_work() {
-                heap.drain_microtasks(vm)?;
-            }
-            Ok(JsValue::from_raw_bits(raw))
-        }
-    }
-}
+use crate::codegen::{build_host_isa, compile_to_cranelift};
+#[cfg(feature = "jit")]
+pub use crate::jit::{AotEngine, eval_aot_source};
 
 /// Emits a native platform object file (`.o` / `.obj`) containing Cranelift-compiled
 /// machine code for all eligible functions in `module`.
@@ -332,19 +31,16 @@ pub fn emit_object_bytes(module: &CompiledModule, name: &str) -> Result<Vec<u8>,
     product.emit().map_err(|e| e.to_string())
 }
 
-/// Convenience helper compiling and executing JS source via Cranelift AOT.
-pub fn eval_aot_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
-    let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
-    let engine = AotEngine::compile(&module).map_err(JsError::error)?;
-    let mut heap = Heap::new();
-    let mut vm = Vm::new(module, &mut heap);
-    let val = engine.execute(&mut vm, &mut heap)?;
-    Ok((val, heap))
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 mod tests {
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use sje_compiler::{CompiledModule, compile_source};
+    use sje_runtime::{Heap, JsError, JsResult};
+    use sje_value::JsValue;
+    use sje_vm::Vm;
+
     use super::*;
+    use crate::codegen::{build_host_isa, compile_to_cranelift};
 
     fn run_both_with(
         src: &str,
