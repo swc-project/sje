@@ -3737,6 +3737,18 @@ mod tests {
 
         let out = run_js("const a = [1]; a.join = null; a.toString();");
         assert_eq!(out, "[object Array]");
+
+        let out = run_js("['a', true, {}, 1, null].toLocaleString();");
+        assert_eq!(out, "a,true,[object Object],1,");
+
+        let out = run_js("Object.prototype.toLocaleString.call({ toString: () => 'T' });");
+        assert_eq!(out, "T");
+
+        let out = run_js_err_name("[{ toLocaleString: 1 }].toLocaleString();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.prototype.toLocaleString.call(undefined);");
+        assert_eq!(out, "TypeError");
     }
 
     #[test]

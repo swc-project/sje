@@ -367,6 +367,7 @@ fn install_object(heap: &mut Heap) {
             ),
             ("valueOf", 0, object_proto_value_of),
             ("toString", 0, object_proto_to_string),
+            ("toLocaleString", 0, object_proto_to_locale_string),
         ],
     );
 
@@ -4203,6 +4204,26 @@ fn object_proto_value_of(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     Ok(this_val)
+}
+
+/// `Object.prototype.toLocaleString`: `Invoke(this, "toString")`.
+fn object_proto_to_locale_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.prototype.toLocaleString called on null or undefined",
+        ));
+    }
+    let k_to_string = heap.well_known.to_string;
+    let f = heap.get_property_invoker(invoker, this_val, k_to_string)?;
+    if !heap.is_callable_val(f) {
+        return Err(JsError::type_error("toString is not a function"));
+    }
+    invoker.invoke(heap, f, this_val, &[])
 }
 
 pub(crate) fn object_proto_to_string(
