@@ -18,6 +18,7 @@ use sje_vm::Vm;
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
+    run_linked_module_with_limits,
 };
 
 /// Maximum fixed parameter count for direct-register native ABI.
@@ -237,6 +238,10 @@ define_runtime_symbols!(
     sje_rt_get_global,
     sje_rt_set_global,
     sje_rt_new_object,
+    sje_rt_new_object_lit_1,
+    sje_rt_new_object_lit_2,
+    sje_rt_new_object_lit_3,
+    sje_rt_new_object_lit_4,
     sje_rt_new_array,
     sje_rt_array_push,
     sje_rt_array_push_one,
@@ -717,6 +722,80 @@ unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let id = heap.alloc_object_with_capacity(cap as usize);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_1(ctx: *mut AotContext, k0: u32, v0: u64) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add(k0 as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0], [v(v0)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_2(
+    ctx: *mut AotContext,
+    k01: u64,
+    v0: u64,
+    v1: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1], [v(v0), v(v1)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_3(
+    ctx: *mut AotContext,
+    k01: u64,
+    k2: u32,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let s2 = StrId(*str_ids.add(k2 as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1, s2], [v(v0), v(v1), v(v2)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_4(
+    ctx: *mut AotContext,
+    k01: u64,
+    k23: u64,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let s2 = StrId(*str_ids.add((k23 as u32) as usize));
+        let s3 = StrId(*str_ids.add((k23 >> 32) as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1, s2, s3], [v(v0), v(v1), v(v2), v(v3)]);
         (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
         JsValue::from_obj_id(id).raw_bits()
     }

@@ -257,6 +257,12 @@ fn executable() {
     );
 
     check(
+        "fused_object_literals",
+        "function run(n) { const list = []; for (let i = 0; i < n; i++) list.push({ id: i, name: 'item' + i, score: i % 97 }); const o1 = { a: n }; const o2 = { a: n, b: list[n - 1].name }; const o4 = { a: 1, b: 2, c: 3, d: list[n - 1].score }; return [JSON.stringify(o1), JSON.stringify(o2), JSON.stringify(o4)].join('|'); }\nconsole.log(run(50));",
+        "{\"a\":50}|{\"a\":50,\"b\":\"item49\"}|{\"a\":1,\"b\":2,\"c\":3,\"d\":49}\n",
+    );
+
+    check(
         "method_and_push",
         "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(0, 0); const step = new Point(2, 3); const parts = []; for (let i = 0; i < 10; i++) { p = p.add(step); parts.push('p-' + i); } const extra = [1]; extra.tag = 7; extra.push(2); const text = parts.join(','); return [p.x, p.y, extra.length, extra.tag, text.indexOf('p-9')].join(','); }\nconsole.log(run());",
         "20,30,2,7,36\n",

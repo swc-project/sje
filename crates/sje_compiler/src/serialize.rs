@@ -235,9 +235,21 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let functions = if fn_count == 0 {
         Vec::new()
     } else {
-        let mut functions = Vec::with_capacity(fn_count);
-        for _ in 0..fn_count {
-            functions.push(decode_function(&mut cur)?);
+        let mut functions = Vec::<FunctionProto>::with_capacity(fn_count);
+        {
+            let mut guard = InitGuard::new(&mut functions);
+            let mut dst = guard.as_mut_ptr();
+            while guard.len < fn_count {
+                // SAFETY: `guard.len < fn_count <= functions.capacity()`, so `dst` points into
+                // `functions`'s spare capacity. `decode_function_into` only initializes `*dst` on
+                // `Ok(())`, and incrementing `guard.len` immediately afterward ensures
+                // `InitGuard::drop` commits all initialized `FunctionProto`s on error or unwind.
+                unsafe {
+                    decode_function_into(&mut cur, dst)?;
+                    guard.len += 1;
+                    dst = dst.add(1);
+                }
+            }
         }
         functions
     };
@@ -284,77 +296,83 @@ fn decode_string_pool(cur: &mut Reader<'_>) -> Result<Vec<String>, DecodeErr> {
 
     let mut strings = Vec::<String>::with_capacity(str_count);
     let mut p = cur.rest.as_ptr();
-    let mut dst = strings.as_mut_ptr();
+    {
+        let mut guard = InitGuard::new(&mut strings);
+        let mut dst = guard.as_mut_ptr();
 
-    for i in 0..str_count {
-        let Some(rem_after_len) = rem.checked_sub(4) else {
-            return Err(DecodeErr::Eof);
-        };
-        // SAFETY: `rem >= 4`, so 4 bytes are readable at `p`.
-        let n = u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }) as usize;
-        let Some(next_rem) = rem_after_len.checked_sub(n) else {
-            return Err(DecodeErr::Eof);
-        };
-        rem = next_rem;
-        // SAFETY: `rem_after_len` was valid, so `p.add(4)` stays within `cur.rest`.
-        p = unsafe { p.add(4) };
-
-        let s = if n == 0 {
-            String::new()
-        } else if n <= 16 {
-            let mut buf = ManuallyDrop::new(Vec::<u8>::with_capacity(n));
-            let cap = buf.capacity();
-            let out = buf.as_mut_ptr();
-            // SAFETY: `p..p + n` lies within `cur.rest` and `out..out + n` lies within `buf`'s
-            // spare capacity. Each bucket performs in-bounds overlapping loads and stores covering
-            // `0..n`, and testing bit 7 (`0x80`) of every copied byte guarantees valid ASCII UTF-8.
-            let is_ascii = unsafe {
-                if n >= 8 {
-                    let lo = p.cast::<u64>().read_unaligned();
-                    let hi = p.add(n - 8).cast::<u64>().read_unaligned();
-                    out.cast::<u64>().write_unaligned(lo);
-                    out.add(n - 8).cast::<u64>().write_unaligned(hi);
-                    ((lo | hi) & 0x8080_8080_8080_8080) == 0
-                } else if n >= 4 {
-                    let lo = p.cast::<u32>().read_unaligned();
-                    let hi = p.add(n - 4).cast::<u32>().read_unaligned();
-                    out.cast::<u32>().write_unaligned(lo);
-                    out.add(n - 4).cast::<u32>().write_unaligned(hi);
-                    ((lo | hi) & 0x8080_8080) == 0
-                } else if n >= 2 {
-                    let lo = p.cast::<u16>().read_unaligned();
-                    let hi = p.add(n - 2).cast::<u16>().read_unaligned();
-                    out.cast::<u16>().write_unaligned(lo);
-                    out.add(n - 2).cast::<u16>().write_unaligned(hi);
-                    ((lo | hi) & 0x8080) == 0
-                } else {
-                    let b = p.read();
-                    out.write(b);
-                    (b & 0x80) == 0
-                }
+        while guard.len < str_count {
+            let Some(rem_after_len) = rem.checked_sub(4) else {
+                return Err(DecodeErr::Eof);
             };
-            if is_ascii {
-                // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`, and
-                // its first `n` bytes were initialized above and verified ASCII (valid UTF-8).
-                unsafe { String::from_raw_parts(out, n, cap) }
-            } else {
-                // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`, and
-                // its first `n` bytes were initialized above.
-                unsafe { finish_non_ascii_string(out, n, cap)? }
-            }
-        } else {
-            // SAFETY: `rem_after_len >= n`, so `p..p + n` is readable within `cur.rest`.
-            decode_long_string(unsafe { std::slice::from_raw_parts(p, n) })?
-        };
+            // SAFETY: `rem >= 4`, so 4 bytes are readable at `p`.
+            let n = u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }) as usize;
+            let Some(next_rem) = rem_after_len.checked_sub(n) else {
+                return Err(DecodeErr::Eof);
+            };
+            rem = next_rem;
+            // SAFETY: `rem_after_len` was valid, so `p.add(4)` stays within `cur.rest`.
+            p = unsafe { p.add(4) };
 
-        // SAFETY: `rem_after_len >= n`, so `p.add(n)` stays within `cur.rest`.
-        p = unsafe { p.add(n) };
-        // SAFETY: `i < str_count <= strings.capacity()`, and updating `len` immediately after
-        // writing ensures every initialized `String` is dropped on any later error or unwind.
-        unsafe {
-            dst.write(s);
-            dst = dst.add(1);
-            strings.set_len(i + 1);
+            let s = if n == 0 {
+                String::new()
+            } else if n <= 16 {
+                let mut buf = ManuallyDrop::new(Vec::<u8>::with_capacity(n));
+                let cap = buf.capacity();
+                let out = buf.as_mut_ptr();
+                // SAFETY: `p..p + n` lies within `cur.rest` and `out..out + n` lies within `buf`'s
+                // spare capacity. Each bucket performs in-bounds overlapping loads and stores
+                // covering `0..n`, and testing bit 7 (`0x80`) of every copied byte guarantees
+                // valid ASCII UTF-8.
+                let is_ascii = unsafe {
+                    if n >= 8 {
+                        let lo = p.cast::<u64>().read_unaligned();
+                        let hi = p.add(n - 8).cast::<u64>().read_unaligned();
+                        out.cast::<u64>().write_unaligned(lo);
+                        out.add(n - 8).cast::<u64>().write_unaligned(hi);
+                        ((lo | hi) & 0x8080_8080_8080_8080) == 0
+                    } else if n >= 4 {
+                        let lo = p.cast::<u32>().read_unaligned();
+                        let hi = p.add(n - 4).cast::<u32>().read_unaligned();
+                        out.cast::<u32>().write_unaligned(lo);
+                        out.add(n - 4).cast::<u32>().write_unaligned(hi);
+                        ((lo | hi) & 0x8080_8080) == 0
+                    } else if n >= 2 {
+                        let lo = p.cast::<u16>().read_unaligned();
+                        let hi = p.add(n - 2).cast::<u16>().read_unaligned();
+                        out.cast::<u16>().write_unaligned(lo);
+                        out.add(n - 2).cast::<u16>().write_unaligned(hi);
+                        ((lo | hi) & 0x8080) == 0
+                    } else {
+                        let b = p.read();
+                        out.write(b);
+                        (b & 0x80) == 0
+                    }
+                };
+                if is_ascii {
+                    // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`,
+                    // and its first `n` bytes were initialized above and verified ASCII (valid
+                    // UTF-8).
+                    unsafe { String::from_raw_parts(out, n, cap) }
+                } else {
+                    // SAFETY: `out` was allocated by `Vec::with_capacity(n)` with capacity `cap`,
+                    // and its first `n` bytes were initialized above.
+                    unsafe { finish_non_ascii_string(out, n, cap)? }
+                }
+            } else {
+                // SAFETY: `rem_after_len >= n`, so `p..p + n` is readable within `cur.rest`.
+                decode_long_string(unsafe { std::slice::from_raw_parts(p, n) })?
+            };
+
+            // SAFETY: `rem_after_len >= n`, so `p.add(n)` stays within `cur.rest`.
+            p = unsafe { p.add(n) };
+            // SAFETY: `guard.len < str_count <= strings.capacity()`, so `dst` points into
+            // `strings`'s spare capacity, and incrementing `guard.len` immediately after writing
+            // ensures `InitGuard::drop` commits every initialized `String` on return or unwind.
+            unsafe {
+                dst.write(s);
+                guard.len += 1;
+                dst = dst.add(1);
+            }
         }
     }
 
@@ -526,7 +544,17 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     }
 }
 
-fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
+/// Decodes one `FunctionProto` from `cur` directly into `dst`.
+///
+/// On `Err` or unwind, `*dst` is left untouched (uninitialized) and any partially decoded child
+/// tables are dropped before returning.
+///
+/// # Safety
+/// `dst` must be valid for writes and properly aligned for `FunctionProto`.
+unsafe fn decode_function_into(
+    cur: &mut Reader<'_>,
+    dst: *mut FunctionProto,
+) -> Result<(), DecodeErr> {
     let Some((prefix, after_prefix)) = cur.rest.split_first_chunk::<FUNC_MIN_BYTES>() else {
         return Err(DecodeErr::Eof);
     };
@@ -546,14 +574,19 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
         let code_len =
             u32::from_le_bytes([prefix[35], prefix[36], prefix[37], prefix[38]]) as usize;
         let code = decode_code(cur, code_len)?;
-        return Ok(build_function_proto(
-            prefix,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            code,
-        ));
+        // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
+        unsafe {
+            write_function_proto(
+                dst,
+                prefix,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                code,
+            );
+        }
+        return Ok(());
     }
 
     // SAFETY: `cur.rest.len() >= FUNC_MIN_BYTES > FUNC_HEADER_BYTES`.
@@ -562,41 +595,61 @@ fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
         decode_function_tables_and_code_len(cur)?;
     let code = decode_code(cur, code_len)?;
 
-    Ok(build_function_proto(
-        prefix,
-        captured_params,
-        upvalues,
-        handlers,
-        return_handlers,
-        code,
-    ))
+    // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
+    unsafe {
+        write_function_proto(
+            dst,
+            prefix,
+            captured_params,
+            upvalues,
+            handlers,
+            return_handlers,
+            code,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
+    let mut slot = MaybeUninit::<FunctionProto>::uninit();
+    // SAFETY: `slot` is properly aligned and valid for writes, and `decode_function_into`
+    // initializes `*slot` whenever it returns `Ok(())`.
+    unsafe {
+        decode_function_into(cur, slot.as_mut_ptr())?;
+        Ok(slot.assume_init())
+    }
 }
 
 #[inline(always)]
-fn build_function_proto(
+unsafe fn write_function_proto(
+    dst: *mut FunctionProto,
     prefix: &[u8; FUNC_MIN_BYTES],
     captured_params: Vec<(u16, u16)>,
     upvalues: Vec<UpvalueDesc>,
     handlers: Vec<ExceptionHandler>,
     return_handlers: Vec<ReturnHandler>,
     code: Vec<Instr>,
-) -> FunctionProto {
-    FunctionProto {
-        name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
-        arity: u16::from_le_bytes([prefix[4], prefix[5]]),
-        has_rest: prefix[6] != 0,
-        is_arrow: prefix[7] != 0,
-        is_generator: prefix[8] != 0,
-        is_async: prefix[9] != 0,
-        uses_arguments: prefix[10] != 0,
-        num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
-        num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
-        captured_params,
-        upvalues,
-        ic_count: u32::from_le_bytes([prefix[15], prefix[16], prefix[17], prefix[18]]),
-        handlers,
-        return_handlers,
-        code,
+) {
+    // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
+    unsafe {
+        dst.write(FunctionProto {
+            name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
+            arity: u16::from_le_bytes([prefix[4], prefix[5]]),
+            has_rest: prefix[6] != 0,
+            is_arrow: prefix[7] != 0,
+            is_generator: prefix[8] != 0,
+            is_async: prefix[9] != 0,
+            uses_arguments: prefix[10] != 0,
+            num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
+            num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
+            captured_params,
+            upvalues,
+            ic_count: u32::from_le_bytes([prefix[15], prefix[16], prefix[17], prefix[18]]),
+            handlers,
+            return_handlers,
+            code,
+        });
     }
 }
 
@@ -985,14 +1038,18 @@ const _: () = {
             Instr::GetProp { dst, obj, key, ic } => {
                 assert!(tag_of(&instr) == 58);
                 assert!(shape_of_op(58) as u8 == InstrShape::GetProp as u8);
-                assert!(field_off(&instr, dst) == 4 && field_off(&instr, obj) == 6);
-                assert!(field_off(&instr, key) == 8 && field_off(&instr, ic) == 12);
+                assert!(std::mem::size_of_val(dst) == 2 && field_off(&instr, dst) == 4);
+                assert!(std::mem::size_of_val(obj) == 2 && field_off(&instr, obj) == 6);
+                assert!(std::mem::size_of_val(key) == 4 && field_off(&instr, key) == 8);
+                assert!(std::mem::size_of_val(ic) == 4 && field_off(&instr, ic) == 12);
             }
             Instr::SetProp { obj, key, val, ic } => {
                 assert!(tag_of(&instr) == 59);
                 assert!(shape_of_op(59) as u8 == InstrShape::SetProp as u8);
-                assert!(field_off(&instr, obj) == 4 && field_off(&instr, key) == 8);
-                assert!(field_off(&instr, val) == 12 && field_off(&instr, ic) == 16);
+                assert!(std::mem::size_of_val(obj) == 2 && field_off(&instr, obj) == 4);
+                assert!(std::mem::size_of_val(key) == 4 && field_off(&instr, key) == 8);
+                assert!(std::mem::size_of_val(val) == 2 && field_off(&instr, val) == 12);
+                assert!(std::mem::size_of_val(ic) == 4 && field_off(&instr, ic) == 16);
             }
             Instr::GetElem { dst, obj, key } => check_u16x3(&instr, 60, dst, obj, key),
             Instr::SetElem { obj, key, val } => check_u16x3(&instr, 61, obj, key, val),
@@ -1016,9 +1073,14 @@ const _: () = {
             } => {
                 assert!(tag_of(&instr) == 67);
                 assert!(shape_of_op(67) as u8 == InstrShape::CallMethod as u8);
-                assert!(field_off(&instr, dst) == 4 && field_off(&instr, obj) == 6);
-                assert!(field_off(&instr, key) == 8 && field_off(&instr, args_start) == 12);
-                assert!(field_off(&instr, argc) == 14 && field_off(&instr, ic) == 16);
+                assert!(std::mem::size_of_val(dst) == 2 && field_off(&instr, dst) == 4);
+                assert!(std::mem::size_of_val(obj) == 2 && field_off(&instr, obj) == 6);
+                assert!(std::mem::size_of_val(key) == 4 && field_off(&instr, key) == 8);
+                assert!(
+                    std::mem::size_of_val(args_start) == 2 && field_off(&instr, args_start) == 12
+                );
+                assert!(std::mem::size_of_val(argc) == 2 && field_off(&instr, argc) == 14);
+                assert!(std::mem::size_of_val(ic) == 4 && field_off(&instr, ic) == 16);
             }
             Instr::CallKnown {
                 dst,
@@ -1888,6 +1950,22 @@ fn read_u32_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn read_u64_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u64 {
+    debug_assert!(off + 8 <= MAX_INSTR_BYTES);
+    // SAFETY: Caller passes `off` with `off + 8 <= MAX_INSTR_BYTES`.
+    unsafe { buf.as_ptr().add(off).cast::<u64>().read_unaligned() }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn read_u128_at(buf: &[u8; MAX_INSTR_BYTES], off: usize) -> u128 {
+    debug_assert!(off + 16 <= MAX_INSTR_BYTES);
+    // SAFETY: Caller passes `off` with `off + 16 <= MAX_INSTR_BYTES`.
+    unsafe { buf.as_ptr().add(off).cast::<u128>().read_unaligned() }
+}
+
 #[inline(always)]
 unsafe fn write_instr_tag(out: *mut u8, op: u8) {
     // SAFETY: `out` is 4-byte aligned (`align_of::<Instr>() == 4`) and bytes `0..4` hold the
@@ -1897,6 +1975,7 @@ unsafe fn write_instr_tag(out: *mut u8, op: u8) {
     }
 }
 
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 unsafe fn write_instr_u16(out: *mut u8, off: usize, v: u16) {
     // SAFETY: `out` is 4-byte aligned and `off` is a verified 2-byte-aligned field offset.
@@ -1910,6 +1989,28 @@ unsafe fn write_instr_u32(out: *mut u8, off: usize, v: u32) {
     // SAFETY: `out` is 4-byte aligned and `off` is a verified 4-byte-aligned field offset.
     unsafe {
         out.add(off).cast::<u32>().write(v);
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn write_instr_u64(out: *mut u8, off: usize, v: u64) {
+    debug_assert!(off + 8 <= std::mem::size_of::<Instr>());
+    // SAFETY: `out` points to an `Instr` (20 bytes) and `off + 8 <= 20`. `write_unaligned` is
+    // required because `align_of::<Instr>() == 4`.
+    unsafe {
+        out.add(off).cast::<u64>().write_unaligned(v);
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn write_instr_u128(out: *mut u8, off: usize, v: u128) {
+    debug_assert!(off + 16 <= std::mem::size_of::<Instr>());
+    // SAFETY: `out` points to an `Instr` (20 bytes) and `off + 16 <= 20`. `write_unaligned` is
+    // required because `align_of::<Instr>() == 4`.
+    unsafe {
+        out.add(off).cast::<u128>().write_unaligned(v);
     }
 }
 
@@ -2044,8 +2145,112 @@ unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> usi
     let op = buf[0];
     let out = dst.cast::<u8>();
     // SAFETY: Caller guarantees `dst` is valid for writes and compile-time assertions verify
-    // every opcode's tag and RFC-2195 payload offsets. All fields are loaded before writing to
-    // `out` so LLVM can coalesce adjacent reads and writes freely.
+    // every opcode's tag and RFC-2195 payload offsets. On little-endian targets, multi-field
+    // shapes whose wire layout matches the in-memory `Instr` layout copy 4/8/16 bytes directly
+    // into `out[4..]` (trailing bytes land only in verified enum padding within `size_of::<Instr>()
+    // == 20`), while keeping the single dense jump table and compile-time byte lengths.
+    #[cfg(target_endian = "little")]
+    unsafe {
+        dispatch_op_shape!(
+            op,
+            empty => {
+                write_instr_tag(out, op);
+                1
+            },
+            u16 => {
+                let a = read_u16_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a as u32);
+                3
+            },
+            u32 => {
+                let a = read_u32_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                5
+            },
+            u16x2 => {
+                let ab = read_u32_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, ab);
+                5
+            },
+            u16x3 => {
+                let payload = read_u64_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                7
+            },
+            u16_u32 => {
+                let a = read_u16_at(buf, 1);
+                let b = read_u32_at(buf, 3);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a as u32);
+                write_instr_u32(out, 8, b);
+                7
+            },
+            u32_u16 => {
+                let payload = read_u64_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                7
+            },
+            u16x2_u32 => {
+                let payload = read_u64_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                9
+            },
+            u16x4 => {
+                let payload = read_u64_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                9
+            },
+            u16_u32_u16 => {
+                let a = read_u16_at(buf, 1);
+                let bc = read_u64_at(buf, 3);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a as u32);
+                write_instr_u64(out, 8, bc);
+                9
+            },
+            u16_u32_u16x2 => {
+                let a = read_u16_at(buf, 1);
+                let bcd = read_u64_at(buf, 3);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a as u32);
+                write_instr_u64(out, 8, bcd);
+                11
+            },
+            get_prop => {
+                let payload = read_u128_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u128(out, 4, payload);
+                13
+            },
+            set_prop => {
+                let obj = read_u16_at(buf, 1);
+                let kv = read_u64_at(buf, 3);
+                let ic = read_u32_at(buf, 9);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, obj as u32);
+                write_instr_u64(out, 8, kv);
+                write_instr_u32(out, 16, ic);
+                13
+            },
+            call_method => {
+                let payload = read_u128_at(buf, 1);
+                write_instr_tag(out, op);
+                write_instr_u128(out, 4, payload);
+                17
+            },
+            rare => decode_rare_instr_into(op, buf, dst),
+            invalid => 0,
+        )
+    }
+
+    #[cfg(not(target_endian = "little"))]
     unsafe {
         dispatch_op_shape!(
             op,
@@ -2275,6 +2480,40 @@ fn decode_instr_tail(cur: &mut Reader<'_>) -> Result<Instr, DecodeErr> {
             decode_instr_tail_loop(&mut cur.rest, dst, dst.add(1))?;
         }
         Ok(slot.assume_init())
+    }
+}
+
+/// Commits initialized elements into a pre-allocated `Vec<T>` on drop so decoding loops can
+/// write directly into spare capacity and track progress in a register while staying drop-safe
+/// on early `Err` returns or unwinds.
+struct InitGuard<'a, T> {
+    vec: &'a mut Vec<T>,
+    len: usize,
+}
+
+impl<'a, T> InitGuard<'a, T> {
+    #[inline(always)]
+    fn new(vec: &'a mut Vec<T>) -> Self {
+        let len = vec.len();
+        Self { vec, len }
+    }
+
+    #[inline(always)]
+    fn as_mut_ptr(&mut self) -> *mut T {
+        // SAFETY: `self.len == self.vec.len() <= self.vec.capacity()` on construction, and
+        // callers only advance `self.len` up to `self.vec.capacity()`.
+        unsafe { self.vec.as_mut_ptr().add(self.len) }
+    }
+}
+
+impl<T> Drop for InitGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: Callers only increment `self.len` after initializing each slot in
+        // `0..self.len` within `self.vec.capacity()`.
+        unsafe {
+            self.vec.set_len(self.len);
+        }
     }
 }
 
@@ -4914,5 +5153,381 @@ mod tests {
         mid_huge_len.extend_from_slice(&u32::MAX.to_le_bytes());
         mid_huge_len.extend_from_slice(b"abcd");
         assert_eq!(decode_rejection(&mid_huge_len), (Err(DecodeErr::Eof), true));
+    }
+
+    #[test]
+    fn init_guard_commits_and_drops_safely() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Tracked {
+            id: usize,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                assert!(self.id < 100);
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut full = Vec::<Tracked>::with_capacity(4);
+        {
+            let mut guard = InitGuard::new(&mut full);
+            let mut dst = guard.as_mut_ptr();
+            while guard.len < 4 {
+                unsafe {
+                    dst.write(Tracked {
+                        id: guard.len,
+                        drops: Arc::clone(&drops),
+                    });
+                    guard.len += 1;
+                    dst = dst.add(1);
+                }
+            }
+        }
+        assert_eq!(full.len(), 4);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(full);
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let partial_err: Result<Vec<Tracked>, ()> = (|| {
+            let mut vec = Vec::<Tracked>::with_capacity(5);
+            let mut guard = InitGuard::new(&mut vec);
+            let mut dst = guard.as_mut_ptr();
+            while guard.len < 5 {
+                if guard.len == 2 {
+                    return Err(());
+                }
+                unsafe {
+                    dst.write(Tracked {
+                        id: guard.len,
+                        drops: Arc::clone(&drops),
+                    });
+                    guard.len += 1;
+                    dst = dst.add(1);
+                }
+            }
+            drop(guard);
+            Ok(vec)
+        })();
+        assert!(partial_err.is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_unwind = Arc::clone(&drops);
+        let unwind_res = std::panic::catch_unwind(move || {
+            let mut vec = Vec::<Tracked>::with_capacity(6);
+            let mut guard = InitGuard::new(&mut vec);
+            let mut dst = guard.as_mut_ptr();
+            while guard.len < 6 {
+                assert!(guard.len < 3, "simulated mid-loop panic");
+                unsafe {
+                    dst.write(Tracked {
+                        id: guard.len,
+                        drops: Arc::clone(&drops_unwind),
+                    });
+                    guard.len += 1;
+                    dst = dst.add(1);
+                }
+            }
+        });
+        assert!(unwind_res.is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    fn module_with_raw_functions(fn_count: u32, fn_bytes: &[u8]) -> Vec<u8> {
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 string
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(b"foo");
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 constant
+        bytes.push(4); // Null
+        bytes.extend_from_slice(&fn_count.to_le_bytes());
+        bytes.extend_from_slice(fn_bytes);
+        bytes
+    }
+
+    #[test]
+    fn mid_function_list_truncation_and_errors() {
+        let fn0 = minimal_function(vec![
+            Instr::LoadConst { dst: 0, idx: 0 },
+            Instr::Return { val: 0 },
+        ]);
+        let fn1 = empty_tables_function(vec![
+            Instr::LoadInt { dst: 0, imm: 7 },
+            Instr::Return { val: 0 },
+        ]);
+        let fn2 = minimal_function(vec![
+            Instr::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Instr::Return { val: 2 },
+        ]);
+        let fn0_bytes = encode_single_function(&fn0);
+        let fn1_bytes = encode_single_function(&fn1);
+        let fn2_bytes = encode_single_function(&fn2);
+
+        let mut prefix_two_fns = Vec::new();
+        prefix_two_fns.extend_from_slice(&fn0_bytes);
+        prefix_two_fns.extend_from_slice(&fn1_bytes);
+
+        // Truncated inside fn2 header after two valid functions (drops fn0 and fn1 via InitGuard)
+        let mut trunc_hdr = prefix_two_fns.clone();
+        trunc_hdr.extend_from_slice(&fn2_bytes[..10]);
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(3, &trunc_hdr)),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Truncated inside fn2 metadata tables after two valid functions
+        let mut trunc_tables = prefix_two_fns.clone();
+        trunc_tables.extend_from_slice(&fn2_bytes[..FUNC_HEADER_BYTES + 6]);
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(3, &trunc_tables)),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Truncated inside fn2 bytecode stream after two valid functions
+        let mut trunc_code = prefix_two_fns.clone();
+        trunc_code.extend_from_slice(&fn2_bytes[..fn2_bytes.len() - 1]);
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(3, &trunc_code)),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Unknown opcode inside fn2 tail path and fast path (>= 17 trailing bytes)
+        let mut bad_op_tail = prefix_two_fns.clone();
+        bad_op_tail.extend_from_slice(&[0u8; FUNC_HEADER_BYTES]);
+        bad_op_tail.extend_from_slice(&[0u8; 16]);
+        bad_op_tail.extend_from_slice(&1u32.to_le_bytes());
+        bad_op_tail.push(222);
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(3, &bad_op_tail)),
+            (Err(DecodeErr::UnknownOpcode(222)), true)
+        );
+
+        let mut bad_op_fast = bad_op_tail;
+        bad_op_fast.extend_from_slice(&[0u8; 24]);
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(3, &bad_op_fast)),
+            (Err(DecodeErr::UnknownOpcode(222)), true)
+        );
+
+        // Corrupt huge fn_count must return EOF without OOMing
+        assert_eq!(
+            decode_rejection(&module_with_raw_functions(u32::MAX, &fn0_bytes)),
+            (Err(DecodeErr::Eof), true)
+        );
+
+        // Every prefix truncation of a rich multi-function module returns EOF cleanly
+        let rich = CompiledModule {
+            strings: vec![
+                "a".to_owned(),
+                "short_ident".to_owned(),
+                "0123456789abcdef_long".to_owned(),
+                "한글".to_owned(),
+            ],
+            constants: vec![
+                ConstValue::Int(1),
+                ConstValue::Float(2.5),
+                ConstValue::Str(1),
+                ConstValue::Bool(true),
+            ],
+            functions: vec![fn0, fn1, fn2],
+            template_sites: vec![(vec![0, 1], vec![2, 3])],
+            module_deps: vec![ModuleDep {
+                spec: 1,
+                is_json: true,
+            }],
+        };
+        let encoded = encode_module(&rich);
+        for cut in 0..encoded.len() {
+            assert_eq!(
+                decode_rejection(&encoded[..cut]),
+                (Err(DecodeErr::Eof), true)
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_non_canonical_bools_and_widened_shapes() {
+        // Non-0/1 bool bytes across constants, function header flags, upvalues, rare instructions,
+        // and module_deps must decode safely to `true`.
+        let mut bytes = module_header_prefix();
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 string
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"x");
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // 2 constants
+        bytes.extend_from_slice(&[3, 0x02]); // Bool(0x02 -> true)
+        bytes.extend_from_slice(&[3, 0xff]); // Bool(0xff -> true)
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // name_str
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // arity
+        bytes.extend_from_slice(&[0x02, 0x03, 0x7f, 0x80, 0xff]); // 5 non-canonical bool flags
+        bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // captured_params
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 upvalue
+        bytes.extend_from_slice(&[0x42, 0x05, 0x00]); // is_local = 0x42 -> true, index = 5
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // handlers
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // return_handlers
+        let rare_bool_code: Vec<u8> = [
+            vec![74, 1, 0, 2, 0, 3, 0, 0x05], // DefineAccessor is_setter=0x05
+            vec![93, 1, 0, 2, 0, 0, 0, 3, 0, 0xfe], // GetWithVar has_lexical=0xfe
+            vec![95, 4, 0, 0x02],             // Dispose is_async=0x02
+            vec![98, 5, 0, 6, 0, 0x77],       // GetIterator is_async=0x77
+            vec![104, 7, 0, 8, 0, 0, 0, 0xff], // ImportModule is_json=0xff
+        ]
+        .concat();
+        bytes.extend_from_slice(&5u32.to_le_bytes()); // code_len
+        bytes.extend_from_slice(&rare_bool_code);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // template_sites
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 module_dep
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0x99]); // spec = 0, is_json = 0x99 -> true
+
+        let decoded = decode_module(&bytes).unwrap();
+        assert_eq!(
+            decoded.constants,
+            vec![ConstValue::Bool(true), ConstValue::Bool(true)]
+        );
+        let f = &decoded.functions[0];
+        assert!(f.has_rest && f.is_arrow && f.is_generator && f.is_async && f.uses_arguments);
+        assert_eq!(
+            f.upvalues,
+            vec![UpvalueDesc {
+                is_local: true,
+                index: 5,
+            }]
+        );
+        assert_eq!(
+            f.code,
+            vec![
+                Instr::DefineAccessor {
+                    obj: 1,
+                    key: 2,
+                    func: 3,
+                    is_setter: true,
+                },
+                Instr::GetWithVar {
+                    dst: 1,
+                    name: 2,
+                    limit: 3,
+                    has_lexical: true,
+                },
+                Instr::Dispose {
+                    reg: 4,
+                    is_async: true,
+                },
+                Instr::GetIterator {
+                    dst: 5,
+                    src: 6,
+                    is_async: true,
+                },
+                Instr::ImportModule {
+                    dst: 7,
+                    spec: 8,
+                    is_json: true,
+                },
+            ]
+        );
+        assert_eq!(
+            decoded.module_deps,
+            vec![ModuleDep {
+                spec: 0,
+                is_json: true,
+            }]
+        );
+
+        // Verify every widened shape decodes cleanly with 0xFF-filled trailing neighbors so
+        // over-wide little-endian loads cannot corrupt adjacent fields.
+        let sentinel = Instr::CallMethod {
+            dst: 0xffff,
+            obj: 0xffff,
+            key: 0xffff_ffff,
+            args_start: 0xffff,
+            argc: 0xffff,
+            ic: 0xffff_ffff,
+        };
+        let shape_samples = [
+            Instr::Nop,
+            Instr::LoadUndef { dst: 0x1234 },
+            Instr::Jump {
+                target: 0x1234_5678,
+            },
+            Instr::Move {
+                dst: 0x1234,
+                src: 0x5678,
+            },
+            Instr::Add {
+                dst: 0x1234,
+                lhs: 0x5678,
+                rhs: 0x9abc,
+            },
+            Instr::LoadConst {
+                dst: 0x1234,
+                idx: 0x5678_9abc,
+            },
+            Instr::SetGlobal {
+                name: 0x1234_5678,
+                src: 0x9abc,
+            },
+            Instr::LtJumpFalse {
+                lhs: 0x1234,
+                rhs: 0x5678,
+                target: 0x9abc_def0,
+            },
+            Instr::Call {
+                dst: 0x1234,
+                callee: 0x5678,
+                args_start: 0x9abc,
+                argc: 0xdef0,
+            },
+            Instr::DefineOwnProp {
+                obj: 0x1234,
+                key: 0x5678_9abc,
+                val: 0xdef0,
+            },
+            Instr::CallKnown {
+                dst: 0x1234,
+                proto_id: 0x5678_9abc,
+                args_start: 0xdef0,
+                argc: 0x1357,
+            },
+            Instr::GetProp {
+                dst: 0x1234,
+                obj: 0x5678,
+                key: 0x9abc_def0,
+                ic: 0x1357_9bdf,
+            },
+            Instr::SetProp {
+                obj: 0x1234,
+                key: 0x5678_9abc,
+                val: 0xdef0,
+                ic: 0x1357_9bdf,
+            },
+            Instr::CallMethod {
+                dst: 0x1234,
+                obj: 0x5678,
+                key: 0x9abc_def0,
+                args_start: 0x1357,
+                argc: 0x9bdf,
+                ic: 0x2468_ace0,
+            },
+        ];
+        for sample in shape_samples {
+            assert_module_roundtrip(&module_with_function(empty_tables_function(vec![
+                sample, sentinel, sentinel,
+            ])));
+            assert_module_roundtrip(&module_with_function(empty_tables_function(vec![sample])));
+        }
     }
 }

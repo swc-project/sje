@@ -1,6 +1,10 @@
 //! Contiguous slab heap, string interner, closures, collections, and mark-and-sweep GC.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+    time::Instant,
+};
 
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -375,6 +379,9 @@ impl Drop for ObjectSlotPool {
 /// so plain object allocations and IC lookups stay compact and cache-friendly.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectRareData {
+    /// Rust state owned by this object. Use persistent handles for any JS values
+    /// in the payload, as the collector cannot trace arbitrary Rust types.
+    host_data: Option<Rc<dyn std::any::Any>>,
     pub dict: Option<FxHashMap<StrId, JsValue>>,
     pub dict_order: Option<Vec<StrId>>,
     pub symbol_props: Option<FxHashMap<SymId, JsValue>>,
@@ -427,13 +434,30 @@ const _: () = {
 impl JsObject {
     #[inline(always)]
     fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
+        Self::new_inline_with_shape(
+            prototype,
+            inline_block,
+            slots_ptr,
+            ShapeTable::EMPTY_SHAPE_ID,
+            0,
+        )
+    }
+
+    #[inline(always)]
+    fn new_inline_with_shape(
+        prototype: Option<ObjId>,
+        inline_block: u32,
+        slots_ptr: *mut JsValue,
+        shape_id: u32,
+        slot_len: u8,
+    ) -> Self {
         Self {
             slots_ptr,
             rare: None,
             prototype,
-            shape_id: ShapeTable::EMPTY_SHAPE_ID,
+            shape_id,
             inline_block,
-            slot_len: 0,
+            slot_len,
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
@@ -893,8 +917,24 @@ pub struct BuiltinIterFns {
     pub next_key: Option<StrId>,
 }
 
+/// A host root that can outlive its heap without keeping the heap alive.
+#[derive(Clone)]
+pub struct Persistent {
+    owner: Weak<()>,
+    value: Rc<JsValue>,
+}
+
+impl Persistent {
+    /// Returns the value only when the supplied heap owns this root.
+    pub fn get(&self, heap: &Heap) -> Option<JsValue> {
+        let owner = heap.host_owner.as_ref()?;
+        Weak::ptr_eq(&self.owner, &Rc::downgrade(owner)).then_some(*self.value)
+    }
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
+    pub(crate) execution: Option<Box<crate::limits::ExecutionState>>,
     pub shapes: ShapeTable,
     pub strings: Vec<Option<JsString>>,
     intern_map: FxHashMap<String, StrId>,
@@ -983,6 +1023,8 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    host_owner: Option<Rc<()>>,
+    host_roots: Vec<Weak<JsValue>>,
     /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
     pub(crate) active_array_joins: Vec<ArrId>,
     /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
@@ -1135,6 +1177,7 @@ impl Heap {
         };
 
         Self {
+            execution: None,
             shapes: ShapeTable::new(),
             strings,
             intern_map,
@@ -1220,10 +1263,28 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            host_owner: None,
+            host_roots: Vec::new(),
             active_array_joins: Vec::new(),
             error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
+    }
+
+    /// Keeps a value alive until the host drops the last copy of its handle.
+    pub fn persist(&mut self, value: JsValue) -> Persistent {
+        let owner = Rc::downgrade(self.host_owner.get_or_insert_with(Default::default));
+        let value = Rc::new(value);
+        if value.is_heap_ref() {
+            // Hosts can make and drop handles without allocating in the JS heap.
+            // Prune dead entries even when no collection occurs between calls.
+            if self.host_roots.len() == self.host_roots.capacity() {
+                self.host_roots.retain(|root| root.strong_count() != 0);
+                self.host_roots.reserve(self.host_roots.len() / 2);
+            }
+            self.host_roots.push(Rc::downgrade(&value));
+        }
+        Persistent { owner, value }
     }
 
     /// Pushes a temporary GC root and returns the previous stack length.
@@ -1531,6 +1592,11 @@ impl Heap {
             };
 
             let allocated = strings.len() - start_len;
+            self.charge_heap(
+                allocated
+                    .saturating_mul(size_of::<JsString>())
+                    .saturating_add(copied_bytes),
+            );
             self.alloc_since_gc = self
                 .alloc_since_gc
                 .saturating_add(allocated)
@@ -1627,15 +1693,19 @@ impl Heap {
 
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
     #[inline(always)]
-    pub(crate) fn charge_alloc_bytes(&mut self, byte_len: usize) {
+    pub(crate) fn charge_buffer_growth(&mut self, byte_len: usize) -> JsResult<()> {
+        self.charge_heap(byte_len);
+        self.check_execution()?;
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(byte_len / GC_BYTES_PER_UNIT);
+        Ok(())
     }
 
     /// Charges one allocation plus extra GC pressure proportional to `byte_len`.
     #[inline(always)]
-    fn charge_alloc(&mut self, byte_len: usize) {
+    fn charge_alloc<T>(&mut self, byte_len: usize) {
+        self.charge_heap(size_of::<T>().saturating_add(byte_len));
         self.alloc_since_gc = self
             .alloc_since_gc
             .saturating_add(1 + byte_len / GC_BYTES_PER_UNIT);
@@ -1643,7 +1713,7 @@ impl Heap {
 
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
-        self.charge_alloc(js_str.data.len());
+        self.charge_alloc::<JsString>(js_str.data.len());
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -1676,10 +1746,27 @@ impl Heap {
         self.alloc_object_with_proto(Some(self.protos.object_proto))
     }
 
+    /// Allocates an ordinary object that owns a Rust payload until collection.
+    pub fn alloc_host_object<T: 'static>(&mut self, data: Rc<T>) -> ObjId {
+        let object = self.alloc_object();
+        self.get_object_mut(object).rare_mut().host_data = Some(data);
+        object
+    }
+
+    /// Recovers a payload only from an object with the requested Rust type.
+    pub fn host_data<T: 'static>(&self, value: JsValue) -> Option<Rc<T>> {
+        let data = self
+            .get_object(value.as_obj_id()?)
+            .rare()?
+            .host_data
+            .as_ref()?;
+        data.clone().downcast().ok()
+    }
+
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
         let view = FastObjectView {
@@ -1699,10 +1786,56 @@ impl Heap {
         }
     }
 
+    /// Allocates a new plain fast-shape object with `N` (`1 <= N <= 4`)
+    /// distinct interned string keys and initial property values in one shot.
+    ///
+    /// Caller must guarantee `1 <= N <= INLINE_SLOT_CAP` and that all `keys`
+    /// are distinct interned `StrId`s.
+    #[inline]
+    pub fn alloc_object_inline_lit<const N: usize>(
+        &mut self,
+        keys: [StrId; N],
+        values: [JsValue; N],
+    ) -> ObjId {
+        debug_assert!((1..=INLINE_SLOT_CAP).contains(&N));
+        let shape_id = self.shapes.resolve_literal_shape(keys);
+        self.alloc_since_gc += 1;
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `slots_ptr` points to a freshly allocated `INLINE_SLOT_CAP`
+        // slot block and `N <= INLINE_SLOT_CAP`.
+        unsafe {
+            for (i, &val) in values.iter().enumerate() {
+                slots_ptr.add(i).write(val);
+            }
+        }
+        let obj = JsObject::new_inline_with_shape(
+            Some(self.protos.object_proto),
+            block_id,
+            slots_ptr,
+            shape_id,
+            N as u8,
+        );
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            ObjId(slot)
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            id
+        }
+    }
+
     /// Allocates a new object pre-sized for `cap` properties.
     #[inline]
     pub fn alloc_object_with_capacity(&mut self, cap: usize) -> ObjId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsObject>(0);
         let obj = if cap <= INLINE_SLOT_CAP {
             let (block_id, slots_ptr) = self.slot_pool.alloc_block();
             JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
@@ -1907,7 +2040,7 @@ impl Heap {
     /// Allocates a dense array from a `Vec<JsValue>`.
     #[inline]
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrId {
-        self.charge_alloc(
+        self.charge_alloc::<JsArray>(
             elements
                 .len()
                 .saturating_mul(core::mem::size_of::<JsValue>()),
@@ -1927,6 +2060,24 @@ impl Heap {
             self.fast_arrays.push(view);
             id
         }
+    }
+
+    /// Checks and charges additional dense elements before growing an array.
+    #[inline]
+    pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
+        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        self.check_execution()
+    }
+
+    /// Resizes the backing storage after the caller has checked array attributes.
+    #[inline]
+    pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
+        self.get_array_mut(id)
+            .elements
+            .resize(len, JsValue::UNDEFINED);
+        self.sync_array_view(id);
+        Ok(())
     }
 
     /// Refreshes `fast_arrays[id]` after any operation that may reallocate or
@@ -1960,6 +2111,7 @@ impl Heap {
             data: arr.elements.as_mut_ptr() as *mut u64,
             len,
         };
+        self.charge_heap(size_of::<JsValue>());
         Some(len)
     }
 
@@ -1976,7 +2128,7 @@ impl Heap {
     /// Allocates a JS closure.
     #[inline]
     pub fn alloc_closure(&mut self, closure: JsClosure) -> FuncId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsClosure>(0);
         if let Some(slot) = self.free_closures.pop() {
             self.closures[slot as usize] = Some(closure);
             FuncId(slot)
@@ -2000,7 +2152,7 @@ impl Heap {
     /// Allocates a mutable upvalue cell.
     #[inline]
     pub fn alloc_upvalue(&mut self, value: JsValue) -> UpvalueId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<UpvalueCell>(0);
         let cell = UpvalueCell { value };
         if let Some(slot) = self.free_upvalues.pop() {
             self.upvalues[slot as usize] = Some(cell);
@@ -2103,7 +2255,7 @@ impl Heap {
 
     /// Allocates an empty `Map`.
     pub fn alloc_map(&mut self) -> MapId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsMap>(0);
         if let Some(slot) = self.free_maps.pop() {
             self.maps[slot as usize] = Some(JsMap::default());
             MapId(slot)
@@ -2126,7 +2278,7 @@ impl Heap {
 
     /// Allocates an empty `Set`.
     pub fn alloc_set(&mut self) -> SetId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsSet>(0);
         if let Some(slot) = self.free_sets.pop() {
             self.sets[slot as usize] = Some(JsSet::default());
             SetId(slot)
@@ -2149,7 +2301,7 @@ impl Heap {
 
     /// Allocates a JavaScript `Error` object.
     pub fn alloc_error(&mut self, name: StrId, message: StrId) -> ErrId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<JsErrorObj>(0);
         let err = JsErrorObj {
             name,
             message,
@@ -2201,6 +2353,7 @@ impl Heap {
 
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
+        self.charge_heap(size_of::<JsSymbol>());
         let id = SymId(self.symbols.len() as u32);
         self.symbols.push(JsSymbol { description });
         id
@@ -2231,7 +2384,7 @@ impl Heap {
     /// Allocates a heap `BigInt`.
     #[inline]
     pub fn alloc_bigint(&mut self, val: BigInt) -> BigIntId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc::<BigInt>(0);
         if let Some(slot) = self.free_bigints.pop() {
             self.bigints[slot as usize] = Some(val);
             BigIntId(slot)
@@ -3972,6 +4125,14 @@ impl Heap {
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
+        self.host_roots.retain(|root| {
+            if let Some(value) = root.upgrade() {
+                worklist.push(*value);
+                true
+            } else {
+                false
+            }
+        });
         for &uid in root_upvalues {
             if marked.upvals.insert(uid.0)
                 && let Some(cell) = &self.upvalues[uid.index()]
@@ -4463,7 +4624,7 @@ impl Heap {
                 });
             }
             for (cb, held) in fired {
-                self.microtasks.push_back(Microtask::Invoke {
+                self.enqueue_microtask(Microtask::Invoke {
                     callee: cb,
                     this_val: JsValue::UNDEFINED,
                     args: vec![held],
