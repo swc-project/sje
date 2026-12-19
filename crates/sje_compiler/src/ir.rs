@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=120`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -559,6 +559,12 @@ pub enum Instr {
         argc: u16,
         ctx: u32,
     } = 119,
+    /// `dst = ToNumeric(src)`: a BigInt stays a BigInt, and any other value becomes a
+    /// Number. A postfix `++` or `--` returns this value.
+    ToNumeric {
+        dst: u16,
+        src: u16,
+    } = 121,
     CallMethod {
         dst: u16,
         obj: u16,

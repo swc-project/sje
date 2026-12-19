@@ -711,6 +711,46 @@ mod tests {
     }
 
     #[test]
+    fn postfix_update_expressions() {
+        assert_eq!(
+            run_js("var x = '1'; var y = x++; typeof y + y + x;"),
+            "number12"
+        );
+
+        assert_eq!(
+            run_js("let n = null; const m = n--; typeof m + m + n;"),
+            "number0-1"
+        );
+
+        assert_eq!(
+            run_js("let t = true; const u = t++; typeof u + u + t;"),
+            "number12"
+        );
+
+        assert_eq!(
+            run_js(
+                "let calls = 0; let o = { valueOf() { calls++; return 2; } }; const r = o--; r + ':' + o + ':' + calls;"
+            ),
+            "2:1:1"
+        );
+
+        assert_eq!(
+            run_js("let b = 1n; const r = b++; typeof r + r + b;"),
+            "bigint12"
+        );
+
+        assert_eq!(
+            run_js("const o = { p: '5' }; const r = o.p--; typeof r + r + o.p;"),
+            "number54"
+        );
+
+        assert_eq!(
+            run_js("let i = 0; const a = []; a[i++] = 'v'; i + a[0];"),
+            "1v"
+        );
+    }
+
+    #[test]
     fn define_property_on_any_object() {
         let out =
             run_js("let a = [1]; Object.defineProperty(a, '0', { get() { return 2; } }); a[0];");
