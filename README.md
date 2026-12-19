@@ -39,7 +39,7 @@ cargo build --release -p sje -p sje_aot_launcher
 ```
 
 Pass `--module` to run as an ES module and `--profile` to print compilation and execution timings.
-`sje build` links the object file with the `sje_aot_launcher` static library through the system C compiler (`$CC` or `cc`). It looks for the library next to the `sje` binary; pass `--runtime-lib` to use another path. Linking executables is not supported on Windows yet.
+`sje build` links the object file with the `sje_aot_launcher` static library through the system C compiler (`$CC` or `cc`). It looks for the library next to the `sje` binary; pass `--runtime-lib` to use another path. Pass `--target <triple>` to generate code for another `x86_64` or `aarch64` target; a target with another architecture than the host needs `--features cross-target`. Linking executables is not supported on Windows yet.
 A binary built with `--features jit` also accepts `--engine=jit`, which compiles functions to machine code in memory before execution and runs the other functions in the VM.
 
 ## Limitations

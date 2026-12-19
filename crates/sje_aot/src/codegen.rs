@@ -18,7 +18,7 @@ use cranelift_codegen::{
         condcodes::{FloatCC, IntCC},
         types,
     },
-    isa::{TargetFrontendConfig, TargetIsa},
+    isa::{self, TargetFrontendConfig, TargetIsa},
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -31,6 +31,7 @@ use sje_value::{
 };
 
 use sje_aot_rt::{AotContext, EXCEPTION_SENTINEL, LocalBufState};
+use target_lexicon::{Architecture, Triple};
 
 use crate::liveness::{LivenessScratch, RegSetTable};
 
@@ -1057,11 +1058,21 @@ pub fn is_i32_array_eligible(
         && analyze_i32_array_body(module, proto_id, proto).is_some()
 }
 
-fn create_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
+/// Returns the shared Cranelift flags of SJE code generation.
+///
+/// `fast` selects the fast-compile settings (`opt_level = none`, single-pass
+/// register allocation) for cold one-shot entry scripts and thin twin
+/// wrappers.
+fn shared_flags(is_pic: bool, fast: bool) -> Result<settings::Flags, String> {
     let mut flag_builder = settings::builder();
     flag_builder
-        .set("opt_level", "speed")
+        .set("opt_level", if fast { "none" } else { "speed" })
         .map_err(|e| e.to_string())?;
+    if fast {
+        flag_builder
+            .set("regalloc_algorithm", "single_pass")
+            .map_err(|e| e.to_string())?;
+    }
     flag_builder
         .set("is_pic", if is_pic { "true" } else { "false" })
         .map_err(|e| e.to_string())?;
@@ -1078,13 +1089,21 @@ fn create_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
     flag_builder
         .set("unwind_info", "false")
         .map_err(|e| e.to_string())?;
+    Ok(settings::Flags::new(flag_builder))
+}
+
+fn create_host_isa(is_pic: bool, fast: bool) -> Result<Arc<dyn TargetIsa>, String> {
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     isa_builder
-        .finish(settings::Flags::new(flag_builder))
+        .finish(shared_flags(is_pic, fast)?)
         .map_err(|e| e.to_string())
 }
 
 /// Builds a host-optimized Cranelift ISA with speed optimizations enabled.
+///
+/// The ISA enables the CPU features that the host supports, so the code may
+/// not run on other machines of the same architecture. Use
+/// [`build_target_isa`] for code that must run on other machines.
 ///
 /// `cranelift-jit` only permits `is_pic = true` on `x86_64` (to use
 /// GOT-relative loads beyond ±2 GiB) and requires `is_pic = false` on other
@@ -1094,61 +1113,80 @@ pub fn build_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
     static NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     static PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     let cache = if is_pic { &PIC } else { &NON_PIC };
-    cache.get_or_init(|| create_host_isa(is_pic)).clone()
+    cache.get_or_init(|| create_host_isa(is_pic, false)).clone()
 }
 
-fn create_fast_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("opt_level", "none")
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set("regalloc_algorithm", "single_pass")
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set("is_pic", if is_pic { "true" } else { "false" })
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set(
-            "enable_verifier",
-            if cfg!(debug_assertions) {
-                "true"
-            } else {
-                "false"
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set("unwind_info", "false")
-        .map_err(|e| e.to_string())?;
-    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
+/// Builds a Cranelift ISA for `triple` with speed optimizations enabled.
+///
+/// The ISA enables only the baseline CPU features of the architecture, so the
+/// code runs on every machine of the target. `x86_64` and `aarch64` targets
+/// are supported. A target with an architecture other than the host
+/// architecture needs the `cross-target` feature.
+pub fn build_target_isa(triple: &Triple, is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
+    let isa_builder = isa::lookup(triple.clone()).map_err(|e| match e {
+        isa::LookupError::SupportDisabled
+            if matches!(
+                triple.architecture,
+                Architecture::X86_64 | Architecture::Aarch64(_)
+            ) =>
+        {
+            format!(
+                "code generation for `{triple}` needs the `cross-target` feature, because its architecture is not the host architecture"
+            )
+        }
+        _ => format!("unsupported target `{triple}`: {e}"),
+    })?;
     isa_builder
-        .finish(settings::Flags::new(flag_builder))
+        .finish(shared_flags(is_pic, false)?)
         .map_err(|e| e.to_string())
 }
 
-/// Builds a cached fast-compile host ISA (`opt_level = none`, single-pass
-/// register allocation) for cold one-shot entry scripts and thin twin wrappers.
+/// Builds a cached fast-compile host ISA.
 fn build_fast_host_isa(is_pic: bool) -> Result<Arc<dyn TargetIsa>, String> {
     static NON_PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     static PIC: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     let cache = if is_pic { &PIC } else { &NON_PIC };
-    cache.get_or_init(|| create_fast_host_isa(is_pic)).clone()
+    cache.get_or_init(|| create_host_isa(is_pic, true)).clone()
 }
 
-/// Compiles `scratch.ctx` with the fast-compile ISA and emits its machine code
-/// into `cl_module`, falling back to `cl_module.define_function` if the module
-/// targets a non-host triple.
+fn isa_flag_values(isa: &dyn TargetIsa) -> Vec<(&'static str, String)> {
+    isa.isa_flags()
+        .iter()
+        .map(|v| (v.name, v.value_string()))
+        .collect()
+}
+
+/// Builds the fast-compile ISA that has the same target and CPU features as
+/// `isa`.
+fn fast_isa_for(isa: &dyn TargetIsa) -> Result<Arc<dyn TargetIsa>, String> {
+    let is_pic = isa.flags().is_pic();
+    let host = build_fast_host_isa(is_pic)?;
+    if host.triple() == isa.triple() && isa_flag_values(host.as_ref()) == isa_flag_values(isa) {
+        return Ok(host);
+    }
+    let mut isa_builder = isa::lookup(isa.triple().clone()).map_err(|e| e.to_string())?;
+    for (name, value) in isa_flag_values(isa) {
+        isa_builder.set(name, &value).map_err(|e| e.to_string())?;
+    }
+    isa_builder
+        .finish(shared_flags(is_pic, true)?)
+        .map_err(|e| e.to_string())
+}
+
+/// Compiles `scratch.ctx` with the fast-compile ISA for the target of
+/// `cl_module` and emits its machine code into `cl_module`.
+///
+/// `fast_isa` caches that ISA across the functions of one module.
 fn define_function_fast(
     cl_module: &mut dyn ClModule,
     func_id: ClFuncId,
     scratch: &mut CompilerScratch,
+    fast_isa: &mut Option<Arc<dyn TargetIsa>>,
 ) -> Result<(), String> {
-    let is_pic = cl_module.isa().flags().is_pic();
-    let fast_isa = build_fast_host_isa(is_pic)?;
-    if cl_module.isa().triple() != fast_isa.triple() {
-        return cl_module.define_function(func_id, &mut scratch.ctx);
-    }
+    let fast_isa = match fast_isa {
+        Some(isa) => isa,
+        None => fast_isa.insert(fast_isa_for(cl_module.isa())?),
+    };
     let mut ctrl_plane = ControlPlane::default();
     scratch
         .ctx
@@ -2093,6 +2131,7 @@ fn compile_to_cranelift_inner(
 ) -> Result<Vec<Option<ClFuncId>>, String> {
     let ptr_ty = cl_module.target_config().pointer_type();
     let mut helpers = HelperTable::new(cl_module, ptr_ty);
+    let mut fast_isa = None;
 
     // Pass 1: Declare every eligible function AND its optional unboxed twin.
     let mut fn_ids: Vec<Option<ClFuncId>> = vec![None; compiled.functions.len()];
@@ -2373,7 +2412,7 @@ fn compile_to_cranelift_inner(
         guard.fb_ctx_clean = true;
 
         if use_fast_compile {
-            define_function_fast(cl_module, cl_fid, guard.get_mut())
+            define_function_fast(cl_module, cl_fid, guard.get_mut(), &mut fast_isa)
                 .map_err(|e| format!("Cranelift codegen failed for fn {proto_id}: {e}"))?;
         } else {
             cl_module

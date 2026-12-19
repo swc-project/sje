@@ -10,6 +10,9 @@ repository.workspace = true
 version = "0.0.0"
 
 [features]
+# Adds the code generators of the `x86_64` and `aarch64` architectures that
+# are not the host, for `emit_target_object_bytes`.
+cross-target = ["cranelift-codegen/x86", "cranelift-codegen/arm64"]
 # Compiles modules to machine code in memory at run time (`AotEngine`).
 jit = ["dep:cranelift-jit"]
 
@@ -25,6 +28,7 @@ sje_compiler       = { workspace = true }
 sje_runtime        = { workspace = true }
 sje_value          = { workspace = true }
 sje_vm             = { workspace = true }
+target-lexicon     = { workspace = true }
 
 [dev-dependencies]
 object = { workspace = true }
