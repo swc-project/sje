@@ -25,7 +25,7 @@ const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
     FORMAT_VERSION.to_le_bytes()[2],
     FORMAT_VERSION.to_le_bytes()[3],
 ];
-const BUF_SLACK_BYTES: usize = 8;
+const BUF_SLACK_BYTES: usize = 16;
 const SECTION_COUNT_BYTES: usize = 4 * 5;
 const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
@@ -539,9 +539,17 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
         w.write_u32(f.code.len() as u32);
     }
 
+    let mut dst = w.ptr;
     for instr in &f.code {
-        encode_instr(w, instr);
+        #[cfg(debug_assertions)]
+        debug_assert!(unsafe { w.end.offset_from(dst) } >= MAX_INSTR_BYTES as isize);
+        // SAFETY: `max_encoded_len` reserves `MAX_INSTR_BYTES` per instruction plus
+        // `BUF_SLACK_BYTES`, so at least `MAX_INSTR_BYTES` writable bytes remain at `dst`.
+        dst = unsafe { encode_instr_at(dst, instr) };
     }
+    w.ptr = dst;
+    #[cfg(debug_assertions)]
+    debug_assert!(unsafe { w.end.offset_from(w.ptr) } >= BUF_SLACK_BYTES as isize);
 }
 
 /// Decodes one `FunctionProto` from `cur` directly into `dst`.
@@ -829,6 +837,65 @@ macro_rules! dispatch_op_shape {
     };
 }
 
+const fn shape_of_op(op: u8) -> InstrShape {
+    dispatch_op_shape!(
+        op,
+        empty => InstrShape::Empty,
+        u16 => InstrShape::U16,
+        u32 => InstrShape::U32,
+        u16x2 => InstrShape::U16x2,
+        u16x3 => InstrShape::U16x3,
+        u16_u32 => InstrShape::U16U32,
+        u32_u16 => InstrShape::U32U16,
+        u16x2_u32 => InstrShape::U16x2U32,
+        u16x4 => InstrShape::U16x4,
+        u16_u32_u16 => InstrShape::U16U32U16,
+        u16_u32_u16x2 => InstrShape::U16U32U16x2,
+        get_prop => InstrShape::GetProp,
+        set_prop => InstrShape::SetProp,
+        call_method => InstrShape::CallMethod,
+        rare => InstrShape::Rare,
+        invalid => InstrShape::Invalid,
+    )
+}
+
+#[cfg(target_endian = "little")]
+const ENCODE_GROUP_B_FLAG: u8 = 0x80;
+#[cfg(target_endian = "little")]
+const ENCODE_SET_PROP_FLAG: u8 = 0x40;
+#[cfg(target_endian = "little")]
+const ENCODE_LEN_MASK: u8 = 0x3f;
+
+/// Per-opcode encode metadata for little-endian targets:
+/// - `0`: rare or invalid opcode (dispatched to cold `encode_rare_instr`)
+/// - `len` (`1..=17`): Group A (contiguous payload at `Instr[4..]` matching wire `dst[1..]`)
+/// - `0x80 | len` (`len` in `{7, 9, 11}`): Group B (non-`SetProp`: `u16` at `Instr[4..6]`,
+///   2-byte enum padding at `Instr[6..8]`, remaining fields starting at `Instr[8..]`)
+/// - `0xC0 | 13`: `SetProp` (Group B plus trailing `ic` at `Instr[16..20] -> dst[9..13]`)
+#[cfg(target_endian = "little")]
+const ENCODE_META: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut op = 0usize;
+    while op < 256 {
+        table[op] = match shape_of_op(op as u8) {
+            InstrShape::Empty => 1,
+            InstrShape::U16 => 3,
+            InstrShape::U32 | InstrShape::U16x2 => 5,
+            InstrShape::U16x3 | InstrShape::U32U16 => 7,
+            InstrShape::U16x2U32 | InstrShape::U16x4 => 9,
+            InstrShape::GetProp => 13,
+            InstrShape::CallMethod => 17,
+            InstrShape::U16U32 => ENCODE_GROUP_B_FLAG | 7,
+            InstrShape::U16U32U16 => ENCODE_GROUP_B_FLAG | 9,
+            InstrShape::U16U32U16x2 => ENCODE_GROUP_B_FLAG | 11,
+            InstrShape::SetProp => ENCODE_GROUP_B_FLAG | ENCODE_SET_PROP_FLAG | 13,
+            InstrShape::Rare | InstrShape::Invalid => 0,
+        };
+        op += 1;
+    }
+    table
+};
+
 // Compile-time RFC-2195 layout verification for `#[repr(C, u8)] Instr`.
 // Every variant's discriminant and every payload field's byte offset and size are checked
 // against `dispatch_op_shape!`, and an exhaustive match ensures any new variant causes a
@@ -836,28 +903,7 @@ macro_rules! dispatch_op_shape {
 const _: () = {
     assert!(std::mem::size_of::<Instr>() == 20);
     assert!(std::mem::align_of::<Instr>() == 4);
-
-    const fn shape_of_op(op: u8) -> InstrShape {
-        dispatch_op_shape!(
-            op,
-            empty => InstrShape::Empty,
-            u16 => InstrShape::U16,
-            u32 => InstrShape::U32,
-            u16x2 => InstrShape::U16x2,
-            u16x3 => InstrShape::U16x3,
-            u16_u32 => InstrShape::U16U32,
-            u32_u16 => InstrShape::U32U16,
-            u16x2_u32 => InstrShape::U16x2U32,
-            u16x4 => InstrShape::U16x4,
-            u16_u32_u16 => InstrShape::U16U32U16,
-            u16_u32_u16x2 => InstrShape::U16U32U16x2,
-            get_prop => InstrShape::GetProp,
-            set_prop => InstrShape::SetProp,
-            call_method => InstrShape::CallMethod,
-            rare => InstrShape::Rare,
-            invalid => InstrShape::Invalid,
-        )
-    }
+    assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
     while op < OPCODE_COUNT {
@@ -867,6 +913,33 @@ const _: () = {
     while op < 256 {
         assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
         op += 1;
+    }
+
+    #[cfg(target_endian = "little")]
+    {
+        let mut op = 0usize;
+        while op < 256 {
+            let expected = match shape_of_op(op as u8) {
+                InstrShape::Empty => 1,
+                InstrShape::U16 => 3,
+                InstrShape::U32 | InstrShape::U16x2 => 5,
+                InstrShape::U16x3 | InstrShape::U32U16 => 7,
+                InstrShape::U16x2U32 | InstrShape::U16x4 => 9,
+                InstrShape::GetProp => 13,
+                InstrShape::CallMethod => 17,
+                InstrShape::U16U32 => ENCODE_GROUP_B_FLAG | 7,
+                InstrShape::U16U32U16 => ENCODE_GROUP_B_FLAG | 9,
+                InstrShape::U16U32U16x2 => ENCODE_GROUP_B_FLAG | 11,
+                InstrShape::SetProp => ENCODE_GROUP_B_FLAG | ENCODE_SET_PROP_FLAG | 13,
+                InstrShape::Rare | InstrShape::Invalid => 0,
+            };
+            assert!(ENCODE_META[op] == expected);
+            if expected != 0 {
+                let len = (expected & ENCODE_LEN_MASK) as usize;
+                assert!(len >= 1 && len <= MAX_INSTR_BYTES);
+            }
+            op += 1;
+        }
     }
 
     const fn tag_of(instr: &Instr) -> u8 {
@@ -1574,6 +1647,7 @@ const _: () = {
     }
 };
 
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 unsafe fn read_instr_u16(base: *const u8, off: usize) -> u16 {
     // SAFETY: `base` is 4-byte aligned (`align_of::<Instr>() == 4`), `off` is 2-byte aligned,
@@ -1581,6 +1655,7 @@ unsafe fn read_instr_u16(base: *const u8, off: usize) -> u16 {
     unsafe { base.add(off).cast::<u16>().read() }
 }
 
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 unsafe fn read_instr_u32(base: *const u8, off: usize) -> u32 {
     // SAFETY: `base` is 4-byte aligned (`align_of::<Instr>() == 4`), `off` is 4-byte aligned,
@@ -1588,9 +1663,10 @@ unsafe fn read_instr_u32(base: *const u8, off: usize) -> u32 {
     unsafe { base.add(off).cast::<u32>().read() }
 }
 
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 unsafe fn write_le_u16(dst: *mut u8, off: usize, v: u16) {
-    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    // SAFETY: Caller guarantees at least `MAX_INSTR_BYTES` writable bytes starting at `dst`.
     unsafe {
         dst.add(off).cast::<u16>().write_unaligned(v.to_le());
     }
@@ -1598,7 +1674,7 @@ unsafe fn write_le_u16(dst: *mut u8, off: usize, v: u16) {
 
 #[inline(always)]
 unsafe fn write_le_u32(dst: *mut u8, off: usize, v: u32) {
-    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    // SAFETY: Caller guarantees at least `MAX_INSTR_BYTES` writable bytes starting at `dst`.
     unsafe {
         dst.add(off).cast::<u32>().write_unaligned(v.to_le());
     }
@@ -1606,114 +1682,157 @@ unsafe fn write_le_u32(dst: *mut u8, off: usize, v: u32) {
 
 #[inline(always)]
 unsafe fn write_le_u64(dst: *mut u8, off: usize, v: u64) {
-    // SAFETY: Caller reserved `len + BUF_SLACK_BYTES` bytes starting at `dst`.
+    // SAFETY: Caller guarantees at least `MAX_INSTR_BYTES` writable bytes starting at `dst`.
     unsafe {
         dst.add(off).cast::<u64>().write_unaligned(v.to_le());
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn encode_instr(w: &mut BufWriter<'_>, instr: &Instr) {
+    #[cfg(debug_assertions)]
+    debug_assert!(unsafe { w.end.offset_from(w.ptr) } >= MAX_INSTR_BYTES as isize);
+    // SAFETY: Caller pre-allocated at least `MAX_INSTR_BYTES` writable bytes at `w.ptr`.
+    w.ptr = unsafe { encode_instr_at(w.ptr, instr) };
+    #[cfg(debug_assertions)]
+    debug_assert!(unsafe { w.end.offset_from(w.ptr) } >= BUF_SLACK_BYTES as isize);
+}
+
+/// Encodes one instruction at `dst` and returns the advanced output pointer.
+///
+/// # Safety
+/// `dst` must have at least `MAX_INSTR_BYTES` (`17`) writable bytes and must not overlap `instr`.
+#[inline(always)]
+unsafe fn encode_instr_at(dst: *mut u8, instr: &Instr) -> *mut u8 {
     let base = (instr as *const Instr).cast::<u8>();
     // SAFETY: `Instr` is `#[repr(C, u8)]`, so byte 0 is always the initialized `u8` wire opcode.
     let op = unsafe { *base };
 
-    // SAFETY: Compile-time layout assertions verify that every opcode in each arm has
-    // initialized fields at the exact RFC-2195 offsets read below, and `reserve_instr(len)`
-    // guarantees `len + BUF_SLACK_BYTES` writable bytes starting at `dst`.
+    // SAFETY: Compile-time layout assertions verify that every opcode's initialized fields match
+    // `ENCODE_META`. Using `MaybeUninit<u8>` copies avoids typed reads of enum padding; only the
+    // initialized `dst[0..len]` bytes are committed when `dst` advances by `len`, while overshoot
+    // bytes stay strictly within `dst[0..MAX_INSTR_BYTES]` (`1 + BUF_SLACK_BYTES >= 17`).
+    #[cfg(target_endian = "little")]
     unsafe {
-        dispatch_op_shape!(
+        let meta = ENCODE_META[op as usize];
+        let src = (instr as *const Instr).cast::<MaybeUninit<u8>>();
+        let out = dst.cast::<MaybeUninit<u8>>();
+        if (meta as i8) > 0 {
+            dst.write(op);
+            ptr::copy_nonoverlapping(src.add(4), out.add(1), 16);
+            return dst.add(meta as usize);
+        }
+        if meta != 0 {
+            dst.write(op);
+            ptr::copy_nonoverlapping(src.add(4), out.add(1), 2);
+            ptr::copy_nonoverlapping(src.add(8), out.add(3), 8);
+            if (meta & ENCODE_SET_PROP_FLAG) != 0 {
+                ptr::copy_nonoverlapping(src.add(16), out.add(9), 4);
+            }
+            return dst.add((meta & ENCODE_LEN_MASK) as usize);
+        }
+        let len = encode_rare_instr(dst, instr);
+        dst.add(len)
+    }
+
+    // SAFETY: Compile-time layout assertions verify that every opcode in each arm has
+    // initialized fields at the exact RFC-2195 offsets read below, and `dst` has at least
+    // `MAX_INSTR_BYTES` writable bytes.
+    #[cfg(not(target_endian = "little"))]
+    unsafe {
+        let len = dispatch_op_shape!(
             op,
             empty => {
-                let dst = w.reserve_instr(1);
                 write_le_u64(dst, 0, op as u64);
+                1
             },
             u16 => {
                 let a = read_instr_u16(base, 4) as u64;
-                let dst = w.reserve_instr(3);
                 write_le_u64(dst, 0, (op as u64) | (a << 8));
+                3
             },
             u32 => {
                 let a = read_instr_u32(base, 4) as u64;
-                let dst = w.reserve_instr(5);
                 write_le_u64(dst, 0, (op as u64) | (a << 8));
+                5
             },
             u16x2 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u16(base, 6) as u64;
-                let dst = w.reserve_instr(5);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                5
             },
             u16x3 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u16(base, 6) as u64;
                 let c = read_instr_u16(base, 8) as u64;
-                let dst = w.reserve_instr(7);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24) | (c << 40));
+                7
             },
             u16_u32 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u32(base, 8) as u64;
-                let dst = w.reserve_instr(7);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
+                7
             },
             u32_u16 => {
                 let a = read_instr_u32(base, 4) as u64;
                 let b = read_instr_u16(base, 8) as u64;
-                let dst = w.reserve_instr(7);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 40));
+                7
             },
             u16x2_u32 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u16(base, 6) as u64;
                 let c = read_instr_u32(base, 8);
-                let dst = w.reserve_instr(9);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u32(dst, 5, c);
+                9
             },
             u16x4 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u16(base, 6) as u64;
                 let c = read_instr_u16(base, 8) as u64;
                 let d = read_instr_u16(base, 10);
-                let dst = w.reserve_instr(9);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24) | (c << 40));
                 write_le_u16(dst, 7, d);
+                9
             },
             u16_u32_u16 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u32(base, 8) as u64;
                 let c = read_instr_u16(base, 12);
-                let dst = w.reserve_instr(9);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u16(dst, 7, c);
+                9
             },
             u16_u32_u16x2 => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u32(base, 8) as u64;
                 let c = read_instr_u16(base, 12) as u32;
                 let d = read_instr_u16(base, 14) as u32;
-                let dst = w.reserve_instr(11);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u32(dst, 7, c | (d << 16));
+                11
             },
             get_prop => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u16(base, 6) as u64;
                 let c = read_instr_u32(base, 8) as u64;
                 let d = read_instr_u32(base, 12) as u64;
-                let dst = w.reserve_instr(13);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u64(dst, 5, c | (d << 32));
+                13
             },
             set_prop => {
                 let a = read_instr_u16(base, 4) as u64;
                 let b = read_instr_u32(base, 8) as u64;
                 let c = read_instr_u16(base, 12) as u64;
                 let d = read_instr_u32(base, 16) as u64;
-                let dst = w.reserve_instr(13);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u64(dst, 7, c | (d << 16));
+                13
             },
             call_method => {
                 let a = read_instr_u16(base, 4) as u64;
@@ -1722,20 +1841,14 @@ fn encode_instr(w: &mut BufWriter<'_>, instr: &Instr) {
                 let d = read_instr_u16(base, 12) as u64;
                 let e = read_instr_u16(base, 14) as u64;
                 let f = read_instr_u32(base, 16);
-                let dst = w.reserve_instr(17);
                 write_le_u64(dst, 0, (op as u64) | (a << 8) | (b << 24));
                 write_le_u64(dst, 5, c | (d << 32) | (e << 48));
                 write_le_u32(dst, 13, f);
+                17
             },
-            rare => {
-                let len = encode_rare_instr(w.ptr, instr);
-                w.reserve_instr(len);
-            },
-            invalid => {
-                let len = encode_rare_instr(w.ptr, instr);
-                w.reserve_instr(len);
-            },
+            rare | invalid => encode_rare_instr(dst, instr),
         );
+        dst.add(len)
     }
 }
 
@@ -2664,20 +2777,6 @@ impl<'a> BufWriter<'a> {
     fn write_u32(&mut self, v: u32) {
         self.write_u32_at(0, v);
         self.advance(4);
-    }
-
-    #[inline(always)]
-    fn reserve_instr(&mut self, len: usize) -> *mut u8 {
-        #[cfg(debug_assertions)]
-        debug_assert!(
-            unsafe { self.end.offset_from(self.ptr) } >= (len + BUF_SLACK_BYTES) as isize
-        );
-        let dst = self.ptr;
-        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes.
-        unsafe {
-            self.ptr = self.ptr.add(len);
-        }
-        dst
     }
 
     #[inline(always)]
