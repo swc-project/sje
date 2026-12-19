@@ -143,6 +143,26 @@ pub enum IteratorHelperState {
         remaining: f64,
         status: GeneratorStatus,
     },
+    /// `Iterator.prototype.chunks` helper.
+    Chunks {
+        inner: IteratorRecord,
+        size: u32,
+        /// Whether `inner` is done and the helper yielded its last, partial chunk.
+        exhausted: bool,
+        status: GeneratorStatus,
+    },
+    /// `Iterator.prototype.windows` helper.
+    Windows {
+        inner: IteratorRecord,
+        size: u32,
+        /// Whether the helper yields a last window shorter than `size` (`"allow-partial"`).
+        allow_partial: bool,
+        /// Values of the current window.
+        buffer: VecDeque<JsValue>,
+        /// Whether `inner` is done and the helper yielded its last, partial window.
+        exhausted: bool,
+        status: GeneratorStatus,
+    },
     FlatMap {
         inner: IteratorRecord,
         callback: JsValue,
@@ -177,8 +197,15 @@ impl IteratorHelperState {
                 inner.trace(worklist);
                 worklist.push(*callback);
             }
-            Self::Take { inner, .. } | Self::Drop { inner, .. } | Self::Wrap { inner } => {
+            Self::Take { inner, .. }
+            | Self::Drop { inner, .. }
+            | Self::Chunks { inner, .. }
+            | Self::Wrap { inner } => {
                 inner.trace(worklist);
+            }
+            Self::Windows { inner, buffer, .. } => {
+                inner.trace(worklist);
+                worklist.extend(buffer.iter().copied());
             }
             Self::FlatMap {
                 inner,

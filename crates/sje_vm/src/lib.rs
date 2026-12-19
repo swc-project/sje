@@ -1578,6 +1578,35 @@ mod tests {
     }
 
     #[test]
+    fn iterator_chunking() {
+        let out = run_js("Iterator.from([1, 2, 3, 4, 5]).chunks(2).toArray().join('|')");
+        assert_eq!(out, "1,2|3,4|5");
+
+        let out = run_js("Iterator.from([1, 2, 3]).windows(2).toArray().join('|')");
+        assert_eq!(out, "1,2|2,3");
+
+        let out = run_js("Iterator.from([1]).windows(2).toArray().length");
+        assert_eq!(out, "0");
+
+        let out = run_js("Iterator.from([1]).windows(2, 'allow-partial').toArray().join('|')");
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name("Iterator.from([1]).chunks('2')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Iterator.from([1]).windows(0)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Iterator.from([1]).windows(1, 'partial')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let closed = 0; const src = { i: 0, next() { return this.i < 3 ? { value: this.i++, done: false } : { done: true }; }, return() { closed++; return {}; } }; const it = Iterator.prototype.chunks.call(src, 2); it.next(); it.next(); it.return(); closed",
+        );
+        assert_eq!(out, "0");
+    }
+
+    #[test]
     fn iterators_and_iterator_helpers() {
         let out = run_js(
             "let closed = false; const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 5 ? { value: i++, done: false } : { value: undefined, done: true }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; let out = []; for (const x of range) { out.push(x); if (x === 3) break; }\n[out.join(','), closed].join('|');",
