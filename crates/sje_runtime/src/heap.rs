@@ -1,6 +1,10 @@
 //! Contiguous slab heap, string interner, closures, collections, and mark-and-sweep GC.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+    time::Instant,
+};
 
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -893,6 +897,21 @@ pub struct BuiltinIterFns {
     pub next_key: Option<StrId>,
 }
 
+/// A host root that can outlive its heap without keeping the heap alive.
+#[derive(Clone)]
+pub struct Persistent {
+    owner: Weak<()>,
+    value: Rc<JsValue>,
+}
+
+impl Persistent {
+    /// Returns the value only when the supplied heap owns this root.
+    pub fn get(&self, heap: &Heap) -> Option<JsValue> {
+        let owner = heap.host_owner.as_ref()?;
+        Weak::ptr_eq(&self.owner, &Rc::downgrade(owner)).then_some(*self.value)
+    }
+}
+
 /// Contiguous slab heap managing all SJE runtime objects, shapes, globals, and GC.
 pub struct Heap {
     pub shapes: ShapeTable,
@@ -983,6 +1002,8 @@ pub struct Heap {
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
+    host_owner: Option<Rc<()>>,
+    host_roots: Vec<Weak<JsValue>>,
     /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
     pub(crate) active_array_joins: Vec<ArrId>,
     /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
@@ -1220,10 +1241,28 @@ impl Heap {
             gc_threshold: 100_000,
             gc_collections: 0,
             temp_roots: Vec::new(),
+            host_owner: None,
+            host_roots: Vec::new(),
             active_array_joins: Vec::new(),
             error_to_string_depth: 0,
             native_roots: core::ptr::null(),
         }
+    }
+
+    /// Keeps a value alive until the host drops the last copy of its handle.
+    pub fn persist(&mut self, value: JsValue) -> Persistent {
+        let owner = Rc::downgrade(self.host_owner.get_or_insert_with(Default::default));
+        let value = Rc::new(value);
+        if value.is_heap_ref() {
+            // Hosts can make and drop handles without allocating in the JS heap.
+            // Prune dead entries even when no collection occurs between calls.
+            if self.host_roots.len() == self.host_roots.capacity() {
+                self.host_roots.retain(|root| root.strong_count() != 0);
+                self.host_roots.reserve(self.host_roots.len() / 2);
+            }
+            self.host_roots.push(Rc::downgrade(&value));
+        }
+        Persistent { owner, value }
     }
 
     /// Pushes a temporary GC root and returns the previous stack length.
@@ -3972,6 +4011,14 @@ impl Heap {
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
+        self.host_roots.retain(|root| {
+            if let Some(value) = root.upgrade() {
+                worklist.push(*value);
+                true
+            } else {
+                false
+            }
+        });
         for &uid in root_upvalues {
             if marked.upvals.insert(uid.0)
                 && let Some(cell) = &self.upvalues[uid.index()]

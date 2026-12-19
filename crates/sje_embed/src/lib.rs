@@ -1,0 +1,291 @@
+//! Run JavaScript in isolated, reusable VM contexts.
+//!
+//! ```
+//! use sje_embed::Engine;
+//!
+//! let mut cx = Engine::new().context();
+//! let double = cx.eval("x => x * 2")?;
+//! let input = cx.eval("21")?;
+//! let output = cx.call(&double, &[input])?;
+//! assert_eq!(cx.display(&output)?, "42");
+//! # Ok::<_, sje_embed::Error>(())
+//! ```
+
+use std::fmt;
+
+use sje_compiler::{CompiledModule, compile_source};
+use sje_runtime::{Heap, JsError, JsInvoker, JsResult, heap::Persistent};
+use sje_value::JsValue;
+use sje_vm::Vm;
+
+/// The result of a host operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A failure at the Rust or JavaScript boundary.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The value belongs to another context, possibly one that has been dropped.
+    WrongContext,
+    /// JavaScript failed to compile.
+    Syntax(String),
+    /// The VM reported a runtime error.
+    Runtime { kind: &'static str, message: String },
+    /// JavaScript threw a value. The handle preserves its identity.
+    Exception { value: Value, message: String },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongContext => f.write_str("value belongs to another context"),
+            Self::Syntax(message) => write!(f, "SyntaxError: {message}"),
+            Self::Runtime { kind, message } => write!(f, "{kind}: {message}"),
+            Self::Exception { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A rooted JavaScript value. Clones share one root. Dropping the last clone
+/// releases it. A handle does not keep its context alive.
+#[derive(Clone)]
+pub struct Value(Persistent);
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Value").finish_non_exhaustive()
+    }
+}
+
+impl Value {
+    fn raw(&self, heap: &Heap) -> Result<JsValue> {
+        self.0.get(heap).ok_or(Error::WrongContext)
+    }
+}
+
+fn finish(heap: &mut Heap, result: JsResult<JsValue>) -> Result<Value> {
+    match result {
+        Ok(v) => Ok(Value(heap.persist(v))),
+        Err(JsError::Thrown(v)) => Err(Error::Exception {
+            message: heap.value_to_string(v),
+            value: Value(heap.persist(v)),
+        }),
+        Err(JsError::Runtime { kind, message }) => Err(Error::Runtime { kind, message }),
+    }
+}
+
+/// A factory for independent contexts. Only the initial script is shared.
+pub struct Engine {
+    initial: CompiledModule,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Engine {
+    /// Prepares an empty script for new contexts.
+    pub fn new() -> Self {
+        Self {
+            initial: compile_source("", "<init>").expect("empty script must compile"),
+        }
+    }
+
+    /// Creates a fresh global environment and heap.
+    pub fn context(&self) -> Context {
+        let mut heap = Heap::new();
+        let vm = Vm::new(self.initial.clone(), &mut heap);
+        Context { heap, vm }
+    }
+}
+
+/// A single-threaded JavaScript environment. Scripts share globals and can
+/// refer to functions from earlier evaluations. The context retains compiled
+/// scripts until drop, so keep and call a function handle for repeated work.
+/// Evaluation and function calls drain queued JavaScript microtasks before returning.
+pub struct Context {
+    heap: Heap,
+    vm: Vm,
+}
+
+impl Context {
+    /// Evaluates a JavaScript script and returns its completion value.
+    pub fn eval(&mut self, source: &str) -> Result<Value> {
+        self.eval_named(source, "<eval>")
+    }
+
+    /// Evaluates a script with a file name for compiler diagnostics.
+    pub fn eval_named(&mut self, source: &str, filename: &str) -> Result<Value> {
+        let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.message))?;
+        let entry = self.vm.append_module(module, &mut self.heap);
+        let global = JsValue::from_obj_id(self.heap.global_obj);
+        let result = self
+            .vm
+            .call_proto(&mut self.heap, entry, None, global, &[], None);
+        self.finish_execution(result)
+    }
+
+    /// Calls a function with an undefined receiver.
+    pub fn call(&mut self, function: &Value, args: &[Value]) -> Result<Value> {
+        self.call_with_this(function, None, args)
+    }
+
+    /// Calls a function with the supplied `this` value.
+    pub fn call_with_this(
+        &mut self,
+        function: &Value,
+        this: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value> {
+        let callee = function.raw(&self.heap)?;
+        let receiver = this
+            .map(|v| v.raw(&self.heap))
+            .transpose()?
+            .unwrap_or(JsValue::UNDEFINED);
+        let args = args
+            .iter()
+            .map(|v| v.raw(&self.heap))
+            .collect::<Result<Vec<_>>>()?;
+        let result = self.vm.invoke(&mut self.heap, callee, receiver, &args);
+        self.finish_execution(result)
+    }
+
+    fn finish_execution(&mut self, result: JsResult<JsValue>) -> Result<Value> {
+        // Root the completion (including a thrown value) before callbacks can run GC.
+        let completion = finish(&mut self.heap, result);
+        if self.heap.has_pending_microtask_work()
+            && let Err(error) = self.heap.drain_microtasks(&mut self.vm)
+            && completion.is_ok()
+        {
+            return finish(&mut self.heap, Err(error));
+        }
+        completion
+    }
+
+    /// Formats a value for diagnostics without invoking JavaScript.
+    pub fn display(&self, value: &Value) -> Result<String> {
+        Ok(self.heap.value_to_string(value.raw(&self.heap)?))
+    }
+
+    /// Collects unreachable values while preserving host handles.
+    pub fn collect_garbage(&mut self) {
+        self.vm.maybe_gc(&mut self.heap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> Context {
+        Engine::new().context()
+    }
+
+    #[test]
+    fn evaluation() -> Result<()> {
+        let mut cx = context();
+        cx.eval("function add(x) { return x + 1 }")?;
+        let result = cx.eval("add(41)")?;
+        assert_eq!(cx.display(&result)?, "42");
+
+        let counter = cx.eval("(() => { let n = 0; return () => ++n })()")?;
+        let first = cx.call(&counter, &[])?;
+        assert_eq!(cx.display(&first)?, "1");
+
+        cx.collect_garbage();
+        let next = cx.call(&counter, &[])?;
+        assert_eq!(cx.display(&next)?, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn microtasks() -> Result<()> {
+        let mut cx = context();
+        cx.eval("var n = 0")?;
+        cx.eval("Promise.resolve().then(() => { n = 1 })")?;
+        let n = cx.eval("n")?;
+        assert_eq!(cx.display(&n)?, "1");
+
+        let start = cx.eval("() => { queueMicrotask(() => { n++ }); return () => n }")?;
+        cx.heap.gc_threshold = 1;
+        let read = cx.call(&start, &[])?;
+        let n = cx.call(&read, &[])?;
+        assert_eq!(cx.display(&n)?, "2");
+
+        let result = cx.eval("(() => { queueMicrotask(() => { n++ }); throw 42 })()");
+        assert!(matches!(result, Err(Error::Exception { .. })));
+        let n = cx.eval("n")?;
+        assert_eq!(cx.display(&n)?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn isolation() -> Result<()> {
+        let engine = Engine::new();
+        let mut first = engine.context();
+        let mut second = engine.context();
+        first.eval("var secret = 42")?;
+        let result = second.eval("typeof secret")?;
+        assert_eq!(second.display(&result)?, "undefined");
+
+        let local = second.eval("x => x")?;
+        let foreign = first.eval("() => secret")?;
+        assert!(matches!(
+            second.call(&foreign, &[]),
+            Err(Error::WrongContext)
+        ));
+        assert!(matches!(
+            second.call_with_this(&local, Some(&foreign), &[]),
+            Err(Error::WrongContext)
+        ));
+        drop(first);
+        assert!(matches!(
+            second.call(&local, &[foreign]),
+            Err(Error::WrongContext)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn roots() -> Result<()> {
+        let mut cx = context();
+        let object = cx.eval("({ n: 42 })")?;
+        let copy = object.clone();
+        drop(object);
+        cx.heap.gc_threshold = 1;
+        let read = cx.eval("o => { for (let i = 0; i < 64; ++i) ({}); return o.n }")?;
+        let result = cx.call(&read, std::slice::from_ref(&copy))?;
+        assert!(cx.heap.gc_collections > 0);
+        assert_eq!(cx.display(&result)?, "42");
+
+        let weak = cx.eval("x => new WeakRef(x)")?;
+        let reference = cx.call(&weak, &[copy])?;
+        cx.collect_garbage();
+        let check = cx.eval("ref => ref.deref()")?;
+        let result = cx.call(&check, &[reference])?;
+        assert_eq!(cx.display(&result)?, "undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn errors() -> Result<()> {
+        let mut cx = context();
+        assert!(matches!(cx.eval("let = ;"), Err(Error::Syntax(_))));
+
+        let fail = cx.eval("() => { throw {code: 42} }")?;
+        let Err(Error::Exception { value, .. }) = cx.call(&fail, &[]) else {
+            panic!()
+        };
+        cx.collect_garbage();
+        let read = cx.eval("e => e.code")?;
+        let result = cx.call(&read, &[value])?;
+        assert_eq!(cx.display(&result)?, "42");
+
+        assert!(cx.call(&result, &[]).is_err());
+        Ok(())
+    }
+}
