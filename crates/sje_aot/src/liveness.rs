@@ -324,6 +324,13 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             args_start,
             argc,
         }
+        | Instr::DirectEval {
+            dst,
+            callee,
+            args_start,
+            argc,
+            ..
+        }
         | Instr::Construct {
             dst,
             callee,

@@ -156,6 +156,8 @@ pub struct NativeFnEntry {
     pub arity: u16,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
     /// Whether the function has a `[[Construct]]` internal method. Built-in methods
     /// and other non-constructor functions do not.
@@ -1163,6 +1165,12 @@ impl JsObject {
     }
 }
 
+/// The largest length that the dense storage of one array can hold.
+///
+/// Arrays store every index up to their length, so a length near `u32::MAX`
+/// would fill many gigabytes. V8 limits its dense element storage similarly.
+pub const MAX_DENSE_ARRAY_LENGTH: usize = 1 << 27;
+
 /// Heap-allocated dense JavaScript array.
 #[derive(Clone, Debug)]
 pub struct JsArray {
@@ -1170,6 +1178,9 @@ pub struct JsArray {
     pub extra_props: Option<ObjId>,
     pub length_writable: bool,
     pub frozen: bool,
+    /// Whether new elements can be added. A non-extensible array always has
+    /// non-extensible `extra_props`, which rejects new non-index properties.
+    pub extensible: bool,
 }
 
 impl JsArray {
@@ -1180,19 +1191,22 @@ impl JsArray {
             extra_props: None,
             length_writable: true,
             frozen: false,
+            extensible: true,
         }
     }
 }
 
-/// State of the `name` own property of a closure or native function.
+/// State of the `length` or `name` own property of a closure or native function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnNameSlot {
-    /// `name` is the built-in non-writable string backed by the function's name slot.
+    /// The property is the built-in non-writable value backed by the function's
+    /// `arity` or `name` slot.
     Builtin,
-    /// `name` was redefined and lives in `extra_props`, but keeps its original
-    /// position (after `length`) in the own property key order.
+    /// The property was redefined and lives in `extra_props`, but keeps its original
+    /// position (`length`, then `name`) in the own property key order.
     Redefined,
-    /// `name` was deleted; a later definition is an ordinary `extra_props` property.
+    /// The property was deleted; a later definition is an ordinary `extra_props`
+    /// property.
     Removed,
 }
 
@@ -1204,6 +1218,8 @@ pub struct JsClosure {
     pub name: StrId,
     /// State of the `name` own property.
     pub name_slot: FnNameSlot,
+    /// State of the `length` own property.
+    pub length_slot: FnNameSlot,
     pub arity: u16,
     pub prototype: Option<ObjId>,
     pub prototype_writable: bool,
@@ -1345,6 +1361,7 @@ pub struct BuiltinPrototypes {
     pub async_iterator_proto: ObjId,
     pub generator_proto: ObjId,
     pub async_generator_proto: ObjId,
+    pub async_from_sync_iterator_proto: ObjId,
     pub promise_proto: ObjId,
     pub regexp_proto: ObjId,
     pub weak_map_proto: ObjId,
@@ -1550,6 +1567,8 @@ pub struct Heap {
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
     pub array_species_getter: Option<NativeFnId>,
+    /// Native function of the intrinsic `%eval%`, which a direct eval call must target.
+    pub eval_fn: Option<NativeFnId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
@@ -1705,6 +1724,7 @@ impl Heap {
         let async_iterator_proto = alloc_proto(Some(object_proto));
         let generator_proto = alloc_proto(Some(iterator_proto));
         let async_generator_proto = alloc_proto(Some(async_iterator_proto));
+        let async_from_sync_iterator_proto = alloc_proto(Some(async_iterator_proto));
         let promise_proto = alloc_proto(Some(object_proto));
         let regexp_proto = alloc_proto(Some(object_proto));
         let weak_map_proto = alloc_proto(Some(object_proto));
@@ -1812,6 +1832,7 @@ impl Heap {
                 async_iterator_proto,
                 generator_proto,
                 async_generator_proto,
+                async_from_sync_iterator_proto,
                 promise_proto,
                 regexp_proto,
                 weak_map_proto,
@@ -1833,6 +1854,7 @@ impl Heap {
             shared_array_buffer_ctor: None,
             array_ctor: None,
             array_species_getter: None,
+            eval_fn: None,
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
@@ -3012,8 +3034,15 @@ impl Heap {
     }
 
     /// Resizes the backing storage after the caller has checked array attributes.
+    ///
+    /// Throws a `RangeError` when `len` exceeds [`MAX_DENSE_ARRAY_LENGTH`].
     #[inline]
     pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        if len > MAX_DENSE_ARRAY_LENGTH {
+            return Err(crate::error::JsError::range_error(
+                "Cannot allocate array storage",
+            ));
+        }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
         self.get_array_mut(id)
             .elements
@@ -3138,6 +3167,7 @@ impl Heap {
             func,
             arity,
             name_slot: FnNameSlot::Builtin,
+            length_slot: FnNameSlot::Builtin,
             extra_props: None,
             is_constructor: false,
         });
@@ -3189,6 +3219,12 @@ impl Heap {
         for &(name, arity, func) in fns {
             self.register_global_fn(name, arity, func);
         }
+    }
+
+    /// Returns whether `val` is the intrinsic `%eval%` function.
+    #[inline]
+    pub fn is_intrinsic_eval(&self, val: JsValue) -> bool {
+        self.eval_fn.is_some() && val.as_native_fn_id() == self.eval_fn
     }
 
     #[inline(always)]
@@ -3611,6 +3647,44 @@ impl Heap {
         true
     }
 
+    /// Makes every own property of every live ordinary object non-enumerable.
+    ///
+    /// The built-ins call this once after installation, before any script runs.
+    pub(crate) fn make_all_props_non_enumerable(&mut self) {
+        for idx in 0..self.objects.len() {
+            let Some(obj) = &self.objects[idx] else {
+                continue;
+            };
+            if obj.has_exotic() || obj.is_frozen() {
+                continue;
+            }
+            let oid = ObjId(idx as u32);
+            let keys = self
+                .object_own_all_keys(oid)
+                .into_iter()
+                .map(PropKey::Str)
+                .chain(self.object_own_symbols(oid).into_iter().map(PropKey::Sym));
+            for key in keys.collect::<Vec<_>>() {
+                if self
+                    .get_own_prop_attrs(oid, key)
+                    .is_some_and(|attrs| attrs.enumerable)
+                {
+                    self.object_define_own_property(
+                        oid,
+                        key,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        None,
+                    )
+                    .expect("redefining a built-in property succeeds");
+                }
+            }
+        }
+    }
+
     /// Returns own symbol keys of `obj_id` in insertion order.
     pub fn object_own_symbols(&self, obj_id: ObjId) -> Vec<SymId> {
         self.get_object(obj_id)
@@ -3904,9 +3978,9 @@ impl Heap {
         }
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key
-                && self.is_builtin_fn_name(target, s)
+                && self.is_builtin_fn_prop(target, s)
             {
-                self.materialize_builtin_fn_name(target);
+                self.materialize_builtin_fn_prop(target, s);
             }
             let extra = match self.get_closure(fid).extra_props {
                 Some(e) => e,
@@ -3928,7 +4002,13 @@ impl Heap {
                 && let Some(idx) =
                     crate::proxy_reflect::parse_canonical_array_index(self.get_str(s))
             {
-                let elems = &mut self.get_array_mut(aid).elements;
+                let arr = self.get_array_mut(aid);
+                if idx >= arr.elements.len() && !arr.extensible {
+                    return Err(crate::error::JsError::type_error(
+                        "Cannot add property, object is not extensible",
+                    ));
+                }
+                let elems = &mut arr.elements;
                 if idx >= elems.len() {
                     elems.resize(idx + 1, JsValue::UNDEFINED);
                 }
@@ -4289,9 +4369,25 @@ impl Heap {
         let arr = self.get_array_mut(arr_id);
         arr.frozen = true;
         arr.length_writable = false;
+        arr.extensible = false;
         if let Some(extra) = self.get_array(arr_id).extra_props {
             self.object_freeze(extra);
         }
+        self.sync_array_view(arr_id);
+    }
+
+    /// Makes `arr_id` non-extensible (`Object.preventExtensions` on an array).
+    pub fn array_prevent_extensions(&mut self, arr_id: ArrId) {
+        let extra = match self.get_array(arr_id).extra_props {
+            Some(extra) => extra,
+            None => {
+                let extra = self.alloc_object();
+                self.get_array_mut(arr_id).extra_props = Some(extra);
+                extra
+            }
+        };
+        self.object_prevent_extensions(extra);
+        self.get_array_mut(arr_id).extensible = false;
         self.sync_array_view(arr_id);
     }
 
@@ -5186,6 +5282,9 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.async_iterator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.generator_proto));
         worklist.push(JsValue::from_obj_id(self.protos.async_generator_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_from_sync_iterator_proto,
+        ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
@@ -5432,6 +5531,13 @@ impl Heap {
                                     }
                                     ExoticObject::BoundNative { state, .. } => {
                                         worklist.push(JsValue::from_obj_id(*state));
+                                    }
+                                    ExoticObject::AsyncFromSyncIterator {
+                                        iterator,
+                                        next_method,
+                                    } => {
+                                        worklist.push(*iterator);
+                                        worklist.push(*next_method);
                                     }
                                     ExoticObject::BoundFunction(bf) => {
                                         worklist.push(bf.target);

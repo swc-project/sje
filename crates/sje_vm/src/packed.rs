@@ -1472,6 +1472,11 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             suppressed: rhs,
             ..
         }
+        | Instr::ObjectRest {
+            src: lhs,
+            excluded: rhs,
+            ..
+        }
         | Instr::SetFunctionName {
             func: lhs,
             key: rhs,
@@ -1520,6 +1525,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             args_start, argc, ..
         } => reg_in_range(reg, args_start, argc),
         Instr::Call {
+            callee,
+            args_start,
+            argc,
+            ..
+        }
+        | Instr::DirectEval {
             callee,
             args_start,
             argc,
@@ -1619,8 +1630,10 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetPrivate { dst, .. }
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
+        | Instr::ObjectRest { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallWithThis { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallKnown { dst, .. }
@@ -1919,6 +1932,11 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             suppressed: rhs,
             ..
         }
+        | Instr::ObjectRest {
+            src: lhs,
+            excluded: rhs,
+            ..
+        }
         | Instr::SetFunctionName {
             func: lhs,
             key: rhs,
@@ -1979,6 +1997,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             args_start, argc, ..
         } => range_bits(args_start, argc, num_regs),
         Instr::Call {
+            callee,
+            args_start,
+            argc,
+            ..
+        }
+        | Instr::DirectEval {
             callee,
             args_start,
             argc,
@@ -2083,8 +2107,10 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetPrivate { dst, .. }
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
+        | Instr::ObjectRest { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
+        | Instr::DirectEval { dst, .. }
         | Instr::CallWithThis { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallKnown { dst, .. }

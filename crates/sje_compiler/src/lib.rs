@@ -5,11 +5,13 @@ pub mod ir;
 pub mod optimizer;
 pub mod serialize;
 
-pub use compiler::{CompileError, compile_module_source, compile_source};
+pub use compiler::{
+    CompileError, compile_direct_eval_source, compile_module_source, compile_source,
+};
 pub use ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
-    FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET,
-    ModuleDep, ReturnHandler, UpvalueDesc,
+    CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
+    FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
+    METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 
