@@ -1937,6 +1937,101 @@ mod tests {
         assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
     }
 
+    #[test]
+    fn one_shot_entry_and_known_val_parity() {
+        let (vm, aot) =
+            run_both_native("const o = { a: 10, b: 3 }; o.a = (o.a % o.b) + ((o.a ^ 6) | 1); o.a;");
+        assert_eq!(vm, "14");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native("const a = [2, 4, 6]; a[1] = a[0] * a[2]; a[1] + a.length;");
+        assert_eq!(vm, "15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "const x = 5; const y = 9; (x < y && y >= 9 && x !== y && !(x === y)) ? 1 : 0;",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function build(n) { const a = []; for (let i = 0; i < n; i++) a.push('k-' + i); return a.length + ':' + a[n - 1]; }\nbuild(4);",
+        );
+        assert_eq!(vm, "4:k-3");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function concatObj(o) { let s = ''; for (let i = 0; i < 2; i++) s = 'v=' + o; return s; }\nconcatObj({ valueOf() { return 7; } });",
+        );
+        assert_eq!(vm, "v=7");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function concatSym(s) { for (let i = 0; i < 1; i++) return 'x' + s; }\nconcatSym(Symbol('s'));",
+        );
+        assert!(err.is_err());
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function vmOnly() { return [arguments.length, {}]; }\nfunction concatGc(o) { const keep = { n: 42 }; let r = ''; for (let i = 0; i < 1; i++) r = 'x' + o; return r + ':' + keep.n; }\nconcatGc({ toString() { vmOnly(); return 'ok'; } });",
+        );
+        assert_eq!(out, "xok:42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (vm, aot) = run_both_native(
+            "function mulConst(a) { let r = 0; for (let i = 0; i < 1; i++) r = a * 7; return Object.is(r, -0); }\n[mulConst(0), mulConst(-1)].join(',');",
+        );
+        assert_eq!(vm, "false,false");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function mulNegConst(a) { let r = 0; for (let i = 0; i < 1; i++) r = a * -5; return Object.is(r, -0); }\nmulNegConst(0);",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function remConst(n) { let s = 0; for (let i = 0; i < n; i++) s += i % 97; return [s, Object.is((-97) % 97, -0)].join(','); }\nremConst(100);",
+        );
+        assert_eq!(vm, "4659,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function remEdge(a, b) { let r = 0; for (let i = 0; i < 1; i++) r = a % b; return Object.is(r, -0) ? '-0' : String(r); }\n[remEdge(5, 0), remEdge(-2147483648, -1)].join(',');",
+        );
+        assert_eq!(vm, "NaN,-0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function arrProps(n) { const a = []; a.tag = 'ok'; for (let i = 0; i < n; i++) a.push(i); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return a.tag + ':' + s; }\narrProps(5);",
+        );
+        assert_eq!(vm, "ok:10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function incOverflow() { let x = 2147483646; for (let i = 0; i < 4; i++) x++; return x; }\nincOverflow();",
+        );
+        assert_eq!(vm, "2147483650");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function joinBranch(flag) { let x = flag ? 's' : 1; for (let i = 0; i < 1; i++) x = x + 2; return x; }\n[joinBranch(true), joinBranch(false)].join(',');",
+        );
+        assert_eq!(vm, "s2,3");
+        assert_eq!(vm, aot);
+
+        let s1 = "function f(n) { const a = []; for (let i = 0; i < n; i++) a.push('t' + i); return a.join(','); }\nf(3);";
+        let s2 = "function g(n) { let s = 0; for (let i = 0; i < n; i++) s += i % 7; return s; }\ng(20);";
+        let o1 = compile_object(s1, "m1");
+        let o2 = compile_object(s2, "m2");
+        assert!(!o1.is_empty());
+        assert!(!o2.is_empty());
+        assert_eq!(compile_and_run_aot(s1), "t0,t1,t2");
+        assert_eq!(compile_and_run_aot(s2), "57");
+        assert_eq!(compile_object(s1, "m1"), o1);
+    }
+
     fn pure_i32_ir(src: &str) -> String {
         let module = compile_source(src, "pure_i32_ir.js").unwrap();
         codegen::lower_pure_i32_ir(&module, 1)
