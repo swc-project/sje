@@ -109,6 +109,13 @@ fn executable() {
     assert_eq!(native, vm);
 
     let (vm, native) = run_both(
+        "upvalue_closures",
+        "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
+    );
+    assert_eq!(vm, ("50\n".to_owned(), true));
+    assert_eq!(native, vm);
+
+    let (vm, native) = run_both(
         "microtasks",
         "Promise.resolve(1).then((v) => console.log('then', v));\nconsole.log('sync');",
     );
