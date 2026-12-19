@@ -4091,6 +4091,351 @@ mod tests {
     }
 
     #[test]
+    fn upvalue_fusion_reload_forwarding_and_set_elem() {
+        use sje_compiler::{CompiledModule, FunctionProto, Instr, UpvalueDesc};
+        use sje_runtime::{JsClosure, JsInvoker};
+        use sje_value::StrId;
+
+        use crate::packed::{
+            OP_ADD_UPVAL_INT_IMM, OP_GET_UPVAL, OP_MOVE, OP_NOP, OP_RETURN, OP_SET_UPVAL,
+            lower_function,
+        };
+
+        let prepare_ops = |src: &str| -> (Vec<Vec<u8>>, bool) {
+            let module = compile_source(src, "upval_packed.js").unwrap();
+            let mut heap = Heap::new();
+            let vm = Vm::new(module, &mut heap);
+            let aligned = vm.prepared.packed_code.len() == vm.prepared.module.functions.len()
+                && vm
+                    .prepared
+                    .packed_code
+                    .iter()
+                    .zip(&vm.prepared.module.functions)
+                    .all(|(p, f)| p.len() == f.code.len());
+            let ops = vm
+                .prepared
+                .packed_code
+                .iter()
+                .map(|code| code.iter().map(|i| i.op()).collect())
+                .collect();
+            (ops, aligned)
+        };
+
+        let run_counter = |init: &str, delta: &str, calls: &str| {
+            run_js(&format!(
+                "function make() {{ let count = {init}; return function () {{ count += {delta}; return count; }}; }}\nconst next = make();\n{calls}"
+            ))
+        };
+
+        let lower_ops = |code: Vec<Instr>, num_regs: u16| -> Vec<u8> {
+            let func = FunctionProto {
+                name_str: 0,
+                arity: 0,
+                has_rest: false,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+                uses_arguments: false,
+                num_regs,
+                num_local_cells: 0,
+                captured_params: Vec::new(),
+                upvalues: vec![UpvalueDesc {
+                    is_local: true,
+                    index: 0,
+                }],
+                ic_count: 0,
+                handlers: Vec::new(),
+                return_handlers: Vec::new(),
+                code,
+            };
+            lower_function(&func, 0, false, &[], 0, StrId(0), StrId(1))
+                .into_iter()
+                .map(|i| i.op())
+                .collect()
+        };
+
+        let run_empty_upval_fused = || -> (Vec<u8>, JsValue, JsValue) {
+            let closure_proto = FunctionProto {
+                name_str: 0,
+                arity: 0,
+                has_rest: false,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+                uses_arguments: false,
+                num_regs: 3,
+                num_local_cells: 0,
+                captured_params: Vec::new(),
+                upvalues: vec![UpvalueDesc {
+                    is_local: true,
+                    index: 0,
+                }],
+                ic_count: 0,
+                handlers: Vec::new(),
+                return_handlers: Vec::new(),
+                code: vec![
+                    Instr::GetUpval { dst: 0, idx: 0 },
+                    Instr::AddIntImm {
+                        dst: 1,
+                        lhs: 0,
+                        imm: 1,
+                    },
+                    Instr::SetUpval { idx: 0, src: 1 },
+                    Instr::GetUpval { dst: 2, idx: 0 },
+                    Instr::Return { val: 2 },
+                ],
+            };
+            let entry_proto = FunctionProto {
+                name_str: 0,
+                arity: 0,
+                has_rest: false,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+                uses_arguments: false,
+                num_regs: 1,
+                num_local_cells: 0,
+                captured_params: Vec::new(),
+                upvalues: Vec::new(),
+                ic_count: 0,
+                handlers: Vec::new(),
+                return_handlers: Vec::new(),
+                code: vec![Instr::LoadUndef { dst: 0 }, Instr::Return { val: 0 }],
+            };
+            let module = CompiledModule {
+                strings: vec![String::from("f")],
+                constants: Vec::new(),
+                functions: vec![entry_proto, closure_proto],
+                template_sites: Vec::new(),
+                module_deps: Vec::new(),
+            };
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let ops = vm.prepared.packed_code[1]
+                .iter()
+                .map(|i| i.op())
+                .collect::<Vec<_>>();
+            let uid = heap.alloc_upvalue(JsValue::EMPTY);
+            let name = heap.intern("f");
+            let fid = heap.alloc_closure(JsClosure {
+                proto_id: 1,
+                upvalues: smallvec::smallvec![uid],
+                name,
+                arity: 0,
+                prototype: None,
+                prototype_writable: true,
+                bound_this: None,
+                is_arrow: false,
+                extra_props: None,
+                home_object: None,
+                super_ctor: None,
+                field_init: None,
+                module_exports: None,
+            });
+            let ret = vm
+                .invoke(
+                    &mut heap,
+                    JsValue::from_func_id(fid),
+                    JsValue::UNDEFINED,
+                    &[],
+                )
+                .unwrap();
+            (ops, ret, heap.get_upvalue(uid))
+        };
+
+        let (ops, aligned) = prepare_ops(
+            "function counter() { let count = 0; return function () { count += 1; return count; }; }\nconst next = counter();\nnext();",
+        );
+        assert!(aligned);
+        assert!(ops.iter().any(|f| f.contains(&OP_ADD_UPVAL_INT_IMM)));
+        assert!(
+            ops.iter()
+                .find(|f| f.contains(&OP_ADD_UPVAL_INT_IMM))
+                .is_some_and(|f| !f.contains(&OP_GET_UPVAL) && f.contains(&OP_RETURN))
+        );
+
+        let (ops, aligned) = prepare_ops(
+            "function make() { let count = 0; return function (v) { count = v; return count + 10; }; }\nmake()(5);",
+        );
+        assert!(aligned);
+        assert!(
+            ops.iter()
+                .find(|f| f.contains(&OP_SET_UPVAL))
+                .is_some_and(|f| !f.contains(&OP_GET_UPVAL))
+        );
+
+        let out = run_counter("0", "1", "[next(), next(), next()].join(',')");
+        assert_eq!(out, "1,2,3");
+
+        let out = run_counter("10", "-3", "[next(), next()].join(',')");
+        assert_eq!(out, "7,4");
+
+        let out = run_counter("2147483647", "1", "[next(), next()].join(',')");
+        assert_eq!(out, "2147483648,2147483649");
+
+        let out = run_counter("-2147483648", "-1", "[next(), next()].join(',')");
+        assert_eq!(out, "-2147483649,-2147483650");
+
+        let out = run_counter("1.5", "1", "[next(), next()].join(',')");
+        assert_eq!(out, "2.5,3.5");
+
+        let out = run_counter("'a'", "1", "[next(), next()].join(',')");
+        assert_eq!(out, "a1,a11");
+
+        let out = run_counter(
+            "{ valueOf() { return 41; } }",
+            "1",
+            "[next(), next()].join(',')",
+        );
+        assert_eq!(out, "42,43");
+
+        let out = run_js(
+            "function make() { let count = { valueOf() { count = 100; return 5; } }; return function () { count += 1; return count; }; }\nconst next = make();\n[next(), next()].join(',');",
+        );
+        assert_eq!(out, "6,7");
+
+        let out = run_js(
+            "function make() { let count = { valueOf() { throw new Error('boom'); } }; return { inc() { count += 1; return count; }, read() { return typeof count; } }; }\nconst c = make(); let err = ''; try { c.inc(); } catch (e) { err = e.name; }\n[err, c.read()].join(',');",
+        );
+        assert_eq!(out, "Error,object");
+
+        let out = run_js(
+            "function make() { let count = 1n; return { inc() { count += 1; return count; }, read() { return count.toString(); } }; }\nconst c = make(); let err = ''; try { c.inc(); } catch (e) { err = e.name; }\n[err, c.read()].join(',');",
+        );
+        assert_eq!(out, "TypeError,1");
+
+        let out = run_js_err_name(
+            "function make() { const inc = () => { x += 1; return x; }; inc(); let x = 10; }\nmake();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "function make() { let x; const inc = () => { x += 1; return x; }; return String(inc()); }\nmake();",
+        );
+        assert_eq!(out, "NaN");
+
+        let out = run_js_err_name(
+            "function make() { const count = 1; return () => { count += 1; return count; }; }\nmake()();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let (ops, ret, upval_after) = run_empty_upval_fused();
+        assert_eq!(ops[0], OP_ADD_UPVAL_INT_IMM);
+        assert!(ret.as_number().is_some_and(f64::is_nan));
+        assert!(upval_after.as_number().is_some_and(f64::is_nan));
+
+        let out = run_js(
+            "function make() { let count = 10; return function () { const old = count; count += 1; return [old, count].join(':'); }; }\nconst next = make();\n[next(), next()].join(',');",
+        );
+        assert_eq!(out, "10:11,11:12");
+
+        let out = run_js(
+            "function make() { let count = 0; return function (v) { count = v; return count + 10; }; }\nconst f = make();\n[f(5), f('x')].join(',');",
+        );
+        assert_eq!(out, "15,x10");
+
+        let ops = lower_ops(
+            vec![
+                Instr::GetUpval { dst: 0, idx: 0 },
+                Instr::AddIntImm {
+                    dst: 1,
+                    lhs: 0,
+                    imm: 1,
+                },
+                Instr::SetUpval { idx: 0, src: 1 },
+                Instr::Return { val: 0 },
+            ],
+            2,
+        );
+        assert!(!ops.contains(&OP_ADD_UPVAL_INT_IMM));
+
+        let ops = lower_ops(
+            vec![
+                Instr::JumpIfFalse { cond: 2, target: 2 },
+                Instr::GetUpval { dst: 0, idx: 0 },
+                Instr::AddIntImm {
+                    dst: 1,
+                    lhs: 0,
+                    imm: 1,
+                },
+                Instr::SetUpval { idx: 0, src: 1 },
+                Instr::Return { val: 1 },
+            ],
+            3,
+        );
+        assert!(!ops.contains(&OP_ADD_UPVAL_INT_IMM));
+
+        let ops = lower_ops(
+            vec![
+                Instr::JumpIfFalse { cond: 2, target: 3 },
+                Instr::GetUpval { dst: 0, idx: 0 },
+                Instr::AddIntImm {
+                    dst: 1,
+                    lhs: 0,
+                    imm: 1,
+                },
+                Instr::SetUpval { idx: 0, src: 1 },
+                Instr::Return { val: 1 },
+            ],
+            3,
+        );
+        assert!(!ops.contains(&OP_ADD_UPVAL_INT_IMM));
+
+        let ops = lower_ops(
+            vec![
+                Instr::JumpIfFalse { cond: 2, target: 2 },
+                Instr::SetUpval { idx: 0, src: 0 },
+                Instr::GetUpval { dst: 1, idx: 0 },
+                Instr::Return { val: 1 },
+            ],
+            3,
+        );
+        assert_eq!(ops[2], OP_GET_UPVAL);
+
+        let ops = lower_ops(
+            vec![
+                Instr::JumpIfFalse { cond: 2, target: 3 },
+                Instr::SetUpval { idx: 0, src: 0 },
+                Instr::GetUpval { dst: 1, idx: 0 },
+                Instr::Return { val: 1 },
+            ],
+            3,
+        );
+        assert_eq!(ops[2], OP_MOVE);
+        assert_eq!(ops[3], OP_RETURN);
+
+        let ops = lower_ops(
+            vec![
+                Instr::SetUpval { idx: 0, src: 0 },
+                Instr::GetUpval { dst: 0, idx: 0 },
+                Instr::AddIntImm {
+                    dst: 1,
+                    lhs: 0,
+                    imm: 2,
+                },
+                Instr::Return { val: 1 },
+            ],
+            2,
+        );
+        assert_eq!(ops[1], OP_NOP);
+
+        let out = run_js(
+            "const a = [1, 2, 3]; a[1] = 20; a[5] = 50; [a.length, a[1], a[5], String(a[4])].join(',');",
+        );
+        assert_eq!(out, "6,20,50,undefined");
+
+        let out = run_js(
+            "const a = Object.freeze([1, 2]); a[0] = 9; a[3] = 4; [a.length, a[0]].join(',');",
+        );
+        assert_eq!(out, "2,1");
+
+        let out = run_js(
+            "const a = [1, 2]; a.extra = 7; a[0] = 9; a[-1] = 3; [a[0], a.extra, a[-1]].join(',');",
+        );
+        assert_eq!(out, "9,7,3");
+    }
+
+    #[test]
     fn packed_loop_tail_and_int_imm_superinstructions() {
         let out = run_js(
             "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\n[f(-3), f(0), f(1), f(5), f(3.5), f('4')].join(',');",
