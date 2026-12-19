@@ -3891,12 +3891,12 @@ fn lower_pure_f64_function(
 /// unboxed `i32`/`i8` Cranelift SSA with register-resident `(data, len, cap)`
 /// buffers and clean deoptimization fallback on overflow or out-of-bounds access.
 #[allow(clippy::too_many_arguments)]
-fn lower_i32_array_function<M: Module>(
+fn lower_i32_array_function(
     compiled: &CompiledModule,
     proto: &FunctionProto,
     plan: &I32ArrayPlan,
     helpers: &mut HelperTable,
-    cl_module: &mut M,
+    cl_module: &mut dyn ClModule,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     ptr_ty: types::Type,
