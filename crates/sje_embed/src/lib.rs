@@ -166,11 +166,15 @@ impl Context {
     fn finish_execution(&mut self, result: JsResult<JsValue>) -> Result<Value> {
         // Root the completion (including a thrown value) before callbacks can run GC.
         let completion = finish(&mut self.heap, result);
+        self.checkpoint(completion)
+    }
+
+    fn checkpoint<T>(&mut self, completion: Result<T>) -> Result<T> {
         if self.heap.has_pending_microtask_work()
             && let Err(error) = self.heap.drain_microtasks(&mut self.vm)
             && completion.is_ok()
         {
-            return finish(&mut self.heap, Err(error));
+            finish(&mut self.heap, Err(error))?;
         }
         completion
     }
@@ -324,6 +328,17 @@ mod tests {
             cx.read::<Json<serde_json::Value>>(&object),
             Err(Error::Exception { .. })
         ));
+
+        cx.eval("var n = 0")?;
+        let object = cx.eval("({ get x() { queueMicrotask(() => n++); return 1 } })")?;
+        cx.read::<Json<serde_json::Value>>(&object)?;
+        let n = cx.eval("n")?;
+        assert_eq!(cx.read::<i32>(&n)?, 1);
+
+        let object = cx.eval("({ toJSON() { queueMicrotask(() => n++); throw 42 } })")?;
+        assert!(cx.read::<Json<serde_json::Value>>(&object).is_err());
+        let n = cx.eval("n")?;
+        assert_eq!(cx.read::<i32>(&n)?, 2);
 
         let missing = cx.eval("undefined")?;
         assert!(cx.read::<Json<serde_json::Value>>(&missing).is_err());

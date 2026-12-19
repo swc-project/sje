@@ -30,7 +30,8 @@ impl Context {
 
     /// Converts a Rust value into a JavaScript value.
     pub fn value(&mut self, input: impl IntoJs) -> Result<Value> {
-        let value = input.into_js(&mut self.scope())?;
+        let result = input.into_js(&mut self.scope());
+        let value = self.checkpoint(result)?;
         value.raw(&self.heap)?;
         Ok(value)
     }
@@ -38,7 +39,8 @@ impl Context {
     /// Converts a JavaScript value to its Rust representation.
     pub fn read<T: FromJs>(&mut self, value: &Value) -> Result<T> {
         value.raw(&self.heap)?;
-        T::from_js(&mut self.scope(), value)
+        let result = T::from_js(&mut self.scope(), value);
+        self.checkpoint(result)
     }
 }
 
