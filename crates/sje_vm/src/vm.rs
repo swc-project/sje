@@ -7,16 +7,17 @@ use std::{
 
 use sje_compiler::{
     CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
-    FunctionProto, Instr, compile_direct_eval_source, compile_module_source, compile_source,
+    FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_SET, compile_direct_eval_source,
+    compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn,
-    PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, MethodKind,
+    NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
     from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
-use sje_value::{FuncId, JsValue, ObjId, StrId};
+use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
 use smallvec::SmallVec;
 
 use crate::packed::{
@@ -4216,6 +4217,11 @@ impl Vm {
         args_start: u16,
         argc: u16,
     ) -> JsResult<()> {
+        if let Some(nid) = callee_val.as_native_fn_id()
+            && !heap.native_fn(nid).is_constructor
+        {
+            return Err(not_a_constructor(heap, nid));
+        }
         if let Some(oid) = callee_val.as_obj_id()
             && matches!(
                 heap.get_object(oid).exotic(),
@@ -4852,6 +4858,23 @@ impl Vm {
                     heap.get_closure_mut(fid).field_init = Some(fi);
                 }
                 Ok(None)
+            }
+            Instr::DefineMethod {
+                obj,
+                key,
+                func,
+                kind,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let pkey = heap.to_prop_key(self.regs[base + key as usize]);
+                let fn_val = self.regs[base + func as usize];
+                let kind = match kind {
+                    METHOD_KIND_GET => MethodKind::Getter,
+                    METHOD_KIND_SET => MethodKind::Setter,
+                    _ => MethodKind::Method,
+                };
+                heap.define_method_property(target, pkey, fn_val, kind)
+                    .map(|()| None)
             }
             Instr::SetFunctionName { func, key, prefix } => {
                 let func_val = self.regs[base + func as usize];
@@ -6108,6 +6131,22 @@ impl JsInvoker for Vm {
                     Some(oid) == heap.shared_array_buffer_ctor,
                 );
             }
+            if Some(oid) == heap.iterator_ctor {
+                // `Iterator` is abstract: only a subclass `new.target` can construct it.
+                if new_target == target {
+                    return Err(JsError::type_error(
+                        "Iterator is abstract and cannot be constructed directly",
+                    ));
+                }
+                let proto_key = heap.well_known.prototype;
+                let proto_obj = heap
+                    .get_property_invoker(self, new_target, proto_key)?
+                    .as_obj_id()
+                    .unwrap_or(heap.protos.iterator_proto);
+                return Ok(JsValue::from_obj_id(
+                    heap.alloc_object_with_proto(Some(proto_obj)),
+                ));
+            }
             if new_target != target && Some(oid) == heap.object_ctor {
                 let proto_key = heap.well_known.prototype;
                 let proto_obj = heap
@@ -6125,6 +6164,10 @@ impl JsInvoker for Vm {
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
             func(heap, self, JsValue::UNDEFINED, args)?
+        } else if let Some(nid) = target.as_native_fn_id()
+            && !heap.native_fn(nid).is_constructor
+        {
+            return Err(not_a_constructor(heap, nid));
         } else {
             self.invoke(heap, target, JsValue::UNDEFINED, args)?
         };
@@ -6143,6 +6186,13 @@ impl JsInvoker for Vm {
         }
         Ok(inst)
     }
+}
+
+/// Returns the `TypeError` for `new` on the non-constructor native function `nid`.
+#[cold]
+fn not_a_constructor(heap: &Heap, nid: NativeFnId) -> JsError {
+    let name = heap.get_str(heap.native_fn(nid).name);
+    JsError::type_error(format!("{name} is not a constructor"))
 }
 
 impl VmIc {

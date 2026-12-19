@@ -55,9 +55,16 @@ pub const FN_NAME_PREFIX_GET: u16 = 1;
 /// `SetFunctionName` prefix: `"set "`.
 pub const FN_NAME_PREFIX_SET: u16 = 2;
 
+/// `DefineMethod` kind: a method, defined as a data property.
+pub const METHOD_KIND_METHOD: u16 = 0;
+/// `DefineMethod` kind: a getter.
+pub const METHOD_KIND_GET: u16 = 1;
+/// `DefineMethod` kind: a setter.
+pub const METHOD_KIND_SET: u16 = 2;
+
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=117`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=118`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -425,6 +432,18 @@ pub enum Instr {
         key: u16,
         prefix: u16,
     } = 116,
+    /// Defines the class element `func` on `obj` under the property key `key`, where `kind`
+    /// is one of the `METHOD_KIND_*` constants (ECMA-262 `DefineMethodProperty` and the
+    /// accessor cases of `MethodDefinitionEvaluation`).
+    ///
+    /// The property is not enumerable and is configurable; a method is also writable.
+    /// Throws a `TypeError` when the property cannot be defined.
+    DefineMethod {
+        obj: u16,
+        key: u16,
+        func: u16,
+        kind: u16,
+    } = 117,
     SuperCall {
         dst: u16,
         args_start: u16,
@@ -524,7 +543,7 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
         ctx: u32,
-    } = 117,
+    } = 118,
     CallMethod {
         dst: u16,
         obj: u16,
