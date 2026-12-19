@@ -17,6 +17,7 @@ pub mod regexp;
 pub mod shape;
 pub mod temporal;
 pub mod weak;
+pub mod wrapper;
 
 pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayState};
 

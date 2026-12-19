@@ -1316,8 +1316,10 @@ fn install_extended_string(heap: &mut Heap) {
             };
             Ok(JsValue::from_i32(ord))
         }),
-        ("valueOf", 0, |h, inv, t, _| {
-            Ok(JsValue::from_str_id(h.to_string_checked(inv, t)?))
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_str_id(
+                h.this_string_value(t, "String.prototype.valueOf")?,
+            ))
         }),
     ];
     for &(name, arity, f) in extra {
@@ -1374,10 +1376,15 @@ fn install_extended_number_and_boolean(heap: &mut Heap) {
         ("toExponential", 1, number_to_exponential),
         ("toPrecision", 1, number_to_precision),
         ("toLocaleString", 0, |h, _, t, _| {
-            let s = h.value_to_string(t);
+            let n = h.this_number_value(t, "Number.prototype.toLocaleString")?;
+            let s = h.value_to_string(JsValue::from_number(n));
             Ok(JsValue::from_str_id(h.alloc_string(s)))
         }),
-        ("valueOf", 0, |_, _, t, _| Ok(t)),
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_number(
+                h.this_number_value(t, "Number.prototype.valueOf")?,
+            ))
+        }),
     ];
     for &(name, arity, f) in nmethods {
         let fid = install_method(heap, nproto, name, arity, f);
@@ -1388,14 +1395,18 @@ fn install_extended_number_and_boolean(heap: &mut Heap) {
     let bproto = heap.protos.boolean_proto;
     let bmethods: &[(&str, u16, NativeFn)] = &[
         ("toString", 0, |h, _, t, _| {
-            let s = if t.as_bool() == Some(true) {
+            let s = if h.this_boolean_value(t, "Boolean.prototype.toString")? {
                 h.well_known.true_str
             } else {
                 h.well_known.false_str
             };
             Ok(JsValue::from_str_id(s))
         }),
-        ("valueOf", 0, |_, _, t, _| Ok(t)),
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_bool(
+                h.this_boolean_value(t, "Boolean.prototype.valueOf")?,
+            ))
+        }),
     ];
     for &(name, arity, f) in bmethods {
         let fid = install_method(heap, bproto, name, arity, f);
@@ -1410,7 +1421,7 @@ fn number_to_exponential(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, t)?;
+    let n = h.this_number_value(t, "Number.prototype.toExponential")?;
     if !n.is_finite() {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
@@ -1460,7 +1471,7 @@ fn number_to_precision(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, t)?;
+    let n = h.this_number_value(t, "Number.prototype.toPrecision")?;
     let Some(&prec_arg) = a.first() else {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
@@ -2892,7 +2903,16 @@ pub fn json_stringify_full(
         let mut list = Vec::new();
         let elems = heap.get_array(aid).elements.clone();
         for e in elems {
-            if e.is_string() || e.is_number() {
+            let is_wrapper = heap
+                .primitive_wrapper_value(e)
+                .is_some_and(|p| p.is_string() || p.is_number());
+            if is_wrapper {
+                let sid = heap.to_string_checked(invoker, e)?;
+                let s = heap.get_str(sid).to_owned();
+                if !list.contains(&s) {
+                    list.push(s);
+                }
+            } else if e.is_string() || e.is_number() {
                 let s = heap.value_to_string(e);
                 if !list.contains(&s) {
                     list.push(s);
@@ -2904,6 +2924,15 @@ pub fn json_stringify_full(
         JsonReplacer::None
     };
 
+    let space_arg = match heap.primitive_wrapper_value(space_arg) {
+        Some(p) if p.is_number() => {
+            JsValue::from_number(heap.to_number_checked(invoker, space_arg)?)
+        }
+        Some(p) if p.is_string() => {
+            JsValue::from_str_id(heap.to_string_checked(invoker, space_arg)?)
+        }
+        _ => space_arg,
+    };
     let gap = if space_arg.is_number() {
         let n = (heap.to_number(space_arg).trunc() as i32).clamp(0, 10) as usize;
         " ".repeat(n)
@@ -2964,6 +2993,17 @@ fn serialize_json_prop(
         if let JsonReplacer::Func(rf) = replacer {
             let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
             val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
+            heap.temp_roots[val_slot] = val;
+        }
+        // Unwrap Number, String, Boolean, and BigInt objects (ECMA-262 25.5.2.2 step 4).
+        if let Some(prim) = heap.primitive_wrapper_value(val) {
+            if prim.is_number() {
+                val = JsValue::from_number(heap.to_number_checked(invoker, val)?);
+            } else if prim.is_string() {
+                val = JsValue::from_str_id(heap.to_string_checked(invoker, val)?);
+            } else if prim.is_bool() || prim.is_bigint() {
+                val = prim;
+            }
             heap.temp_roots[val_slot] = val;
         }
 

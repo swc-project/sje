@@ -735,6 +735,107 @@ mod tests {
     }
 
     #[test]
+    fn primitive_wrapper_objects() {
+        assert_eq!(
+            run_js("[typeof new Number(1), typeof new String('a'), typeof new Boolean(0)].join();"),
+            "object,object,object"
+        );
+
+        assert_eq!(
+            run_js("[typeof Object('a'), typeof Object(1n), typeof Object(Symbol())].join();"),
+            "object,object,object"
+        );
+
+        assert_eq!(run_js("const n = new Number(5); n + 1;"), "6");
+
+        assert_eq!(run_js("new Boolean(false) ? 'truthy' : 'falsy';"), "truthy");
+
+        assert_eq!(
+            run_js("Number.prototype.toString.call(new Number(255), 16);"),
+            "ff"
+        );
+
+        assert_eq!(
+            run_js_err_name("Number.prototype.valueOf.call(new String('1'));"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("Object.prototype.toString.call(new Boolean(true));"),
+            "[object Boolean]"
+        );
+
+        assert_eq!(
+            run_js("JSON.stringify([new Number(1), new String('s'), new Boolean(true)]);"),
+            "[1,\"s\",true]"
+        );
+
+        assert_eq!(
+            run_js(
+                "class S extends String {} const s = new S('ab'); (s instanceof S) + ':' + s.length + s[1];"
+            ),
+            "true:2b"
+        );
+
+        assert_eq!(
+            run_js("Object.getPrototypeOf(new Boolean(true)) === Boolean.prototype;"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("new Number(1) == 1 && new String('a') < 'b';"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn string_exotic_objects() {
+        assert_eq!(
+            run_js(
+                "const s = new String('ab'); s.x = 1; s[5] = 2; Object.getOwnPropertyNames(s).join();"
+            ),
+            "0,1,5,length,x"
+        );
+
+        assert_eq!(
+            run_js("const s = new String('ab'); s[0] + s[1] + s[2];"),
+            "abundefined"
+        );
+
+        assert_eq!(
+            run_js("JSON.stringify(Object.getOwnPropertyDescriptor(new String('ab'), '1'));"),
+            "{\"value\":\"b\",\"writable\":false,\"enumerable\":true,\"configurable\":false}"
+        );
+
+        assert_eq!(
+            run_js("const s = new String('ab'); s[0] = 'z'; delete s[1]; s[0] + s[1] + s.length;"),
+            "ab2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const s = new String('ab'); Object.defineProperty(s, '0', { value: 'a' }); s[0];"
+            ),
+            "a"
+        );
+
+        assert_eq!(
+            run_js_err_name("Object.defineProperty(new String('ab'), '0', { value: 'z' });"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("const s = new String('ab'); ('1' in s) + ':' + ('2' in s);"),
+            "true:false"
+        );
+
+        assert_eq!(
+            run_js("Object.keys(Object('xy')).join() + ':' + Object.create(new String('q'))[0];"),
+            "0,1:q"
+        );
+    }
+
+    #[test]
     fn define_property_on_any_object() {
         let out =
             run_js("let a = [1]; Object.defineProperty(a, '0', { get() { return 2; } }); a[0];");

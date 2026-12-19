@@ -227,6 +227,9 @@ impl Heap {
         if let Some(sid) = val.as_str_id() {
             return parse_js_number_str(self.get_str(sid));
         }
+        if let Some(prim) = self.convertible_wrapper_value(val) {
+            return self.to_number(prim);
+        }
         if let Some(aid) = val.as_arr_id() {
             let elems = &self.get_array(aid).elements;
             if elems.is_empty() {
@@ -378,6 +381,9 @@ impl Heap {
                 return name;
             }
             return format!("{name}: {msg}");
+        }
+        if let Some(prim) = self.convertible_wrapper_value(val) {
+            return self.value_to_string_inner(prim, visited, depth);
         }
         if let Some(oid) = val.as_obj_id()
             && let Some(tag) = self.data_to_string_tag(oid)
@@ -573,6 +579,11 @@ impl Heap {
         }
         if a.is_nullish() && b.is_nullish() {
             return true;
+        }
+        if a.is_object_like() != b.is_object_like()
+            && let Some((a, b)) = self.unwrap_primitive_wrapper_pair(a, b)
+        {
+            return self.abstract_eq(a, b);
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.strings_eq(sa, sb);
@@ -1083,6 +1094,9 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return a.as_number().unwrap() < b.as_number().unwrap();
         }
+        if let Some((a, b)) = self.unwrap_primitive_wrapper_pair(a, b) {
+            return self.less_than(a, b);
+        }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.get_str(sa) < self.get_str(sb);
         }
@@ -1120,6 +1134,9 @@ impl Heap {
         }
         if a.is_number() && b.is_number() {
             return a.as_number().unwrap() <= b.as_number().unwrap();
+        }
+        if let Some((a, b)) = self.unwrap_primitive_wrapper_pair(a, b) {
+            return self.less_eq(a, b);
         }
         if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
             return self.get_str(sa) <= self.get_str(sb);
@@ -1280,7 +1297,13 @@ impl Heap {
             {
                 return Ok(val);
             }
-            cur = obj.prototype;
+            let next = obj.prototype;
+            if obj.has_exotic()
+                && let Some(val) = self.string_wrapper_index_value(oid, pkey)
+            {
+                return Ok(val);
+            }
+            cur = next;
             is_own = false;
         }
         Ok(JsValue::UNDEFINED)

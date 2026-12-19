@@ -1715,7 +1715,8 @@ impl Heap {
         match attrs.kind {
             PropKind::Data { writable } => {
                 let raw = self
-                    .get_own_raw_value(oid, key)
+                    .string_wrapper_index_value(oid, key)
+                    .or_else(|| self.get_own_raw_value(oid, key))
                     .unwrap_or(JsValue::UNDEFINED);
                 let k_val = self.intern("value");
                 let k_w = self.intern("writable");

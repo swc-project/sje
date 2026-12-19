@@ -4284,6 +4284,10 @@ impl Vm {
             )
         } else {
             // Built-in constructors like `new Array(n)`, `new Map()`, `new Set()`, `new Error(msg)`
+            let callee_val = callee_val
+                .as_native_fn_id()
+                .and_then(|nid| heap.native_fn(nid).construct)
+                .map_or(callee_val, JsValue::from_native_fn_id);
             self.dispatch_call_from_regs(
                 heap,
                 callee_val,
@@ -6215,6 +6219,12 @@ impl JsInvoker for Vm {
             && !heap.native_fn(nid).is_constructor
         {
             return Err(not_a_constructor(heap, nid));
+        } else if let Some(construct) = target
+            .as_native_fn_id()
+            .and_then(|nid| heap.native_fn(nid).construct)
+        {
+            let func = heap.native_fn(construct).func;
+            func(heap, self, JsValue::UNDEFINED, args)?
         } else {
             self.invoke(heap, target, JsValue::UNDEFINED, args)?
         };
