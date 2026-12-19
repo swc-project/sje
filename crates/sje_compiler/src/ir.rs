@@ -598,6 +598,11 @@ pub enum Instr {
     IterClose {
         iter: u16,
     } = 100,
+    /// Suspends the generator with `val` and writes the resumption value to `dst`.
+    ///
+    /// The first `Yield` of a generator function ends its parameter binding. The VM runs
+    /// the function up to it when the function is called, and the resumption value of
+    /// that `Yield` is discarded.
     Yield {
         dst: u16,
         val: u16,
