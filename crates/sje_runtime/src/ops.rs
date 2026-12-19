@@ -371,15 +371,10 @@ impl Heap {
         self.get_object(oid).is_error
     }
 
-    /// Returns `true` if `oid` is an error object (marked with `__is_error__` or
+    /// Returns `true` if `oid` is an error object (with `[[ErrorData]]` or
     /// inheriting from `Error.prototype`).
     pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {
         if self.is_branded_error(oid) {
-            return true;
-        }
-        if let Some(k) = self.lookup_intern("__is_error__")
-            && self.get_object_prop(oid, k).as_bool() == Some(true)
-        {
             return true;
         }
         let mut cur = self.get_object(oid).prototype;
@@ -422,6 +417,9 @@ impl Heap {
             return out;
         }
         if let Some(oid) = val.as_obj_id() {
+            if self.is_branded_error(oid) {
+                return self.value_to_string(val);
+            }
             let keys = self.object_own_keys(oid);
             if keys.is_empty() {
                 return "{}".to_owned();

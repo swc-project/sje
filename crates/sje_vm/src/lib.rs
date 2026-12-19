@@ -2351,6 +2351,12 @@ mod tests {
         let out = run_js("Object.prototype.toString.call(new SuppressedError(1, 2));");
         assert_eq!(out, "[object Error]");
 
+        let out = run_js("Object.prototype.toString.call(AggregateError);");
+        assert_eq!(out, "[object Function]");
+
+        let out = run_js("Object.prototype.toString.call(SuppressedError);");
+        assert_eq!(out, "[object Function]");
+
         let run_err_gc = |to_str: &str| {
             run_js_with_gc(&format!(
                 "function mk() {{ const a = [{{ toString() {{ a.length = 0; for (let i = 0; i < 64; i++) {{ const j = {{ i }}; }} {to_str} }} }}, {{ cause: 42 }}]; return a; }}\ntry {{ const e = Reflect.apply(Error, undefined, mk()); e.message + ':' + e.cause; }} catch (e) {{ e.name; }}"
@@ -2561,6 +2567,122 @@ mod tests {
             "let caught = ''; try { JSON.parse('{\"a\":0,\"b\":\"abcdefghijklmnopq\"}', function(k, v) { if (k === 'a') { this.b = 'replacement'; for (let i = 0; i < 64; i++) { const junk = 'z'.repeat(24) + i; } throw new Error('stop'); } return v; }); } catch (e) { caught = e.name; } caught;",
         );
         assert_eq!(out, "Error");
+    }
+
+    #[test]
+    fn native_error_constructors_and_prototypes() {
+        let desc = |target: &str, key: &str| {
+            run_js(&format!(
+                "const d = Object.getOwnPropertyDescriptor({target}, '{key}'); [d.writable, d.enumerable, d.configurable].join();"
+            ))
+        };
+
+        let out = run_js("RangeError.prototype !== Error.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(RangeError.prototype) === Error.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(EvalError) === Error;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Error.prototype.constructor === Error;");
+        assert_eq!(out, "true");
+
+        let out = run_js("ReferenceError.prototype.constructor === ReferenceError;");
+        assert_eq!(out, "true");
+
+        let out = run_js("ReferenceError.prototype.name;");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("ReferenceError.prototype.message === '';");
+        assert_eq!(out, "true");
+
+        let out = run_js("Error.isError(TypeError.prototype);");
+        assert_eq!(out, "false");
+
+        let out = run_js("Error.isError(Object.create(RangeError.prototype));");
+        assert_eq!(out, "false");
+
+        let out = run_js("class E extends SyntaxError {}\nError.isError(new E());");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "[Error.length, SyntaxError.length, AggregateError.length, SuppressedError.length].join();",
+        );
+        assert_eq!(out, "1,1,2,3");
+
+        let out = run_js("URIError.name;");
+        assert_eq!(out, "URIError");
+
+        assert_eq!(desc("TypeError", "prototype"), "false,false,false");
+
+        assert_eq!(desc("TypeError", "length"), "false,false,true");
+
+        assert_eq!(desc("TypeError.prototype", "message"), "true,false,true");
+
+        assert_eq!(desc("Error.prototype", "toString"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "TypeError"), "true,false,true");
+
+        let out = run_js("new TypeError('x').constructor === TypeError;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf(SyntaxError('x')) === SyntaxError.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const e = new RangeError('m'); [Object.keys(e).length, e.hasOwnProperty('name'), e.hasOwnProperty('message')].join();",
+        );
+        assert_eq!(out, "0,false,true");
+
+        let out = run_js("new TypeError().hasOwnProperty('message');");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const e = new EvalError('m', { cause: 1 }); [e.cause, Object.keys(e).length].join();",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "class E extends TypeError {}\nconst e = new E('x'); [Object.getPrototypeOf(e) === E.prototype, e instanceof TypeError, e.name].join();",
+        );
+        assert_eq!(out, "true,true,TypeError");
+    }
+
+    #[test]
+    fn native_errors_thrown_by_engine() {
+        let out = run_js(
+            "try { null.x; } catch (e) { Object.getPrototypeOf(e) === TypeError.prototype; }",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("try { null.x; } catch (e) { e.constructor.name; }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("try { decodeURI('%'); } catch (e) { e.constructor === URIError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js("try { undefinedBinding; } catch (e) { e instanceof ReferenceError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js("try { null.x; } catch (e) { Object.keys(e).length; }");
+        assert_eq!(out, "0");
+
+        let out = run_js("try { null.x; } catch (e) { typeof e.stack; }");
+        assert_eq!(out, "string");
+
+        let out =
+            run_js("Promise.any([]).catch((e) => console.log(e.constructor === AggregateError));");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const log = []; new AggregateError({ [Symbol.iterator]() { log.push('errors'); return [][Symbol.iterator](); } }, { toString() { log.push('message'); return ''; } }); log.join();",
+        );
+        assert_eq!(out, "message,errors");
+
+        let out = run_js("console.log(new TypeError('boom'));");
+        assert_eq!(out, "TypeError: boom");
     }
 
     fn run_esm_with_gc(

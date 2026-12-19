@@ -22,7 +22,7 @@ const cases = {
   },
   lodash: {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
-    known: 'Uncaught JsValue::Error(ErrId(0))',
+    known: 'Uncaught JsValue::Object(ObjId(_))',
   },
   'lodash-compact': { result: [['red', 'blue'], 7] },
   prettier: {
@@ -66,6 +66,8 @@ async function compare(dir, name, { result, known, unsupported }) {
   const node = run(process.execPath, [bundle])
   assert.deepEqual(node, { status: 0, stdout: JSON.stringify(result) + '\n', stderr: '' })
   const actual = run(sje, ['run', bundle, '--engine=vm'])
+  // An uncaught object includes its heap slot, which changes when built-ins change.
+  actual.stderr = actual.stderr.replace(/^(Uncaught JsValue::Object\(ObjId\()\d+(\)\)\n)$/, '$1_$2')
   const diagnostic = known ?? unsupported
   if (!diagnostic) {
     assert.deepEqual(actual, node)

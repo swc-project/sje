@@ -5416,11 +5416,7 @@ impl Vm {
         }
         let thrown = match err {
             JsError::Thrown(v) => *v,
-            JsError::Runtime { kind, message } => {
-                let k = heap.intern(kind);
-                let m = heap.alloc_string(message.clone());
-                JsValue::from_err_id(heap.alloc_error(k, m))
-            }
+            JsError::Runtime { kind, message } => heap.runtime_error_value(kind, message.clone()),
         };
 
         while self.frames.len() > min_depth {
