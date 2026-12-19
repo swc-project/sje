@@ -3662,7 +3662,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let save = self.cur().next_reg;
                     let dst = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(expr, dst)?;
+                    self.compile_expr_for_effect(expr, dst)?;
                     self.cur_mut().next_reg = save;
                 }
                 Ok(())
@@ -4507,7 +4507,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if let Some(update) = f.update(self.ast) {
             let save = self.cur().next_reg;
             let tmp = self.cur_mut().alloc_reg();
-            self.compile_expr_into(update, tmp)?;
+            self.compile_expr_for_effect(update, tmp)?;
             self.cur_mut().next_reg = save;
         }
         self.cur_mut().emit(Instr::Jump { target: test_pc });
@@ -6421,7 +6421,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 Ok(())
             }
-            ExprData::UpdateExpression(upd) => self.compile_update(upd, dst),
+            ExprData::UpdateExpression(upd) => self.compile_update(upd, dst, true),
             ExprData::AssignmentExpression(assign) => self.compile_assignment(assign, dst),
             ExprData::MemberExpression(mem) => self.compile_member_get(mem, dst),
             ExprData::ChainExpression(chain) => {
@@ -6615,7 +6615,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(r)
     }
 
-    fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> Result<(), CompileError> {
+    /// Compiles `expr` whose value nobody reads into the scratch register `dst`.
+    fn compile_expr_for_effect(&mut self, expr: Expr<B>, dst: u16) -> Result<(), CompileError> {
+        match self.ast.expr_data(expr) {
+            ExprData::UpdateExpression(upd) => self.compile_update(upd, dst, false),
+            _ => self.compile_expr_into(expr, dst),
+        }
+    }
+
+    /// Emits the old value of a postfix `++` or `--` into `dst`: `ToNumeric(old)`,
+    /// which is also the value that the update adds 1 to or subtracts 1 from. When
+    /// nobody reads the result, `val` is not converted, as the update converts it.
+    fn emit_postfix_old_value(&mut self, dst: u16, val: u16, result_used: bool) {
+        if result_used {
+            self.cur_mut().emit(Instr::ToNumeric { dst: val, src: val });
+        }
+        if dst != val {
+            self.cur_mut().emit(Instr::Move { dst, src: val });
+        }
+    }
+
+    fn compile_update(
+        &mut self,
+        upd: UpdateExpression<B>,
+        dst: u16,
+        result_used: bool,
+    ) -> Result<(), CompileError> {
         let is_inc = upd.operator(self.ast) == UpdateOperator::Increment;
         let prefix = upd.prefix(self.ast);
         let arg = upd.argument(self.ast);
@@ -6642,9 +6667,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     self.cur_mut().emit(Instr::Move { dst, src: r });
                                 }
                             } else {
-                                if dst != r {
-                                    self.cur_mut().emit(Instr::Move { dst, src: r });
-                                }
+                                self.emit_postfix_old_value(dst, r, result_used);
                                 self.cur_mut().emit(if is_inc {
                                     Instr::Inc { reg: r }
                                 } else {
@@ -6664,7 +6687,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let cur_val = self.cur_mut().alloc_reg();
                 self.emit_load_var(cur_val, name);
                 if !prefix {
-                    self.cur_mut().emit(Instr::Move { dst, src: cur_val });
+                    self.emit_postfix_old_value(dst, cur_val, result_used);
                 }
                 self.cur_mut().emit(if is_inc {
                     Instr::Inc { reg: cur_val }
@@ -6688,7 +6711,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 {
                     self.emit_get_private(val_reg, obj_reg, pname)?;
                     if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                        self.emit_postfix_old_value(dst, val_reg, result_used);
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }
@@ -6711,7 +6734,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         ic: ic1,
                     });
                     if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                        self.emit_postfix_old_value(dst, val_reg, result_used);
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }
@@ -6737,7 +6760,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         key: key_reg,
                     });
                     if !prefix {
-                        self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                        self.emit_postfix_old_value(dst, val_reg, result_used);
                     }
                     self.cur_mut().emit(if is_inc {
                         Instr::Inc { reg: val_reg }

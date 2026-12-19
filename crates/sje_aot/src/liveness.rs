@@ -202,6 +202,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
         | Instr::Neg { dst, src }
         | Instr::BitNot { dst, src }
         | Instr::ToNumber { dst, src }
+        | Instr::ToNumeric { dst, src }
         | Instr::ToString { dst, src }
         | Instr::Not { dst, src }
         | Instr::TypeOf { dst, src }
@@ -445,7 +446,8 @@ fn transfer_non_heap(instr: Instr, def: InstrDef, constants: &[ConstValue], know
         | Instr::AddIntImm { dst, lhs: src, .. }
         | Instr::Neg { dst, src }
         | Instr::BitNot { dst, src }
-        | Instr::ToNumber { dst, src } => {
+        | Instr::ToNumber { dst, src }
+        | Instr::ToNumeric { dst, src } => {
             let value = slice_contains(known, src);
             slice_set(known, dst, value);
         }

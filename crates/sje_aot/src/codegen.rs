@@ -114,6 +114,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::Inc { .. }
             | Instr::Dec { .. }
             | Instr::ToNumber { .. }
+            | Instr::ToNumeric { .. }
             | Instr::ToString { .. }
             | Instr::In { .. }
             | Instr::InstanceOf { .. }
@@ -483,6 +484,7 @@ fn is_pure_int_body(proto_id: u32, proto: &FunctionProto) -> bool {
         match instr {
             Instr::LoadInt { .. }
             | Instr::Move { .. }
+            | Instr::ToNumeric { .. }
             | Instr::Add { .. }
             | Instr::AddIntImm { .. }
             | Instr::Sub { .. }
@@ -816,6 +818,12 @@ fn analyze_pure_f64_body(
                 Instr::LoadTrue { dst } | Instr::LoadFalse { dst } => {
                     set_reg(&mut state, &mut reg_uses_bool, dst, PureF64RegTy::Bool)?;
                 }
+                Instr::ToNumeric { dst, src } => {
+                    if *state.get(src as usize)? != PureF64RegTy::F64 {
+                        return None;
+                    }
+                    set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
+                }
                 Instr::Move { dst, src } => match *state.get(src as usize)? {
                     PureF64RegTy::F64 => {
                         set_reg(&mut state, &mut reg_uses_f64, dst, PureF64RegTy::F64)?;
@@ -1127,6 +1135,12 @@ fn analyze_i32_array_body(
                 Instr::NewArray { dst, count: 0, .. } => {
                     let slot = new_array_slot[pc]?;
                     *state.get_mut(dst as usize)? = I32ArrRegTy::LocalArr(slot);
+                }
+                Instr::ToNumeric { dst, src } => {
+                    if *state.get(src as usize)? != I32ArrRegTy::I32 {
+                        return None;
+                    }
+                    set_i32(&mut state, &mut reg_uses_i32, dst)?;
                 }
                 Instr::Move { dst, src } => match *state.get(src as usize)? {
                     I32ArrRegTy::I32 => set_i32(&mut state, &mut reg_uses_i32, dst)?,
@@ -1885,6 +1899,11 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
             let v = if sk.is_number() { sk } else { KnownVal::Number };
             set(state, dst, v);
         }
+        Instr::ToNumeric { dst, src } => {
+            let sk = get(state, src);
+            let v = if sk.is_number() { sk } else { KnownVal::Any };
+            set(state, dst, v);
+        }
         Instr::Not { dst, .. }
         | Instr::StrictEq { dst, .. }
         | Instr::StrictNe { dst, .. }
@@ -1951,6 +1970,7 @@ fn instr_may_run_js_with_known_slice(instr: Instr, known: &[KnownVal]) -> bool {
         | Instr::Neg { src, .. }
         | Instr::BitNot { src, .. }
         | Instr::ToNumber { src, .. }
+        | Instr::ToNumeric { src, .. }
         | Instr::ToString { src, .. } => !get(src).is_non_object_prim(),
         Instr::Inc { reg } | Instr::Dec { reg } => !get(reg).is_non_object_prim(),
         _ => true,
@@ -1983,6 +2003,7 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Neg { dst, src }
         | Instr::BitNot { dst, src }
         | Instr::ToNumber { dst, src }
+        | Instr::ToNumeric { dst, src }
         | Instr::ToString { dst, src }
         | Instr::Not { dst, src }
         | Instr::TypeOf { dst, src }
@@ -2230,6 +2251,7 @@ enum Helper {
     Inc,
     Dec,
     ToNumber,
+    ToNumeric,
     ToString,
     ToBoolean,
     TypeOf,
@@ -2277,7 +2299,7 @@ enum Helper {
     DirectEval,
 }
 
-const HELPER_COUNT: usize = 62;
+const HELPER_COUNT: usize = 63;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2410,6 +2432,7 @@ impl HelperTable {
             Helper::Inc => ("sje_rt_inc", &[ptr_ty, i64t], Some(i64t)),
             Helper::Dec => ("sje_rt_dec", &[ptr_ty, i64t], Some(i64t)),
             Helper::ToNumber => ("sje_rt_to_number", &[ptr_ty, i64t], Some(i64t)),
+            Helper::ToNumeric => ("sje_rt_to_numeric", &[ptr_ty, i64t], Some(i64t)),
             Helper::ToString => ("sje_rt_to_string", &[ptr_ty, i64t], Some(i64t)),
             Helper::ToBoolean => ("sje_rt_to_boolean", &[ptr_ty, i64t], Some(i64t)),
             Helper::TypeOf => ("sje_rt_typeof", &[ptr_ty, i64t], Some(i64t)),
@@ -3155,6 +3178,7 @@ fn compute_non_bitwise_live_in(code: &[Instr], num_regs: usize, live_in: &mut Ve
             match instr {
                 Instr::LoadInt { dst, .. }
                 | Instr::Move { dst, .. }
+                | Instr::ToNumeric { dst, .. }
                 | Instr::Add { dst, .. }
                 | Instr::AddIntImm { dst, .. }
                 | Instr::Sub { dst, .. }
@@ -3185,6 +3209,7 @@ fn compute_non_bitwise_live_in(code: &[Instr], num_regs: usize, live_in: &mut Ve
             // Record every register read outside `ToInt32` bitwise operations.
             match instr {
                 Instr::Move { src, .. }
+                | Instr::ToNumeric { src, .. }
                 | Instr::AddIntImm { lhs: src, .. }
                 | Instr::SubIntImm { lhs: src, .. }
                 | Instr::Neg { src, .. }
@@ -3905,7 +3930,8 @@ fn lower_pure_i32_body(
                 b.def_var(frame.vars[dst as usize], v);
                 frame.cur_bounds[dst as usize] = I32Range::constant(imm);
             }
-            Instr::Move { dst, src } => {
+            // Every register holds an int32 Number, so `ToNumeric` is a copy.
+            Instr::Move { dst, src } | Instr::ToNumeric { dst, src } => {
                 let v = b.use_var(frame.vars[src as usize]);
                 b.def_var(frame.vars[dst as usize], v);
                 frame.cur_bounds[dst as usize] = frame.cur_bounds[src as usize];
@@ -4570,6 +4596,7 @@ fn lower_pure_i32_function(
                 }
                 Instr::LoadInt { dst, .. }
                 | Instr::Move { dst, .. }
+                | Instr::ToNumeric { dst, .. }
                 | Instr::Add { dst, .. }
                 | Instr::AddIntImm { dst, .. }
                 | Instr::Sub { dst, .. }
@@ -4978,6 +5005,11 @@ fn lower_pure_f64_function(
                     let v = b.ins().iconst(types::I8, 0);
                     b.def_var(bool_vars[dst as usize].unwrap(), v);
                     state[dst as usize] = PureF64RegTy::Bool;
+                }
+                Instr::ToNumeric { dst, src } => {
+                    let v = b.use_var(f64_vars[src as usize].unwrap());
+                    b.def_var(f64_vars[dst as usize].unwrap(), v);
+                    state[dst as usize] = PureF64RegTy::F64;
                 }
                 Instr::Move { dst, src } => match state[src as usize] {
                     PureF64RegTy::F64 => {
@@ -5391,6 +5423,11 @@ fn lower_i32_array_function(
                         }
                     }
                     state[dst as usize] = I32ArrRegTy::LocalArr(slot);
+                }
+                Instr::ToNumeric { dst, src } => {
+                    let v = b.use_var(i32_vars[src as usize].unwrap());
+                    b.def_var(i32_vars[dst as usize].unwrap(), v);
+                    state[dst as usize] = I32ArrRegTy::I32;
                 }
                 Instr::Move { dst, src } => match state[src as usize] {
                     I32ArrRegTy::I32 => {
@@ -7028,6 +7065,19 @@ fn lower_function(
             }
             Instr::ToNumber { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToNumber)?;
+                let a = b.use_var(vars[src as usize]);
+                roots.spill_if_object(&mut b, &[a]);
+                let call = b.ins().call(h, &[ctx_val, a]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::ToNumeric { dst, src } if !cold_fallback && known.get(src).is_number() => {
+                let v = b.use_var(vars[src as usize]);
+                b.def_var(vars[dst as usize], v);
+            }
+            Instr::ToNumeric { dst, src } => {
+                let h = refs.helper(b.func, Helper::ToNumeric)?;
                 let a = b.use_var(vars[src as usize]);
                 roots.spill_if_object(&mut b, &[a]);
                 let call = b.ins().call(h, &[ctx_val, a]);

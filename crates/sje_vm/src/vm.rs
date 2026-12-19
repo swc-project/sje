@@ -4206,6 +4206,7 @@ impl Vm {
             | Instr::Inc { .. }
             | Instr::Dec { .. }
             | Instr::ToNumber { .. }
+            | Instr::ToNumeric { .. }
             | Instr::ToString { .. }
             | Instr::GetProp { .. }
             | Instr::SetProp { .. }
@@ -4477,6 +4478,12 @@ impl Vm {
                 let v = self.regs[base + src as usize];
                 let n = heap.to_number_checked(self, v)?;
                 self.regs[base + dst as usize] = JsValue::from_number(n);
+                Ok(())
+            }
+            Instr::ToNumeric { dst, src } => {
+                let v = self.regs[base + src as usize];
+                let n = heap.to_numeric(self, v)?;
+                self.regs[base + dst as usize] = n;
                 Ok(())
             }
             Instr::ToString { dst, src } => {

@@ -552,6 +552,12 @@ pub enum Instr {
         argc: u16,
         ctx: u32,
     } = 119,
+    /// `dst = ToNumeric(src)`: a BigInt stays a BigInt, and any other value becomes a
+    /// Number. A postfix `++` or `--` returns this value.
+    ToNumeric {
+        dst: u16,
+        src: u16,
+    } = 120,
     CallMethod {
         dst: u16,
         obj: u16,

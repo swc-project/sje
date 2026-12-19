@@ -1933,6 +1933,39 @@ mod tests {
     }
 
     #[test]
+    fn postfix_update_result() {
+        let count =
+            "function count(n) { let s = 0; let i = 0; while (i < n) s = s + i++; return s; }";
+        let module = compile_source(count, "count.js").unwrap();
+        assert!(codegen::is_pure_int_eligible(
+            &module,
+            1,
+            &module.functions[1]
+        ));
+        assert_pure_f64(
+            "function halve(n) { let x = 1.5; while (n-- > 0.5) x = x * 0.5; return x; }",
+            true,
+        );
+
+        let (vm, aot) = run_both_native(&format!("{count}\ncount(5);"));
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("let s = '1'; const r = s++; typeof r + r + s;");
+        assert_eq!(vm, "number12");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both("let o = { valueOf() { return 2; } }; const r = o--; r + ':' + o;");
+        assert_eq!(vm, "2:1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both("let b = 1n; const r = b++; typeof r + r + b;");
+        assert_eq!(vm, "bigint12");
+        assert_eq!(vm, aot);
+    }
+
+    #[test]
     fn pure_f64_twin_parity() {
         let mandelbrot = "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }";
         assert_pure_f64(mandelbrot, true);
