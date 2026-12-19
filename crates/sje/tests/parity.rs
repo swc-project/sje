@@ -275,6 +275,12 @@ fn executable() {
     );
 
     check(
+        "default_parameters",
+        "function f(a, b = 23) { return b; }\nfunction g(a, b = 23) { return () => b; }\nconsole.log(f(1), g(1)(), g(1, 2)());",
+        "23 23 2\n",
+    );
+
+    check(
         "upvalue_closures",
         "function counter() { let n = 0; return function () { n += 1; return n; }; }\nconst next = counter();\nlet last = 0;\nfor (let i = 0; i < 50; i++) last = next();\nconsole.log(last);",
         "50\n",

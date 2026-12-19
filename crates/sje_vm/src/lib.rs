@@ -1069,6 +1069,33 @@ mod tests {
     }
 
     #[test]
+    fn default_parameter_values() {
+        let out = run_js("function f(a, b = 23) { return b; }\nf(1);");
+        assert_eq!(out, "23");
+
+        let out = run_js("function f(a, b = 23) { return () => b; }\nf(1)() + f(1, 2)();");
+        assert_eq!(out, "25");
+
+        let out = run_js("function f(a = 1, b = () => a) { a = 5; return b(); }\nf();");
+        assert_eq!(out, "5");
+
+        let out = run_js("const f = (a, b = a) => { return b; };\nf(3);");
+        assert_eq!(out, "3");
+
+        let out = run_js("const o = { m(a, b = 6) { return b; } };\no.m(1);");
+        assert_eq!(out, "6");
+
+        let out = run_js("class C { constructor(a, b = 7) { this.b = b; } }\nnew C(1).b;");
+        assert_eq!(out, "7");
+
+        let out = run_js("function* g(a, b = 9) { yield () => b; }\ng(1).next().value();");
+        assert_eq!(out, "9");
+
+        let out = run_js("let v; (async function (a, b = 8) { v = b; })(1);\nv;");
+        assert_eq!(out, "8");
+    }
+
+    #[test]
     fn destructuring_binding_patterns() {
         let out = run_js("function f([...{ length }]) { return length; }\nf([1, 2, 3]);");
         assert_eq!(out, "3");

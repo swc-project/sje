@@ -5350,12 +5350,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
             }
 
-            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg)?;
+            let has_init = fp.initializer(self.ast).is_some();
+            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init)?;
         }
 
         if let Some(rest_param) = rest {
             let rest_reg = items.len() as u16;
-            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg)?;
+            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg, false)?;
         }
         Ok(())
     }
@@ -5364,6 +5365,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         pat: FormalParameterPattern<B>,
         param_reg: u16,
+        has_init: bool,
     ) -> Result<(), CompileError> {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
@@ -5372,7 +5374,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if captured {
                     let slot = self.cur().num_local_cells;
                     self.cur_mut().num_local_cells += 1;
-                    self.cur_mut().captured_params.push((param_reg, slot));
+                    if has_init {
+                        // The cell must hold the value after the default initializer runs,
+                        // not the argument copied at frame entry.
+                        self.cur_mut().emit(Instr::SetLocalCell {
+                            slot,
+                            src: param_reg,
+                        });
+                    } else {
+                        self.cur_mut().captured_params.push((param_reg, slot));
+                    }
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
@@ -8159,7 +8170,11 @@ impl ScopeFnCache {
                 return cached;
             }
             let scope = semantic.scope(scope_id);
-            if scope.kind.is_hoist_target()
+            // The separate body scope of a function with parameter expressions
+            // (`ScopeKind::FunctionBody`) is compiled into the same function as its
+            // parameters, so a body reference to a parameter is not a capture.
+            if (scope.kind.is_hoist_target()
+                && scope.kind != swc_next_ecma_semantic::scope::ScopeKind::FunctionBody)
                 || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
             {
                 return scope_id;
