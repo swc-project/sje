@@ -1385,8 +1385,9 @@ pub struct Heap {
     pub(crate) execution: Option<Box<crate::limits::ExecutionState>>,
     pub shapes: ShapeTable,
     // `strings` MUST be declared before `string_arena` so `JsString` entries drop
-    // before the arena chunks they may reference.
-    pub strings: Vec<Option<JsString>>,
+    // before the arena chunks they may reference. Kept crate-private so callers
+    // cannot move an arena-backed `JsString` out of its owning `Heap`.
+    pub(crate) strings: Vec<Option<JsString>>,
     string_arena: StringArena,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
