@@ -268,3 +268,52 @@ pub fn merge_fields(fields: &Fields, additional: &Fields) -> Fields {
     }
     merged
 }
+
+/// `CalendarYearMonthFromFields`.
+pub fn year_month_from_fields(f: &mut Fields, overflow: Overflow) -> JsResult<IsoDate> {
+    f.day = Some(1.0);
+    resolve_fields(f, FieldsType::YearMonth)?;
+    let year = year_in_range(f.year.unwrap_or(0.0))?;
+    let date = math::regulate_iso_date(year, f.month.unwrap_or(1.0), 1.0, overflow)?;
+    if !math::year_month_within_limits(date) {
+        return range_error("year-month outside of the supported range");
+    }
+    Ok(date)
+}
+
+fn is_leap_year_f64(year: f64) -> bool {
+    year % 4.0 == 0.0 && (year % 100.0 != 0.0 || year % 400.0 == 0.0)
+}
+
+/// `CalendarMonthDayFromFields`: the result is in the reference year 1972.
+pub fn month_day_from_fields(f: &mut Fields, overflow: Overflow) -> JsResult<IsoDate> {
+    resolve_fields(f, FieldsType::MonthDay)?;
+    let month = f.month.unwrap_or(1.0);
+    let day = f.day.unwrap_or(1.0);
+    // The year only decides whether February has 29 days.
+    let leap = f.year.is_none_or(is_leap_year_f64);
+    let days_in = |m: i32| {
+        if m == 2 {
+            if leap { 29 } else { 28 }
+        } else {
+            math::days_in_month(1972, m)
+        }
+    };
+    let (month, day) = match overflow {
+        Overflow::Constrain => {
+            let m = month.clamp(1.0, 12.0) as i32;
+            (m, day.clamp(1.0, f64::from(days_in(m))) as i32)
+        }
+        Overflow::Reject => {
+            if !(1.0..=12.0).contains(&month) {
+                return range_error("month out of range");
+            }
+            let m = month as i32;
+            if day < 1.0 || day > f64::from(days_in(m)) {
+                return range_error("day out of range");
+            }
+            (m, day as i32)
+        }
+    };
+    Ok(IsoDate::new(1972, month, day))
+}
