@@ -15,6 +15,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
     let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
+    vm.set_script_referrer(filename);
     let val = vm.run(&mut heap)?;
     Ok((val, heap))
 }
@@ -2339,6 +2340,20 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         run_esm(entry_src, &refs)
+    }
+
+    #[test]
+    fn script_imports() {
+        let source = "import('../dep').then(m => console.log(m.x));";
+        let module = compile_source(source, "main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.set_script_referrer("main.js");
+        vm.register_virtual_module("../dep.mjs", "export const x = 42;");
+        vm.register_virtual_module("dep.mjs", "export const x = 0;");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(heap.captured_output(), &["42"]);
     }
 
     #[test]
