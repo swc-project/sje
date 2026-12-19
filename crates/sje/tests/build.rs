@@ -102,6 +102,20 @@ fn executable() {
     assert_eq!(native, vm);
 
     let (vm, native) = run_both(
+        "fused_object_literals",
+        "function run(n) { const list = []; for (let i = 0; i < n; i++) list.push({ id: i, name: 'item' + i, score: i % 97 }); const o1 = { a: n }; const o2 = { a: n, b: list[n - 1].name }; const o4 = { a: 1, b: 2, c: 3, d: list[n - 1].score }; return [JSON.stringify(o1), JSON.stringify(o2), JSON.stringify(o4)].join('|'); }\nconsole.log(run(50));",
+    );
+    assert_eq!(
+        vm,
+        (
+            "{\"a\":50}|{\"a\":50,\"b\":\"item49\"}|{\"a\":1,\"b\":2,\"c\":3,\"d\":49}\n"
+                .to_owned(),
+            true
+        )
+    );
+    assert_eq!(native, vm);
+
+    let (vm, native) = run_both(
         "closures",
         "const add = (a) => (b) => a + b;\nconsole.log([1, 2, 3].map(add(10)).join(','));",
     );
