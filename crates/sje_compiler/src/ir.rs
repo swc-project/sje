@@ -407,6 +407,8 @@ pub enum Instr {
         dst: u16,
         obj: u16,
     } = 63,
+    /// Sets the `[[Prototype]]` of the ordinary object `obj` to `proto` when `proto` is an
+    /// object or `null`. Does nothing for other values.
     SetProto {
         obj: u16,
         proto: u16,

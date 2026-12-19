@@ -8705,6 +8705,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             func: val_reg,
                             is_setter: kind == PropertyKind::Set,
                         });
+                    } else if is_proto_setter {
+                        // Annex B `__proto__: value` (ECMA-262 PropertyDefinitionEvaluation).
+                        self.cur_mut().emit(Instr::SetProto {
+                            obj: dst,
+                            proto: val_reg,
+                        });
                     } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,

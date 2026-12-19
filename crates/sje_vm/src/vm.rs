@@ -4911,11 +4911,13 @@ impl Vm {
                 Ok(None)
             }
             Instr::SetProto { obj, proto } => {
-                if let (Some(oid), Some(pid)) = (
-                    self.regs[base + obj as usize].as_obj_id(),
-                    self.regs[base + proto as usize].as_obj_id(),
-                ) {
-                    heap.set_object_prototype(oid, Some(pid));
+                let proto = self.regs[base + proto as usize];
+                if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
+                    if let Some(pid) = proto.as_obj_id() {
+                        heap.set_object_prototype(oid, Some(pid));
+                    } else if proto.is_null() {
+                        heap.set_object_prototype(oid, None);
+                    }
                 }
                 Ok(None)
             }
