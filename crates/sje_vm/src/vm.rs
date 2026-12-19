@@ -666,26 +666,14 @@ impl Vm {
             && (spec.starts_with("./") || spec.starts_with("../"))
         {
             let joined = normalize_relative_spec(referrer, spec);
-            if self.virtual_modules.contains_key(&joined) || self.module_cache.contains_key(&joined)
-            {
-                return joined;
-            }
-            for ext in [".js", ".mjs", ".json"] {
+            // A cached lower-priority extension must not hide a file earlier in this order.
+            for ext in ["", ".js", ".mjs", ".json"] {
                 let candidate = format!("{joined}{ext}");
                 if self.virtual_modules.contains_key(&candidate)
                     || self.module_cache.contains_key(&candidate)
                 {
                     return candidate;
                 }
-            }
-            let fs_path = Path::new(&joined);
-            if fs_path.exists() {
-                return std::fs::canonicalize(fs_path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(joined);
-            }
-            for ext in [".js", ".mjs", ".json"] {
-                let candidate = format!("{joined}{ext}");
                 if Path::new(&candidate).exists() {
                     return std::fs::canonicalize(&candidate)
                         .map(|p| p.to_string_lossy().into_owned())
