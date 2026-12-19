@@ -406,7 +406,8 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
     for instr in &proto.code {
         match *instr {
             Instr::MakeClosure { proto_id, .. }
-                if !module.functions[proto_id as usize].upvalues.is_empty() =>
+                if !module.functions[proto_id as usize].upvalues.is_empty()
+                    || arrow_uses_super_property(module, proto_id) =>
             {
                 return false;
             }
@@ -458,6 +459,21 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
         }
     }
     true
+}
+
+/// Returns `true` if the function `proto_id` is an arrow function that reads a `super`
+/// property, directly or through a nested arrow function.
+///
+/// Such an arrow function takes its [[HomeObject]] from the closure that creates it, which
+/// only the VM tracks, so the creating function must run in the VM.
+fn arrow_uses_super_property(module: &CompiledModule, proto_id: u32) -> bool {
+    let proto = &module.functions[proto_id as usize];
+    proto.is_arrow
+        && proto.code.iter().any(|instr| match *instr {
+            Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+            Instr::MakeClosure { proto_id, .. } => arrow_uses_super_property(module, proto_id),
+            _ => false,
+        })
 }
 
 /// Returns `true` if `proto` statically uses floating-point values via division
