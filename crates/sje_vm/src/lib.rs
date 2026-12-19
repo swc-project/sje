@@ -5100,6 +5100,16 @@ mod tests {
         assert_eq!(out, "1,2,10,11");
 
         let out = run_js(
+            "const ns = {}; Object.defineProperty(ns, 'v', { value: 1, writable: true, enumerable: false, configurable: true });\nfunction readV() { return ns.v; }\nconst a = readV() + readV();\nns.v = 5;\nconst b = readV();\nObject.defineProperty(ns, 'v', { get() { return 9; } });\n[a, b, readV()].join(',');",
+        );
+        assert_eq!(out, "2,5,9");
+
+        let out = run_js(
+            "function readFloor() { return Math.floor; }\nconst f = readFloor();\nMath.floor = 1;\nconst a = readFloor();\ndelete Math.floor;\n[f === readFloor(), a, readFloor()].join(',');",
+        );
+        assert_eq!(out, "false,1,");
+
+        let out = run_js(
             "var G = 10;\nfunction readG() { return G; }\nconst r1 = readG() + readG();\nG = 25;\nconst r2 = readG() + readG();\nconst t1 = typeof missingGlobalVar;\nlet refErr = 0;\nfunction readMissing() { try { return missingGlobalVar; } catch (e) { refErr++; return -1; } }\nconst m1 = readMissing();\nconst m2 = readMissing();\neval('var missingGlobalVar = 42;');\nconst m3 = readMissing();\nconst t2 = typeof missingGlobalVar;\n[r1, r2, t1, refErr, m1, m2, m3, t2].join(',');",
         );
         assert_eq!(out, "20,50,undefined,2,-1,-1,42,number");
