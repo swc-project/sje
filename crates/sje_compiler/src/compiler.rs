@@ -11,8 +11,8 @@ use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks
 
 use crate::{
     ir::{
-        CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep,
-        ReturnHandler, UpvalueDesc,
+        CompiledModule, ConstValue, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
+        FN_NAME_PREFIX_SET, FunctionProto, Instr, ModuleDep, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -886,6 +886,16 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
             }
         }
     }
+}
+
+/// Name that ECMA-262 NamedEvaluation gives an anonymous function or class definition.
+#[derive(Clone, Debug)]
+enum FnName<'a> {
+    /// A name known at compile time.
+    Static(Cow<'a, str>),
+    /// A property key held in register `reg` at run time, combined with a
+    /// `FN_NAME_PREFIX_*` prefix by `Instr::SetFunctionName`.
+    Key { reg: u16, prefix: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2017,7 +2027,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Compile hoisted top-level functions and bind them to globals (script) or module locals.
         for (func, proto_id, name, default_exp) in hoisted_fns {
-            self.compile_function_into(func, Some(proto_id), false)?;
+            self.compile_function_into(func, Some(proto_id), false, None)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
                 .emit(Instr::MakeClosure { dst: tmp, proto_id });
@@ -2699,14 +2709,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .export_default_declaration_kind_data(exp.declaration(self.ast))
         {
             ExportDefaultDeclarationKindData::Expr(expr) => {
-                self.compile_expr_into(expr, dst)?;
+                let name = FnName::Static(Cow::Borrowed("default"));
+                self.compile_named_expr_into(expr, dst, Some(name))?;
             }
             ExportDefaultDeclarationKindData::Function(func) => {
-                let proto_id = self.compile_function_into(func, None, false)?;
+                let proto_id =
+                    self.compile_function_into(func, None, false, Some(Cow::Borrowed("default")))?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
             }
             ExportDefaultDeclarationKindData::Class(cls) => {
-                self.compile_class_into(cls, dst, true)?;
+                self.compile_class_into(
+                    cls,
+                    dst,
+                    true,
+                    Some(FnName::Static(Cow::Borrowed("default"))),
+                )?;
             }
             _ => {
                 self.cur_mut().emit(Instr::LoadUndef { dst });
@@ -3255,7 +3272,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.decl_data(decl) {
             DeclData::VariableDeclaration(var_decl) => self.compile_var_decl(var_decl),
             DeclData::Function(func) => {
-                let proto_id = self.compile_function_into(func, None, false)?;
+                let proto_id = self.compile_function_into(func, None, false, None)?;
                 if let Some(id) = func.id(self.ast) {
                     let name = self.ast.get_utf8(id.name(self.ast));
                     if self.cur().is_top_level && self.cur().scope_depth == 0 {
@@ -3283,7 +3300,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::Class(cls) => {
                 let save = self.cur().next_reg;
                 let dst = self.cur_mut().alloc_reg();
-                self.compile_class_into(cls, dst, true)?;
+                self.compile_class_into(cls, dst, true, None)?;
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -3326,11 +3343,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let BindingPatternData::BindingIdentifier(ident) = self.ast.binding_pattern_data(pat)
             {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                let binding_fn_name = Some(FnName::Static(Cow::Borrowed(name)));
                 if is_global_top && !is_using {
                     let save = self.cur().next_reg;
                     let tmp = self.cur_mut().alloc_reg();
                     if let Some(expr) = init {
-                        self.compile_expr_into(expr, tmp)?;
+                        self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
@@ -3377,7 +3395,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init {
-                                self.compile_expr_into(expr, r)?;
+                                self.compile_named_expr_into(expr, r, binding_fn_name.clone())?;
                             } else if !reuse_var {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
                             }
@@ -3393,7 +3411,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 if let Some(expr) = init {
-                                    self.compile_expr_into(expr, tmp)?;
+                                    self.compile_named_expr_into(
+                                        expr,
+                                        tmp,
+                                        binding_fn_name.clone(),
+                                    )?;
                                 } else {
                                     self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                                 }
@@ -3424,7 +3446,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 if let Some(expr) = init {
-                                    self.compile_expr_into(expr, tmp)?;
+                                    self.compile_named_expr_into(
+                                        expr,
+                                        tmp,
+                                        binding_fn_name.clone(),
+                                    )?;
                                 } else {
                                     self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                                 }
@@ -3545,7 +3571,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     cond: eq_reg,
                     target: 0,
                 });
-                self.compile_expr_into(assign.right(self.ast), resolved)?;
+                let fn_name = self.binding_target_fn_name(assign.left(self.ast));
+                self.compile_named_expr_into(assign.right(self.ast), resolved, fn_name)?;
                 let after = self.cur().current_pc();
                 self.cur_mut().patch_jump(skip, after);
                 self.bind_pattern_with_kind(
@@ -4302,22 +4329,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles `func` into a function prototype.
+    ///
+    /// The prototype is named by the function's own binding identifier, else by
+    /// `inferred_name` (ECMA-262 NamedEvaluation), else `""`.
     fn compile_function_into(
         &mut self,
         func: Function<B>,
         reserved_proto_id: Option<u32>,
         is_arrow: bool,
+        inferred_name: Option<Cow<'a, str>>,
     ) -> Result<u32, CompileError> {
         let proto_id = match reserved_proto_id {
             Some(id) => id,
             None => self.reserve_proto(),
         };
 
-        let name = func
-            .id(self.ast)
-            .map(|id| self.ast.get_utf8(id.name(self.ast)))
-            .unwrap_or("<anonymous>");
-        let name_str = self.intern_str(name);
+        let name_str = match func.id(self.ast) {
+            Some(id) => self.intern_str(self.ast.get_utf8(id.name(self.ast))),
+            None => self.intern_cow(inferred_name.unwrap_or(Cow::Borrowed(""))),
+        };
 
         let params = func.params(self.ast);
         let is_generator = func.generator(self.ast);
@@ -4335,12 +4366,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(proto_id)
     }
 
+    /// Compiles `arrow` into a function prototype named `inferred_name`, or `""`.
     fn compile_arrow_into(
         &mut self,
         arrow: ArrowFunctionExpression<B>,
+        inferred_name: Option<Cow<'a, str>>,
     ) -> Result<u32, CompileError> {
         let proto_id = self.reserve_proto();
-        let name_str = self.intern_str("<arrow>");
+        let name_str = self.intern_cow(inferred_name.unwrap_or(Cow::Borrowed("")));
         let params = arrow.params(self.ast);
         let is_async = arrow.r#async(self.ast);
         match self.ast.arrow_function_body_data(arrow.body(self.ast)) {
@@ -4411,7 +4444,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         for (f, inner_id, storage) in hoisted {
-            self.compile_function_into(f, Some(inner_id), false)?;
+            self.compile_function_into(f, Some(inner_id), false, None)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: tmp,
@@ -4590,7 +4623,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     cond: eq_reg,
                     target: 0,
                 });
-                self.compile_expr_into(init, param_reg)?;
+                let fn_name = match self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)) {
+                    FormalParameterPatternData::BindingIdentifier(ident) => Some(FnName::Static(
+                        Cow::Borrowed(self.ast.get_utf8(ident.name(self.ast))),
+                    )),
+                    _ => None,
+                };
+                self.compile_named_expr_into(init, param_reg, fn_name)?;
                 let after = self.cur().current_pc();
                 self.cur_mut().patch_jump(skip, after);
                 self.cur_mut().next_reg = save;
@@ -4646,15 +4685,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Compiles the class `cls` and leaves its constructor in `dst`.
+    ///
+    /// An anonymous class is named by `inferred_name` (ECMA-262 NamedEvaluation), else `""`.
     fn compile_class_into(
         &mut self,
         cls: Class<B>,
         dst: u16,
         bind_decl: bool,
+        inferred_name: Option<FnName<'a>>,
     ) -> Result<Option<&'a str>, CompileError> {
         let name = cls
             .id(self.ast)
             .map(|id| self.ast.get_utf8(id.name(self.ast)));
+        let class_name = match (name, &inferred_name) {
+            (Some(n), _) => Cow::Borrowed(n),
+            (None, Some(FnName::Static(n))) => n.clone(),
+            (None, _) => Cow::Borrowed(""),
+        };
         let has_super = cls.super_class(self.ast).is_some();
 
         let elements = cls.body(self.ast).body(self.ast);
@@ -4868,10 +4916,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Compile constructor (explicit or default).
         let ctor_proto_id = if let Some(cf) = ctor_fn {
-            self.compile_function_into(cf, None, false)?
+            self.compile_function_into(cf, None, false, Some(class_name))?
         } else {
             let id = self.functions.len() as u32;
-            let cname = self.intern_str(name.unwrap_or("<class>"));
+            let cname = self.intern_cow(class_name);
             let mut fb: FunctionBuilder<'a, B> =
                 FunctionBuilder::new(cname, 0, has_super, false, false);
             if has_super {
@@ -4905,7 +4953,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 // Install instance private methods & accessors first.
                 for md in &instance_private_methods {
                     let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let mproto = self.compile_function_into(md.value(self.ast), None, false)?;
+                    let mname = self.method_fn_name(*md);
+                    let mvalue = md.value(self.ast);
+                    let mproto = self.compile_function_into(mvalue, None, false, mname)?;
                     let mreg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::MakeClosure {
                         dst: mreg,
@@ -4921,9 +4971,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
                 // Initialize instance fields (public and private).
                 for &(elem_idx, pd) in &instance_fields {
+                    let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
+                        let key_reg = self.cur_mut().alloc_reg();
+                        self.emit_load_lexical_var(key_reg, key_var);
+                        key_reg
+                    });
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(init_expr) = pd.value(self.ast) {
-                        self.compile_expr_into(init_expr, val_reg)?;
+                        let fn_name = self.field_fn_name(pd, key_reg);
+                        self.compile_named_expr_into(init_expr, val_reg, fn_name)?;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }
@@ -4931,9 +4987,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
                         self.emit_define_private(this_reg, pname, val_reg, 0);
-                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.emit_load_lexical_var(key_reg, key_var);
+                    } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: this_reg,
                             key: key_reg,
@@ -4963,6 +5017,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
+        if name.is_none()
+            && let Some(FnName::Key { reg, prefix }) = inferred_name
+        {
+            self.cur_mut().emit(Instr::SetFunctionName {
+                func: dst,
+                key: reg,
+                prefix,
+            });
+        }
 
         let proto_reg = self.cur_mut().alloc_reg();
         let ic = self.cur_mut().alloc_ic();
@@ -5007,12 +5070,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Install instance public methods & getters/setters on prototype.
         for (elem_idx, md) in instance_methods {
-            let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
+            let mname = self.method_fn_name(md);
+            let method_proto =
+                self.compile_function_into(md.value(self.ast), None, false, mname)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
                 proto_id: method_proto,
             });
+            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
             self.cur_mut().emit(Instr::SetHomeObject {
                 func: fn_reg,
                 home: proto_reg,
@@ -5028,12 +5094,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Install static methods & getters/setters on constructor.
         for (elem_idx, md) in static_methods {
-            let method_proto = self.compile_function_into(md.value(self.ast), None, false)?;
+            let mname = self.method_fn_name(md);
+            let method_proto =
+                self.compile_function_into(md.value(self.ast), None, false, mname)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
                 proto_id: method_proto,
             });
+            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
             self.cur_mut().emit(Instr::SetHomeObject {
                 func: fn_reg,
                 home: dst,
@@ -5078,6 +5147,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         for (elem_idx, elem) in static_inits {
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) => {
+                    let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
+                        let key_reg = self.cur_mut().alloc_reg();
+                        self.emit_load_lexical_var(key_reg, key_var);
+                        key_reg
+                    });
                     let val_reg = self.cur_mut().alloc_reg();
                     if let Some(init_expr) = pd.value(self.ast) {
                         // Evaluate initializer with `this = dst` via helper closure.
@@ -5085,7 +5159,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let sname = self.intern_str("<static_field>");
                         self.push_builder(sname, 0, false, false, false);
                         let r = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(init_expr, r)?;
+                        // The key register belongs to the enclosing function, so a computed key
+                        // names the value there, after the helper returns.
+                        let fn_name = match key_reg {
+                            Some(_) => None,
+                            None => self.field_fn_name(pd, None),
+                        };
+                        self.compile_named_expr_into(init_expr, r, fn_name)?;
                         self.cur_mut().emit(Instr::Return { val: r });
                         let proto = self.pop_builder();
                         self.functions[sinit_id as usize] = proto;
@@ -5105,6 +5185,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             args_start: 0,
                             argc: 0,
                         });
+                        if let Some(key_reg) = key_reg
+                            && self.anonymous_fn_def(init_expr).is_some()
+                        {
+                            self.cur_mut().emit(Instr::SetFunctionName {
+                                func: val_reg,
+                                key: key_reg,
+                                prefix: FN_NAME_PREFIX_NONE,
+                            });
+                        }
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }
@@ -5112,9 +5201,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
                         self.emit_define_private(dst, pname, val_reg, 0);
-                    } else if let Some(key_var) = computed_field_keys.get(&elem_idx) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.emit_load_lexical_var(key_reg, key_var);
+                    } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
@@ -5233,6 +5320,139 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
         }
         Ok(())
+    }
+
+    /// Returns the function or class definition that `expr` denotes when `expr` is an
+    /// anonymous function definition (ECMA-262 IsAnonymousFunctionDefinition).
+    ///
+    /// Parentheses are transparent, so `(function () {})` qualifies, but a comma
+    /// expression such as `(0, function () {})` does not.
+    fn anonymous_fn_def(&self, expr: Expr<B>) -> Option<Expr<B>> {
+        match self.ast.expr_data(expr) {
+            ExprData::ParenthesizedExpression(p) => self.anonymous_fn_def(p.expression(self.ast)),
+            ExprData::Function(func) if func.id(self.ast).is_none() => Some(expr),
+            ExprData::ArrowFunctionExpression(_) => Some(expr),
+            ExprData::Class(cls) if cls.id(self.ast).is_none() => Some(expr),
+            _ => None,
+        }
+    }
+
+    /// Compiles `expr` into `dst`, naming it `name` when it is an anonymous function
+    /// definition (ECMA-262 NamedEvaluation).
+    fn compile_named_expr_into(
+        &mut self,
+        expr: Expr<B>,
+        dst: u16,
+        name: Option<FnName<'a>>,
+    ) -> Result<(), CompileError> {
+        let (Some(name), Some(def)) = (name, self.anonymous_fn_def(expr)) else {
+            return self.compile_expr_into(expr, dst);
+        };
+        let static_name = match &name {
+            FnName::Static(n) => Some(n.clone()),
+            FnName::Key { .. } => None,
+        };
+        let proto_id = match self.ast.expr_data(def) {
+            ExprData::Function(func) => {
+                self.compile_function_into(func, None, false, static_name)?
+            }
+            ExprData::ArrowFunctionExpression(arrow) => {
+                self.compile_arrow_into(arrow, static_name)?
+            }
+            ExprData::Class(cls) => {
+                self.compile_class_into(cls, dst, false, Some(name))?;
+                return Ok(());
+            }
+            _ => unreachable!("anonymous_fn_def returns only function and class definitions"),
+        };
+        self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
+        if let FnName::Key { reg, prefix } = name {
+            self.cur_mut().emit(Instr::SetFunctionName {
+                func: dst,
+                key: reg,
+                prefix,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the name for an anonymous function that is the default value of the
+    /// destructuring target `target`, which names it only when it is a plain identifier.
+    fn binding_target_fn_name(&self, target: BindingPattern<B>) -> Option<FnName<'a>> {
+        let name = match self.ast.binding_pattern_data(target) {
+            BindingPatternData::BindingIdentifier(ident) => ident.name(self.ast),
+            BindingPatternData::SimpleAssignmentTarget(simple) => {
+                match self.ast.simple_assignment_target_data(simple) {
+                    SimpleAssignmentTargetData::IdentifierReference(ident) => ident.name(self.ast),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(FnName::Static(Cow::Borrowed(self.ast.get_utf8(name))))
+    }
+
+    /// Returns the compile-time name of the method, getter, or setter `md`, or `None`
+    /// when its key is computed.
+    fn method_fn_name(&self, md: MethodDefinition<B>) -> Option<Cow<'a, str>> {
+        let prefix = match md.kind(self.ast) {
+            MethodDefinitionKind::Get => "get ",
+            MethodDefinitionKind::Set => "set ",
+            _ => "",
+        };
+        self.property_fn_name(md.key(self.ast), md.computed(self.ast), prefix)
+    }
+
+    /// Returns the compile-time function name for the property key `key` with `prefix`,
+    /// or `None` when the key is computed.
+    fn property_fn_name(
+        &self,
+        key: PropertyKey<B>,
+        computed: bool,
+        prefix: &str,
+    ) -> Option<Cow<'a, str>> {
+        if computed {
+            return None;
+        }
+        let base = match self.private_key_name(key) {
+            Some(pname) => Cow::Owned(format!("#{pname}")),
+            None => self.static_property_key_name(key)?,
+        };
+        Some(if prefix.is_empty() {
+            base
+        } else {
+            Cow::Owned(format!("{prefix}{base}"))
+        })
+    }
+
+    /// Returns the name for an anonymous function that initializes the class field `pd`,
+    /// whose computed key, if any, is in `key_reg`.
+    fn field_fn_name(&self, pd: PropertyDefinition<B>, key_reg: Option<u16>) -> Option<FnName<'a>> {
+        if let Some(reg) = key_reg {
+            return Some(FnName::Key {
+                reg,
+                prefix: FN_NAME_PREFIX_NONE,
+            });
+        }
+        self.property_fn_name(pd.key(self.ast), pd.computed(self.ast), "")
+            .map(FnName::Static)
+    }
+
+    /// Names the method closure in `fn_reg` by its computed key in `key_reg`.
+    fn emit_set_method_name(&mut self, fn_reg: u16, md: MethodDefinition<B>, key_reg: Option<u16>) {
+        let Some(key) = key_reg else {
+            return;
+        };
+        let prefix = match md.kind(self.ast) {
+            MethodDefinitionKind::Get => FN_NAME_PREFIX_GET,
+            MethodDefinitionKind::Set => FN_NAME_PREFIX_SET,
+            _ => FN_NAME_PREFIX_NONE,
+        };
+        self.cur_mut().emit(Instr::SetFunctionName {
+            func: fn_reg,
+            key,
+            prefix,
+        });
     }
 
     fn private_key_name(&self, key: PropertyKey<B>) -> Option<&'a str> {
@@ -5546,17 +5766,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ArrayExpression(arr) => self.compile_array_literal(arr, dst),
             ExprData::ObjectExpression(obj) => self.compile_object_literal(obj, dst),
             ExprData::Function(func) => {
-                let proto_id = self.compile_function_into(func, None, false)?;
+                let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
                 Ok(())
             }
             ExprData::ArrowFunctionExpression(arrow) => {
-                let proto_id = self.compile_arrow_into(arrow)?;
+                let proto_id = self.compile_arrow_into(arrow, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
                 Ok(())
             }
             ExprData::Class(cls) => {
-                self.compile_class_into(cls, dst, false)?;
+                self.compile_class_into(cls, dst, false, None)?;
                 Ok(())
             }
             ExprData::YieldExpression(ye) => {
@@ -5924,8 +6144,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let left = assign.left(self.ast);
         let right = assign.right(self.ast);
 
+        // NamedEvaluation applies only when the target is a bare identifier reference;
+        // a parenthesized target such as `(x) = function () {}` leaves the function anonymous.
+        let fn_name = match self.ast.assignment_target_data(left) {
+            AssignmentTargetData::SimpleAssignmentTarget(simple)
+                if self.ast.span(left.node_id()).start == self.ast.span(assign.node_id()).start =>
+            {
+                match self.ast.simple_assignment_target_data(simple) {
+                    SimpleAssignmentTargetData::IdentifierReference(ident) => Some(FnName::Static(
+                        Cow::Borrowed(self.ast.get_utf8(ident.name(self.ast))),
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
         if op == AssignmentOperator::Assign {
-            self.compile_expr_into(right, dst)?;
+            self.compile_named_expr_into(right, dst, fn_name)?;
             self.store_assignment_target(left, dst)?;
             return Ok(());
         }
@@ -5953,7 +6189,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     r
                 };
                 if let Some(skip) = self.emit_logical_assign_guard(op, dst, lhs) {
-                    self.compile_expr_into(right, dst)?;
+                    self.compile_named_expr_into(right, dst, fn_name)?;
                     self.emit_store_var(name, dst);
                     let after = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip, after);
@@ -6962,55 +7198,87 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                 }
                 ObjectPropertyKindData::ObjectProperty(p) => {
-                    self.compile_expr_into(p.value(self.ast), val_reg)?;
                     let kind = p.kind(self.ast);
-                    if kind == PropertyKind::Get || kind == PropertyKind::Set {
+                    let key = p.key(self.ast);
+                    let computed = p.computed(self.ast);
+                    let static_key = if computed {
+                        None
+                    } else {
+                        self.static_property_key_name(key)
+                    };
+                    // Evaluate a computed key before the value (ECMA-262 PropertyDefinitionEvaluation).
+                    let key_reg = if static_key.is_none() {
                         let key_reg = self.cur_mut().alloc_reg();
-                        if p.computed(self.ast) {
-                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
-                            let sid = self.intern_cow(kname);
-                            let cid = self.add_const(ConstValue::Str(sid));
-                            self.cur_mut().emit(Instr::LoadConst {
+                        self.compile_property_key_expr(key, key_reg)?;
+                        // `SetFunctionName` needs the property key itself; other values leave
+                        // the conversion to the define instruction.
+                        if self.anonymous_fn_def(p.value(self.ast)).is_some() {
+                            self.cur_mut().emit(Instr::ToPropKey {
                                 dst: key_reg,
-                                idx: cid,
+                                src: key_reg,
                             });
-                        } else {
-                            self.compile_property_key_expr(p.key(self.ast), key_reg)?;
                         }
+                        Some(key_reg)
+                    } else {
+                        None
+                    };
+                    let (prefix, prefix_op) = match kind {
+                        PropertyKind::Get => ("get ", FN_NAME_PREFIX_GET),
+                        PropertyKind::Set => ("set ", FN_NAME_PREFIX_SET),
+                        _ => ("", FN_NAME_PREFIX_NONE),
+                    };
+                    // `__proto__: value` sets the prototype and does not name `value`.
+                    let is_proto_setter = kind == PropertyKind::Init
+                        && !p.method(self.ast)
+                        && !p.shorthand(self.ast)
+                        && static_key.as_deref() == Some("__proto__");
+                    let fn_name = match (&static_key, key_reg) {
+                        _ if is_proto_setter => None,
+                        (Some(k), _) if prefix.is_empty() => Some(FnName::Static(k.clone())),
+                        (Some(k), _) => Some(FnName::Static(Cow::Owned(format!("{prefix}{k}")))),
+                        (None, Some(reg)) => Some(FnName::Key {
+                            reg,
+                            prefix: prefix_op,
+                        }),
+                        (None, None) => None,
+                    };
+                    self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
+                    if kind == PropertyKind::Get || kind == PropertyKind::Set {
+                        let key_reg = match (key_reg, static_key) {
+                            (Some(key_reg), _) => key_reg,
+                            (None, Some(kname)) => {
+                                let key_reg = self.cur_mut().alloc_reg();
+                                let sid = self.intern_cow(kname);
+                                let cid = self.add_const(ConstValue::Str(sid));
+                                self.cur_mut().emit(Instr::LoadConst {
+                                    dst: key_reg,
+                                    idx: cid,
+                                });
+                                key_reg
+                            }
+                            (None, None) => unreachable!("a non-static key is in a register"),
+                        };
                         self.cur_mut().emit(Instr::DefineAccessor {
                             obj: dst,
                             key: key_reg,
                             func: val_reg,
                             is_setter: kind == PropertyKind::Set,
                         });
-                        self.cur_mut().next_reg = val_reg + 1;
-                    } else if p.computed(self.ast) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(p.key(self.ast), key_reg)?;
+                    } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
                             obj: dst,
                             key: key_reg,
                             val: val_reg,
                         });
-                        self.cur_mut().next_reg = val_reg + 1;
-                    } else if let Some(kname) = self.static_property_key_name(p.key(self.ast)) {
+                    } else if let Some(kname) = static_key {
                         let key_id = self.intern_cow(kname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
                             obj: dst,
                             key: key_id,
                             val: val_reg,
                         });
-                    } else {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(p.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
-                            key: key_reg,
-                            val: val_reg,
-                        });
-                        self.cur_mut().next_reg = val_reg + 1;
                     }
+                    self.cur_mut().next_reg = val_reg + 1;
                 }
             }
         }
@@ -7029,6 +7297,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 ExprData::NumericLiteral(n) => {
                     Some(Cow::Owned(sje_value::format_js_number(n.value(self.ast))))
+                }
+                ExprData::BigIntLiteral(bi) => {
+                    bi.value(self.ast).map(|v| Cow::Owned(v.to_string()))
                 }
                 _ => None,
             },

@@ -604,6 +604,38 @@ impl Heap {
         self.object_define_accessor_with_enumerable(extra, key, func, is_setter, false);
     }
 
+    /// Performs ECMA-262 `SetFunctionName(target, key, prefix)` for a closure named by the
+    /// runtime property key `key`.
+    ///
+    /// A symbol key yields `"[description]"`, or `""` for a symbol without a description.
+    /// Does nothing when `target` is not a closure or its `name` was already redefined,
+    /// for example by a class `static name` member.
+    pub fn set_function_name(&mut self, target: JsValue, key: JsValue, prefix: Option<&str>) {
+        let Some(fid) = target.as_func_id() else {
+            return;
+        };
+        if self.get_closure(fid).name_slot != FnNameSlot::Builtin {
+            return;
+        }
+        let base = if let Some(sym) = key.as_sym_id() {
+            match self.get_symbol(sym).description {
+                Some(desc) => format!("[{}]", self.get_str(desc)),
+                None => String::new(),
+            }
+        } else {
+            match self.to_prop_key(key) {
+                PropKey::Str(s) => self.get_str(s).to_owned(),
+                PropKey::Sym(_) => String::new(),
+            }
+        };
+        let name = match prefix {
+            Some(prefix) => format!("{prefix} {base}"),
+            None => base,
+        };
+        let name = self.intern(&name);
+        self.get_closure_mut(fid).name = name;
+    }
+
     fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
         if let Some(mid) = target.as_map_id() {
             return self.get_map(mid).extra_props;

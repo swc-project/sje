@@ -6,7 +6,8 @@ use std::{
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, FunctionProto, Instr, compile_module_source, compile_source,
+    CompiledModule, ConstValue, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, Instr,
+    compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
@@ -4820,6 +4821,17 @@ impl Vm {
                     let fi = self.regs[base + init_fn as usize];
                     heap.get_closure_mut(fid).field_init = Some(fi);
                 }
+                Ok(None)
+            }
+            Instr::SetFunctionName { func, key, prefix } => {
+                let func_val = self.regs[base + func as usize];
+                let key_val = self.regs[base + key as usize];
+                let prefix = match prefix {
+                    FN_NAME_PREFIX_GET => Some("get"),
+                    FN_NAME_PREFIX_SET => Some("set"),
+                    _ => None,
+                };
+                heap.set_function_name(func_val, key_val, prefix);
                 Ok(None)
             }
             Instr::SuperCall {

@@ -48,9 +48,16 @@ pub struct ReturnHandler {
     pub ret_reg: u16,
 }
 
+/// `SetFunctionName` prefix: none.
+pub const FN_NAME_PREFIX_NONE: u16 = 0;
+/// `SetFunctionName` prefix: `"get "`.
+pub const FN_NAME_PREFIX_GET: u16 = 1;
+/// `SetFunctionName` prefix: `"set "`.
+pub const FN_NAME_PREFIX_SET: u16 = 2;
+
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=115`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=116`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -409,6 +416,15 @@ pub enum Instr {
         func: u16,
         init_fn: u16,
     } = 83,
+    /// ECMA-262 `SetFunctionName(func, key, prefix)` for a function or class named by a
+    /// runtime property key, where `prefix` is one of the `FN_NAME_PREFIX_*` constants.
+    ///
+    /// Does nothing when `func` is not a closure or when its `name` was already redefined.
+    SetFunctionName {
+        func: u16,
+        key: u16,
+        prefix: u16,
+    } = 116,
     SuperCall {
         dst: u16,
         args_start: u16,

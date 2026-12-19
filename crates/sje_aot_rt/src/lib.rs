@@ -9,6 +9,7 @@ mod linked;
 
 use std::slice;
 
+use sje_compiler::{FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET};
 use sje_runtime::{
     FastArrayView, FastObjectView, FnNameSlot, Heap, IC_UNINITIALIZED, JsClosure, JsError,
     JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
@@ -283,6 +284,8 @@ define_runtime_symbols!(
     sje_rt_object_keys,
     sje_rt_set_proto,
     sje_rt_define_accessor,
+    sje_rt_to_prop_key,
+    sje_rt_set_function_name,
     sje_rt_make_closure,
     sje_rt_call,
     sje_rt_call_method,
@@ -1226,6 +1229,40 @@ unsafe extern "C" fn sje_rt_define_accessor(
         let pkey = heap.to_prop_key(v(key));
         heap.define_accessor_val(v(obj), pkey, v(func), is_setter != 0);
         (*ctx).refresh_views();
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_to_prop_key(ctx: *mut AotContext, a: u64) -> u64 {
+    unsafe {
+        let val = v(a);
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_prop_key_invoker(vm, val).map(|pkey| match pkey {
+            PropKey::Str(s) => JsValue::from_str_id(s),
+            PropKey::Sym(s) => JsValue::from_sym_id(s),
+        });
+        if val.is_object_like() {
+            (*ctx).refresh_views();
+        }
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_set_function_name(
+    ctx: *mut AotContext,
+    func: u64,
+    key: u64,
+    prefix: u32,
+) {
+    unsafe {
+        let prefix = match prefix as u16 {
+            FN_NAME_PREFIX_GET => Some("get"),
+            FN_NAME_PREFIX_SET => Some("set"),
+            _ => None,
+        };
+        (*ctx).heap().set_function_name(v(func), v(key), prefix);
     }
 }
 

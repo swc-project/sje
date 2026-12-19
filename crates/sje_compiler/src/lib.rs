@@ -7,8 +7,8 @@ pub mod serialize;
 
 pub use compiler::{CompileError, compile_module_source, compile_source};
 pub use ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
-    UpvalueDesc,
+    CompiledModule, ConstValue, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
+    FN_NAME_PREFIX_SET, FunctionProto, Instr, ModuleDep, ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 
