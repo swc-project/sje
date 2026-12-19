@@ -1002,6 +1002,54 @@ mod tests {
     }
 
     #[test]
+    fn block_function_declarations() {
+        let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
+        assert_eq!(out, "function");
+
+        let out =
+            run_js("function g() { { let x = 1; function h() { return x; } return h(); } }\ng();");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("function g() { let x = 1; function h() { return x; } return h(); }\ng();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function g() { const r = [f]; { function f() { return 1; } } r.push(f()); return r.join(','); }\ng();",
+        );
+        assert_eq!(out, ",1");
+
+        let out = run_js("function g() { if (true) function f() { return 2; } return f(); }\ng();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function g() { switch (1) { case 1: function f() { return 3; } } return f(); }\ng();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js("function g() { let f = 1; { function f() {} } return f; }\ng();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function g(f) { { function f() {} } return f; }\ng(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js("(function () { 'use strict'; { function f() {} } return typeof f; })();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("const r = typeof f;\n{ function f() {} }\n[r, typeof f].join(',');");
+        assert_eq!(out, "undefined,function");
+
+        let out =
+            run_js("{ function f() { return 'inner'; } }\nfunction f() { return 'outer'; }\nf();");
+        assert_eq!(out, "inner");
+
+        let out = run_js(
+            "(function () { 'use strict'; eval('{ function f() {} }'); return typeof f; })();",
+        );
+        assert_eq!(out, "undefined");
+    }
+
+    #[test]
     fn classes_private_fields_and_semantics() {
         let out = run_js(
             "class Base { #secret = 10; constructor(x) { this.x = x; } getSecret() { return this.#secret; } static check(o) { return #secret in o; } greet() { return 'hi:' + this.x; } }\nclass Sub extends Base { static tag = 'S'; static { Sub.tag += '!'; } constructor(x, y) { super(x); this.y = y; } greet() { return super.greet() + '+' + this.y; } }\nconst s = new Sub(2, 3); [s.greet(), s.getSecret(), Base.check(s), Base.check({}), Sub.tag, s instanceof Base, s instanceof Sub].join(',');",
