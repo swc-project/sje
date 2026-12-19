@@ -178,28 +178,112 @@ mod tests {
         let res = simd_str::is_ascii(b"");
         assert!(res);
 
+        let res = ascii_boundary(1, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(15, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(16, 0x80);
         assert_eq!(res, (true, false));
 
+        let res = ascii_boundary(17, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(31, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(32, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(33, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(63, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(64, 0x80);
         assert_eq!(res, (true, false));
 
+        let res = ascii_boundary(65, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(127, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(128, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(129, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(256, 0x80);
         assert_eq!(res, (true, false));
 
-        let res = ascii_boundary(1024, 0x80);
+        let res = ascii_boundary(1_024, 0x80);
         assert_eq!(res, (true, false));
 
-        let res = ascii_boundary(1025, 0x80);
+        let res = ascii_boundary(1_025, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_095, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_096, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_097, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_159, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_160, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_161, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_191, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_192, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_193, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_319, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_320, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_321, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_383, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_384, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_385, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_639, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_640, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_641, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(65_535, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(65_536, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(65_537, 0x80);
@@ -211,10 +295,91 @@ mod tests {
         let res = first_accepted_non_ascii_pos(129, 0xff);
         assert_eq!(res, None);
 
-        let res = is_ascii_with_byte_at(65_537, 1023, 0x80);
+        let res = first_accepted_non_ascii_pos(257, 0x80);
+        assert_eq!(res, None);
+
+        let res = first_accepted_non_ascii_pos(513, 0x80);
+        assert_eq!(res, None);
+
+        let res = is_ascii_with_byte_at(65_537, 0, 0x80);
         assert!(!res);
 
-        let res = is_ascii_with_byte_at(65_537, 1024, 0x80);
+        let res = is_ascii_with_byte_at(65_537, 15, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 31, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 32, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 63, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 64, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 127, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 128, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 255, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 256, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 1_023, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 1_024, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_095, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_096, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_159, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_160, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_191, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_192, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_319, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_320, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_383, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_384, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_639, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_640, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 65_535, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 65_536, 0x80);
         assert!(!res);
     }
 
