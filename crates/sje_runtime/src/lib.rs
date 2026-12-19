@@ -790,6 +790,7 @@ mod tests {
             .map(|i| format!("t{i}"))
             .collect::<Vec<_>>()
             .join(",");
+        let short_many_copied_bytes = short_many.len() - 319;
         let short_many_id = heap.alloc_string(short_many);
         let allocs_before = heap.alloc_since_gc;
         let short_many_parts = heap.split_string_by_ascii_byte(short_many_id, b',', usize::MAX);
@@ -803,7 +804,10 @@ mod tests {
             heap.get_string(short_many_parts[319].as_str_id().unwrap())
                 .is_ascii
         );
-        assert_eq!(heap.alloc_since_gc, allocs_before + 320);
+        assert_eq!(
+            heap.alloc_since_gc,
+            allocs_before + 320 + short_many_copied_bytes / heap::GC_BYTES_PER_UNIT
+        );
 
         let capped_parts = heap.split_string_by_ascii_byte(short_many_id, b',', 270);
         assert_eq!(capped_parts.len(), 270);
@@ -906,6 +910,34 @@ mod tests {
             heap.get_str(heap.get_symbol(sym).description.unwrap()),
             "symDesc"
         );
+    }
+
+    #[test]
+    fn gc_allocation_size_accounting() {
+        let mut heap = Heap::new();
+
+        let before = heap.alloc_since_gc;
+        let _small = heap.alloc_string("small".to_owned());
+        assert_eq!(heap.alloc_since_gc - before, 1);
+
+        let before = heap.alloc_since_gc;
+        let _large_str = heap.alloc_string("a".repeat(1024 * 1024));
+        assert!(heap.alloc_since_gc - before > 1);
+
+        let before = heap.alloc_since_gc;
+        let _large_buf = heap.alloc_array_buffer(1024 * 1024, None, false).unwrap();
+        assert!(heap.alloc_since_gc - before > 1);
+
+        let before = heap.alloc_since_gc;
+        let _large_arr = heap.alloc_array(vec![JsValue::from_i32(0); 1024]);
+        assert!(heap.alloc_since_gc - before > 1);
+
+        let large_split_id =
+            heap.alloc_string(format!("{},{}", "a".repeat(8192), "b".repeat(8192)));
+        let before = heap.alloc_since_gc;
+        let parts = heap.split_string_by_ascii_byte(large_split_id, b',', usize::MAX);
+        assert_eq!(parts.len(), 2);
+        assert!(heap.alloc_since_gc - before > 2);
     }
 
     #[test]

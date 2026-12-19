@@ -4770,4 +4770,39 @@ mod tests {
         assert_eq!(out, "item-0|0-tail,item-63|63-tail;64");
         assert!(gcs > 0);
     }
+
+    #[test]
+    fn gc_large_allocation_trigger() {
+        fn run_default_gc(src: &str) -> (String, usize) {
+            let module = compile_source(src, "test_default_gc.js").unwrap();
+            let mut heap = Heap::new();
+            heap.enable_output_capture();
+            let mut vm = Vm::new(module, &mut heap);
+            let val = vm.run(&mut heap).unwrap();
+            let out = if !heap.captured_output().is_empty() {
+                heap.captured_output().join("\n")
+            } else {
+                heap.value_to_string(val)
+            };
+            (out, heap.gc_collections)
+        }
+
+        let (out, gcs) = run_default_gc(
+            "const s = 'x'.repeat(100000); let n = 0; for (let i = 0; i < 2000; i++) { const t = s + String.fromCharCode(97 + (i % 26)); n += t.length & 1; }\nn;",
+        );
+        assert_eq!(out, "2000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_default_gc(
+            "let n = 0; for (let i = 0; i < 200; i++) { const b = new ArrayBuffer(512 * 1024); n += b.byteLength; }\nn;",
+        );
+        assert_eq!(out, "104857600");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_default_gc(
+            "let n = 0; for (let i = 0; i < 500; i++) { const o = { a: i }; n += o.a & 1; }\nn;",
+        );
+        assert_eq!(out, "250");
+        assert_eq!(gcs, 0);
+    }
 }

@@ -19,6 +19,14 @@ use crate::{
     shape::{ShapeIc, ShapeTable},
 };
 
+/// Number of variable-size allocation bytes charged as one extra GC unit.
+///
+/// With the default `gc_threshold` of 100,000, charging 1 unit per 512 bytes
+/// triggers a collection after ~50 MB of variable-size string, array, or
+/// buffer allocations while keeping small allocations (< 512 bytes) at their
+/// baseline cost of 1.
+pub(crate) const GC_BYTES_PER_UNIT: usize = 512;
+
 /// Callback interface allowing built-in methods (such as `Array.prototype.map`
 /// or `Array.prototype.sort`) to invoke JavaScript closures or native functions
 /// without creating a circular dependency on the VM or AOT engine.
@@ -1498,7 +1506,7 @@ impl Heap {
                 );
             }
 
-            if parts.len() < limit {
+            let copied_bytes = if parts.len() < limit {
                 let tail = &bytes[start..];
                 let val = if tail.is_empty() {
                     empty_val
@@ -1514,9 +1522,16 @@ impl Heap {
                     JsValue::from_str_id(id)
                 };
                 parts.push(val);
-            }
+                bytes.len() - (parts.len() - 1)
+            } else {
+                start - parts.len()
+            };
 
-            self.alloc_since_gc += strings.len() - start_len;
+            let allocated = strings.len() - start_len;
+            self.alloc_since_gc = self
+                .alloc_since_gc
+                .saturating_add(allocated)
+                .saturating_add(copied_bytes / GC_BYTES_PER_UNIT);
         } else {
             let mut found_any = false;
             simd_str::for_each_byte(hay.as_bytes(), delim, |pos| {
@@ -1607,9 +1622,25 @@ impl Heap {
         parts
     }
 
+    /// Charges extra GC pressure proportional to a variable-size byte allocation.
+    #[inline(always)]
+    pub(crate) fn charge_alloc_bytes(&mut self, byte_len: usize) {
+        self.alloc_since_gc = self
+            .alloc_since_gc
+            .saturating_add(byte_len / GC_BYTES_PER_UNIT);
+    }
+
+    /// Charges one allocation plus extra GC pressure proportional to `byte_len`.
+    #[inline(always)]
+    fn charge_alloc(&mut self, byte_len: usize) {
+        self.alloc_since_gc = self
+            .alloc_since_gc
+            .saturating_add(1 + byte_len / GC_BYTES_PER_UNIT);
+    }
+
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc(js_str.data.len());
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -1873,7 +1904,11 @@ impl Heap {
     /// Allocates a dense array from a `Vec<JsValue>`.
     #[inline]
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrId {
-        self.alloc_since_gc += 1;
+        self.charge_alloc(
+            elements
+                .len()
+                .saturating_mul(core::mem::size_of::<JsValue>()),
+        );
         let mut arr = JsArray::new(elements);
         let view = FastArrayView {
             data: arr.elements.as_mut_ptr() as *mut u64,
