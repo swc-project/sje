@@ -2045,6 +2045,11 @@ mod tests {
         assert_eq!(out, "false");
 
         let out = run_js(
+            "const s = new Set([1, 3]); s.isDisjointFrom({ size: 2, has(v) { if (v === 1) { s.clear(); s.add(2); } return v === 2; }, keys() { throw new Error('keys'); } });",
+        );
+        assert_eq!(out, "false");
+
+        let out = run_js(
             "const s = new Set([1]); [...s.intersection({ size: 1, has(v) { s.delete(v); return true; }, keys() { return [1][Symbol.iterator](); } })].join(',');",
         );
         assert_eq!(out, "1");

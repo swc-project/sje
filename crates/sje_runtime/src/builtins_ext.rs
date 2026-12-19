@@ -2534,9 +2534,17 @@ fn set_is_disjoint_from(
     let res = (|| -> JsResult<bool> {
         let (other_size, has_fn, keys_fn) = get_set_record(h, inv, other)?;
         if (h.get_set(sid).len as f64) <= other_size {
-            let mut idx = 0;
-            while idx < h.get_set(sid).entries.len() {
-                if let Some(v) = h.get_set(sid).entries[idx] {
+            // `idx` is an index into the spec's `[[SetData]]` list, so elements
+            // that `has()` adds after `clear()` are still visited.
+            let mut idx = h.get_set(sid).cleared_slots;
+            loop {
+                let set = h.get_set(sid);
+                let pos = idx.saturating_sub(set.cleared_slots);
+                let Some(&entry) = set.entries.get(pos) else {
+                    return Ok(true);
+                };
+                idx = set.cleared_slots + pos + 1;
+                if let Some(v) = entry {
                     let elem_mark = h.push_gc_root(v);
                     let in_other = inv.invoke(h, has_fn, other, &[v])?;
                     h.truncate_gc_roots(elem_mark);
@@ -2544,9 +2552,7 @@ fn set_is_disjoint_from(
                         return Ok(false);
                     }
                 }
-                idx += 1;
             }
-            return Ok(true);
         }
         let shared = set_like_keys_any(h, inv, other, keys_fn, |h, v| set_has_elem(h, sid, v))?;
         Ok(!shared)
