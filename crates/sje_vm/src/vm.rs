@@ -5094,14 +5094,15 @@ fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
         Some(idx) => &referrer[..idx],
         None => "",
     };
-    let is_abs = base_dir.starts_with('/');
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in spec.split('/') {
+    let is_abs = referrer.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in base_dir.split('/').chain(spec.split('/')) {
         match seg {
             "" | "." => {}
-            ".." => {
+            ".." if !parts.is_empty() && parts.last() != Some(&"..") => {
                 parts.pop();
             }
+            ".." if is_abs => {}
             other => parts.push(other),
         }
     }

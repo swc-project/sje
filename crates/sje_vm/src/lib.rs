@@ -2343,6 +2343,20 @@ mod tests {
     }
 
     #[test]
+    fn script_imports() {
+        let source = "import('../dep').then(m => console.log(m.x));";
+        let module = compile_source(source, "main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.set_script_referrer("main.js");
+        vm.register_virtual_module("../dep.mjs", "export const x = 42;");
+        vm.register_virtual_module("dep.mjs", "export const x = 0;");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(heap.captured_output(), &["42"]);
+    }
+
+    #[test]
     fn es_modules() {
         let out = run_esm(
             "import def, { a, b as renamed } from './math.mjs'; import * as ns from './math.mjs'; export default [def, a, renamed, ns.a, Object.prototype.toString.call(ns)].join(',');",
