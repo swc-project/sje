@@ -849,6 +849,16 @@ mod tests {
             run_js("Object.keys(Object('xy')).join() + ':' + Object.create(new String('q'))[0];"),
             "0,1:q"
         );
+
+        assert_eq!(
+            run_js("new Proxy(new String('ab'), { get: (t, k) => t[k] })[1];"),
+            "b"
+        );
+
+        assert_eq!(
+            run_js_err_name("new Proxy(new String('ab'), { get: () => 'z' })[0];"),
+            "TypeError"
+        );
     }
 
     #[test]

@@ -282,7 +282,7 @@ impl Heap {
     }
 
     fn validate_ordinary_get_invariant(
-        &self,
+        &mut self,
         oid: ObjId,
         key: PropKey,
         trap_result: JsValue,
@@ -296,7 +296,8 @@ impl Heap {
         match attrs.kind {
             PropKind::Data { writable: false } => {
                 let target_val = self
-                    .get_own_raw_value(oid, key)
+                    .string_wrapper_index_value(oid, key)
+                    .or_else(|| self.get_own_raw_value(oid, key))
                     .unwrap_or(JsValue::UNDEFINED);
                 if !self.same_value(trap_result, target_val) {
                     return Err(JsError::type_error(
