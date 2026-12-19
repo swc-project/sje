@@ -3865,6 +3865,12 @@ mod tests {
                 .unwrap()
         }
 
+        fn classify_calls(src: &str) -> (sje_compiler::CompiledModule, Vec<bool>) {
+            let module = compile_source(src, "calls.js").unwrap();
+            let hot = codegen::compute_called_in_loop_or_escaped(&module);
+            (module, hot)
+        }
+
         let walk_mod = compile_source(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nwalk(10);",
             "walk.js",
@@ -4025,24 +4031,43 @@ mod tests {
             vec![false, true, true, true, true, false]
         );
 
-        let calls_mod = compile_source(
-            "function helper(o) { let s = o.x; for (let i = 0; i < 3; i++) s += i; return s; }\nfunction driver(n, o) { let t = 0; for (let i = 0; i < n; i++) t += helper(o); return t; }\nfunction twice(o) { let s = o.x; for (let i = 0; i < 2; i++) s += i; return s; }\nfunction rec(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : s + rec(n - 1); }\nfunction even(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : odd(n - 1); }\nfunction odd(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : even(n - 1); }\nfunction cb(v) { let s = v; for (let i = 0; i < 2; i++) s += i; return s; }\ndriver(4, { x: 1 }) + twice({ x: 2 }) + twice({ x: 3 }) + rec(3) + even(4) + [1, 2].map(cb).length;",
-            "calls.js",
-        )
-        .unwrap();
-        let calls_hot = codegen::compute_called_in_loop_or_escaped(&calls_mod);
-        assert!(!calls_hot[find_fn(&calls_mod, "driver").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "helper").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "twice").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "rec").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "even").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "odd").0]);
-        assert!(calls_hot[find_fn(&calls_mod, "cb").0]);
+        let (loop_call_mod, loop_call_hot) = classify_calls(
+            "function helper(o) { let s = o.x; for (let i = 0; i < 3; i++) s += i; return s; }\nfunction driver(n, o) { let t = 0; for (let i = 0; i < n; i++) t += helper(o); return t; }\ndriver(4, { x: 1 });",
+        );
+        assert!(!loop_call_hot[find_fn(&loop_call_mod, "driver").0]);
+        assert!(loop_call_hot[find_fn(&loop_call_mod, "helper").0]);
+
+        let (twice_mod, twice_hot) = classify_calls(
+            "function twice(o) { let s = o.x; for (let i = 0; i < 2; i++) s += i; return s; }\ntwice({ x: 2 }) + twice({ x: 3 });",
+        );
+        assert!(twice_hot[find_fn(&twice_mod, "twice").0]);
+
+        let (rec_mod, rec_hot) = classify_calls(
+            "function rec(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : s + rec(n - 1); }\nrec(3);",
+        );
+        assert!(rec_hot[find_fn(&rec_mod, "rec").0]);
+
+        let (mutual_mod, mutual_hot) = classify_calls(
+            "function even(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : odd(n - 1); }\nfunction odd(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : even(n - 1); }\neven(4);",
+        );
+        assert!(mutual_hot[find_fn(&mutual_mod, "even").0]);
+        assert!(mutual_hot[find_fn(&mutual_mod, "odd").0]);
+
+        let (cb_mod, cb_hot) = classify_calls(
+            "function cb(v) { let s = v; for (let i = 0; i < 2; i++) s += i; return s; }\n[1, 2].map(cb).length;",
+        );
+        assert!(cb_hot[find_fn(&cb_mod, "cb").0]);
 
         let (vm, aot) = run_both(
-            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nfunction flow(n, obj) { let acc = obj.init; for (let i = 0; i < n; i++) { if (i === 2) { acc += obj.cont; continue; } if (i === 5) { acc += obj.brk; break; } acc += i % 2 === 0 ? obj.even : obj.odd; } return acc + obj.done; }\nwalk(25) + flow(10, { init: 1, cont: 10, brk: 20, even: 3, odd: 4, done: 5 });",
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nwalk(25);",
         );
-        assert_eq!(vm, "125");
+        assert_eq!(vm, "75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function flow(n, obj) { let acc = obj.init; for (let i = 0; i < n; i++) { if (i === 2) { acc += obj.cont; continue; } if (i === 5) { acc += obj.brk; break; } acc += i % 2 === 0 ? obj.even : obj.odd; } return acc + obj.done; }\nflow(10, { init: 1, cont: 10, brk: 20, even: 3, odd: 4, done: 5 });",
+        );
+        assert_eq!(vm, "50");
         assert_eq!(vm, aot);
 
         let (out, mut heap) = run_aot_with_eager_gc(
