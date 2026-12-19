@@ -257,7 +257,7 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, reg);
             InstrDef::Reg(reg)
         }
-        Instr::Jump { .. } | Instr::Nop => InstrDef::None,
+        Instr::Jump { .. } | Instr::Nop | Instr::CoerceThis => InstrDef::None,
         Instr::JumpIfFalse { cond: reg, .. }
         | Instr::JumpIfTrue { cond: reg, .. }
         | Instr::JumpIfNullish { val: reg, .. }

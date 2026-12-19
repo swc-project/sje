@@ -1097,6 +1097,10 @@ struct FunctionBuilder<'a, B> {
     in_formal_params: bool,
     /// Whether this function evaluates class field initializers.
     is_field_init: bool,
+    /// Whether this function is strict mode code.
+    strict: bool,
+    /// Whether this function, or an arrow function nested in it, reads `this`.
+    uses_this: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1152,6 +1156,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             completion_reg: None,
             in_formal_params: false,
             is_field_init: false,
+            strict: false,
+            uses_this: false,
         }
     }
 
@@ -1184,6 +1190,15 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     #[inline]
     fn emit(&mut self, instr: Instr) -> usize {
+        if matches!(
+            instr,
+            Instr::LoadThis { .. }
+                | Instr::GetSuperProp { .. }
+                | Instr::GetSuperElem { .. }
+                | Instr::DirectEval { .. }
+        ) {
+            self.uses_this = true;
+        }
         let pc = self.code.len();
         self.code.push(instr);
         pc
@@ -1388,6 +1403,15 @@ impl<'a, B> FunctionBuilder<'a, B> {
                 .take_while(|&&wd| wd >= local_depth)
                 .count() as u16,
             None => self.with_scopes.len() as u16,
+        }
+    }
+
+    /// Makes the `Nop` at the start of a non-arrow function body a `CoerceThis` when the
+    /// function is not strict and reads `this` (ECMA-262 OrdinaryCallBindThis).
+    fn finish_this_binding(&mut self) {
+        if !self.is_arrow && !self.strict && self.uses_this {
+            debug_assert_eq!(self.code.first(), Some(&Instr::Nop));
+            self.code[0] = Instr::CoerceThis;
         }
     }
 
@@ -1734,6 +1758,8 @@ struct ModuleCompiler<'a, 's, B> {
     next_synth_id: u32,
     /// Static ES module dependencies recorded in source order during compilation.
     module_deps: Vec<ModuleDep>,
+    /// Number of classes being compiled. All parts of a class are strict mode code.
+    class_depth: u32,
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
@@ -1765,6 +1791,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
         }
     }
@@ -1808,6 +1835,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
         }
     }
@@ -1886,7 +1914,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> &mut FunctionBuilder<'a, B> {
         let locals = std::mem::take(&mut self.recycled_locals);
         let loops = std::mem::take(&mut self.recycled_loops);
-        let builder = FunctionBuilder::with_buffers(
+        let mut builder = FunctionBuilder::with_buffers(
             name_str,
             arity,
             has_rest,
@@ -1895,12 +1923,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             locals,
             loops,
         );
+        builder.strict = self.is_module
+            || self.class_depth > 0
+            || self.fn_stack.last().is_some_and(|parent| parent.strict);
         self.fn_stack.push(builder);
         self.fn_stack.last_mut().unwrap()
     }
 
     fn pop_builder(&mut self) -> FunctionProto {
         let mut builder = self.fn_stack.pop().unwrap();
+        // An arrow function reads the `this` of its enclosing function.
+        if builder.is_arrow
+            && builder.uses_this
+            && let Some(parent) = self.fn_stack.last_mut()
+        {
+            parent.uses_this = true;
+        }
         if builder.locals.capacity() > self.recycled_locals.capacity() {
             builder.locals.clear();
             self.recycled_locals = std::mem::take(&mut builder.locals);
@@ -2122,7 +2160,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
+        let strict = self.has_use_strict(program.directives(self.ast));
         let builder = self.push_builder(main_name, 0, false, false, true);
+        builder.strict |= strict;
         if is_module {
             builder.scope_depth = 1;
         }
@@ -5497,9 +5537,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let arity = items.len() as u16;
         let has_rest = rest.is_some();
 
+        let strict = self.has_use_strict(body.directives(self.ast));
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_generator = is_generator;
         builder.is_async = is_async;
+        builder.strict |= strict;
+        if !is_arrow {
+            // Placeholder for `CoerceThis`, which `finish_this_binding` sets when needed.
+            // The optimizer removes it otherwise.
+            builder.emit(Instr::Nop);
+        }
 
         self.bind_formal_params(items, rest)?;
 
@@ -5587,9 +5634,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
 
+        self.cur_mut().finish_this_binding();
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Returns whether `directives` contain a Use Strict Directive.
+    fn has_use_strict(&self, directives: SubRange<Directive<B>>) -> bool {
+        directives.iter().any(|id| {
+            let directive = self.ast.get_node_in_sub_range(id);
+            self.ast.get_utf8(directive.value(self.ast)) == "use strict"
+        })
     }
 
     /// Binds the `var` names that `stmts` declares, also in nested blocks, `if` statements,
@@ -5962,6 +6018,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ///
     /// An anonymous class is named by `inferred_name` (ECMA-262 NamedEvaluation), else `""`.
     fn compile_class_into(
+        &mut self,
+        cls: Class<B>,
+        dst: u16,
+        bind_decl: bool,
+        inferred_name: Option<FnName<'a>>,
+    ) -> CompileResult<Option<&'a str>> {
+        self.class_depth += 1;
+        let res = self.compile_class_body_into(cls, dst, bind_decl, inferred_name);
+        self.class_depth -= 1;
+        res
+    }
+
+    fn compile_class_body_into(
         &mut self,
         cls: Class<B>,
         dst: u16,
@@ -8829,6 +8898,60 @@ mod tests {
             ConstKey::from_const(&ConstValue::Float(-0.0)),
             ConstKey::from_const(&ConstValue::Float(-0.0))
         );
+    }
+
+    #[test]
+    fn coerce_this() {
+        fn coerced(module: &CompiledModule) -> usize {
+            let count = module
+                .functions
+                .iter()
+                .filter(|f| f.code.first() == Some(&Instr::CoerceThis))
+                .count();
+            let total = module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .filter(|i| **i == Instr::CoerceThis)
+                .count();
+            assert_eq!(count, total);
+            count
+        }
+        fn script(src: &str) -> usize {
+            coerced(&compile_source(src, "this.js").unwrap())
+        }
+
+        assert_eq!(script("function f() { return this; }"), 1);
+
+        assert_eq!(script("function f() { return () => this; }"), 1);
+
+        assert_eq!(script("function f() { let x; return this; }"), 1);
+
+        assert_eq!(script("({ m() { return super.x; } });"), 1);
+
+        assert_eq!(script("function f() { return 1; }"), 0);
+
+        assert_eq!(script("() => this;"), 0);
+
+        assert_eq!(script("function f() { 'use strict'; return this; }"), 0);
+
+        assert_eq!(script("'use strict';\nfunction f() { return this; }"), 0);
+
+        assert_eq!(
+            script("function f() { 'use strict'; return function () { return this; }; }"),
+            0
+        );
+
+        assert_eq!(
+            script(
+                "class C { m() { return this; } static n() { return function () { return this; }; } }"
+            ),
+            0
+        );
+
+        let module =
+            compile_module_source("export function f() { return this; }", "this.mjs").unwrap();
+        assert_eq!(coerced(&module), 0);
     }
 
     #[test]

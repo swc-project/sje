@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=119`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=120`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -93,6 +93,11 @@ pub enum Instr {
     LoadThis {
         dst: u16,
     } = 6,
+    /// Replaces the `this` value of the current call by the result of ECMA-262
+    /// OrdinaryCallBindThis for a non-strict function: `undefined` and `null` become the
+    /// global object. The compiler emits it as the first instruction of a non-strict,
+    /// non-arrow function that reads `this`.
+    CoerceThis = 120,
     Move {
         dst: u16,
         src: u16,
