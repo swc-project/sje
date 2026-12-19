@@ -3,7 +3,7 @@
 //! for pure numeric functions.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::Write,
     sync::{Arc, OnceLock},
 };
@@ -113,17 +113,17 @@ fn may_run_js(instr: Instr) -> bool {
 ///
 /// The garbage collector cannot see values in Cranelift variables. Before each
 /// runtime call that can run JavaScript, and so collect garbage, the function
-/// stores `this` and the registers that the call reads or that are live after
-/// it into this [`NativeRootFrame`]. Value slot `0` holds `this`, and the
-/// registers fill the next slots in ascending order. Calls that cannot run
-/// JavaScript do not store the registers.
+/// stores the registers that the call reads or that are live after it (except
+/// known non-heap values and caller-rooted arguments/`this`) into this
+/// [`NativeRootFrame`] in ascending register order. When every such call has an
+/// empty root set, no frame is allocated or linked.
 struct RootFrame<'a> {
     slot: Option<StackSlot>,
     vars: &'a [Variable],
     ptr_ty: types::Type,
     head_offset: i32,
     /// Registers to root for a runtime call made by each instruction.
-    /// `None` when no instruction can run JavaScript, so the frame is not linked.
+    /// `None` when no instruction needs to spill any roots, so the frame is not linked.
     call_roots: Option<&'a RegSetTable>,
     /// Values of the registers to root for the instruction being lowered.
     ///
@@ -131,6 +131,10 @@ struct RootFrame<'a> {
     /// starts. Reading them again in each slow-path block would add a block
     /// parameter per register to that block.
     values: RefCell<&'a mut Vec<Value>>,
+    #[cfg(debug_assertions)]
+    capacity: usize,
+    #[cfg(debug_assertions)]
+    current_may_run_js: Cell<bool>,
 }
 
 impl<'a> RootFrame<'a> {
@@ -141,20 +145,24 @@ impl<'a> RootFrame<'a> {
     fn new(
         b: &mut FunctionBuilder<'_>,
         call_roots: Option<&'a RegSetTable>,
+        max_call_roots: usize,
         vars: &'a [Variable],
         values: &'a mut Vec<Value>,
         ptr_ty: types::Type,
     ) -> Self {
         values.clear();
-        let slot = if call_roots.is_some() {
-            let size = Self::HEADER as u32 + (1 + vars.len() as u32) * 8;
-            Some(b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                size,
-                3,
-            )))
+        let (slot, call_roots) = if max_call_roots > 0 && call_roots.is_some() {
+            let size = Self::HEADER as u32 + (max_call_roots as u32) * 8;
+            (
+                Some(b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ))),
+                call_roots,
+            )
         } else {
-            None
+            (None, None)
         };
         Self {
             slot,
@@ -163,11 +171,16 @@ impl<'a> RootFrame<'a> {
             head_offset: 7 * ptr_ty.bytes() as i32,
             call_roots,
             values: RefCell::new(values),
+            #[cfg(debug_assertions)]
+            capacity: max_call_roots,
+            #[cfg(debug_assertions)]
+            current_may_run_js: Cell::new(false),
         }
     }
 
-    /// Pushes the frame onto the heap's root frame list, with only `this` rooted.
-    fn link(&self, b: &mut FunctionBuilder<'_>, ctx: Value, this_val: Value) {
+    /// Pushes the frame onto the heap's root frame list with zero rooted slots.
+    /// Every native caller already roots `this` and the declared arguments.
+    fn link(&self, b: &mut FunctionBuilder<'_>, ctx: Value) {
         let Some(slot) = self.slot else {
             return;
         };
@@ -177,8 +190,7 @@ impl<'a> RootFrame<'a> {
             .load(ptr_ty, MachMemFlags::trusted(), ctx, self.head_offset);
         let prev = b.ins().load(ptr_ty, MachMemFlags::trusted(), head, 0);
         b.ins().stack_store(ptr_ty, prev, slot, Self::PREV);
-        b.ins().stack_store(ptr_ty, this_val, slot, Self::HEADER);
-        let len = b.ins().iconst(ptr_ty, 1);
+        let len = b.ins().iconst(ptr_ty, 0);
         b.ins().stack_store(ptr_ty, len, slot, Self::LEN);
         let addr = b.ins().stack_addr(ptr_ty, slot, 0);
         b.ins().store(MachMemFlags::trusted(), addr, head, 0);
@@ -200,6 +212,8 @@ impl<'a> RootFrame<'a> {
     /// Reads the registers that runtime calls of the instruction at `pc` root.
     /// Call at the start of each instruction.
     fn begin(&self, b: &mut FunctionBuilder<'_>, pc: usize, instr: Instr) {
+        #[cfg(debug_assertions)]
+        self.current_may_run_js.set(may_run_js(instr));
         let Some(call_roots) = self.call_roots else {
             return;
         };
@@ -215,22 +229,27 @@ impl<'a> RootFrame<'a> {
     /// Stores the registers to root for the current instruction into the
     /// frame. Emit before each runtime call that can run JavaScript.
     fn spill(&self, b: &mut FunctionBuilder<'_>) {
+        #[cfg(debug_assertions)]
         debug_assert!(
-            self.call_roots.is_some(),
-            "spill in a function without a root frame"
+            self.current_may_run_js.get(),
+            "spill for instruction where may_run_js is false"
         );
         let Some(slot) = self.slot else {
+            debug_assert!(self.values.borrow().is_empty());
             return;
         };
-        if self.values.borrow().is_empty() {
-            // The frame holds only `this` and values of earlier spills, which
-            // stay valid because every collection marks them.
+        let values = self.values.borrow();
+        if values.is_empty() {
+            // The frame holds only values of earlier spills, which stay valid
+            // because every collection marks them.
             return;
         }
+        #[cfg(debug_assertions)]
+        debug_assert!(values.len() <= self.capacity);
         let ptr_ty = self.ptr_ty;
         let frame = b.ins().stack_addr(ptr_ty, slot, 0);
-        let mut count = 1;
-        for &v in self.values.borrow().iter() {
+        let mut count = 0;
+        for &v in values.iter() {
             b.ins()
                 .store(MachMemFlags::trusted(), v, frame, Self::HEADER + count * 8);
             count += 1;
@@ -246,6 +265,11 @@ impl<'a> RootFrame<'a> {
     /// `ToPrimitive` on an object operand, so primitive operands, such as the
     /// floating-point numbers of a numeric loop, skip the stores.
     fn spill_if_object(&self, b: &mut FunctionBuilder<'_>, operands: &[Value]) {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.current_may_run_js.get(),
+            "spill_if_object for instruction where may_run_js is false"
+        );
         if self.values.borrow().is_empty() {
             return;
         }
@@ -2057,6 +2081,35 @@ pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
         .saturating_add(spill_bytes)
 }
 
+fn max_call_roots_for_proto(
+    proto: &FunctionProto,
+    call_roots: Option<&RegSetTable>,
+    num_regs: usize,
+) -> usize {
+    call_roots.map_or(0, |table| {
+        proto
+            .code
+            .iter()
+            .enumerate()
+            .filter(|&(_, &instr)| may_run_js(instr))
+            .map(|(pc, _)| table.count_row(pc, num_regs))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// Returns `true` if lowering `proto` allocates and links a [`RootFrame`].
+#[cfg(test)]
+pub(crate) fn needs_root_frame(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
+    let may_run_js_any = proto.code.iter().any(|&instr| may_run_js(instr));
+    if !may_run_js_any {
+        return false;
+    }
+    let mut liveness = LivenessScratch::default();
+    let (call_roots, _) = liveness.analyze(proto, &compiled.constants, true, false);
+    max_call_roots_for_proto(proto, call_roots, proto.num_regs as usize) > 0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_function<M: Module>(
     compiled: &CompiledModule,
@@ -2212,8 +2265,16 @@ fn lower_function<M: Module>(
         scratch
             .liveness
             .analyze(proto, &compiled.constants, may_run_js_any, need_live_out);
-    let roots = RootFrame::new(&mut b, call_roots, vars, &mut scratch.root_values, ptr_ty);
-    roots.link(&mut b, ctx_val, this_val);
+    let max_call_roots = max_call_roots_for_proto(proto, call_roots, vars.len());
+    let roots = RootFrame::new(
+        &mut b,
+        call_roots,
+        max_call_roots,
+        vars,
+        &mut scratch.root_values,
+        ptr_ty,
+    );
+    roots.link(&mut b, ctx_val);
 
     let ptr_bytes = ptr_ty.bytes() as i32;
     let consts_ptr_offset = 2 * ptr_bytes;
