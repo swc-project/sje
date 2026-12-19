@@ -5245,6 +5245,11 @@ mod tests {
         assert_eq!(out, "false,1,");
 
         let out = run_js(
+            "const a = { v: 1 }, b = { get v() { return 9; } };\nObject.defineProperty(a, 'v', { enumerable: false });\nfunction readV(o) { return o.v; }\n[readV(a), readV(b)].join(',');",
+        );
+        assert_eq!(out, "1,9");
+
+        let out = run_js(
             "var G = 10;\nfunction readG() { return G; }\nconst r1 = readG() + readG();\nG = 25;\nconst r2 = readG() + readG();\nconst t1 = typeof missingGlobalVar;\nlet refErr = 0;\nfunction readMissing() { try { return missingGlobalVar; } catch (e) { refErr++; return -1; } }\nconst m1 = readMissing();\nconst m2 = readMissing();\neval('var missingGlobalVar = 42;');\nconst m3 = readMissing();\nconst t2 = typeof missingGlobalVar;\n[r1, r2, t1, refErr, m1, m2, m3, t2].join(',');",
         );
         assert_eq!(out, "20,50,undefined,2,-1,-1,42,number");

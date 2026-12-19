@@ -50,11 +50,16 @@ pub enum VmIc {
     Uninit,
     /// Monomorphic own data property read/write cache on a fast-shape object.
     OwnSlot { shape_id: u32, slot: u32 },
-    /// Monomorphic own data property read cache on a slot-backed object with property
-    /// attributes, such as a built-in namespace object like `Math`. The entry is valid
-    /// only while [`Heap::proto_set_version`] equals `attrs_version`, because a change to
-    /// the attributes (for example, data to accessor) keeps the shape.
+    /// Monomorphic own data property read cache on one slot-backed object with property
+    /// attributes, such as a built-in namespace object like `Math`. The entry is bound to
+    /// the receiver `oid`, because a shape encodes property keys but not attributes: two
+    /// objects with the same shape can have a data property and an accessor at the same
+    /// slot. The entry is valid only while [`Heap::proto_set_version`] equals
+    /// `attrs_version`, because a change to the attributes (for example, data to
+    /// accessor) keeps the shape.
     OwnAttrsRead {
+        gc_epoch: usize,
+        oid: ObjId,
         shape_id: u32,
         slot: u32,
         attrs_version: u64,
@@ -6146,15 +6151,20 @@ impl VmIc {
                 }
             }
             Self::OwnAttrsRead {
+                gc_epoch,
+                oid: cached_oid,
                 shape_id,
                 slot,
                 attrs_version,
             } => {
-                let obj = heap.get_object(oid);
-                if obj.shape_id == shape_id
-                    && attrs_version == heap.proto_set_version
-                    && obj.is_slot_backed()
+                if oid != cached_oid
+                    || gc_epoch != heap.gc_collections
+                    || attrs_version != heap.proto_set_version
                 {
+                    return None;
+                }
+                let obj = heap.get_object(oid);
+                if obj.shape_id == shape_id && obj.is_slot_backed() {
                     Some(obj.get_slot(slot as usize))
                 } else {
                     None
@@ -6210,6 +6220,8 @@ impl VmIc {
                 && let Some(slot) = heap.shapes.lookup_slot(obj.shape_id, key_id)
             {
                 *self = Self::OwnAttrsRead {
+                    gc_epoch: heap.gc_collections,
+                    oid,
                     shape_id: obj.shape_id,
                     slot,
                     attrs_version: heap.proto_set_version,
