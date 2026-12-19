@@ -832,7 +832,7 @@ impl Heap {
                         return Ok(false);
                     }
                     if idx >= self.get_array(aid).elements.len()
-                        && !self.get_array(aid).length_writable
+                        && (!self.get_array(aid).length_writable || !self.get_array(aid).extensible)
                     {
                         return Ok(false);
                     }
@@ -1828,7 +1828,7 @@ impl Heap {
                             return Ok(false);
                         }
                         let exists = idx < arr.elements.len();
-                        if !exists && !arr.length_writable {
+                        if !exists && (!arr.length_writable || !arr.extensible) {
                             return Ok(false);
                         }
                         let has_extra_desc = self
@@ -2479,6 +2479,8 @@ fn reflect_is_extensible(
         } else {
             heap.get_object(oid).is_extensible()
         }
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.get_array(aid).extensible
     } else {
         true
     };
@@ -2501,6 +2503,9 @@ fn reflect_prevent_extensions(
             true
         }
     } else {
+        if let Some(aid) = target.as_arr_id() {
+            heap.array_prevent_extensions(aid);
+        }
         true
     };
     Ok(JsValue::from_bool(ok))

@@ -4026,6 +4026,8 @@ fn object_prevent_extensions(
         } else {
             heap.object_prevent_extensions(oid);
         }
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_prevent_extensions(aid);
     }
     Ok(target)
 }
@@ -4044,7 +4046,7 @@ fn object_is_extensible(
             heap.get_object(oid).is_extensible()
         }
     } else if let Some(aid) = target.as_arr_id() {
-        !heap.array_is_frozen(aid)
+        heap.get_array(aid).extensible
     } else {
         false
     };

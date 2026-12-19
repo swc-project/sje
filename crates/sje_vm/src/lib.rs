@@ -4923,6 +4923,23 @@ mod tests {
     }
 
     #[test]
+    fn array_extensibility() {
+        let out = run_js(
+            "let a = [1]; Object.preventExtensions(a); a[1] = 2; a.x = 3; a[0] = 4; [Object.isExtensible(a), a.length, a[0], a.x].join()",
+        );
+        assert_eq!(out, "false,1,4,");
+
+        let out = run_js(
+            "let a = [1]; Reflect.preventExtensions(a); [Reflect.isExtensible(a), Reflect.defineProperty(a, '1', { value: 2 }), Reflect.defineProperty(a, 'x', { value: 3 })].join()",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out =
+            run_js_err_name("'use strict'; let a = []; Object.preventExtensions(a); a.push(1);");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn array_property_keys() {
         let out = run_js("let a = [1, 2]; a['01'] = 3; [a[1], a['01'], a.length].join()");
         assert_eq!(out, "2,3,2");

@@ -372,7 +372,9 @@ fn create_data_index_slow(
 ) -> JsResult<()> {
     if let Some(aid) = a.as_arr_id() {
         let arr = heap.get_array(aid);
-        if arr.frozen || (k >= arr.elements.len() as u64 && !arr.length_writable) {
+        if arr.frozen
+            || (k >= arr.elements.len() as u64 && (!arr.length_writable || !arr.extensible))
+        {
             return Err(JsError::type_error(format!(
                 "Cannot add property {k}, object is not extensible"
             )));
