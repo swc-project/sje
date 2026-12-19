@@ -4415,34 +4415,20 @@ fn builtin_map_ctor(
         && !src.is_null()
     {
         let root_mark = heap.push_gc_root(JsValue::from_map_id(mid));
-        let res = (|| -> JsResult<()> {
-            let pairs = heap.collect_iterable(invoker, src)?;
-            for &pair in &pairs {
-                heap.push_temp_root(pair);
-            }
-            for pair in pairs {
-                if !pair.is_object_like() {
-                    return Err(JsError::type_error("Iterator value is not an entry object"));
-                }
-                let k = heap.get_element_invoker(invoker, pair, JsValue::from_i32(0))?;
-                let pair_mark = heap.push_gc_root(k);
-                let v_res = heap.get_element_invoker(invoker, pair, JsValue::from_i32(1));
-                heap.truncate_gc_roots(pair_mark);
-                let v = v_res?;
-                let ck = heap.to_collection_key(k);
-                let map = heap.get_map_mut(mid);
-                if let Some(&slot) = map.index.get(&ck) {
-                    map.entries[slot] = Some((k, v));
-                } else {
-                    let slot = map.entries.len();
-                    map.entries.push(Some((k, v)));
-                    map.index.insert(ck, slot);
-                    map.len += 1;
-                    heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
-                }
+        let res = heap.add_entries_from_iterable(invoker, src, &mut |heap, _, k, v| {
+            let ck = heap.to_collection_key(k);
+            let map = heap.get_map_mut(mid);
+            if let Some(&slot) = map.index.get(&ck) {
+                map.entries[slot] = Some((k, v));
+            } else {
+                let slot = map.entries.len();
+                map.entries.push(Some((k, v)));
+                map.index.insert(ck, slot);
+                map.len += 1;
+                heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
             }
             Ok(())
-        })();
+        });
         heap.truncate_gc_roots(root_mark);
         res?;
     }

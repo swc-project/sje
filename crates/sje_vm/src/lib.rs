@@ -1632,6 +1632,22 @@ mod tests {
     }
 
     #[test]
+    fn map_entries_from_iterable() {
+        let out = run_js(
+            "let closed = 0; let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Map(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let closed = 0; let entry = { get 0() { throw 1; } }; let it = { [Symbol.iterator]() { return { next() { return { value: entry, done: false }; }, return() { closed++; return {}; } }; } }; try { new WeakMap(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("[...new Map([[1, 'a'], [1, 'b'], [2, 'c']])].join();");
+        assert_eq!(out, "1,b,2,c");
+    }
+
+    #[test]
     fn regexp_proxy_reflect_and_weak_collections() {
         let out = run_js(
             "const re = /(?<year>\\d{4})-(?<month>\\d{2})/d; const m = re.exec('date: 2026-12!'); [m[0], m.groups.year, m.groups.month, m.index, m.indices[1].join('-')].join(',');",
