@@ -22,5 +22,17 @@ fn main() -> Result<()> {
         let result = cx.call(&run, std::slice::from_ref(&n))?;
         assert_eq!(cx.read::<i32>(&result)?, expected);
     }
+    cx.register_async("doubleAsync", |n: i32| async move { double(n) })?;
+    let promise = cx.eval("doubleAsync(20).then(n => n + 2)")?;
+    // This future is ready on its first poll. Use a local executor for I/O.
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    let answer = {
+        let wait = std::pin::pin!(cx.await_promise(&promise));
+        let std::task::Poll::Ready(result) = wait.poll(&mut task) else {
+            panic!("expected an immediately ready future")
+        };
+        result?
+    };
+    assert_eq!(cx.read::<i32>(&answer)?, 42);
     Ok(())
 }

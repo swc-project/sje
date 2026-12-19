@@ -13,6 +13,7 @@
 
 mod bindings;
 mod convert;
+mod jobs;
 
 pub use bindings::{Host, HostFunction};
 
@@ -114,7 +115,11 @@ impl Engine {
     pub fn context(&self) -> Context {
         let mut heap = Heap::new();
         let vm = Vm::new(self.initial.clone(), &mut heap);
-        Context { heap, vm }
+        Context {
+            heap,
+            vm,
+            jobs: jobs::Jobs::default(),
+        }
     }
 }
 
@@ -122,9 +127,12 @@ impl Engine {
 /// refer to functions from earlier evaluations. The context retains compiled
 /// scripts until drop, so keep and call a function handle for repeated work.
 /// Evaluation and function calls drain queued JavaScript microtasks before returning.
+/// Drive pending Rust futures with
+/// [`Self::await_promise`], [`Self::run_jobs`] or [`Self::poll_jobs`].
 pub struct Context {
     heap: Heap,
     vm: Vm,
+    jobs: jobs::Jobs,
 }
 
 impl Context {
@@ -543,6 +551,127 @@ mod tests {
 
         let result = cx.eval("try { echo({get n() { return echo(1) }}) } catch (e) { e.name }")?;
         assert_eq!(cx.read::<String>(&result)?, "TypeError");
+        Ok(())
+    }
+
+    fn poll_once<F: Future>(future: F) -> std::task::Poll<F::Output> {
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(future).as_mut().poll(&mut task)
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let std::task::Poll::Ready(result) = poll_once(future) else {
+            panic!()
+        };
+        result
+    }
+
+    #[test]
+    fn progress() -> Result<()> {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            task::{Poll, Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let counter = Arc::new(Counter::default());
+        let waker = Waker::from(counter.clone());
+        let mut task = std::task::Context::from_waker(&waker);
+        let mut cx = context();
+        cx.register_async("double", |x: i32| {
+            let mut ready = false;
+            std::future::poll_fn(move |task| {
+                if ready {
+                    Poll::Ready(x * 2)
+                } else {
+                    ready = true;
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+        })?;
+        let promise = cx.eval("(async () => (await double(20)) + 2)()")?;
+        assert!(cx.poll_jobs(&mut task).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        cx.collect_garbage();
+        let result = ready(cx.await_promise(&promise))?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        cx.register_async("addOne", |x: i32| async move { x + 1 })?;
+        let promise = cx.eval("addOne(40).then(addOne)")?;
+        assert!(cx.poll_jobs(&mut task).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+        let result = ready(cx.await_promise(&promise))?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let promise = cx.promise(async { "ok" });
+        cx.set_global("ready", &promise)?;
+        let upper = cx.eval("ready.then(x => x.toUpperCase())")?;
+        ready(cx.run_jobs())?;
+        let result = ready(cx.await_promise(&upper))?;
+        assert_eq!(cx.read::<String>(&result)?, "OK");
+        Ok(())
+    }
+
+    #[test]
+    fn rejections() -> Result<()> {
+        let mut cx = context();
+        let promise = cx.eval("Promise.reject({ code: 42 })")?;
+        let Err(Error::Exception { value, .. }) = ready(cx.await_promise(&promise)) else {
+            panic!()
+        };
+        let code = cx.get(&value, "code")?;
+        assert_eq!(cx.read::<i32>(&code)?, 42);
+
+        cx.register_async("fail", |_: i32| async { Err::<(), _>("offline") })?;
+        let promise = cx.eval("fail(1).catch(e => e.message)")?;
+        let result = ready(cx.await_promise(&promise))?;
+        assert_eq!(cx.read::<String>(&result)?, "offline");
+
+        let promise = cx.eval("fail(false).catch(e => e.name)")?;
+        let result = ready(cx.await_promise(&promise))?;
+        assert_eq!(cx.read::<String>(&result)?, "TypeError");
+
+        assert!(matches!(
+            ready(context().await_promise(&promise)),
+            Err(Error::WrongContext)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup() -> Result<()> {
+        use std::rc::Rc;
+
+        let mut cx = context();
+        let resource = Rc::new(());
+        let weak = Rc::downgrade(&resource);
+        let pending = cx.promise(async move {
+            std::future::pending::<()>().await;
+            drop(resource);
+        });
+        assert!(poll_once(cx.await_promise(&pending)).is_pending());
+        assert!(weak.upgrade().is_some());
+
+        let ready = cx.eval("Promise.resolve(42)")?;
+        assert!(matches!(
+            poll_once(cx.await_promise(&ready)),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        drop(cx);
+        assert!(weak.upgrade().is_none());
+        drop(pending);
         Ok(())
     }
 
