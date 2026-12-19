@@ -1498,6 +1498,8 @@ pub struct Heap {
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
     pub object_ctor: Option<ObjId>,
+    pub array_buffer_ctor: Option<ObjId>,
+    pub shared_array_buffer_ctor: Option<ObjId>,
     /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
@@ -1770,6 +1772,8 @@ impl Heap {
                 native_error_protos,
             },
             object_ctor: None,
+            array_buffer_ctor: None,
+            shared_array_buffer_ctor: None,
             array_ctor: None,
             array_species_getter: None,
             global_obj,
@@ -5135,6 +5139,12 @@ impl Heap {
         }
         for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
+        }
+        for oid in [self.array_buffer_ctor, self.shared_array_buffer_ctor]
+            .into_iter()
+            .flatten()
+        {
+            worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.object_ctor {
             worklist.push(JsValue::from_obj_id(oid));
