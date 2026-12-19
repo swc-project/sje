@@ -4025,4 +4025,210 @@ mod tests {
         assert_eq!(vm, "7:10");
         assert_eq!(vm, aot);
     }
+
+    #[test]
+    fn loop_cold_site_analysis_and_parity() {
+        use sje_compiler::{ExceptionHandler, FunctionProto, Instr};
+
+        fn find_fn<'a>(
+            module: &'a sje_compiler::CompiledModule,
+            name: &str,
+        ) -> (usize, &'a FunctionProto) {
+            module
+                .functions
+                .iter()
+                .enumerate()
+                .find(|(_, p)| module.strings[p.name_str as usize] == name)
+                .unwrap_or_else(|| panic!("missing function {name}"))
+        }
+
+        fn prop_in_loop(
+            module: &sje_compiler::CompiledModule,
+            proto: &FunctionProto,
+            in_loop: &[bool],
+            name: &str,
+        ) -> bool {
+            proto
+                .code
+                .iter()
+                .enumerate()
+                .find_map(|(pc, instr)| match *instr {
+                    Instr::GetProp { key, .. } if module.strings[key as usize] == name => {
+                        Some(in_loop[pc])
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        fn all_in_loop(
+            proto: &FunctionProto,
+            in_loop: &[bool],
+            pred: impl Fn(&Instr) -> bool,
+            expected: bool,
+        ) -> bool {
+            proto
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, instr)| pred(instr))
+                .all(|(pc, _)| in_loop[pc] == expected)
+        }
+
+        fn analyze_fn(
+            src: &str,
+            name: &str,
+        ) -> (sje_compiler::CompiledModule, Vec<bool>, Vec<bool>) {
+            let module = compile_source(src, "loop.js").unwrap();
+            let hot = codegen::compute_called_in_loop_or_escaped(&module);
+            let (_, proto) = find_fn(&module, name);
+            let in_loop = codegen::compute_in_loop_pcs(proto);
+            (module, hot, in_loop)
+        }
+
+        fn in_loop_of(src: &str, name: &str) -> impl Fn(&str) -> bool + use<> {
+            let module = compile_source(src, "loop.js").unwrap();
+            let (id, proto) = find_fn(&module, name);
+            let in_loop = codegen::compute_in_loop_pcs(proto);
+            move |prop| prop_in_loop(&module, &module.functions[id], &in_loop, prop)
+        }
+
+        fn in_loop(body: &str) -> impl Fn(&str) -> bool + use<> {
+            in_loop_of(&format!("function f(n, o) {{ {body} }}"), "f")
+        }
+
+        fn call_hot(src: &str) -> impl Fn(&str) -> bool + use<> {
+            let module = compile_source(src, "calls.js").unwrap();
+            let hot = codegen::compute_called_in_loop_or_escaped(&module);
+            move |name| hot[find_fn(&module, name).0]
+        }
+
+        fn walk_src(n: u32) -> String {
+            format!(
+                "function Point(x, y) {{ this.x = x; this.y = y; }}\nPoint.prototype.add = function (o) {{ return new Point(this.x + o.x, this.y + o.y); }};\nfunction walk(n) {{ let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }}\nwalk({n});"
+            )
+        }
+
+        fn flow_src(n: u32) -> String {
+            format!(
+                "function flow(n, obj) {{ let acc = obj.init; for (let i = 0; i < n; i++) {{ if (i === 2) {{ acc += obj.cont; continue; }} if (i === 5) {{ acc += obj.brk; break; }} acc += i % 2 === 0 ? obj.even : obj.odd; }} return acc + obj.done; }}\nflow({n}, {{ init: 1, cont: 10, brk: 20, even: 3, odd: 4, done: 5 }});"
+            )
+        }
+
+        let (walk_mod, walk_hot, walk_in_loop) = analyze_fn(&walk_src(10), "walk");
+        let (point_id, _) = find_fn(&walk_mod, "Point");
+        let (walk_id, walk_proto) = find_fn(&walk_mod, "walk");
+        let add_id = (1..walk_mod.functions.len())
+            .find(|&id| id != point_id && id != walk_id)
+            .unwrap();
+        assert!(walk_hot[point_id]);
+        assert!(walk_hot[add_id]);
+        assert!(!walk_hot[walk_id]);
+        assert!(walk_in_loop.iter().any(|&v| v));
+        assert!(all_in_loop(
+            walk_proto,
+            &walk_in_loop,
+            |i| matches!(i, Instr::GetProp { .. }),
+            false,
+        ));
+        assert!(all_in_loop(
+            walk_proto,
+            &walk_in_loop,
+            |i| matches!(i, Instr::CallMethod { .. }),
+            true,
+        ));
+        assert!(!codegen::function_has_hot_prop_ic(
+            &walk_mod,
+            walk_proto,
+            false,
+            true,
+            &walk_in_loop,
+        ));
+
+        let p = in_loop("let s = o.a; while (n--) { s += o.b; while (s) s--; } return o.c;");
+        assert!(!p("a"));
+        assert!(p("b"));
+        assert!(!p("c"));
+
+        let p = in_loop("let s = o.a; while (n--) { if (n) s = o.b; else s = o.c; } s + o.d;");
+        assert!(!p("a"));
+        assert!(p("b"));
+        assert!(p("c"));
+        assert!(!p("d"));
+
+        let p = in_loop_of(&flow_src(10), "flow");
+        assert!(!p("init"));
+        assert!(p("cont"));
+        assert!(!p("brk"));
+        assert!(p("even"));
+        assert!(p("odd"));
+        assert!(!p("done"));
+
+        let p = in_loop("while (n--) { while (n) { if (n) { o.a; break; } } }");
+        assert!(p("a"));
+
+        let eh_proto = FunctionProto {
+            name_str: 0,
+            arity: 0,
+            has_rest: false,
+            is_arrow: false,
+            is_generator: false,
+            is_async: false,
+            uses_arguments: false,
+            num_regs: 2,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 0,
+            handlers: vec![ExceptionHandler {
+                try_start: 2,
+                try_end: 3,
+                catch_pc: 3,
+                catch_reg: 1,
+            }],
+            return_handlers: Vec::new(),
+            code: vec![
+                Instr::LoadInt { dst: 0, imm: 0 },
+                Instr::JumpIfFalse { cond: 0, target: 5 },
+                Instr::Throw { val: 0 },
+                Instr::Inc { reg: 0 },
+                Instr::Jump { target: 1 },
+                Instr::Return { val: 0 },
+            ],
+        };
+        assert_eq!(
+            codegen::compute_in_loop_pcs(&eh_proto),
+            vec![false, true, true, true, true, false]
+        );
+
+        let hot = call_hot("function h() {}\nfunction d(n) { while (n--) h(); }\nd(2);");
+        assert!(!hot("d"));
+        assert!(hot("h"));
+
+        let hot = call_hot("function f() {}\nf(); f();");
+        assert!(hot("f"));
+
+        let hot = call_hot("function f(n) { return n ? f(n - 1) : 0; }\nf(2);");
+        assert!(hot("f"));
+
+        let hot = call_hot("function a() { return b(); }\nfunction b() { return a(); }\na();");
+        assert!(hot("a"));
+        assert!(hot("b"));
+
+        let hot = call_hot("function f(v) { return v; }\n[1].map(f);");
+        assert!(hot("f"));
+
+        let (vm, aot) = run_both(&walk_src(25));
+        assert_eq!(vm, "75");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(&flow_src(10));
+        assert_eq!(vm, "50");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(&walk_src(200));
+        assert_eq!(out, "600");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
 }
