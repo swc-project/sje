@@ -227,15 +227,15 @@ impl Heap {
         } else {
             self.protos.array_buffer_proto
         };
+        self.check_heap_request(byte_len.saturating_add(size_of::<crate::JsObject>()))?;
+        self.charge_buffer_growth(byte_len)?;
         let state = ArrayBufferState {
             data: vec![0u8; byte_len],
             max_byte_length,
             detached: false,
             shared,
         };
-        let id = self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state)));
-        self.charge_alloc_bytes(byte_len);
-        Ok(id)
+        Ok(self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state))))
     }
 
     /// Allocates a `TypedArray` viewing `buffer`.
@@ -1107,8 +1107,10 @@ fn ab_resize(
         return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
     }
     let old_len = ab.data.len();
-    ab.data.resize(new_len, 0);
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        ab.data.resize(new_len, 0);
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1141,8 +1143,10 @@ fn sab_grow(
         ));
     }
     let old_len = ab.data.len();
-    ab.data.resize(new_len, 0);
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_exotic_mut(oid) {
+        ab.data.resize(new_len, 0);
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1183,12 +1187,12 @@ fn ab_transfer_impl(
         (std::mem::take(&mut ab.data), new_len, new_max)
     };
     let old_len = old_data.len();
+    heap.charge_buffer_growth(new_len.saturating_sub(old_len))?;
     old_data.resize(new_len, 0);
     let dst = heap.alloc_array_buffer(0, new_max, false)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data = old_data;
     }
-    heap.charge_alloc_bytes(new_len.saturating_sub(old_len));
     Ok(JsValue::from_obj_id(dst))
 }
 

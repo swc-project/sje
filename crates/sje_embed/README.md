@@ -1,0 +1,37 @@
+# sje_embed
+
+Run JavaScript in a Rust program with the SJE interpreter. Add one dependency
+to the host. For a checkout at `../sje`, use this Cargo configuration.
+
+```toml
+[dependencies]
+sje_embed = { path = "../sje/crates/sje_embed" }
+```
+
+```rust
+use sje_embed::{Engine, Result};
+
+fn main() -> Result<()> {
+    let mut cx = Engine::new().context();
+    cx.register("double", |x: i32| x * 2)?;
+    let answer = cx.eval("double(21)")?;
+    assert_eq!(cx.read::<i32>(&answer)?, 42);
+    Ok(())
+}
+```
+
+Contexts are single-threaded. Each has its own globals, heap, and handles.
+Keep a function handle for repeated calls. The context retains compiled
+scripts until it drops. Use `Host<T>` to share Rust state with an object.
+Enable the `serde` feature to convert JSON-compatible data with `Json<T>`.
+
+Use `register_async` to expose a Rust future as a JavaScript Promise.
+Drive the context with `await_promise` or `run_jobs` on a local executor.
+The context drops pending futures when it shuts down.
+
+Run the host example and tests from the workspace root.
+
+```sh
+cargo run -p sje_embed --example host
+cargo test -p sje_embed --all-features
+```
