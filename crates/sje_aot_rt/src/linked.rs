@@ -2,7 +2,7 @@
 //! native object file that was linked into the program.
 
 use sje_compiler::decode_module;
-use sje_runtime::{Heap, JsError, JsResult};
+use sje_runtime::{ExecutionLimits, Heap, JsError, JsResult};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
@@ -88,6 +88,28 @@ unsafe impl Sync for LinkedModule {}
 /// to the bytecode, the native function table, and the native code of the same
 /// object file, and that code must be for the current target.
 pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Heap)> {
+    // SAFETY: Both entry points require the same descriptor and target.
+    unsafe { run_linked_module_with_limits(module, ExecutionLimits::default()) }
+}
+
+/// Runs a linked module with the host's execution limits.
+///
+/// A module with a VM entry runs with all configured limits. If the module
+/// has a native entry and any limit is set, this returns a runtime error of
+/// kind `UnsupportedExecutionLimits` before executing the script. The default
+/// limits preserve native execution. Cancellation or termination during
+/// preparation takes precedence. Decoding is outside the VM budgets.
+///
+/// # Safety
+///
+/// The bytecode and native function table must be valid for their declared
+/// lengths throughout the call. They and any native entry must come from
+/// the same module that `sje_aot` compiled for this target. All generated code
+/// must remain valid until the call returns.
+pub unsafe fn run_linked_module_with_limits(
+    module: &LinkedModule,
+    limits: ExecutionLimits,
+) -> JsResult<(JsValue, Heap)> {
     if module.abi_version != AOT_ABI_VERSION {
         return Err(JsError::error(
             "the native code was compiled for a different version of the SJE runtime",
@@ -108,7 +130,7 @@ pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Hea
         ));
     }
     let entry = (!module.entry.is_null()).then_some(module.entry);
-    let mut heap = Heap::new();
+    let mut heap = Heap::with_limits(limits);
     let mut vm = Vm::new(compiled, &mut heap);
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
@@ -129,7 +151,9 @@ unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// the module in the VM when `entry` is `None`.
 ///
 /// After the entry function returns, this function drains the pending
-/// microtasks.
+/// microtasks. VM fallback uses the limits on `heap`. A native entry with
+/// limits returns `UnsupportedExecutionLimits` before any generated code runs.
+/// An existing termination or cancellation takes precedence.
 ///
 /// # Safety
 ///
@@ -145,6 +169,16 @@ pub unsafe fn execute_native(
     let Some(entry) = entry else {
         return vm.run(heap);
     };
+
+    // Native loops and direct calls can run without entering a runtime helper.
+    // Guard both JIT and linked code here, before the first native instruction.
+    if heap.has_execution_limits() {
+        heap.check_execution()?;
+        return Err(JsError::runtime(
+            "UnsupportedExecutionLimits",
+            "Native code cannot enforce execution limits. Run the module in the VM.",
+        ));
+    }
 
     let consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
     let str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
