@@ -11,7 +11,7 @@ use sje_value::{JsValue, ObjId};
 use crate::{
     error::{JsError, JsResult},
     exotic::{ExoticObject, IterKind},
-    heap::{Heap, JsInvoker, PropKey},
+    heap::{Heap, JsInvoker, NativeCallSlots, PropKey},
 };
 
 fn validate_buffer_length(len: usize, max_len: Option<usize>) -> JsResult<()> {
@@ -689,7 +689,6 @@ fn bigint_to_i64_wrap(bi: &BigInt) -> i64 {
 #[cold]
 pub fn install_binary_builtins(heap: &mut Heap) {
     let proto_key = heap.well_known.prototype;
-    let call_key = heap.intern("__call__");
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let sym_iter = heap.well_known_symbols.iterator;
 
@@ -708,9 +707,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(ab_proto, sym_tag, ab_tag);
     let ab_ctor = heap.alloc_object();
     heap.array_buffer_ctor = Some(ab_ctor);
-    heap.set_object_prop(ab_ctor, proto_key, JsValue::from_obj_id(ab_proto));
     let ab_fn = heap.register_native_fn("ArrayBuffer", 1, ab_ctor_fn);
-    heap.set_object_prop(ab_ctor, call_key, JsValue::from_native_fn_id(ab_fn));
+    heap.init_builtin_function(ab_ctor, NativeCallSlots::constructor(ab_fn), Some(ab_proto));
     install_method(heap, ab_ctor, "isView", 1, ab_is_view);
     heap.set_global("ArrayBuffer", JsValue::from_obj_id(ab_ctor));
 
@@ -722,9 +720,12 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(sab_proto, sym_tag, sab_tag);
     let sab_ctor = heap.alloc_object();
     heap.shared_array_buffer_ctor = Some(sab_ctor);
-    heap.set_object_prop(sab_ctor, proto_key, JsValue::from_obj_id(sab_proto));
     let sab_fn = heap.register_native_fn("SharedArrayBuffer", 1, sab_ctor_fn);
-    heap.set_object_prop(sab_ctor, call_key, JsValue::from_native_fn_id(sab_fn));
+    heap.init_builtin_function(
+        sab_ctor,
+        NativeCallSlots::constructor(sab_fn),
+        Some(sab_proto),
+    );
     heap.set_global("SharedArrayBuffer", JsValue::from_obj_id(sab_ctor));
 
     // --- DataView ---
@@ -757,9 +758,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     let dv_tag = JsValue::from_str_id(heap.intern("DataView"));
     heap.set_object_symbol_prop(dv_proto, sym_tag, dv_tag);
     let dv_ctor = heap.alloc_object();
-    heap.set_object_prop(dv_ctor, proto_key, JsValue::from_obj_id(dv_proto));
     let dv_fn = heap.register_native_fn("DataView", 1, dv_ctor_fn);
-    heap.set_object_prop(dv_ctor, call_key, JsValue::from_native_fn_id(dv_fn));
+    heap.init_builtin_function(dv_ctor, NativeCallSlots::constructor(dv_fn), Some(dv_proto));
     heap.set_global("DataView", JsValue::from_obj_id(dv_ctor));
 
     // --- %TypedArray%.prototype (shared base prototype) ---
