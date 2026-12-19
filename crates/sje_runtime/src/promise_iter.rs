@@ -23,6 +23,7 @@ pub use crate::exotic::IteratorRecord;
 
 mod concat;
 mod includes;
+mod zip;
 
 /// Creates an `{ value, done }` IteratorResult object.
 fn to_length_f64(n: f64) -> u64 {
@@ -1504,6 +1505,13 @@ impl Heap {
     ) -> JsResult<(JsValue, bool)> {
         match state {
             IteratorHelperState::Wrap { .. } => unreachable!(),
+            IteratorHelperState::Zip {
+                iters,
+                mode,
+                padding,
+                keys,
+                ..
+            } => self.run_zip(invoker, oid, iters, mode, &padding, keys.as_deref()),
             IteratorHelperState::Map {
                 inner,
                 callback,
@@ -1665,7 +1673,8 @@ impl Heap {
 impl IteratorHelperState {
     fn status_mut(&mut self) -> &mut GeneratorStatus {
         match self {
-            Self::Map { status, .. }
+            Self::Zip { status, .. }
+            | Self::Map { status, .. }
             | Self::Filter { status, .. }
             | Self::Take { status, .. }
             | Self::Drop { status, .. }
@@ -1686,6 +1695,7 @@ impl IteratorHelperState {
                 *iterables = Rc::from([]);
                 *current = None;
             }
+            Self::Zip { iters, .. } => iters.clear(),
             _ => {}
         }
     }
@@ -2069,6 +2079,8 @@ fn install_iterator_builtins(heap: &mut Heap) {
     define_builtin_data(heap, ctor, k_proto, proto_val, false, false);
     define_builtin_method(heap, ctor, "from", 1, iterator_from);
     define_builtin_method(heap, ctor, "concat", 0, concat::iterator_concat);
+    define_builtin_method(heap, ctor, "zip", 1, zip::iterator_zip);
+    define_builtin_method(heap, ctor, "zipKeyed", 1, zip::iterator_zip_keyed);
     heap.iterator_ctor = Some(ctor);
 
     let ctor_val = JsValue::from_obj_id(ctor);
@@ -2285,6 +2297,15 @@ fn iterator_helper_return(
         unreachable!("receiver was checked to be an iterator helper");
     };
     if helper.resume(GeneratorResumeKind::Return)? {
+        if let IteratorHelperState::Zip { iters, .. } = helper {
+            let iters = iters.clone();
+            let result = heap.close_zip_iters(invoker, &iters);
+            if let Some(helper) = heap.helper_state_mut(oid) {
+                helper.complete();
+            }
+            result?;
+            return Ok(make_iter_result(heap, JsValue::UNDEFINED, true));
+        }
         let (inner, current) = match *helper {
             IteratorHelperState::Map { inner, .. }
             | IteratorHelperState::Filter { inner, .. }
@@ -2296,7 +2317,7 @@ fn iterator_helper_return(
                 ..
             } => (Some(inner), current_inner),
             IteratorHelperState::Concat { current, .. } => (None, current),
-            IteratorHelperState::Wrap { .. } => unreachable!(),
+            IteratorHelperState::Zip { .. } | IteratorHelperState::Wrap { .. } => unreachable!(),
         };
         let result = if let Some(current) = current
             && let Err(err) = heap.iterator_close_normal(invoker, current.iterator)
