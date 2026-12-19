@@ -4,10 +4,10 @@ use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use swc_next_allocator::Allocator;
+use swc_next_allocator::{Allocator, Idx};
 use swc_next_ecma_ast::*;
 use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
-use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SyntaxChecks};
+use swc_next_ecma_semantic::{AnalyzeOptions, Semantic, SymbolFlags, SyntaxChecks};
 
 use crate::{
     ir::{
@@ -51,6 +51,12 @@ const MAX_RETAINED_ALLOCATOR_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum constant pool size searched linearly before spilling into a hash map.
 const CONST_POOL_LINEAR_THRESHOLD: usize = 16;
+
+/// Maximum string pool size searched linearly before spilling into a hash map.
+const STRING_POOL_LINEAR_THRESHOLD: usize = 24;
+
+/// Maximum entries kept inline before spilling `KnownFunctions` / `ConstGlobals` to hash tables.
+const SMALL_LINEAR_THRESHOLD: usize = 16;
 
 thread_local! {
     static PARSER_ALLOC: RefCell<Allocator> = RefCell::new(Allocator::default());
@@ -557,6 +563,217 @@ impl ConstKey {
     }
 }
 
+/// Compact bitset of captured [`SymbolId`]s that avoids heap allocation when
+/// no symbol with index >= 64 is captured.
+struct CapturedSymbols {
+    inline: u64,
+    overflow: Vec<u64>,
+    any: bool,
+}
+
+impl CapturedSymbols {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: 0,
+            overflow: Vec::new(),
+            any: false,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.any
+    }
+
+    #[inline]
+    fn insert(&mut self, id: SymbolId) {
+        self.any = true;
+        let idx = id.index();
+        if idx < 64 {
+            self.inline |= 1u64 << idx;
+        } else {
+            self.insert_overflow(idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_overflow(&mut self, idx: usize) {
+        let word = (idx - 64) >> 6;
+        let bit = (idx - 64) & 63;
+        if word >= self.overflow.len() {
+            self.overflow.resize(word + 1, 0);
+        }
+        self.overflow[word] |= 1u64 << bit;
+    }
+
+    #[inline]
+    fn contains(&self, id: SymbolId) -> bool {
+        let idx = id.index();
+        if idx < 64 {
+            (self.inline & (1u64 << idx)) != 0
+        } else {
+            let word = (idx - 64) >> 6;
+            let bit = (idx - 64) & 63;
+            self.overflow
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << bit)) != 0)
+        }
+    }
+}
+
+struct KnownFunctionsMaps<'a> {
+    by_sym: FxHashMap<SymbolId, u32>,
+    by_name: FxHashMap<&'a str, u32>,
+}
+
+/// Top-level immutable function table stored inline for up to
+/// [`SMALL_LINEAR_THRESHOLD`] entries before spilling into hash maps.
+struct KnownFunctions<'a> {
+    inline: [(SymbolId, &'a str, u32); SMALL_LINEAR_THRESHOLD],
+    len: usize,
+    overflow: Option<Box<KnownFunctionsMaps<'a>>>,
+}
+
+impl<'a> KnownFunctions<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(SymbolId::from_usize(0), "", 0); SMALL_LINEAR_THRESHOLD],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn insert(&mut self, sym_id: SymbolId, name: &'a str, proto_id: u32) {
+        if let Some(maps) = self.overflow.as_deref_mut() {
+            maps.by_sym.insert(sym_id, proto_id);
+            maps.by_name.insert(name, proto_id);
+            return;
+        }
+        for entry in &mut self.inline[..self.len] {
+            if entry.0 == sym_id && entry.1 == name {
+                entry.2 = proto_id;
+                return;
+            }
+        }
+        if self.len < SMALL_LINEAR_THRESHOLD {
+            self.inline[self.len] = (sym_id, name, proto_id);
+            self.len += 1;
+        } else {
+            self.spill(sym_id, name, proto_id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, sym_id: SymbolId, name: &'a str, proto_id: u32) {
+        let mut by_sym = FxHashMap::with_capacity_and_hasher(self.len + 1, Default::default());
+        let mut by_name = FxHashMap::with_capacity_and_hasher(self.len + 1, Default::default());
+        for &(s, n, p) in &self.inline[..self.len] {
+            by_sym.insert(s, p);
+            by_name.insert(n, p);
+        }
+        by_sym.insert(sym_id, proto_id);
+        by_name.insert(name, proto_id);
+        self.overflow = Some(Box::new(KnownFunctionsMaps { by_sym, by_name }));
+    }
+
+    #[inline]
+    fn get_by_sym(&self, sym_id: SymbolId) -> Option<u32> {
+        if let Some(maps) = self.overflow.as_deref() {
+            maps.by_sym.get(&sym_id).copied()
+        } else {
+            for &(s, _, proto_id) in self.inline[..self.len].iter().rev() {
+                if s == sym_id {
+                    return Some(proto_id);
+                }
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn get_by_name(&self, name: &str) -> Option<u32> {
+        if let Some(maps) = self.overflow.as_deref() {
+            maps.by_name.get(name).copied()
+        } else {
+            for &(_, n, proto_id) in self.inline[..self.len].iter().rev() {
+                if n == name {
+                    return Some(proto_id);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Top-level `const` global set stored inline for up to
+/// [`SMALL_LINEAR_THRESHOLD`] entries before spilling into a hash set.
+struct ConstGlobals<'a> {
+    inline: [&'a str; SMALL_LINEAR_THRESHOLD],
+    len: usize,
+    overflow: Option<Box<FxHashSet<&'a str>>>,
+}
+
+impl<'a> ConstGlobals<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [""; SMALL_LINEAR_THRESHOLD],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn contains(&self, name: &str) -> bool {
+        if let Some(set) = self.overflow.as_deref() {
+            set.contains(name)
+        } else {
+            self.inline[..self.len].contains(&name)
+        }
+    }
+
+    fn insert(&mut self, name: &'a str) {
+        if let Some(set) = self.overflow.as_deref_mut() {
+            set.insert(name);
+            return;
+        }
+        if self.inline[..self.len].contains(&name) {
+            return;
+        }
+        if self.len < SMALL_LINEAR_THRESHOLD {
+            self.inline[self.len] = name;
+            self.len += 1;
+        } else {
+            self.spill(name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, name: &'a str) {
+        let mut set = FxHashSet::with_capacity_and_hasher(self.len + 1, Default::default());
+        for &n in &self.inline[..self.len] {
+            set.insert(n);
+        }
+        set.insert(name);
+        self.overflow = Some(Box::new(set));
+    }
+}
+
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
     semantic: &'s Semantic<'a>,
@@ -570,14 +787,16 @@ struct ModuleCompiler<'a, 's, B> {
     recycled_locals: Vec<LocalBinding<'a>>,
     recycled_loops: Vec<LoopContext<'a>>,
     /// Symbols that are captured by an inner function and must live in upvalue cells.
-    captured_symbols: FxHashSet<SymbolId>,
-    /// Top-level immutable function declarations (`SymbolId -> proto_id`) eligible
-    /// for direct `CallKnown` dispatch.
-    known_functions: FxHashMap<SymbolId, u32>,
-    /// Same map by name for fallback when a call identifier is unresolved or self-recursive.
-    known_functions_by_name: FxHashMap<&'a str, u32>,
+    captured_symbols: CapturedSymbols,
+    /// Whether the program contains any hoisting `var` declaration.
+    has_any_var: bool,
+    /// Number of function scopes in the semantic model (capacity hint).
+    fn_scope_count: usize,
+    /// Top-level immutable function declarations (`SymbolId` / name -> `proto_id`)
+    /// eligible for direct `CallKnown` dispatch.
+    known_functions: KnownFunctions<'a>,
     /// Top-level `const` bindings that throw TypeError on reassignment.
-    const_globals: FxHashSet<&'a str>,
+    const_globals: ConstGlobals<'a>,
     /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
     private_scopes: Vec<(String, FxHashMap<&'a str, u32>)>,
     next_private_slot: u32,
@@ -597,23 +816,28 @@ struct ModuleCompiler<'a, 's, B> {
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn new(ast: &'a Ast<'a, B>, semantic: &'s Semantic<'a>, is_module: bool) -> Self {
-        let captured_symbols = compute_captured_symbols(semantic);
+        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
+        let fn_scope_count = semantic
+            .iter_scopes()
+            .filter(|entry| entry.scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Function)
+            .count();
         Self {
             ast,
             semantic,
             strings: Vec::with_capacity(16),
-            string_map: FxHashMap::with_capacity_and_hasher(16, Default::default()),
+            string_map: FxHashMap::default(),
             constants: Vec::new(),
             const_map: FxHashMap::default(),
-            functions: Vec::new(),
+            functions: Vec::with_capacity(1 + usize::from(is_module) + fn_scope_count),
             template_sites: Vec::new(),
-            fn_stack: Vec::new(),
+            fn_stack: Vec::with_capacity((fn_scope_count + 1).min(4)),
             recycled_locals: Vec::new(),
             recycled_loops: Vec::new(),
             captured_symbols,
-            known_functions: FxHashMap::default(),
-            known_functions_by_name: FxHashMap::default(),
-            const_globals: FxHashSet::default(),
+            has_any_var,
+            fn_scope_count,
+            known_functions: KnownFunctions::new(),
+            const_globals: ConstGlobals::new(),
             private_scopes: Vec::new(),
             next_private_slot: 1,
             is_module,
@@ -638,7 +862,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && self
                 .semantic
                 .symbol_of(raw_id)
-                .is_some_and(|s| self.captured_symbols.contains(&s))
+                .is_some_and(|s| self.captured_symbols.contains(s))
     }
 
     fn push_builder(
@@ -773,32 +997,69 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         !self.const_globals.is_empty() && self.const_globals.contains(name)
     }
 
-    fn intern_str(&mut self, s: &'a str) -> u32 {
-        if let Some(&id) = self.string_map.get(s) {
-            return id;
+    #[cold]
+    #[inline(never)]
+    fn spill_string_map(&mut self) {
+        self.string_map.reserve(self.strings.len());
+        for (idx, existing) in self.strings.iter().enumerate() {
+            self.string_map
+                .insert(Cow::Owned(existing.clone()), idx as u32);
         }
-        let id = self.strings.len() as u32;
-        self.strings.push(s.to_owned());
-        self.string_map.insert(Cow::Borrowed(s), id);
-        id
+    }
+
+    fn intern_str(&mut self, s: &'a str) -> u32 {
+        if self.string_map.is_empty() {
+            for (idx, existing) in self.strings.iter().enumerate() {
+                if existing.as_str() == s {
+                    return idx as u32;
+                }
+            }
+            let id = self.strings.len() as u32;
+            self.strings.push(s.to_owned());
+            if self.strings.len() > STRING_POOL_LINEAR_THRESHOLD {
+                self.spill_string_map();
+            }
+            id
+        } else if let Some(&id) = self.string_map.get(s) {
+            id
+        } else {
+            let id = self.strings.len() as u32;
+            self.strings.push(s.to_owned());
+            self.string_map.insert(Cow::Borrowed(s), id);
+            id
+        }
     }
 
     fn intern_cow(&mut self, s: Cow<'a, str>) -> u32 {
-        if let Some(&id) = self.string_map.get(s.as_ref()) {
-            return id;
-        }
-        let id = self.strings.len() as u32;
-        match s {
-            Cow::Borrowed(b) => {
-                self.strings.push(b.to_owned());
-                self.string_map.insert(Cow::Borrowed(b), id);
+        if self.string_map.is_empty() {
+            let s_ref = s.as_ref();
+            for (idx, existing) in self.strings.iter().enumerate() {
+                if existing.as_str() == s_ref {
+                    return idx as u32;
+                }
             }
-            Cow::Owned(o) => {
-                self.strings.push(o.clone());
-                self.string_map.insert(Cow::Owned(o), id);
+            let id = self.strings.len() as u32;
+            self.strings.push(s.into_owned());
+            if self.strings.len() > STRING_POOL_LINEAR_THRESHOLD {
+                self.spill_string_map();
             }
+            id
+        } else if let Some(&id) = self.string_map.get(s.as_ref()) {
+            id
+        } else {
+            let id = self.strings.len() as u32;
+            match s {
+                Cow::Borrowed(b) => {
+                    self.strings.push(b.to_owned());
+                    self.string_map.insert(Cow::Borrowed(b), id);
+                }
+                Cow::Owned(o) => {
+                    self.strings.push(o.clone());
+                    self.string_map.insert(Cow::Owned(o), id);
+                }
+            }
+            id
         }
-        id
     }
 
     fn add_const(&mut self, val: ConstValue) -> u32 {
@@ -868,7 +1129,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
         type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
-        let mut hoisted_fns: Vec<HoistedFn<'a, B>> = Vec::new();
+        let mut hoisted_fns: Vec<HoistedFn<'a, B>> =
+            Vec::with_capacity(self.fn_scope_count.min(body_stmts.len()).min(16));
         for id in body_stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             let (func_opt, default_export_name) = match self.ast.stmt_data(stmt) {
@@ -910,8 +1172,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         .iter()
                         .all(|&r| !self.semantic.reference(r).flags.is_write());
                     if never_reassigned && !func.generator(self.ast) && !func.r#async(self.ast) {
-                        self.known_functions.insert(sym_id, proto_id);
-                        self.known_functions_by_name.insert(name, proto_id);
+                        self.known_functions.insert(sym_id, name, proto_id);
                     }
                 }
                 hoisted_fns.push((func, proto_id, name, default_export_name));
@@ -1425,22 +1686,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
         }
-        let mut hoisted_vars = Vec::new();
-        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
-        let save = self.cur().next_reg;
-        let mut undef_reg = None;
-        for (name, _) in hoisted_vars {
-            self.cur_mut().declare_local(Cow::Borrowed(name), true);
-            if self.exported_locals.contains_key(name) {
-                let reg = *undef_reg.get_or_insert_with(|| {
-                    let r = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::LoadUndef { dst: r });
-                    r
-                });
-                self.emit_live_export_sync(name, reg);
+        if self.has_any_var {
+            let mut hoisted_vars = Vec::new();
+            self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+            let save = self.cur().next_reg;
+            let mut undef_reg = None;
+            for (name, _) in hoisted_vars {
+                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                if self.exported_locals.contains_key(name) {
+                    let reg = *undef_reg.get_or_insert_with(|| {
+                        let r = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::LoadUndef { dst: r });
+                        r
+                    });
+                    self.emit_live_export_sync(name, reg);
+                }
             }
+            self.cur_mut().next_reg = save;
         }
-        self.cur_mut().next_reg = save;
     }
 
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
@@ -3315,13 +3578,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let stmts = body.body(self.ast);
 
         // Hoist inner `var` declarations (shallow/nested in blocks/ifs/loops) initialized to undefined
-        let mut hoisted_vars: Vec<(&'a str, bool)> = Vec::new();
-        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
-        for (vname, captured) in hoisted_vars {
-            if self.cur().lookup_local(vname).is_none() {
-                let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
-                if let VarStorage::LocalReg(r) = storage {
-                    self.cur_mut().emit(Instr::LoadUndef { dst: r });
+        if self.has_any_var {
+            let mut hoisted_vars: Vec<(&'a str, bool)> = Vec::new();
+            self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+            for (vname, captured) in hoisted_vars {
+                if self.cur().lookup_local(vname).is_none() {
+                    let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
+                    if let VarStorage::LocalReg(r) = storage {
+                        self.cur_mut().emit(Instr::LoadUndef { dst: r });
+                    }
                 }
             }
         }
@@ -5615,9 +5880,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     .and_then(|rid| {
                         self.semantic
                             .reference_candidates(rid)
-                            .find_map(|sid| self.known_functions.get(&sid).copied())
+                            .find_map(|sid| self.known_functions.get_by_sym(sid))
                     })
-                    .or_else(|| self.known_functions_by_name.get(name).copied());
+                    .or_else(|| self.known_functions.get_by_name(name));
                 if let Some(proto_id) = known_proto {
                     let save = self.cur().next_reg;
                     let argc = args.len() as u16;
@@ -5981,48 +6246,114 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 }
 
+struct ScopeFnCache {
+    inline: [Option<ScopeId>; 64],
+    overflow: Vec<Option<ScopeId>>,
+}
+
+impl ScopeFnCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [None; 64],
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn resolve(&mut self, semantic: &Semantic<'_>, scope_id: ScopeId) -> ScopeId {
+        let idx = scope_id.index();
+        if idx < self.inline.len() {
+            if let Some(cached) = self.inline[idx] {
+                return cached;
+            }
+            let res = self.compute(semantic, scope_id);
+            self.inline[idx] = Some(res);
+            res
+        } else {
+            let off = idx - self.inline.len();
+            if let Some(&Some(cached)) = self.overflow.get(off) {
+                return cached;
+            }
+            let res = self.compute(semantic, scope_id);
+            if off >= self.overflow.len() {
+                self.overflow.resize(off + 1, None);
+            }
+            self.overflow[off] = Some(res);
+            res
+        }
+    }
+
+    fn compute(&self, semantic: &Semantic<'_>, mut scope_id: ScopeId) -> ScopeId {
+        loop {
+            let idx = scope_id.index();
+            if idx < self.inline.len() {
+                if let Some(cached) = self.inline[idx] {
+                    return cached;
+                }
+            } else if let Some(&Some(cached)) = self.overflow.get(idx - self.inline.len()) {
+                return cached;
+            }
+            let scope = semantic.scope(scope_id);
+            if scope.kind.is_hoist_target()
+                || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
+            {
+                return scope_id;
+            }
+            match scope.parent {
+                Some(parent) => scope_id = parent,
+                None => return scope_id,
+            }
+        }
+    }
+}
+
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol
-/// referenced across a function boundary so non-captured locals stay in flat registers.
-fn compute_captured_symbols(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    let mut captured = FxHashSet::default();
+/// referenced across a function boundary so non-captured locals stay in flat
+/// registers, and reports whether the program contains any hoisting `var`
+/// declaration.
+fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols, bool) {
+    let mut captured = CapturedSymbols::new();
+    let mut has_any_var = false;
+    let mut scope_cache = ScopeFnCache::new();
+
     for entry in semantic.iter_symbols() {
+        let flags = entry.symbol.flags;
+        if flags.is_hoisting_var() {
+            has_any_var = true;
+        }
         let sym_id = entry.id;
         let uses = semantic.uses(sym_id);
         if uses.is_empty() {
             continue;
         }
         let decl_scope = semantic.scope_of_symbol(sym_id);
+        if !is_module
+            && decl_scope == ScopeId::ROOT
+            && ((flags.contains(SymbolFlags::FUNCTION)
+                && !flags.contains(SymbolFlags::FUNCTION_SCOPED_VAR))
+                || flags.contains(SymbolFlags::CLASS)
+                || flags.contains(SymbolFlags::BLOCK_SCOPED_VAR))
+        {
+            // Top-level script `function`, `class`, `let`, and `const` declarations
+            // always bind to globals (`SetGlobal`), never to local upvalue cells.
+            continue;
+        }
         let mut decl_fn = None;
         for &ref_id in uses {
             let ref_scope = semantic.reference(ref_id).scope;
             if ref_scope == decl_scope {
                 continue;
             }
-            let dfn =
-                *decl_fn.get_or_insert_with(|| enclosing_function_scope(semantic, decl_scope));
-            let ref_fn = enclosing_function_scope(semantic, ref_scope);
+            let dfn = *decl_fn.get_or_insert_with(|| scope_cache.resolve(semantic, decl_scope));
+            let ref_fn = scope_cache.resolve(semantic, ref_scope);
             if ref_fn != dfn {
                 captured.insert(sym_id);
                 break;
             }
         }
     }
-    captured
-}
-
-fn enclosing_function_scope(semantic: &Semantic<'_>, mut scope_id: ScopeId) -> ScopeId {
-    loop {
-        let scope = semantic.scope(scope_id);
-        if scope.kind.is_hoist_target()
-            || scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Class
-        {
-            return scope_id;
-        }
-        match scope.parent {
-            Some(parent) => scope_id = parent,
-            None => return scope_id,
-        }
-    }
+    (captured, has_any_var)
 }
 
 #[cfg(test)]
@@ -6049,5 +6380,181 @@ mod tests {
     fn parser_allocator_handles_reentrant_compilation() {
         let outer = with_parser_allocator(|_| compile_source("1 + 2;", "nested.js").unwrap());
         assert_eq!(outer.functions.len(), 1);
+    }
+
+    #[test]
+    fn string_pool_deduplicates_across_linear_and_spilled_modes() {
+        fn compile(src: &str) -> CompiledModule {
+            compile_source(src, "strings.js").unwrap()
+        }
+        fn has_unique_strings(module: &CompiledModule) -> bool {
+            let unique: FxHashSet<&str> = module.strings.iter().map(String::as_str).collect();
+            unique.len() == module.strings.len()
+        }
+        fn many_strings_src(count: usize) -> String {
+            let mut src = String::from("const o = {");
+            for i in 0..count {
+                src.push_str(&format!("k{i}: 'v{i}', "));
+            }
+            src.push_str("};\no.k0 + o.k27 + 'v0' + 'v27';");
+            src
+        }
+
+        let small = compile("const a = 's0'; const b = 's1'; const c = 's0';");
+        assert!(has_unique_strings(&small));
+        assert_eq!(
+            small.strings.iter().filter(|s| s.as_str() == "s0").count(),
+            1
+        );
+
+        let spilled = compile(&many_strings_src(28));
+        assert!(spilled.strings.len() > STRING_POOL_LINEAR_THRESHOLD);
+        assert!(has_unique_strings(&spilled));
+        assert_eq!(
+            spilled
+                .strings
+                .iter()
+                .filter(|s| s.as_str() == "k0")
+                .count(),
+            1
+        );
+        assert_eq!(
+            spilled
+                .strings
+                .iter()
+                .filter(|s| s.as_str() == "v27")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn known_functions_and_const_globals_spill_past_inline_limit() {
+        fn compile(src: &str) -> CompiledModule {
+            compile_source(src, "spill.js").unwrap()
+        }
+        fn many_fns_src(count: usize) -> String {
+            let mut src = String::new();
+            for i in 0..count {
+                src.push_str(&format!("function f{i}() {{ return {i}; }}\n"));
+            }
+            src.push_str(&format!("f0() + f{}();", count - 1));
+            src
+        }
+        fn many_consts_src(count: usize) -> String {
+            let mut src = String::new();
+            for i in 0..count {
+                src.push_str(&format!("const c{i} = {i};\n"));
+            }
+            src.push_str(&format!("c0 = 1;\nc{} = 2;", count - 1));
+            src
+        }
+
+        let fns_mod = compile(&many_fns_src(20));
+        assert!(
+            fns_mod.functions[0]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::CallKnown { proto_id: 1, .. }))
+        );
+        assert!(
+            fns_mod.functions[0]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::CallKnown { proto_id: 20, .. }))
+        );
+
+        let dup_mod = compile("function dup() { return 1; }\nfunction dup() { return 2; }\ndup();");
+        assert!(
+            dup_mod.functions[0]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::CallKnown { proto_id: 2, .. }))
+        );
+
+        let consts_mod = compile(&many_consts_src(20));
+        let throws = consts_mod.functions[0]
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::ThrowTypeError { .. }))
+            .count();
+        assert_eq!(throws, 2);
+    }
+
+    #[test]
+    fn var_hoisting_across_nested_constructs() {
+        fn compile(src: &str) -> CompiledModule {
+            compile_source(src, "var_hoist.js").unwrap()
+        }
+        fn has_get_global(proto: &FunctionProto) -> bool {
+            proto
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::GetGlobal { .. }))
+        }
+
+        let block_var = compile("function f() { const r = x; { var x = 1; } return r; }");
+        assert!(!has_get_global(&block_var.functions[1]));
+
+        let for_var =
+            compile("function f() { const r = i; for (var i = 0; i < 1; i++) {} return r; }");
+        assert!(!has_get_global(&for_var.functions[1]));
+
+        let destruct_var =
+            compile("function f() { const r = a + b; var [a, { b }] = [1, { b: 2 }]; return r; }");
+        assert!(!has_get_global(&destruct_var.functions[1]));
+
+        let catch_var = compile("function f() { try {} catch (e) { var e = 1; } return e; }");
+        assert!(!has_get_global(&catch_var.functions[1]));
+
+        let esm_var = compile_module_source("export { x };\n{ var x = 1; }", "hoist.mjs").unwrap();
+        assert!(esm_var.functions[0].num_local_cells >= 1);
+        assert!(
+            esm_var.functions[0]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::ExportBinding { .. }))
+        );
+    }
+
+    #[test]
+    fn script_top_level_and_block_closure_captures() {
+        fn compile(src: &str) -> CompiledModule {
+            compile_source(src, "captures.js").unwrap()
+        }
+        fn overflow_capture_src() -> String {
+            let mut src = String::from("function outer() {\n");
+            for i in 0..70 {
+                src.push_str(&format!("{{ let d{i} = {i}; }}\n"));
+            }
+            src.push_str("let tail = 1;\nreturn () => tail;\n}");
+            src
+        }
+
+        let top_lexical = compile("let a = 1; const b = 2;\nfunction f() { return a + b; }");
+        assert_eq!(top_lexical.functions[0].num_local_cells, 0);
+        assert!(top_lexical.functions[1].upvalues.is_empty());
+        assert!(
+            top_lexical.functions[1]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::GetGlobal { .. }))
+        );
+
+        let block_using = compile("{ using r = null; const f = () => r; }");
+        assert!(block_using.functions[0].num_local_cells >= 1);
+        assert_eq!(block_using.functions[1].upvalues.len(), 1);
+
+        let block_lexical = compile("{ let a = 1; const b = 2; const f = () => a + b; }");
+        assert_eq!(block_lexical.functions[0].num_local_cells, 2);
+        assert_eq!(block_lexical.functions[1].upvalues.len(), 2);
+
+        let block_var = compile("{ var x = 1; const f = () => x; }");
+        assert_eq!(block_var.functions[0].num_local_cells, 1);
+        assert_eq!(block_var.functions[1].upvalues.len(), 1);
+
+        let overflow = compile(&overflow_capture_src());
+        assert!(overflow.functions[1].num_local_cells >= 1);
+        assert_eq!(overflow.functions[2].upvalues.len(), 1);
     }
 }
