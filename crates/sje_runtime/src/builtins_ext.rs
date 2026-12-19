@@ -2,7 +2,7 @@
 //! - Full `Date` constructor, UTC/local calendar getters/setters, ISO/UTC formatting, `Date.parse`/`Date.UTC`
 //! - Extended `Math` (`acosh`/`asinh`/`atanh`/`cosh`/`sinh`/`tanh`/`expm1`/`log1p`/`f16round`/`sumPrecise`)
 //! - Extended `Array` (`flatMap`, `copyWithin`, `findLast`, `findLastIndex`, `toReversed`, `toSorted`, `toSpliced`, `with`, `Array.fromAsync`)
-//! - Extended `String` (`String.raw`, `isWellFormed`, `toWellFormed`, `normalize`, `localeCompare`, `valueOf`, `trimLeft`/`trimRight`, `substr`)
+//! - Extended `String` (`String.raw`, `isWellFormed`, `toWellFormed`, `normalize`, `localeCompare`, `valueOf`)
 //! - Extended `Number`/`Boolean`, `Map.groupBy`, `Map.prototype.{getOrInsert,getOrInsertComputed}`, ES2025 `Set` methods
 //! - `Error` and NativeError constructors with `{ cause }`, `Error.isError`, global URI functions, `Function.prototype.{bind,toString}`, `JSON.rawJSON`/`JSON.isRawJSON`, reviver/replacer
 
@@ -94,7 +94,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 type DateParts = (i64, u32, u32, u32, u32, u32, u32, u32);
 
-fn decompose_ms(ms: f64) -> Option<DateParts> {
+pub(crate) fn decompose_ms(ms: f64) -> Option<DateParts> {
     if !ms.is_finite() {
         return None;
     }
@@ -112,7 +112,15 @@ fn decompose_ms(ms: f64) -> Option<DateParts> {
     Some((year, month, day, weekday, hour, min, sec, msec))
 }
 
-fn make_date_ms(year: f64, month: f64, day: f64, hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+pub(crate) fn make_date_ms(
+    year: f64,
+    month: f64,
+    day: f64,
+    hour: f64,
+    min: f64,
+    sec: f64,
+    ms: f64,
+) -> f64 {
     if !year.is_finite()
         || !month.is_finite()
         || !day.is_finite()
@@ -337,7 +345,7 @@ fn install_full_date(heap: &mut Heap) {
     heap.set_global("Date", JsValue::from_obj_id(ctor));
 }
 
-fn require_date(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, f64)> {
+pub(crate) fn require_date(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, f64)> {
     let Some(oid) = this_val.as_obj_id() else {
         return Err(JsError::type_error("Date method requires a Date receiver"));
     };
@@ -1022,18 +1030,6 @@ fn install_extended_array(heap: &mut Heap) {
     }
 }
 
-fn clamp_idx(n: f64, len: usize) -> usize {
-    if n.is_nan() {
-        return 0;
-    }
-    let t = n.trunc();
-    if t < 0.0 {
-        (len as f64 + t).max(0.0) as usize
-    } else {
-        (t as usize).min(len)
-    }
-}
-
 fn array_from_async(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -1323,17 +1319,6 @@ fn install_extended_string(heap: &mut Heap) {
         ("valueOf", 0, |h, inv, t, _| {
             Ok(JsValue::from_str_id(h.to_string_checked(inv, t)?))
         }),
-        ("trimLeft", 0, |h, inv, t, _| {
-            let sid = h.to_string_checked(inv, t)?;
-            let s = h.get_str(sid).trim_start().to_owned();
-            Ok(JsValue::from_str_id(h.alloc_string(s)))
-        }),
-        ("trimRight", 0, |h, inv, t, _| {
-            let sid = h.to_string_checked(inv, t)?;
-            let s = h.get_str(sid).trim_end().to_owned();
-            Ok(JsValue::from_str_id(h.alloc_string(s)))
-        }),
-        ("substr", 2, string_substr),
     ];
     for &(name, arity, f) in extra {
         let fid = install_method(heap, proto, name, arity, f);
@@ -1344,34 +1329,6 @@ fn install_extended_string(heap: &mut Heap) {
     if let Some(str_ctor) = heap.get_global(k_str).and_then(JsValue::as_obj_id) {
         install_method(heap, str_ctor, "raw", 1, string_raw);
     }
-}
-
-fn string_substr(
-    h: &mut Heap,
-    inv: &mut dyn JsInvoker,
-    t: JsValue,
-    a: &[JsValue],
-) -> JsResult<JsValue> {
-    let sid = h.to_string_checked(inv, t)?;
-    let chars: Vec<char> = h.get_str(sid).chars().collect();
-    let len = chars.len();
-    let start = clamp_idx(
-        h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
-        len,
-    );
-    let count = match a.get(1).copied() {
-        Some(v) if !v.is_undefined() => {
-            let n = h.to_number_checked(inv, v)?;
-            if n.is_nan() || n <= 0.0 {
-                0
-            } else {
-                (n.trunc() as usize).min(len - start)
-            }
-        }
-        _ => len - start,
-    };
-    let out: String = chars[start..start + count].iter().collect();
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
 }
 
 fn string_raw(
@@ -2174,14 +2131,12 @@ fn set_is_disjoint_from(
 fn install_extended_errors_and_uri(heap: &mut Heap) {
     install_error_constructors(heap);
 
-    // Global URI & escape/unescape functions
+    // Global URI functions
     let globals: &[(&str, u16, NativeFn)] = &[
         ("encodeURI", 1, global_encode_uri),
         ("decodeURI", 1, global_decode_uri),
         ("encodeURIComponent", 1, global_encode_uri_component),
         ("decodeURIComponent", 1, global_decode_uri_component),
-        ("escape", 1, global_escape),
-        ("unescape", 1, global_unescape),
     ];
     for &(name, arity, f) in globals {
         let id = heap.register_native_fn(name, arity, f);
@@ -2590,64 +2545,6 @@ fn global_decode_uri_component(
 ) -> JsResult<JsValue> {
     let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let out = decode_uri_impl(h.get_str(sid), false)?;
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
-}
-fn global_escape(
-    h: &mut Heap,
-    inv: &mut dyn JsInvoker,
-    _: JsValue,
-    a: &[JsValue],
-) -> JsResult<JsValue> {
-    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let s = h.get_str(sid).to_owned();
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let code = ch as u32;
-        if ch.is_ascii_alphanumeric() || matches!(ch, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
-            out.push(ch);
-        } else if code < 256 {
-            out.push_str(&format!("%{code:02X}"));
-        } else {
-            out.push_str(&format!("%u{code:04X}"));
-        }
-    }
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
-}
-fn global_unescape(
-    h: &mut Heap,
-    inv: &mut dyn JsInvoker,
-    _: JsValue,
-    a: &[JsValue],
-) -> JsResult<JsValue> {
-    let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let s = h.get_str(sid).to_owned();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 5 < bytes.len()
-                && bytes[i + 1] == b'u'
-                && let Ok(code) = u32::from_str_radix(&s[i + 2..i + 6], 16)
-                && let Some(ch) = char::from_u32(code)
-            {
-                out.push(ch);
-                i += 6;
-                continue;
-            }
-            if i + 2 < bytes.len()
-                && let Ok(code) = u32::from_str_radix(&s[i + 1..i + 3], 16)
-                && let Some(ch) = char::from_u32(code)
-            {
-                out.push(ch);
-                i += 3;
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
     Ok(JsValue::from_str_id(h.alloc_string(out)))
 }
 

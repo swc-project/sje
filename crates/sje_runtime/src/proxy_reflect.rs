@@ -1198,6 +1198,10 @@ impl Heap {
         if obj.prototype == new_proto {
             return Ok(true);
         }
+        // %Object.prototype% is an immutable prototype exotic object.
+        if oid == self.protos.object_proto {
+            return Ok(false);
+        }
         if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Ok(false);
         }
