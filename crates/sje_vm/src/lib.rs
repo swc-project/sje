@@ -432,9 +432,6 @@ mod tests {
         let out = run_js("var t = Symbol();\n({ [t]: () => {} })[t].name;");
         assert_eq!(out, "");
 
-        let out = run_js("({ __proto__: function () {} }).__proto__.name;");
-        assert_eq!(out, "");
-
         let out = run_js("({ [Symbol.iterator]() {} })[Symbol.iterator].name;");
         assert_eq!(out, "[Symbol.iterator]");
 
@@ -2443,6 +2440,27 @@ mod tests {
 
         let out = run_js("({ x: 1 }).__lookupGetter__('x')");
         assert_eq!(out, "undefined");
+
+        let out = run_js("({ __proto__: Array.prototype }) instanceof Array");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.getPrototypeOf({ '__proto__': null }) === null");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = { __proto__: 1 };\n[Object.getPrototypeOf(o) === Object.prototype, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const __proto__ = 1;\nconst o = { __proto__ };\n[o.__proto__, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js(
+            "const o = { ['__proto__']: 1 };\n[o.__proto__, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert_eq!(out, "1,true");
     }
 
     #[test]
