@@ -5,13 +5,6 @@ mod value;
 
 pub use value::*;
 
-/// Name of the global binding that holds the intrinsic `%eval%` function.
-///
-/// The name is not an identifier, so JavaScript code cannot read or change the binding, and
-/// it is not a property of the global object. Compiled code compares a callee with this
-/// binding to find out if a call to `eval` is a direct eval.
-pub const INTRINSIC_EVAL_BINDING: &str = "%eval%";
-
 #[cfg(test)]
 mod tests {
     use super::*;

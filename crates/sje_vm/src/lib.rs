@@ -3794,6 +3794,62 @@ mod tests {
         assert_eq!(out, "TypeError: boom");
     }
 
+    #[test]
+    fn direct_eval_early_errors() {
+        fn error_name(src: &str) -> String {
+            run_js(&format!("try {{ {src} 'none'; }} catch (e) {{ e.name; }}"))
+        }
+
+        assert_eq!(
+            error_name("function f(p = eval('var arguments')) {} f();"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            error_name("function f(p = eval('var p')) {} f();"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            error_name("function f() { let x; { eval('var x'); } } f();"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            error_name("function f() { let x; eval('let x;'); } f();"),
+            "none"
+        );
+
+        assert_eq!(
+            error_name("try { null.x; } catch (e) { eval('var e'); }"),
+            "none"
+        );
+
+        assert_eq!(
+            error_name("(function () { 'use strict'; eval('var public;'); })();"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            error_name("(function () { eval('var public;'); })();"),
+            "none"
+        );
+
+        assert_eq!(
+            error_name("class C { x = eval('arguments'); } new C();"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            error_name("const e = eval; (function () { let x; e('var x'); })();"),
+            "none"
+        );
+
+        let out =
+            run_js("function f(a) { return eval('1 + 2'); } [f(1), eval(3), eval()].join(',');");
+        assert_eq!(out, "3,3,");
+    }
+
     fn run_esm_with_gc(
         entry_src: &str,
         modules: &[(&str, &str)],
