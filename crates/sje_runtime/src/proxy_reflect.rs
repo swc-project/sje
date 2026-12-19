@@ -522,6 +522,45 @@ impl Heap {
         None
     }
 
+    /// Returns the attributes of the own property `key` of any object `target`, as
+    /// its `[[GetOwnProperty]]` internal method reports them. A `Proxy` runs its
+    /// `getOwnPropertyDescriptor` trap. Returns `None` for a primitive `target`.
+    ///
+    /// The accessor functions in the result are not rooted.
+    pub(crate) fn get_own_prop_attrs_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+    ) -> JsResult<Option<PropAttrs>> {
+        let Some(oid) = target.as_obj_id() else {
+            return Ok(self.get_own_prop_attrs_val(target, key));
+        };
+        if !self.is_proxy_obj(oid) {
+            return Ok(self.get_own_prop_attrs(oid, key));
+        }
+        let desc = self.proxy_get_own_property_descriptor(invoker, oid, key)?;
+        if desc.is_undefined() {
+            return Ok(None);
+        }
+        let desc = self.to_property_descriptor(invoker, desc)?;
+        let kind = if desc.get.is_some() || desc.set.is_some() {
+            PropKind::Accessor {
+                get: desc.get.unwrap_or(JsValue::UNDEFINED),
+                set: desc.set.unwrap_or(JsValue::UNDEFINED),
+            }
+        } else {
+            PropKind::Data {
+                writable: desc.writable.unwrap_or(false),
+            }
+        };
+        Ok(Some(PropAttrs {
+            kind,
+            enumerable: desc.enumerable.unwrap_or(false),
+            configurable: desc.configurable.unwrap_or(false),
+        }))
+    }
+
     /// Returns whether `key` names the built-in `prototype` own property of the
     /// closure `fid`, which is backed by the closure's prototype slot. Arrow functions
     /// have no `prototype` property, so on them `key` is an ordinary property.
@@ -1558,7 +1597,7 @@ impl Heap {
                 if s == self.well_known.length {
                     let arr = self.get_array(aid);
                     let len = arr.elements.len();
-                    let writable = arr.length_writable;
+                    let writable = arr.length_writable && !arr.frozen;
                     return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
                         JsValue::from_number(len as f64),
                         writable,

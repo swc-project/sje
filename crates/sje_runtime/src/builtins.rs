@@ -3532,36 +3532,20 @@ fn object_from_entries(
 
 fn object_has_own(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(JsError::type_error(
+            "Cannot convert undefined or null to object",
+        ));
+    }
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    let has = if let Some(oid) = target.as_obj_id() {
-        match pkey {
-            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
-            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        match pkey {
-            PropKey::Str(s) => {
-                s == heap.well_known.length
-                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
-                        .is_some_and(|i| i < heap.get_array(aid).elements.len())
-                    || heap
-                        .get_array(aid)
-                        .extra_props
-                        .is_some_and(|e| heap.has_own_object_prop(e, s))
-            }
-            PropKey::Sym(sym) => heap
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
-        }
-    } else {
-        false
-    };
+    let has = heap
+        .get_own_prop_attrs_invoker(invoker, target, pkey)?
+        .is_some();
     Ok(JsValue::from_bool(has))
 }
 
@@ -3738,13 +3722,12 @@ fn object_get_own_property_descriptor(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    if let Some(oid) = target.as_obj_id() {
+    if let Some(oid) = target.as_obj_id()
+        && !heap.is_proxy_obj(oid)
+    {
         return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
     }
-    if is_function_value(target) {
-        return heap.get_own_property_descriptor_val(invoker, target, pkey);
-    }
-    Ok(JsValue::UNDEFINED)
+    heap.get_own_property_descriptor_val(invoker, target, pkey)
 }
 
 fn object_get_own_property_descriptors(
@@ -4103,21 +4086,14 @@ fn object_set_prototype_of(
 
 fn object_proto_has_own(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = match this_val.as_obj_id() {
-        Some(oid) => match pkey {
-            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
-            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
-        },
-        None if is_function_value(this_val) => {
-            heap.get_own_prop_attrs_val(this_val, pkey).is_some()
-        }
-        None => false,
-    };
+    let has = heap
+        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
+        .is_some();
     Ok(JsValue::from_bool(has))
 }
 
@@ -4146,17 +4122,19 @@ fn object_proto_is_prototype_of(
 
 fn object_proto_property_is_enumerable(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let res = match this_val.as_obj_id() {
-        Some(oid) => heap.get_own_prop_attrs(oid, pkey),
-        None if is_function_value(this_val) => heap.get_own_prop_attrs_val(this_val, pkey),
-        None => None,
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.prototype.propertyIsEnumerable called on null or undefined",
+        ));
     }
-    .is_some_and(|a| a.enumerable);
+    let res = heap
+        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
+        .is_some_and(|a| a.enumerable);
     Ok(JsValue::from_bool(res))
 }
 

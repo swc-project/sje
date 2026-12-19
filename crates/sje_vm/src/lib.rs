@@ -4635,6 +4635,37 @@ mod tests {
     }
 
     #[test]
+    fn object_own_property_reflection() {
+        let out = run_js(
+            "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js(
+            "const a = [1];\n[a.propertyIsEnumerable('0'), a.propertyIsEnumerable('length')].join(',');",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor([7], '0');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "7,true,true,true");
+
+        let out = run_js(
+            "const m = new Map(); m.k = 1;\n[m.hasOwnProperty('k'), Object.hasOwn(function () {}, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { getOwnPropertyDescriptor() { return { value: 1, configurable: true }; } });\n[p.hasOwnProperty('x'), p.propertyIsEnumerable('x'), Object.hasOwn(p, 'x'), Object.getOwnPropertyDescriptor(p, 'x').value].join(',');",
+        );
+        assert_eq!(out, "true,false,true,1");
+
+        let out = run_js_err_name("Object.hasOwn(undefined, 'x');");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn proxy_and_reflect() {
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
