@@ -705,8 +705,8 @@ impl Heap {
                 if self.is_builtin_closure_prototype(fid, s) {
                     return Err(JsError::type_error("Cannot redefine property: prototype"));
                 }
-                if self.is_builtin_fn_name(target, s) {
-                    self.materialize_builtin_fn_name(target);
+                if self.is_builtin_fn_prop(target, s) {
+                    self.materialize_builtin_fn_prop(target, s);
                 }
             }
             match self.get_closure(fid).extra_props {
