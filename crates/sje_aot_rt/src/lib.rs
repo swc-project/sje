@@ -14,10 +14,11 @@ use sje_runtime::{
     JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::Vm;
+use sje_vm::{NO_PURE_CTOR, Vm};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
+    run_linked_module_with_limits,
 };
 
 /// Maximum fixed parameter count for direct-register native ABI.
@@ -26,6 +27,14 @@ pub const MAX_DIRECT_ARITY: u16 = 4;
 /// Sentinel returned by native code and helpers to signal a pending exception
 /// stored in [`AotContext::last_error`].
 pub const EXCEPTION_SENTINEL: u64 = JsValue::EMPTY.raw_bits();
+
+/// Sentinel returned by `sje_rt_array_push_one` when the fast path cannot
+/// handle the push and the caller must spill GC roots and fall back to
+/// `sje_rt_call_method_1`.
+///
+/// A successful push returns `box_usize(len)` with `len >= 1`, which is either
+/// an `INT_TAG`-tagged `i32 >= 1` or an IEEE-754 `f64 >= 2^31`, never `0u64`.
+pub const ARRAY_PUSH_MISS_SENTINEL: u64 = 0;
 
 /// Maximum conservative native stack bytes allowed for helper-dispatched calls
 /// before falling back to [`Vm`] so deep or wide-frame JavaScript recursion
@@ -42,16 +51,28 @@ const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
 
-/// Compiled native entry point, declared fixed parameter count, and conservative
-/// maximum native stack bytes required by the function and any direct native
-/// `CallKnown` chain reachable from it.
+/// Compiled native entry point, declared fixed parameter count, upvalue flag,
+/// and conservative maximum native stack bytes required by the function and any
+/// direct native `CallKnown` chain reachable from it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFnEntry {
     pub ptr: *const u8,
     pub arity: u16,
+    /// Non-zero when the compiled function captures upvalues and takes a
+    /// trailing `*const u32` pointer to the closure's upvalue ID table.
+    pub has_upvalues: u8,
     pub stack_bytes: u32,
 }
+
+const _: () = {
+    let ptr = core::mem::size_of::<usize>();
+    assert!(core::mem::size_of::<NativeFnEntry>() == ptr + 8);
+    assert!(core::mem::offset_of!(NativeFnEntry, ptr) == 0);
+    assert!(core::mem::offset_of!(NativeFnEntry, arity) == ptr);
+    assert!(core::mem::offset_of!(NativeFnEntry, has_upvalues) == ptr + 2);
+    assert!(core::mem::offset_of!(NativeFnEntry, stack_bytes) == ptr + 4);
+};
 
 #[repr(C)]
 struct SingleNativeRoot {
@@ -59,9 +80,18 @@ struct SingleNativeRoot {
     value: u64,
 }
 
+#[repr(C)]
+struct PairNativeRoot {
+    header: NativeRootFrame,
+    values: [u64; 2],
+}
+
 const _: () = {
     assert!(
         core::mem::offset_of!(SingleNativeRoot, value) == core::mem::size_of::<NativeRootFrame>()
+    );
+    assert!(
+        core::mem::offset_of!(PairNativeRoot, values) == core::mem::size_of::<NativeRootFrame>()
     );
 };
 
@@ -112,8 +142,8 @@ const _: () = {
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
 /// `consts_ptr`, `fast_arrays_ptr`, `fast_objects_ptr`, `ics_ptrs`,
-/// `native_roots_head`, `alloc_since_gc_ptr`, and `gc_threshold_ptr` directly
-/// at constant byte offsets from `ctx`.
+/// `native_roots_head`, `alloc_since_gc_ptr`, `gc_threshold_ptr`, and
+/// `upvalues_ptr` directly at constant byte offsets from `ctx`.
 #[repr(C)]
 pub struct AotContext {
     /// Offset 0 * ptr_bytes
@@ -136,6 +166,8 @@ pub struct AotContext {
     pub alloc_since_gc_ptr: *const usize,
     /// Offset 9 * ptr_bytes: pointer to `Heap::gc_threshold`.
     pub gc_threshold_ptr: *const usize,
+    /// Offset 10 * ptr_bytes: base pointer to `Heap::upvalues` (`UpvalueCell` = `u64`).
+    pub upvalues_ptr: *mut u64,
     pub last_error: Option<JsError>,
     pub native_fns_ptr: *const NativeFnEntry,
     pub native_fns_len: usize,
@@ -154,16 +186,17 @@ impl AotContext {
     }
 
     /// Synchronizes cached slab and prepared-module base pointers after any
-    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`, or
-    /// `Vm::prepared` (for example via `eval` or `Function`).
+    /// operation that may grow `Heap::fast_arrays`, `Heap::fast_objects`,
+    /// `Heap::upvalues`, or `Vm::prepared` (for example via `eval` or `Function`).
     #[inline(always)]
     pub(crate) unsafe fn refresh_views(&mut self) {
-        let heap = unsafe { &*self.heap };
+        let heap = unsafe { &mut *self.heap };
         let vm = unsafe { &*self.vm };
-        self.consts_ptr = vm.prepared.consts.as_ptr() as *const u64;
-        self.str_ids_ptr = vm.prepared.str_ids.as_ptr() as *const u32;
+        self.consts_ptr = vm.prepared().consts().as_ptr() as *const u64;
+        self.str_ids_ptr = vm.prepared().str_ids().as_ptr() as *const u32;
         self.fast_arrays_ptr = heap.fast_arrays.as_ptr();
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
+        self.upvalues_ptr = heap.upvalues.as_mut_ptr() as *mut u64;
     }
 
     #[inline(always)]
@@ -229,8 +262,13 @@ define_runtime_symbols!(
     sje_rt_get_global,
     sje_rt_set_global,
     sje_rt_new_object,
+    sje_rt_new_object_lit_1,
+    sje_rt_new_object_lit_2,
+    sje_rt_new_object_lit_3,
+    sje_rt_new_object_lit_4,
     sje_rt_new_array,
     sje_rt_array_push,
+    sje_rt_array_push_one,
     sje_rt_local_buf_grow,
     sje_rt_local_buf_free,
     sje_rt_array_spread,
@@ -248,6 +286,7 @@ define_runtime_symbols!(
     sje_rt_make_closure,
     sje_rt_call,
     sje_rt_call_method,
+    sje_rt_call_method_1,
     sje_rt_call_known,
     sje_rt_call_spread,
     sje_rt_construct,
@@ -284,12 +323,25 @@ unsafe fn args_slice<'a>(args_ptr: *const u64, argc: u32) -> &'a [JsValue] {
 #[inline(never)]
 unsafe fn sje_rt_add_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64 {
     unsafe {
-        let heap = (*ctx).heap();
-        let vm = (*ctx).vm();
-        let res = heap.add_checked(vm, va, vb);
-        if va.is_object_like() || vb.is_object_like() {
+        let res = if va.is_object_like() || vb.is_object_like() {
+            let head = (*ctx).native_roots_head;
+            let prev = *head;
+            let root = PairNativeRoot {
+                header: NativeRootFrame { prev, len: 2 },
+                values: [va.raw_bits(), vb.raw_bits()],
+            };
+            *head = (&raw const root).cast::<NativeRootFrame>();
+            let _guard = NativeRootGuard { head, prev };
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
+            let res = heap.add_checked(vm, va, vb);
             (*ctx).refresh_views();
-        }
+            res
+        } else {
+            let heap = (*ctx).heap();
+            let vm = (*ctx).vm();
+            heap.add_checked(vm, va, vb)
+        };
         (*ctx).finish(res)
     }
 }
@@ -662,10 +714,10 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let key = vm.prepared.str_ids[idx];
+        let key = vm.prepared().str_ids()[idx];
         match heap.get_global(key) {
             Some(val) => {
-                vm.prepared.global_cache[idx] = (ver, val);
+                vm.global_cache_mut()[idx] = (ver, val);
                 val.raw_bits()
             }
             None => {
@@ -686,7 +738,7 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
         let vm = (*ctx).vm();
         let idx = name_idx as usize;
         let ver = heap.globals_version;
-        let entry = vm.prepared.global_cache[idx];
+        let entry = vm.prepared().global_cache()[idx];
         if entry.0 == ver {
             return entry.1.raw_bits();
         }
@@ -707,6 +759,80 @@ unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let id = heap.alloc_object_with_capacity(cap as usize);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_1(ctx: *mut AotContext, k0: u32, v0: u64) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add(k0 as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0], [v(v0)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_2(
+    ctx: *mut AotContext,
+    k01: u64,
+    v0: u64,
+    v1: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1], [v(v0), v(v1)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_3(
+    ctx: *mut AotContext,
+    k01: u64,
+    k2: u32,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let s2 = StrId(*str_ids.add(k2 as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1, s2], [v(v0), v(v1), v(v2)]);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        JsValue::from_obj_id(id).raw_bits()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_new_object_lit_4(
+    ctx: *mut AotContext,
+    k01: u64,
+    k23: u64,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+) -> u64 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
+        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let s2 = StrId(*str_ids.add((k23 as u32) as usize));
+        let s3 = StrId(*str_ids.add((k23 >> 32) as usize));
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_inline_lit([s0, s1, s2, s3], [v(v0), v(v1), v(v2), v(v3)]);
         (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
         JsValue::from_obj_id(id).raw_bits()
     }
@@ -840,10 +966,11 @@ unsafe fn sje_rt_get_prop_slow(
             let mut ic = ShapeIc::new();
             let res = heap.get_property_ic_invoker(vm, recv, key, &mut ic);
             if res.is_ok() {
+                let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
-                    vm.prepared.ics[pid][ic_i] = ic;
+                    ics[ic_i] = ic;
                 }
-                vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
+                vm_ics[ic_i].update_read(heap, oid, key, &ic);
             }
             (*ctx).refresh_views();
             return (*ctx).finish(res);
@@ -867,7 +994,7 @@ unsafe extern "C" fn sje_rt_get_prop(
         let heap = (*ctx).heap();
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
-            if let Some(val) = vm.prepared.vm_ics[proto_id as usize][ic_idx as usize]
+            if let Some(val) = vm.prepared().vm_ics(proto_id as usize)[ic_idx as usize]
                 .get_proto_prop_fast(heap, oid)
             {
                 return val.raw_bits();
@@ -913,11 +1040,12 @@ unsafe fn sje_rt_set_prop_slow(
                 .set_property_ic_invoker(vm, target, key, value, &mut ic)
                 .map(|()| JsValue::UNDEFINED);
             if res.is_ok() {
+                let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
-                    vm.prepared.ics[pid][ic_i] = ic;
+                    ics[ic_i] = ic;
                 }
                 if let Some(from_shape) = pre_state {
-                    vm.prepared.vm_ics[pid][ic_i].update_write(heap, oid, from_shape, key, &ic);
+                    vm_ics[ic_i].update_write(heap, oid, from_shape, key, &ic);
                 }
             }
             (*ctx).refresh_views();
@@ -946,7 +1074,7 @@ unsafe extern "C" fn sje_rt_set_prop(
         if let Some(oid) = target.as_obj_id() {
             let heap = (*ctx).heap();
             let vm = (*ctx).vm();
-            if vm.prepared.vm_ics[proto_id as usize][ic_idx as usize]
+            if vm.vm_ics_mut(proto_id as usize)[ic_idx as usize]
                 .set_transition_prop_fast(heap, oid, value)
             {
                 return JsValue::UNDEFINED.raw_bits();
@@ -1109,8 +1237,8 @@ unsafe extern "C" fn sje_rt_make_closure(
 ) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
-        let child = &vm.prepared.module.functions[proto_id as usize];
-        let name = vm.prepared.str_ids[child.name_str as usize];
+        let child = &vm.prepared().module().functions[proto_id as usize];
+        let name = vm.prepared().str_ids()[child.name_str as usize];
         let arity = child.arity;
         let is_arrow = child.is_arrow;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
@@ -1139,7 +1267,7 @@ unsafe fn lookup_native_entry_from_closure(
     ctx: *mut AotContext,
     cl: &JsClosure,
 ) -> Option<NativeFnEntry> {
-    if cl.bound_this.is_some() || cl.module_exports.is_some() || !cl.upvalues.is_empty() {
+    if cl.bound_this.is_some() || cl.module_exports.is_some() {
         return None;
     }
     let idx = cl.proto_id as usize;
@@ -1148,6 +1276,9 @@ unsafe fn lookup_native_entry_from_closure(
     }
     let entry = unsafe { *(*ctx).native_fns_ptr.add(idx) };
     if entry.ptr.is_null() {
+        return None;
+    }
+    if (entry.has_upvalues != 0) != !cl.upvalues.is_empty() {
         return None;
     }
     debug_assert!(entry.arity <= MAX_DIRECT_ARITY);
@@ -1196,13 +1327,204 @@ unsafe extern "C" fn sje_rt_gc_safepoint(ctx: *mut AotContext) {
 
 /// Dispatches a verified stack- and allocation-bounded native entry point after
 /// polling the GC threshold on entry.
+///
+/// The caller must guarantee that `callee_fid` is GC-rooted for the duration of
+/// the call whenever `entry.has_upvalues != 0`.
 #[inline]
 unsafe fn invoke_native_entry(
     ctx: *mut AotContext,
     entry: NativeFnEntry,
+    callee_fid: FuncId,
     this_val: u64,
     args_ptr: *const u64,
     argc: u32,
+) -> u64 {
+    if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
+        unsafe { run_gc_safepoint(ctx) };
+    }
+    let stack_bytes = unsafe { (*ctx).native_stack_bytes };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
+    let undef = JsValue::UNDEFINED.raw_bits();
+    let raw = if entry.has_upvalues == 0 {
+        match entry.arity {
+            0 => {
+                let f: extern "C" fn(*mut AotContext, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val)
+            }
+            1 => {
+                let a0 = if argc >= 1 {
+                    unsafe { *args_ptr }
+                } else {
+                    undef
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0)
+            }
+            2 => {
+                let (a0, a1) = if argc >= 2 {
+                    unsafe { (*args_ptr, *args_ptr.add(1)) }
+                } else if argc == 1 {
+                    (unsafe { *args_ptr }, undef)
+                } else {
+                    (undef, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1)
+            }
+            3 => {
+                let (a0, a1, a2) = if argc >= 3 {
+                    unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2)
+            }
+            4 => {
+                let (a0, a1, a2, a3) = if argc >= 4 {
+                    unsafe {
+                        (
+                            *args_ptr,
+                            *args_ptr.add(1),
+                            *args_ptr.add(2),
+                            *args_ptr.add(3),
+                        )
+                    }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    let a2 = if argc >= 3 {
+                        unsafe { *args_ptr.add(2) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, a2, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, a3)
+            }
+            _ => unreachable!("validated by lookup_native_entry"),
+        }
+    } else {
+        let upvals_ptr =
+            unsafe { (*(*ctx).heap).get_closure(callee_fid).upvalues.as_ptr() as *const u32 };
+        match entry.arity {
+            0 => {
+                let f: extern "C" fn(*mut AotContext, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, upvals_ptr)
+            }
+            1 => {
+                let a0 = if argc >= 1 {
+                    unsafe { *args_ptr }
+                } else {
+                    undef
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, upvals_ptr)
+            }
+            2 => {
+                let (a0, a1) = if argc >= 2 {
+                    unsafe { (*args_ptr, *args_ptr.add(1)) }
+                } else if argc == 1 {
+                    (unsafe { *args_ptr }, undef)
+                } else {
+                    (undef, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, upvals_ptr)
+            }
+            3 => {
+                let (a0, a1, a2) = if argc >= 3 {
+                    unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, upvals_ptr)
+            }
+            4 => {
+                let (a0, a1, a2, a3) = if argc >= 4 {
+                    unsafe {
+                        (
+                            *args_ptr,
+                            *args_ptr.add(1),
+                            *args_ptr.add(2),
+                            *args_ptr.add(3),
+                        )
+                    }
+                } else {
+                    let a0 = if argc >= 1 {
+                        unsafe { *args_ptr }
+                    } else {
+                        undef
+                    };
+                    let a1 = if argc >= 2 {
+                        unsafe { *args_ptr.add(1) }
+                    } else {
+                        undef
+                    };
+                    let a2 = if argc >= 3 {
+                        unsafe { *args_ptr.add(2) }
+                    } else {
+                        undef
+                    };
+                    (a0, a1, a2, undef)
+                };
+                let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64, *const u32) -> u64 =
+                    unsafe { std::mem::transmute(entry.ptr) };
+                f(ctx, this_val, a0, a1, a2, a3, upvals_ptr)
+            }
+            _ => unreachable!("validated by lookup_native_entry"),
+        }
+    };
+    unsafe { (*ctx).native_stack_bytes = stack_bytes };
+    raw
+}
+
+/// Register-passed 1-argument specialization of [`invoke_native_entry`].
+#[inline]
+unsafe fn invoke_native_entry_1(
+    ctx: *mut AotContext,
+    entry: NativeFnEntry,
+    this_val: u64,
+    arg0: u64,
 ) -> u64 {
     if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
         unsafe { run_gc_safepoint(ctx) };
@@ -1217,78 +1539,24 @@ unsafe fn invoke_native_entry(
             f(ctx, this_val)
         }
         1 => {
-            let a0 = if argc >= 1 {
-                unsafe { *args_ptr }
-            } else {
-                undef
-            };
             let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
                 unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0)
+            f(ctx, this_val, arg0)
         }
         2 => {
-            let (a0, a1) = if argc >= 2 {
-                unsafe { (*args_ptr, *args_ptr.add(1)) }
-            } else if argc == 1 {
-                (unsafe { *args_ptr }, undef)
-            } else {
-                (undef, undef)
-            };
             let f: extern "C" fn(*mut AotContext, u64, u64, u64) -> u64 =
                 unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1)
+            f(ctx, this_val, arg0, undef)
         }
         3 => {
-            let (a0, a1, a2) = if argc >= 3 {
-                unsafe { (*args_ptr, *args_ptr.add(1), *args_ptr.add(2)) }
-            } else {
-                let a0 = if argc >= 1 {
-                    unsafe { *args_ptr }
-                } else {
-                    undef
-                };
-                let a1 = if argc >= 2 {
-                    unsafe { *args_ptr.add(1) }
-                } else {
-                    undef
-                };
-                (a0, a1, undef)
-            };
             let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64) -> u64 =
                 unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1, a2)
+            f(ctx, this_val, arg0, undef, undef)
         }
         4 => {
-            let (a0, a1, a2, a3) = if argc >= 4 {
-                unsafe {
-                    (
-                        *args_ptr,
-                        *args_ptr.add(1),
-                        *args_ptr.add(2),
-                        *args_ptr.add(3),
-                    )
-                }
-            } else {
-                let a0 = if argc >= 1 {
-                    unsafe { *args_ptr }
-                } else {
-                    undef
-                };
-                let a1 = if argc >= 2 {
-                    unsafe { *args_ptr.add(1) }
-                } else {
-                    undef
-                };
-                let a2 = if argc >= 3 {
-                    unsafe { *args_ptr.add(2) }
-                } else {
-                    undef
-                };
-                (a0, a1, a2, undef)
-            };
             let f: extern "C" fn(*mut AotContext, u64, u64, u64, u64, u64) -> u64 =
                 unsafe { std::mem::transmute(entry.ptr) };
-            f(ctx, this_val, a0, a1, a2, a3)
+            f(ctx, this_val, arg0, undef, undef, undef)
         }
         _ => unreachable!("validated by lookup_native_entry"),
     };
@@ -1348,6 +1616,7 @@ unsafe extern "C" fn sje_rt_call(
                 return invoke_native_entry(
                     ctx,
                     entry,
+                    fid,
                     JsValue::UNDEFINED.raw_bits(),
                     args_ptr,
                     argc,
@@ -1376,7 +1645,12 @@ unsafe fn sje_rt_call_method_dispatch(
             && let Some(entry) = lookup_native_entry(ctx, fid)
         {
             (*ctx).refresh_views();
-            return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
+            if entry.has_upvalues != 0 {
+                return with_native_root(ctx, method, || {
+                    invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc)
+                });
+            }
+            return invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc);
         }
         let args = args_slice(args_ptr, argc);
         let recv = v(obj);
@@ -1415,10 +1689,11 @@ unsafe fn sje_rt_call_method_slow(
             let mut ic = ShapeIc::new();
             match heap.get_property_ic_invoker(vm, recv, key, &mut ic) {
                 Ok(m) => {
+                    let (ics, vm_ics) = vm.ic_slots_mut(pid);
                     if ic.shape_id != IC_UNINITIALIZED {
-                        vm.prepared.ics[pid][ic_i] = ic;
+                        ics[ic_i] = ic;
                     }
-                    vm.prepared.vm_ics[pid][ic_i].update_read(heap, oid, key, &ic);
+                    vm_ics[ic_i].update_read(heap, oid, key, &ic);
                     m
                 }
                 Err(e) => {
@@ -1442,6 +1717,99 @@ unsafe fn sje_rt_call_method_slow(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_array_push_one(ctx: *mut AotContext, obj: u64, val: u64) -> u64 {
+    unsafe {
+        if let Some(aid) = v(obj).as_arr_id()
+            && let Some(len) = (*ctx).heap().array_push_one_fast(aid, v(val))
+        {
+            let boxed = box_usize(len);
+            debug_assert_ne!(boxed, ARRAY_PUSH_MISS_SENTINEL);
+            return boxed;
+        }
+        ARRAY_PUSH_MISS_SENTINEL
+    }
+}
+
+#[inline(never)]
+unsafe fn sje_rt_call_method_upval_1(
+    ctx: *mut AotContext,
+    entry: NativeFnEntry,
+    method: JsValue,
+    fid: FuncId,
+    obj: u64,
+    arg0: u64,
+) -> u64 {
+    unsafe {
+        with_native_root(ctx, method, || {
+            invoke_native_entry(ctx, entry, fid, obj, &arg0, 1)
+        })
+    }
+}
+
+#[inline(never)]
+unsafe fn sje_rt_call_method_dispatch_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    method: JsValue,
+    arg0: u64,
+) -> u64 {
+    unsafe { sje_rt_call_method_dispatch(ctx, obj, method, &arg0, 1, false) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn sje_rt_call_method_slow_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    arg0: u64,
+    proto_id: u32,
+    ic_idx: u32,
+) -> u64 {
+    unsafe { sje_rt_call_method_slow(ctx, obj, key_idx, &arg0, 1, proto_id, ic_idx) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_call_method_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    arg0: u64,
+    packed_ic: u64,
+) -> u64 {
+    unsafe {
+        let proto_id = (packed_ic >> 32) as u32;
+        let ic_idx = packed_ic as u32;
+        let recv = v(obj);
+        let heap = (*ctx).heap();
+        if let Some(oid) = recv.as_obj_id() {
+            let vm = (*ctx).vm();
+            let ics = vm.prepared().vm_ics(proto_id as usize);
+            debug_assert!((ic_idx as usize) < ics.len());
+            if let Some(method) = ics.get_unchecked(ic_idx as usize).get_prop_fast(heap, oid) {
+                if let Some(fid) = method.as_func_id()
+                    && let Some(entry) = lookup_native_entry(ctx, fid)
+                {
+                    if entry.has_upvalues != 0 {
+                        return sje_rt_call_method_upval_1(ctx, entry, method, fid, obj, arg0);
+                    }
+                    return invoke_native_entry_1(ctx, entry, obj, arg0);
+                }
+                return sje_rt_call_method_dispatch_1(ctx, obj, method, arg0);
+            }
+        } else if let Some(aid) = recv.as_arr_id() {
+            let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
+            if key == heap.well_known.push
+                && let Some(len) = heap.array_push_one_fast(aid, v(arg0))
+            {
+                return box_usize(len);
+            }
+        }
+        sje_rt_call_method_slow_1(ctx, obj, key_idx, arg0, proto_id, ic_idx)
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_method(
     ctx: *mut AotContext,
     obj: u64,
@@ -1456,13 +1824,18 @@ unsafe extern "C" fn sje_rt_call_method(
         let heap = (*ctx).heap();
         if let Some(oid) = recv.as_obj_id() {
             let vm = (*ctx).vm();
-            if let Some(method) =
-                vm.prepared.vm_ics[proto_id as usize][ic_idx as usize].get_prop_fast(heap, oid)
-            {
+            let ics = vm.prepared().vm_ics(proto_id as usize);
+            debug_assert!((ic_idx as usize) < ics.len());
+            if let Some(method) = ics.get_unchecked(ic_idx as usize).get_prop_fast(heap, oid) {
                 if let Some(fid) = method.as_func_id()
                     && let Some(entry) = lookup_native_entry(ctx, fid)
                 {
-                    return invoke_native_entry(ctx, entry, obj, args_ptr, argc);
+                    if entry.has_upvalues != 0 {
+                        return with_native_root(ctx, method, || {
+                            invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc)
+                        });
+                    }
+                    return invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc);
                 }
                 return sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, false);
             }
@@ -1535,6 +1908,62 @@ unsafe fn sje_rt_construct_slow(
     }
 }
 
+#[inline]
+unsafe fn try_construct_pure_ctor_fast(
+    ctx: *mut AotContext,
+    fid: FuncId,
+    args_ptr: *const u64,
+    argc: u32,
+) -> Option<u64> {
+    unsafe {
+        let ctor_idx = {
+            let cl = (&*(*ctx).heap).get_closure(fid);
+            if cl.is_arrow
+                || cl.super_ctor.is_some()
+                || cl.field_init.is_some()
+                || cl.bound_this.is_some()
+                || cl.module_exports.is_some()
+                || !cl.upvalues.is_empty()
+            {
+                return None;
+            }
+            let idx = (&*(*ctx).vm).prepared().pure_ctor_idx(cl.proto_id as usize);
+            if idx == NO_PURE_CTOR {
+                return None;
+            }
+            idx
+        };
+        // Poll GC before allocating so the new object never needs a native root
+        // frame; the caller has already rooted `callee` (`fid`) and `args`.
+        if (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold {
+            run_gc_safepoint(ctx);
+        }
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let proto_opt = heap.get_closure(fid).prototype;
+        let fast = vm.pure_ctor_mut(ctor_idx as usize);
+        let (proto_obj, final_shape_id) = if let Some(proto_obj) = proto_opt
+            && fast.proto_set_version == heap.proto_set_version
+            && fast.expected_proto == proto_obj
+        {
+            (proto_obj, fast.final_shape_id)
+        } else {
+            let Some(cached) = fast.prepare_cache_slow(heap, fid) else {
+                // `closure_prototype(fid)` inside `prepare_cache_slow` may have
+                // grown `heap.fast_objects` before prototype validation rejected
+                // the fast path.
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                return None;
+            };
+            cached
+        };
+        let args = args_slice(args_ptr, argc);
+        let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        Some(JsValue::from_obj_id(inst).raw_bits())
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_construct(
     ctx: *mut AotContext,
@@ -1544,31 +1973,34 @@ unsafe extern "C" fn sje_rt_construct(
 ) -> u64 {
     unsafe {
         let callee_val = v(callee);
-        if let Some(fid) = callee_val.as_func_id()
-            && let Some((entry, proto_opt)) = lookup_native_construct_entry(ctx, fid)
-        {
-            let inst = {
-                let heap = (*ctx).heap();
-                let proto_obj = match proto_opt {
-                    Some(p) => p,
-                    None => heap.closure_prototype(fid),
-                };
-                let inst = heap.alloc_object_with_proto(Some(proto_obj));
-                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
-                inst
-            };
-            let inst_val = JsValue::from_obj_id(inst);
-            let raw = with_native_root(ctx, inst_val, || {
-                invoke_native_entry(ctx, entry, inst_val.raw_bits(), args_ptr, argc)
-            });
-            if raw == EXCEPTION_SENTINEL {
-                return EXCEPTION_SENTINEL;
+        if let Some(fid) = callee_val.as_func_id() {
+            if let Some(raw) = try_construct_pure_ctor_fast(ctx, fid, args_ptr, argc) {
+                return raw;
             }
-            return if v(raw).is_object_like() {
-                raw
-            } else {
-                inst_val.raw_bits()
-            };
+            if let Some((entry, proto_opt)) = lookup_native_construct_entry(ctx, fid) {
+                let inst = {
+                    let heap = (*ctx).heap();
+                    let proto_obj = match proto_opt {
+                        Some(p) => p,
+                        None => heap.closure_prototype(fid),
+                    };
+                    let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                    inst
+                };
+                let inst_val = JsValue::from_obj_id(inst);
+                let raw = with_native_root(ctx, inst_val, || {
+                    invoke_native_entry(ctx, entry, fid, inst_val.raw_bits(), args_ptr, argc)
+                });
+                if raw == EXCEPTION_SENTINEL {
+                    return EXCEPTION_SENTINEL;
+                }
+                return if v(raw).is_object_like() {
+                    raw
+                } else {
+                    inst_val.raw_bits()
+                };
+            }
         }
         sje_rt_construct_slow(ctx, callee_val, args_ptr, argc)
     }

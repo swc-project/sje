@@ -90,7 +90,7 @@ impl Heap {
         let sym = self.well_known_symbols.to_primitive;
         let exotic_fn = self.get_prop_key_invoker(invoker, val, PropKey::Sym(sym))?;
         if !exotic_fn.is_nullish() {
-            if !exotic_fn.is_callable() {
+            if !self.is_callable_val(exotic_fn) {
                 return Err(JsError::type_error("@@toPrimitive is not a function"));
             }
             let hint_str = JsValue::from_str_id(self.intern(hint.as_str()));
@@ -111,7 +111,7 @@ impl Heap {
         };
         for key in order {
             let method = self.get_prop_key_invoker(invoker, val, PropKey::Str(key))?;
-            if method.is_callable() {
+            if self.is_callable_val(method) {
                 let res = invoker.invoke(self, method, val, &[])?;
                 if !res.is_object_like() {
                     return Ok(res);
@@ -612,35 +612,30 @@ impl Heap {
     fn concat_str_str(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
         let sa = self.get_string(sa_id);
         let sb = self.get_string(sb_id);
-        if sa.data.is_empty() {
+        let a_len = sa.len();
+        if a_len == 0 {
             return sb_id;
         }
-        if sb.data.is_empty() {
+        let b_len = sb.len();
+        if b_len == 0 {
             return sa_id;
         }
-        let is_ascii = sa.is_ascii && sb.is_ascii;
-        let out = concat_two_strs(&sa.data, &sb.data);
-        self.alloc_string_with_ascii(out, is_ascii)
+        let is_ascii = sa.is_ascii() && sb.is_ascii();
+        let a_ptr = sa.as_bytes().as_ptr();
+        let b_ptr = sb.as_bytes().as_ptr();
+        // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
+        // remain valid while allocating the destination string.
+        unsafe { self.alloc_concat_two_raw(a_ptr, a_len, b_ptr, b_len, is_ascii) }
     }
 
     #[inline]
     fn concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
-        let mut buf = [0u8; 12];
-        let num = sje_value::format_i32_buf(n, &mut buf);
-        let sa = self.get_string(sa_id);
-        let is_ascii = sa.is_ascii;
-        let out = concat_two_strs(&sa.data, num);
-        self.alloc_string_with_ascii(out, is_ascii)
+        self.alloc_concat_str_i32(sa_id, n)
     }
 
     #[inline]
     fn concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
-        let mut buf = [0u8; 12];
-        let num = sje_value::format_i32_buf(n, &mut buf);
-        let sb = self.get_string(sb_id);
-        let is_ascii = sb.is_ascii;
-        let out = concat_two_strs(num, &sb.data);
-        self.alloc_string_with_ascii(out, is_ascii)
+        self.alloc_concat_i32_str(n, sb_id)
     }
 
     /// Fast path for JavaScript `+` on `(StrId, i32)`, `(StrId, StrId)`, and
@@ -1765,7 +1760,7 @@ impl Heap {
                 let mut proto_needs_check = false;
                 while let Some(pid) = cur {
                     let p = self.get_object(pid);
-                    if p.may_intercept_proto_set() {
+                    if p.may_intercept_proto_set_of(pkey) {
                         proto_needs_check = true;
                         break;
                     }
@@ -1909,12 +1904,9 @@ impl Heap {
                         if !arr.length_writable {
                             return Ok(());
                         }
-                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                        self.resize_array_elements(aid, idx.saturating_add(1))?;
                     }
-                    arr.elements[idx] = value;
-                    if grew {
-                        self.sync_array_view(aid);
-                    }
+                    self.get_array_mut(aid).elements[idx] = value;
                     return Ok(());
                 }
             }
@@ -2107,9 +2099,8 @@ impl Heap {
             if i < arr.elements.len() {
                 arr.elements[i] = value;
             } else if arr.length_writable {
-                arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                arr.elements[i] = value;
-                self.sync_array_view(aid);
+                self.resize_array_elements(aid, i + 1)?;
+                self.get_array_mut(aid).elements[i] = value;
             }
             return Ok(());
         }
@@ -2496,7 +2487,7 @@ impl Heap {
             let has_inst_sym = self.well_known_symbols.has_instance;
             let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
             if !has_inst.is_nullish() {
-                if !has_inst.is_callable() {
+                if !self.is_callable_val(has_inst) {
                     return Err(JsError::type_error("@@hasInstance is not a function"));
                 }
                 let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
@@ -2536,7 +2527,7 @@ impl Heap {
             let sync_sym = self.well_known_symbols.dispose;
             method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
         }
-        if !method.is_callable() {
+        if !self.is_callable_val(method) {
             return Err(JsError::type_error(
                 "Object is not disposable (missing Symbol.dispose method)",
             ));
@@ -2613,8 +2604,8 @@ impl Heap {
 
     pub(crate) fn string_char_at_value(&mut self, sid: StrId, idx: usize) -> JsValue {
         let s = self.get_string(sid);
-        if s.is_ascii {
-            let bytes = s.data.as_bytes();
+        if s.is_ascii() {
+            let bytes = s.as_bytes();
             if idx < bytes.len() {
                 let ch = bytes[idx] as char;
                 let mut buf = [0u8; 4];
@@ -2623,7 +2614,7 @@ impl Heap {
             }
             return JsValue::UNDEFINED;
         }
-        let unit = s.data.encode_utf16().nth(idx);
+        let unit = s.as_str().encode_utf16().nth(idx);
         match unit {
             Some(u) => {
                 let out = String::from_utf16_lossy(&[u]);

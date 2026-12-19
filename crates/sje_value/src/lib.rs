@@ -128,13 +128,27 @@ mod tests {
 
     #[test]
     fn i32_stack_formatting() {
+        fn exact_i32_str(n: i32) -> String {
+            let len = i32_decimal_len(n);
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 12];
+            write_i32_exact(n, &mut raw[..len]);
+            let bytes: Vec<u8> = raw[..len]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            String::from_utf8(bytes).unwrap()
+        }
+
         let mut buf = [0u8; 12];
 
         assert_eq!(format_i32_buf(0, &mut buf), "0");
         assert_eq!(format_js_i32(0), "0");
+        assert_eq!(exact_i32_str(0), "0");
 
         assert_eq!(format_i32_buf(1, &mut buf), "1");
         assert_eq!(format_i32_buf(-1, &mut buf), "-1");
+        assert_eq!(exact_i32_str(1), "1");
+        assert_eq!(exact_i32_str(-1), "-1");
 
         assert_eq!(format_i32_buf(9, &mut buf), "9");
         assert_eq!(format_i32_buf(-9, &mut buf), "-9");
@@ -145,15 +159,89 @@ mod tests {
         assert_eq!(format_i32_buf(100, &mut buf), "100");
         assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
+        assert_eq!(i32_decimal_len(9), 1);
+        assert_eq!(exact_i32_str(9), "9");
+
+        assert_eq!(i32_decimal_len(-9), 2);
+        assert_eq!(exact_i32_str(-9), "-9");
+
+        assert_eq!(i32_decimal_len(10), 2);
+        assert_eq!(exact_i32_str(10), "10");
+
+        assert_eq!(i32_decimal_len(-10), 3);
+        assert_eq!(exact_i32_str(-10), "-10");
+
+        assert_eq!(i32_decimal_len(99), 2);
+        assert_eq!(exact_i32_str(99), "99");
+
+        assert_eq!(i32_decimal_len(-99), 3);
+        assert_eq!(exact_i32_str(-99), "-99");
+
+        assert_eq!(i32_decimal_len(100), 3);
+        assert_eq!(exact_i32_str(100), "100");
+
+        assert_eq!(i32_decimal_len(-100), 4);
+        assert_eq!(exact_i32_str(-100), "-100");
+
+        assert_eq!(i32_decimal_len(999), 3);
+        assert_eq!(exact_i32_str(999), "999");
+
+        assert_eq!(i32_decimal_len(-999), 4);
+        assert_eq!(exact_i32_str(-999), "-999");
+
+        assert_eq!(i32_decimal_len(1_000), 4);
+        assert_eq!(exact_i32_str(1_000), "1000");
+
+        assert_eq!(i32_decimal_len(-1_000), 5);
+        assert_eq!(exact_i32_str(-1_000), "-1000");
+
+        assert_eq!(i32_decimal_len(9_999), 4);
+        assert_eq!(exact_i32_str(9_999), "9999");
+
+        assert_eq!(i32_decimal_len(-9_999), 5);
+        assert_eq!(exact_i32_str(-9_999), "-9999");
+
+        assert_eq!(i32_decimal_len(10_000), 5);
+        assert_eq!(exact_i32_str(10_000), "10000");
+
+        assert_eq!(i32_decimal_len(-10_000), 6);
+        assert_eq!(exact_i32_str(-10_000), "-10000");
+
+        assert_eq!(i32_decimal_len(999_999), 6);
+        assert_eq!(exact_i32_str(999_999), "999999");
+
+        assert_eq!(i32_decimal_len(-999_999), 7);
+        assert_eq!(exact_i32_str(-999_999), "-999999");
+
+        assert_eq!(i32_decimal_len(1_000_000), 7);
+        assert_eq!(exact_i32_str(1_000_000), "1000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000), 8);
+        assert_eq!(exact_i32_str(-1_000_000), "-1000000");
+
+        assert_eq!(i32_decimal_len(999_999_999), 9);
+        assert_eq!(exact_i32_str(999_999_999), "999999999");
+
+        assert_eq!(i32_decimal_len(-999_999_999), 10);
+        assert_eq!(exact_i32_str(-999_999_999), "-999999999");
+
+        assert_eq!(i32_decimal_len(1_000_000_000), 10);
+        assert_eq!(exact_i32_str(1_000_000_000), "1000000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000_000), 11);
+        assert_eq!(exact_i32_str(-1_000_000_000), "-1000000000");
+
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
 
         assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
         assert_eq!(format_js_i32(i32::MAX), "2147483647");
+        assert_eq!(exact_i32_str(i32::MAX), "2147483647");
 
         assert_eq!(format_i32_buf(i32::MIN + 1, &mut buf), "-2147483647");
         assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
+        assert_eq!(exact_i32_str(i32::MIN), "-2147483648");
     }
 
     #[test]
@@ -178,28 +266,112 @@ mod tests {
         let res = simd_str::is_ascii(b"");
         assert!(res);
 
+        let res = ascii_boundary(1, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(15, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(16, 0x80);
         assert_eq!(res, (true, false));
 
+        let res = ascii_boundary(17, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(31, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(32, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(33, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(63, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(64, 0x80);
         assert_eq!(res, (true, false));
 
+        let res = ascii_boundary(65, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(127, 0x80);
+        assert_eq!(res, (true, false));
+
         let res = ascii_boundary(128, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(129, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(256, 0x80);
         assert_eq!(res, (true, false));
 
-        let res = ascii_boundary(1024, 0x80);
+        let res = ascii_boundary(1_024, 0x80);
         assert_eq!(res, (true, false));
 
-        let res = ascii_boundary(1025, 0x80);
+        let res = ascii_boundary(1_025, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_095, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_096, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_097, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_159, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_160, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(4_161, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_191, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_192, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_193, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_319, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_320, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(8_321, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_383, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_384, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_385, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_639, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_640, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(16_641, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(65_535, 0x80);
+        assert_eq!(res, (true, false));
+
+        let res = ascii_boundary(65_536, 0x80);
         assert_eq!(res, (true, false));
 
         let res = ascii_boundary(65_537, 0x80);
@@ -211,10 +383,91 @@ mod tests {
         let res = first_accepted_non_ascii_pos(129, 0xff);
         assert_eq!(res, None);
 
-        let res = is_ascii_with_byte_at(65_537, 1023, 0x80);
+        let res = first_accepted_non_ascii_pos(257, 0x80);
+        assert_eq!(res, None);
+
+        let res = first_accepted_non_ascii_pos(513, 0x80);
+        assert_eq!(res, None);
+
+        let res = is_ascii_with_byte_at(65_537, 0, 0x80);
         assert!(!res);
 
-        let res = is_ascii_with_byte_at(65_537, 1024, 0x80);
+        let res = is_ascii_with_byte_at(65_537, 15, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 31, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 32, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 63, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 64, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 127, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 128, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 255, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 256, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 1_023, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 1_024, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_095, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_096, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_159, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 4_160, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_191, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_192, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_319, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 8_320, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_383, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_384, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_639, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 16_640, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 65_535, 0x80);
+        assert!(!res);
+
+        let res = is_ascii_with_byte_at(65_537, 65_536, 0x80);
         assert!(!res);
     }
 
@@ -281,6 +534,63 @@ mod tests {
                     if got != expected {
                         return Some((hlen, pos, got));
                     }
+                }
+            }
+            None
+        }
+
+        fn first_boundary_len_mismatch(needle: &[u8]) -> Option<(usize, usize, Option<usize>)> {
+            let lens = [
+                63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512,
+                513, 520,
+            ];
+            for hlen in lens {
+                if needle.len() > hlen {
+                    continue;
+                }
+                let empty_buf = vec![b'a'; hlen];
+                if simd_str::find_bytes(&empty_buf, needle).is_some() {
+                    return Some((hlen, usize::MAX, simd_str::find_bytes(&empty_buf, needle)));
+                }
+                let max_pos = hlen - needle.len();
+                for pos in [
+                    0,
+                    63.min(max_pos),
+                    64.min(max_pos),
+                    127.min(max_pos),
+                    128.min(max_pos),
+                    255.min(max_pos),
+                    256.min(max_pos),
+                    511.min(max_pos),
+                    max_pos,
+                ] {
+                    let mut buf = vec![b'a'; hlen];
+                    buf[pos..pos + needle.len()].copy_from_slice(needle);
+                    let got = simd_str::find_bytes(&buf, needle);
+                    if got != Some(pos) {
+                        return Some((hlen, pos, got));
+                    }
+                }
+            }
+            None
+        }
+
+        fn first_token_haystack_mismatch(
+            token_count: usize,
+            query_count: usize,
+            step: usize,
+        ) -> Option<(usize, Option<usize>, Option<usize>)> {
+            let haystack = (0..token_count)
+                .map(|i| format!("token-{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .into_bytes();
+            for i in 0..query_count {
+                let needle = format!("token-{}", i * step).into_bytes();
+                let expected = haystack.windows(needle.len()).position(|w| w == needle);
+                let got = simd_str::find_bytes(&haystack, &needle);
+                if got != expected {
+                    return Some((i, got, expected));
                 }
             }
             None
@@ -422,6 +732,104 @@ mod tests {
         assert_eq!(res, Some(65_530));
 
         let res = find_bytes_in(65_537, &[(65_530, b"endmark")], b"absent!");
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"xy", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"xyz", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"wxyz", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"needle-123", 540);
+        assert_eq!(res, None);
+
+        let res = first_find_bytes_mismatch(b"zzzz", 540);
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"xy");
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"xyz");
+        assert_eq!(res, None);
+
+        let res = first_boundary_len_mismatch(b"token-1393");
+        assert_eq!(res, None);
+
+        let res = find_bytes_in(
+            300,
+            &[(0, b"n___t"), (6, b"n12xt"), (12, b"n12xt")],
+            b"n12xt",
+        );
+        assert_eq!(res, Some(6));
+
+        let res = find_bytes_in(
+            300,
+            &[
+                (10, b"tokXX-1393"),
+                (48, b"token-1392"),
+                (60, b"token-1393"),
+                (90, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(60));
+
+        let res = find_bytes_in(
+            300,
+            &[
+                (10, b"tokXX-1393"),
+                (70, b"tokYY-1393"),
+                (115, b"token-1393"),
+                (125, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(115));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (127, b"token-1392"),
+                (250, b"tokXX-1393"),
+                (255, b"token-1393"),
+                (511, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(255));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (250, b"tokXX-1393"),
+                (500, b"tokXX-1393"),
+                (512, b"token-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, Some(512));
+
+        let res = find_bytes_in(
+            600,
+            &[
+                (120, b"tokXX-1393"),
+                (250, b"tokXX-1393"),
+                (500, b"tokXX-1393"),
+                (511, b"tokYY-1393"),
+            ],
+            b"token-1393",
+        );
+        assert_eq!(res, None);
+
+        let res = first_token_haystack_mismatch(1_500, 200, 7);
+        assert_eq!(res, None);
+
+        let res = first_token_haystack_mismatch(200, 220, 1);
         assert_eq!(res, None);
     }
 
@@ -623,6 +1031,66 @@ mod tests {
 
         let res = case_conversion_matches_scalar(65_537);
         assert_eq!(res, (true, true));
+
+        fn lowercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_lowercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+
+        fn uppercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_uppercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+
+        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#AbCdEfGhIjKlMnOpQrStUvWxY";
+
+        let lo = lowercase_into_bytes(&sample[..0]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..0]));
+        let up = uppercase_into_bytes(&sample[..0]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..0]));
+
+        let lo = lowercase_into_bytes(&sample[..1]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..1]));
+        let up = uppercase_into_bytes(&sample[..1]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..1]));
+
+        let lo = lowercase_into_bytes(&sample[..15]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..15]));
+        let up = uppercase_into_bytes(&sample[..15]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..15]));
+
+        let lo = lowercase_into_bytes(&sample[..16]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..16]));
+        let up = uppercase_into_bytes(&sample[..16]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..16]));
+
+        let lo = lowercase_into_bytes(&sample[..31]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..31]));
+        let up = uppercase_into_bytes(&sample[..31]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..31]));
+
+        let lo = lowercase_into_bytes(&sample[..32]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..32]));
+        let up = uppercase_into_bytes(&sample[..32]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..32]));
+
+        let lo = lowercase_into_bytes(&sample[..63]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..63]));
+        let up = uppercase_into_bytes(&sample[..63]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..63]));
+
+        let lo = lowercase_into_bytes(&sample[..64]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..64]));
+        let up = uppercase_into_bytes(&sample[..64]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..64]));
     }
 
     #[test]

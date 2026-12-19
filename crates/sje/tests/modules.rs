@@ -1,0 +1,74 @@
+//! Module resolution through the CLI filesystem loader.
+
+use std::{fs, path::Path, process::Command};
+
+fn run_module(dir: &Path, source: &str) -> String {
+    fs::write(dir.join("main.mjs"), source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sje"))
+        .current_dir(dir)
+        .args(["run", "main.mjs"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn extensionless_imports() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extensionless");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("math.mjs"), "export default 'mjs';").unwrap();
+    fs::write(dir.join("math.js"), "export default 'js';").unwrap();
+
+    let out = run_module(
+        &dir,
+        "import './math.mjs'; import x from './math'; console.log(x);",
+    );
+    assert_eq!(out, "js\n");
+
+    let out = run_module(&dir, "import x from './math'; console.log(x);");
+    assert_eq!(out, "js\n");
+
+    fs::remove_file(dir.join("math.js")).unwrap();
+    let out = run_module(
+        &dir,
+        "import * as a from './math.mjs'; import * as b from './math'; console.log(a === b);",
+    );
+    assert_eq!(out, "true\n");
+
+    fs::write(dir.join("math"), "export default 'exact';").unwrap();
+    let out = run_module(
+        &dir,
+        "import './math.mjs'; import x from './math'; console.log(x);",
+    );
+    assert_eq!(out, "exact\n");
+}
+
+#[test]
+fn memory_only_imports() {
+    use sje_compiler::compile_module_source;
+    use sje_runtime::Heap;
+    use sje_vm::{MemoryLoader, Vm};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("memory_only");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("disk.js"), "export default 42;").unwrap();
+    let entry = dir.join("main.mjs");
+    let name = entry.to_str().unwrap();
+    let src = "import n from './disk.js'; console.log(n);";
+    assert_eq!(run_module(&dir, src), "42\n");
+
+    let mut heap = Heap::new();
+    let module = compile_module_source(src, name).unwrap();
+    let mut vm = Vm::with_module_loader(module, &mut heap, MemoryLoader::default());
+    assert!(vm.run_module(&mut heap, name).is_err());
+
+    let mut heap = Heap::new();
+    heap.enable_output_capture();
+    let src = "import('./disk.js').then(m => console.log(m.default), e => console.log(e.name));";
+    let module = compile_module_source(src, name).unwrap();
+    let mut vm = Vm::with_module_loader(module, &mut heap, MemoryLoader::default());
+    vm.run_module(&mut heap, name).unwrap();
+    assert_eq!(heap.captured_output(), ["Error"]);
+}

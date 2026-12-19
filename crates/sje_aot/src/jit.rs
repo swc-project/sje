@@ -43,11 +43,13 @@ impl AotEngine {
                 Some((fid, stack_bytes)) => NativeFnEntry {
                     ptr: jit.get_finalized_function(fid),
                     arity: plan.arity,
+                    has_upvalues: u8::from(plan.has_upvalues),
                     stack_bytes,
                 },
                 None => NativeFnEntry {
                     ptr: std::ptr::null(),
                     arity: plan.arity,
+                    has_upvalues: u8::from(plan.has_upvalues),
                     stack_bytes: 0,
                 },
             })
@@ -64,6 +66,11 @@ impl AotEngine {
 
     /// Executes the module entry using native Cranelift code if eligible,
     /// falling back to the register VM otherwise.
+    ///
+    /// VM fallback honors [`Heap::with_limits`]. If the entry is native and
+    /// the heap has limits, this returns `UnsupportedExecutionLimits` before
+    /// the first instruction. An existing termination or cancellation takes
+    /// precedence. Use [`Vm::run`] to execute that module with limits.
     pub fn execute(&self, vm: &mut Vm, heap: &mut Heap) -> JsResult<JsValue> {
         // SAFETY: `compile` generated the code for the module of `vm` and for
         // the host, and `self` keeps the code alive.

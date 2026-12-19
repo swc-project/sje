@@ -801,28 +801,18 @@ impl Heap {
                             }
                             PropKind::Data { writable: true } => {
                                 self.force_set_own_raw_value(extra, key, val);
-                                let arr = self.get_array_mut(aid);
-                                let grew = idx >= arr.elements.len();
-                                if grew {
-                                    arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                                if idx >= self.get_array(aid).elements.len() {
+                                    self.resize_array_elements(aid, idx + 1)?;
                                 }
-                                arr.elements[idx] = val;
-                                if grew {
-                                    self.sync_array_view(aid);
-                                }
+                                self.get_array_mut(aid).elements[idx] = val;
                                 Ok(true)
                             }
                         };
                     }
-                    let arr = self.get_array_mut(aid);
-                    let grew = idx >= arr.elements.len();
-                    if grew {
-                        arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                    if idx >= self.get_array(aid).elements.len() {
+                        self.resize_array_elements(aid, idx + 1)?;
                     }
-                    arr.elements[idx] = val;
-                    if grew {
-                        self.sync_array_view(aid);
-                    }
+                    self.get_array_mut(aid).elements[idx] = val;
                     return Ok(true);
                 }
             }
@@ -1784,16 +1774,11 @@ impl Heap {
                                     && configurable == Some(true)
                             };
                         if !has_extra_desc && keeps_default_attrs {
-                            let arr = self.get_array_mut(aid);
-                            let grew = !exists;
-                            if grew {
-                                arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                            if !exists {
+                                self.resize_array_elements(aid, idx + 1)?;
                             }
                             if let Some(v) = value {
-                                arr.elements[idx] = v;
-                            }
-                            if grew {
-                                self.sync_array_view(aid);
+                                self.get_array_mut(aid).elements[idx] = v;
                             }
                             return Ok(true);
                         }
@@ -1831,12 +1816,10 @@ impl Heap {
                                 .unwrap_or(JsValue::UNDEFINED),
                             _ => JsValue::UNDEFINED,
                         };
-                        let arr = self.get_array_mut(aid);
-                        if idx >= arr.elements.len() {
-                            arr.elements.resize(idx + 1, JsValue::UNDEFINED);
+                        if idx >= self.get_array(aid).elements.len() {
+                            self.resize_array_elements(aid, idx + 1)?;
                         }
-                        arr.elements[idx] = elem_val;
-                        self.sync_array_view(aid);
+                        self.get_array_mut(aid).elements[idx] = elem_val;
                         return Ok(true);
                     }
                 }
@@ -2003,11 +1986,7 @@ impl Heap {
                 }
             }
         }
-        self.get_array_mut(aid)
-            .elements
-            .resize(final_len, JsValue::UNDEFINED);
-        self.sync_array_view(aid);
-        truncated_all
+        self.resize_array_elements(aid, final_len).is_ok() && truncated_all
     }
 
     pub(crate) fn array_get_index(
