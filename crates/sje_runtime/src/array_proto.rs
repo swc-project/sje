@@ -1193,7 +1193,12 @@ pub(crate) fn copy_within(
     if let Some(aid) = plain_mutable_array(heap, o) {
         let elems = &mut heap.get_array_mut(aid).elements;
         let (from, to, count) = (from as usize, to as usize, count as usize);
-        if from + count <= elems.len() && to + count <= elems.len() {
+        // A hole can inherit an indexed property from the prototype chain,
+        // so a source range with holes uses `HasProperty` and `Get`.
+        if from + count <= elems.len()
+            && to + count <= elems.len()
+            && !elems[from..from + count].iter().any(|v| v.is_empty())
+        {
             elems.copy_within(from..from + count, to);
             return Ok(o);
         }

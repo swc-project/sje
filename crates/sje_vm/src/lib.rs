@@ -3706,6 +3706,11 @@ mod tests {
         );
         assert_eq!(out, "2:true:false:false");
 
+        let out = run_js(
+            "const a = Array.prototype.map.call({ length: 2, 1: 'own' }, (x) => x); Array.prototype[0] = 'inherited'; a.copyWithin(1, 0); delete Array.prototype[0]; a[1];",
+        );
+        assert_eq!(out, "inherited");
+
         let out = run_js_err_name("Array.prototype.forEach.call({ length: 1 }, 1);");
         assert_eq!(out, "TypeError");
 
