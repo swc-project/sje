@@ -2837,10 +2837,19 @@ fn array_slice(
     };
     let start = resolve(args.first().copied(), 0);
     let end = resolve(args.get(1).copied(), len);
-    let slice = if start < end {
-        heap.array_read_range(invoker, aid, start, end)?
+    if start >= end {
+        return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+    }
+    let arr = heap.get_array(aid);
+    let elems = &arr.elements[start..end];
+    if elems.iter().any(|v| v.is_empty()) {
+        // A hole stays a hole unless the prototype chain has the index.
+        return array_proto::slice(heap, invoker, this_val, args);
+    }
+    let slice = if arr.extra_props.is_none() {
+        elems.to_vec()
     } else {
-        Vec::new()
+        heap.array_read_range(invoker, aid, start, end)?
     };
     Ok(JsValue::from_arr_id(heap.alloc_array(slice)))
 }

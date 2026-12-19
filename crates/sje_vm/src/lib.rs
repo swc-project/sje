@@ -5904,6 +5904,9 @@ mod tests {
             run_js("const a = new Array(2);\n[a.length, 0 in a, a.hasOwnProperty('1')].join(',');");
         assert_eq!(out, "2,false,false");
 
+        let out = run_js("const a = [0, , 2].slice();\n[a.length, 1 in a, a[2]].join(',');");
+        assert_eq!(out, "3,false,2");
+
         let out =
             run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
         assert_eq!(out, "0,2");
@@ -5920,6 +5923,11 @@ mod tests {
             "Array.prototype[0] = 'p';\nconst r = [[, 1].shift(), [, 1].indexOf('p'), [...[, 1]][0]].join(',');\ndelete Array.prototype[0];\nr;",
         );
         assert_eq!(out, "p,0,p");
+
+        let out = run_js(
+            "Array.prototype[1] = 'p';\nconst a = [0, , 2].slice();\ndelete Array.prototype[1];\n[a[1], a.hasOwnProperty(1)].join(',');",
+        );
+        assert_eq!(out, "p,true");
     }
 
     #[test]
