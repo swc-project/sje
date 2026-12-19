@@ -809,11 +809,49 @@ mod tests {
         assert_eq!(capped_parts.len(), 270);
         assert_eq!(heap.get_str(capped_parts[269].as_str_id().unwrap()), "t269");
 
+        let exact_batch_128 = heap.split_string_by_ascii_byte(short_many_id, b',', 128);
+        assert_eq!(exact_batch_128.len(), 128);
+        assert_eq!(
+            heap.get_str(exact_batch_128[127].as_str_id().unwrap()),
+            "t127"
+        );
+
+        let over_batch_129 = heap.split_string_by_ascii_byte(short_many_id, b',', 129);
+        assert_eq!(over_batch_129.len(), 129);
+        assert_eq!(
+            heap.get_str(over_batch_129[128].as_str_id().unwrap()),
+            "t128"
+        );
+
+        let exact_128_delims: String = (0..129)
+            .map(|i| format!("b{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let exact_128_id = heap.alloc_string(exact_128_delims);
+        let exact_128_all = heap.split_string_by_ascii_byte(exact_128_id, b',', usize::MAX);
+        assert_eq!(exact_128_all.len(), 129);
+        assert_eq!(heap.get_str(exact_128_all[0].as_str_id().unwrap()), "b0");
+        assert_eq!(
+            heap.get_str(exact_128_all[128].as_str_id().unwrap()),
+            "b128"
+        );
+
+        let sparse_delims_id = heap.alloc_string(",x,,".repeat(70));
+        let sparse_parts = heap.split_string_by_ascii_byte(sparse_delims_id, b',', 200);
+        assert_eq!(sparse_parts.len(), 200);
+        assert_eq!(sparse_parts[0].as_str_id(), Some(heap.well_known.empty));
+        assert_eq!(heap.get_str(sparse_parts[1].as_str_id().unwrap()), "x");
+        assert_eq!(sparse_parts[2].as_str_id(), Some(heap.well_known.empty));
+
         let no_match_small_lim = heap.split_string_by_ascii_byte(no_match_id, b',', 10);
         assert_eq!(no_match_small_lim, vec![JsValue::from_str_id(no_match_id)]);
 
         let _garbage = heap.alloc_string("temporary-for-gc".to_owned());
-        heap.collect_garbage(&[JsValue::from_str_id(short_many_id)]);
+        heap.collect_garbage(&[JsValue::from_str_id(short_many_id), exact_128_all[128]]);
+        assert_eq!(
+            heap.get_str(exact_128_all[128].as_str_id().unwrap()),
+            "b128"
+        );
         let after_gc_parts = heap.split_string_by_ascii_byte(short_many_id, b',', usize::MAX);
         assert_eq!(after_gc_parts.len(), 320);
         assert_eq!(heap.get_str(after_gc_parts[0].as_str_id().unwrap()), "t0");
