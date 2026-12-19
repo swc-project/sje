@@ -5159,12 +5159,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let sname = self.intern_str("<static_field>");
                         self.push_builder(sname, 0, false, false, false);
                         let r = self.cur_mut().alloc_reg();
-                        // The key register belongs to the enclosing function, so a computed key
-                        // names the value there, after the helper returns.
-                        let fn_name = match key_reg {
-                            Some(_) => None,
-                            None => self.field_fn_name(pd, None),
+                        // Load a computed key inside the helper, so that NamedEvaluation names
+                        // the value before its body (for example, class static blocks) runs.
+                        let inner_key_reg = match computed_field_keys.get(&elem_idx) {
+                            Some(key_var) if self.anonymous_fn_def(init_expr).is_some() => {
+                                let inner_key_reg = self.cur_mut().alloc_reg();
+                                self.emit_load_lexical_var(inner_key_reg, key_var);
+                                Some(inner_key_reg)
+                            }
+                            _ => None,
                         };
+                        let fn_name = self.field_fn_name(pd, inner_key_reg);
                         self.compile_named_expr_into(init_expr, r, fn_name)?;
                         self.cur_mut().emit(Instr::Return { val: r });
                         let proto = self.pop_builder();
@@ -5185,15 +5190,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             args_start: 0,
                             argc: 0,
                         });
-                        if let Some(key_reg) = key_reg
-                            && self.anonymous_fn_def(init_expr).is_some()
-                        {
-                            self.cur_mut().emit(Instr::SetFunctionName {
-                                func: val_reg,
-                                key: key_reg,
-                                prefix: FN_NAME_PREFIX_NONE,
-                            });
-                        }
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }

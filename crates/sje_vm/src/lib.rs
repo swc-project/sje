@@ -476,6 +476,15 @@ mod tests {
         let out = run_js("var k = 'dyn';\nclass C { static [k] = () => {}; }\nC.dyn.name;");
         assert_eq!(out, "dyn");
 
+        let out = run_js(
+            "class C { static ['x'] = class { static observed = this.name; }; }\nC.x.observed;",
+        );
+        assert_eq!(out, "x");
+
+        let out =
+            run_js("var o = { ['x']: class { static observed = this.name; } };\no.x.observed;");
+        assert_eq!(out, "x");
+
         let out = run_js("class C { static [Symbol.iterator]() {} }\nC[Symbol.iterator].name;");
         assert_eq!(out, "[Symbol.iterator]");
 
