@@ -3738,4 +3738,212 @@ mod tests {
             &mod_mixed_float.functions[1]
         ));
     }
+
+    #[test]
+    fn loop_cold_site_analysis_and_parity() {
+        use sje_compiler::{ExceptionHandler, FunctionProto, Instr};
+
+        fn find_fn<'a>(
+            module: &'a sje_compiler::CompiledModule,
+            name: &str,
+        ) -> (usize, &'a FunctionProto) {
+            module
+                .functions
+                .iter()
+                .enumerate()
+                .find(|(_, p)| module.strings[p.name_str as usize] == name)
+                .unwrap_or_else(|| panic!("missing function {name}"))
+        }
+
+        let walk_mod = compile_source(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nwalk(10);",
+            "walk.js",
+        )
+        .unwrap();
+        let walk_hot = codegen::compute_called_in_loop_or_escaped(&walk_mod);
+        let (point_id, _) = find_fn(&walk_mod, "Point");
+        let (walk_id, walk_proto) = find_fn(&walk_mod, "walk");
+        let add_id = (1..walk_mod.functions.len())
+            .find(|&id| id != point_id && id != walk_id)
+            .unwrap();
+        assert!(walk_hot[point_id]);
+        assert!(walk_hot[add_id]);
+        assert!(!walk_hot[walk_id]);
+        let walk_in_loop = codegen::compute_in_loop_pcs(walk_proto);
+        assert!(walk_in_loop.iter().any(|&v| v));
+        assert!(
+            walk_proto
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, instr)| matches!(instr, Instr::GetProp { .. }))
+                .all(|(pc, _)| !walk_in_loop[pc])
+        );
+        assert!(
+            walk_proto
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, instr)| matches!(instr, Instr::CallMethod { .. }))
+                .all(|(pc, _)| walk_in_loop[pc])
+        );
+        assert!(!codegen::function_has_hot_prop_ic(
+            &walk_mod,
+            walk_proto,
+            false,
+            true,
+            &walk_in_loop,
+        ));
+
+        let nested_mod = compile_source(
+            "function nested(n, m, obj) { let s = obj.init; for (let y = 0; y < n; y++) { const row = obj.row; for (let x = 0; x < m; x++) { s += row + x; } } return s + obj.done; }\nnested(3, 4, { init: 1, row: 2, done: 5 });",
+            "nested.js",
+        )
+        .unwrap();
+        let (_, nested_proto) = find_fn(&nested_mod, "nested");
+        let nested_in_loop = codegen::compute_in_loop_pcs(nested_proto);
+        let prop_in_loop = |name: &str| {
+            nested_proto
+                .code
+                .iter()
+                .enumerate()
+                .find_map(|(pc, instr)| match *instr {
+                    Instr::GetProp { key, .. } if nested_mod.strings[key as usize] == name => {
+                        Some(nested_in_loop[pc])
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(!prop_in_loop("init"));
+        assert!(prop_in_loop("row"));
+        assert!(!prop_in_loop("done"));
+
+        let branch_mod = compile_source(
+            "function branches(n, obj) { let acc = obj.start; for (let i = 0; i < n; i++) { if (i % 2 === 0) { acc += obj.even; } else { acc += obj.odd; } } return acc + obj.end; }\nbranches(6, { start: 1, even: 2, odd: 3, end: 4 });",
+            "branches.js",
+        )
+        .unwrap();
+        let (_, branch_proto) = find_fn(&branch_mod, "branches");
+        let branch_in_loop = codegen::compute_in_loop_pcs(branch_proto);
+        let branch_prop = |name: &str| {
+            branch_proto
+                .code
+                .iter()
+                .enumerate()
+                .find_map(|(pc, instr)| match *instr {
+                    Instr::GetProp { key, .. } if branch_mod.strings[key as usize] == name => {
+                        Some(branch_in_loop[pc])
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(!branch_prop("start"));
+        assert!(branch_prop("even"));
+        assert!(branch_prop("odd"));
+        assert!(!branch_prop("end"));
+
+        let flow_mod = compile_source(
+            "function flow(n, obj) { let acc = 0; for (let i = 0; i < n; i++) { if (i === 1) { acc += obj.cont; continue; } if (i === 4) { acc += obj.brk; break; } acc += obj.body; } return acc + obj.after; }\nflow(10, { cont: 1, brk: 2, body: 3, after: 4 });",
+            "flow.js",
+        )
+        .unwrap();
+        let (_, flow_proto) = find_fn(&flow_mod, "flow");
+        let flow_in_loop = codegen::compute_in_loop_pcs(flow_proto);
+        let flow_prop = |name: &str| {
+            flow_proto
+                .code
+                .iter()
+                .enumerate()
+                .find_map(|(pc, instr)| match *instr {
+                    Instr::GetProp { key, .. } if flow_mod.strings[key as usize] == name => {
+                        Some(flow_in_loop[pc])
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(flow_prop("cont"));
+        assert!(!flow_prop("brk"));
+        assert!(flow_prop("body"));
+        assert!(!flow_prop("after"));
+
+        let nested_break_mod = compile_source(
+            "function nestedBreak(n, obj) { let acc = 0; for (let outer = 0; outer < n; outer++) { for (let inner = 0; inner < n; inner++) { if (inner === 2) { acc += obj.innerBrk; break; } } } return acc; }\nnestedBreak(5, { innerBrk: 7 });",
+            "nested_break.js",
+        )
+        .unwrap();
+        let (_, nested_break_proto) = find_fn(&nested_break_mod, "nestedBreak");
+        let nested_break_in_loop = codegen::compute_in_loop_pcs(nested_break_proto);
+        assert!(
+            nested_break_proto
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, instr)| matches!(instr, Instr::GetProp { .. }))
+                .all(|(pc, _)| nested_break_in_loop[pc])
+        );
+
+        let eh_proto = FunctionProto {
+            name_str: 0,
+            arity: 0,
+            has_rest: false,
+            is_arrow: false,
+            is_generator: false,
+            is_async: false,
+            uses_arguments: false,
+            num_regs: 2,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 0,
+            handlers: vec![ExceptionHandler {
+                try_start: 2,
+                try_end: 3,
+                catch_pc: 3,
+                catch_reg: 1,
+            }],
+            return_handlers: Vec::new(),
+            code: vec![
+                Instr::LoadInt { dst: 0, imm: 0 },
+                Instr::JumpIfFalse { cond: 0, target: 5 },
+                Instr::Throw { val: 0 },
+                Instr::Inc { reg: 0 },
+                Instr::Jump { target: 1 },
+                Instr::Return { val: 0 },
+            ],
+        };
+        assert_eq!(
+            codegen::compute_in_loop_pcs(&eh_proto),
+            vec![false, true, true, true, true, false]
+        );
+
+        let calls_mod = compile_source(
+            "function helper(o) { let s = o.x; for (let i = 0; i < 3; i++) s += i; return s; }\nfunction driver(n, o) { let t = 0; for (let i = 0; i < n; i++) t += helper(o); return t; }\nfunction twice(o) { let s = o.x; for (let i = 0; i < 2; i++) s += i; return s; }\nfunction rec(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : s + rec(n - 1); }\nfunction even(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : odd(n - 1); }\nfunction odd(n) { let s = 0; for (let i = 0; i < 1; i++) s += n; return n <= 0 ? s : even(n - 1); }\nfunction cb(v) { let s = v; for (let i = 0; i < 2; i++) s += i; return s; }\ndriver(4, { x: 1 }) + twice({ x: 2 }) + twice({ x: 3 }) + rec(3) + even(4) + [1, 2].map(cb).length;",
+            "calls.js",
+        )
+        .unwrap();
+        let calls_hot = codegen::compute_called_in_loop_or_escaped(&calls_mod);
+        assert!(!calls_hot[find_fn(&calls_mod, "driver").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "helper").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "twice").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "rec").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "even").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "odd").0]);
+        assert!(calls_hot[find_fn(&calls_mod, "cb").0]);
+
+        let (vm, aot) = run_both(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nfunction flow(n, obj) { let acc = obj.init; for (let i = 0; i < n; i++) { if (i === 2) { acc += obj.cont; continue; } if (i === 5) { acc += obj.brk; break; } acc += i % 2 === 0 ? obj.even : obj.odd; } return acc + obj.done; }\nwalk(25) + flow(10, { init: 1, cont: 10, brk: 20, even: 3, odd: 4, done: 5 });",
+        );
+        assert_eq!(vm, "125");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction walk(n) { let p = new Point(0, 0); const step = new Point(1, 2); for (let i = 0; i < n; i++) p = p.add(step); return p.x + p.y; }\nwalk(200);",
+        );
+        assert_eq!(out, "600");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
 }
