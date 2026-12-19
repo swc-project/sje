@@ -9,7 +9,7 @@ use sje_value::{JsValue, ObjId, StrId, simd_str};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, NativeCallSlots, PropKey},
 };
 
 /// Parsed RegExp flags bitmask.
@@ -2847,28 +2847,20 @@ impl Heap {
                 compiled: compiled.clone(),
             })),
         );
-        let k_last = self.intern("lastIndex");
-        self.set_object_prop(obj, k_last, JsValue::from_i32(0));
-        let k_source = self.intern("source");
-        let src_v = JsValue::from_str_id(self.alloc_string(compiled.source.clone()));
-        self.set_object_prop(obj, k_source, src_v);
-        let k_flags = self.intern("flags");
-        let flg_v = JsValue::from_str_id(self.alloc_string(compiled.flags.canonical_string()));
-        self.set_object_prop(obj, k_flags, flg_v);
-        let flag_props = [
-            ("global", compiled.flags.global),
-            ("ignoreCase", compiled.flags.ignore_case),
-            ("multiline", compiled.flags.multiline),
-            ("dotAll", compiled.flags.dot_all),
-            ("unicode", compiled.flags.unicode),
-            ("unicodeSets", compiled.flags.unicode_sets),
-            ("sticky", compiled.flags.sticky),
-            ("hasIndices", compiled.flags.has_indices),
-        ];
-        for (name, val) in flag_props {
-            let k = self.intern(name);
-            self.set_object_prop(obj, k, JsValue::from_bool(val));
-        }
+        // `lastIndex` is the only own property; the flags and `source` are accessors
+        // on `RegExp.prototype`.
+        let k_last = PropKey::Str(self.intern("lastIndex"));
+        self.object_define_own_property(
+            obj,
+            k_last,
+            Some(JsValue::from_i32(0)),
+            Some(true),
+            None,
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("RegExp lastIndex definition");
         obj
     }
 
@@ -2915,16 +2907,204 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     let tag_v = JsValue::from_str_id(heap.intern("RegExp"));
     heap.set_object_symbol_prop(proto, sym_tag, tag_v);
 
+    let getters: &[(&str, &str, crate::heap::NativeFn)] = &[
+        ("dotAll", "get dotAll", regexp_get_dot_all),
+        ("flags", "get flags", regexp_get_flags),
+        ("global", "get global", regexp_get_global),
+        ("hasIndices", "get hasIndices", regexp_get_has_indices),
+        ("ignoreCase", "get ignoreCase", regexp_get_ignore_case),
+        ("multiline", "get multiline", regexp_get_multiline),
+        ("source", "get source", regexp_get_source),
+        ("sticky", "get sticky", regexp_get_sticky),
+        ("unicode", "get unicode", regexp_get_unicode),
+        ("unicodeSets", "get unicodeSets", regexp_get_unicode_sets),
+    ];
+    for &(name, fn_name, func) in getters {
+        let key = PropKey::Str(heap.intern(name));
+        define_getter(heap, proto, key, fn_name, func);
+    }
+
     let ctor = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
-    let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.init_builtin_function(ctor, NativeCallSlots::constructor(ctor_fn), Some(proto));
     install_method(heap, ctor, "escape", 1, regexp_escape);
-    let k_ctor = heap.well_known.constructor;
-    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
+    let species_key = PropKey::Sym(heap.well_known_symbols.species);
+    define_getter(
+        heap,
+        ctor,
+        species_key,
+        "get [Symbol.species]",
+        regexp_get_species,
+    );
     heap.set_global("RegExp", JsValue::from_obj_id(ctor));
+}
+
+/// Defines a non-enumerable, configurable built-in getter named `fn_name`.
+fn define_getter(
+    heap: &mut Heap,
+    obj: ObjId,
+    key: PropKey,
+    fn_name: &str,
+    func: crate::heap::NativeFn,
+) {
+    let getter = JsValue::from_native_fn_id(heap.register_native_fn(fn_name, 0, func));
+    heap.object_define_own_property(
+        obj,
+        key,
+        None,
+        None,
+        Some(getter),
+        Some(JsValue::UNDEFINED),
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in accessor property definition");
+}
+
+/// Shared body of the `RegExp.prototype` flag getters such as `get global`.
+fn regexp_flag_getter(
+    heap: &Heap,
+    this_val: JsValue,
+    name: &str,
+    flag: fn(RegExpFlags) -> bool,
+) -> JsResult<JsValue> {
+    if let Some(re) = heap.as_regexp(this_val) {
+        return Ok(JsValue::from_bool(flag(re.flags)));
+    }
+    if this_val.as_obj_id() == Some(heap.protos.regexp_proto) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    Err(JsError::type_error(format!(
+        "RegExp.prototype.{name} getter called on incompatible receiver"
+    )))
+}
+
+macro_rules! regexp_flag_getters {
+    ($($fn_name:ident => $name:literal, $field:ident;)*) => {
+        $(
+            fn $fn_name(
+                heap: &mut Heap,
+                _: &mut dyn JsInvoker,
+                this_val: JsValue,
+                _: &[JsValue],
+            ) -> JsResult<JsValue> {
+                regexp_flag_getter(heap, this_val, $name, |f| f.$field)
+            }
+        )*
+    };
+}
+
+regexp_flag_getters! {
+    regexp_get_dot_all => "dotAll", dot_all;
+    regexp_get_global => "global", global;
+    regexp_get_has_indices => "hasIndices", has_indices;
+    regexp_get_ignore_case => "ignoreCase", ignore_case;
+    regexp_get_multiline => "multiline", multiline;
+    regexp_get_sticky => "sticky", sticky;
+    regexp_get_unicode => "unicode", unicode;
+    regexp_get_unicode_sets => "unicodeSets", unicode_sets;
+}
+
+/// `get RegExp.prototype.flags`: reads each flag property of any object.
+fn regexp_get_flags(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "RegExp.prototype.flags getter called on non-object",
+        ));
+    }
+    let mut out = String::new();
+    for (ch, name) in [
+        ('d', "hasIndices"),
+        ('g', "global"),
+        ('i', "ignoreCase"),
+        ('m', "multiline"),
+        ('s', "dotAll"),
+        ('u', "unicode"),
+        ('v', "unicodeSets"),
+        ('y', "sticky"),
+    ] {
+        let key = heap.intern(name);
+        let val = heap.get_property_invoker(invoker, this_val, key)?;
+        if heap.to_boolean(val) {
+            out.push(ch);
+        }
+    }
+    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+}
+
+/// `get RegExp.prototype.source`.
+fn regexp_get_source(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(re) = heap.as_regexp(this_val) {
+        let escaped = escape_regexp_pattern(&re.source);
+        return Ok(JsValue::from_str_id(heap.alloc_string(escaped)));
+    }
+    if this_val.as_obj_id() == Some(heap.protos.regexp_proto) {
+        return Ok(JsValue::from_str_id(heap.intern("(?:)")));
+    }
+    Err(JsError::type_error(
+        "RegExp.prototype.source getter called on incompatible receiver",
+    ))
+}
+
+/// EscapeRegExpPattern: returns `source` in a form that parses as a RegExp literal body.
+fn escape_regexp_pattern(source: &str) -> String {
+    if source.is_empty() {
+        return "(?:)".to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut in_class = false;
+    let mut chars = source.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    match next {
+                        '\n' => out.push('n'),
+                        '\r' => out.push('r'),
+                        '\u{2028}' => out.push_str("u2028"),
+                        '\u{2029}' => out.push_str("u2029"),
+                        _ => out.push(next),
+                    }
+                }
+            }
+            '/' if !in_class => out.push_str("\\/"),
+            '[' => {
+                in_class = true;
+                out.push(ch);
+            }
+            ']' => {
+                in_class = false;
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `get RegExp[Symbol.species]`.
+fn regexp_get_species(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Ok(this_val)
 }
 
 #[inline(always)]

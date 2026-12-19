@@ -28,9 +28,9 @@ pub use exotic::{
 };
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
-    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeFn, NativeFnEntry,
-    NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey, PropKind,
-    UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
+    NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey,
+    PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use ops::{PrimitiveHint, from_usize_len};

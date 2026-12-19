@@ -1,7 +1,7 @@
 //! Exotic object payloads (Generators, Promises, Iterators, and future built-ins)
 //! stored inside [`crate::heap::ObjectRareData`] so plain JS objects pay zero overhead.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use rustc_hash::FxHashMap;
 use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
@@ -118,9 +118,31 @@ pub struct IteratorRecord {
     pub next_method: Option<JsValue>,
 }
 
+/// How `Iterator.zip` and `Iterator.zipKeyed` handle iterators of different lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZipMode {
+    /// Stop when any iterator is done.
+    Shortest,
+    /// Continue until all iterators are done, using padding values for done iterators.
+    Longest,
+    /// Throw a `TypeError` when the iterators are not done at the same time.
+    Strict,
+}
+
 /// State of a lazy ES2025 `Iterator.prototype` helper iterator.
 #[derive(Clone, Debug)]
 pub enum IteratorHelperState {
+    /// `Iterator.zip` and `Iterator.zipKeyed` helper.
+    Zip {
+        /// Underlying iterators. `None` marks an iterator that is no longer open.
+        iters: Vec<Option<IteratorRecord>>,
+        mode: ZipMode,
+        /// Values that `ZipMode::Longest` uses for done iterators.
+        padding: Rc<[JsValue]>,
+        /// Property keys of `Iterator.zipKeyed` results, or `None` for `Iterator.zip`.
+        keys: Option<Rc<[JsValue]>>,
+        status: GeneratorStatus,
+    },
     Map {
         inner: IteratorRecord,
         callback: JsValue,
@@ -148,6 +170,16 @@ pub enum IteratorHelperState {
         callback: JsValue,
         counter: usize,
         current_inner: Option<IteratorRecord>,
+        status: GeneratorStatus,
+    },
+    /// `Iterator.concat` helper.
+    Concat {
+        /// `[[OpenMethod]]` and `[[Iterable]]` of each argument, stored as pairs.
+        iterables: Rc<[JsValue]>,
+        /// Index of the next pair in `iterables` to open.
+        next_pair: usize,
+        /// Iterator of the iterable that the helper currently reads.
+        current: Option<IteratorRecord>,
         status: GeneratorStatus,
     },
     /// `Iterator.from` wrapper (`%WrapForValidIteratorPrototype%` object).
@@ -180,6 +212,20 @@ impl IteratorHelperState {
             Self::Take { inner, .. } | Self::Drop { inner, .. } | Self::Wrap { inner } => {
                 inner.trace(worklist);
             }
+            Self::Zip {
+                iters,
+                padding,
+                keys,
+                ..
+            } => {
+                for iter in iters.iter().flatten() {
+                    iter.trace(worklist);
+                }
+                worklist.extend_from_slice(padding);
+                if let Some(keys) = keys {
+                    worklist.extend_from_slice(keys);
+                }
+            }
             Self::FlatMap {
                 inner,
                 callback,
@@ -190,6 +236,14 @@ impl IteratorHelperState {
                 worklist.push(*callback);
                 if let Some(ci) = current_inner {
                     ci.trace(worklist);
+                }
+            }
+            Self::Concat {
+                iterables, current, ..
+            } => {
+                worklist.extend_from_slice(iterables);
+                if let Some(cur) = current {
+                    cur.trace(worklist);
                 }
             }
         }
