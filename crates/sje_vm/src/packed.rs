@@ -2,10 +2,10 @@
 //! [`sje_compiler::Instr`].
 //!
 //! Lowering keeps a strict 1-to-1 PC correspondence with `FunctionProto::code`
-//! (`packed.len() == proto.code.len()`) so all jump targets, exception
-//! handlers, generator return handlers, and suspended generator PCs work
-//! unchanged. Cold or wide (`>= 256` register) instructions escape through
-//! [`OP_ORIG`], which dispatches the original `FunctionProto::code[pc]`.
+//! (`packed[..proto.code.len()]` matches `proto.code` index-for-index, followed
+//! by a trailing [`OP_ORIG`] sentinel at index `proto.code.len()`) so all jump
+//! targets, exception handlers, generator return handlers, and suspended
+//! generator PCs work unchanged while enabling unchecked bytecode fetch.
 
 use sje_compiler::{FunctionProto, Instr};
 use sje_value::StrId;
@@ -193,12 +193,16 @@ fn fit_reg(reg: u16, num_regs: usize) -> Option<u8> {
     }
 }
 
-/// Lowers `func.code` into a 1-to-1 vector of 8-byte [`PackedInstr`]s with
+/// Lowers `func.code` into a 1-to-1 vector of 8-byte [`PackedInstr`]s with a
+/// trailing [`OP_ORIG`] sentinel at index `func.code.len()`, applying
 /// prepare-time specialization and conservative compare-branch fusion.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_function(
     func: &FunctionProto,
     cur_proto_id: u32,
     cur_is_simple: bool,
+    cur_init_regs: u16,
+    funcs_len: usize,
     str_ids: &[StrId],
     consts_len: usize,
     length_key: StrId,
@@ -207,7 +211,7 @@ pub(crate) fn lower_function(
     let code = &func.code;
     let len = code.len();
     if len == 0 {
-        return Vec::new();
+        return vec![PackedInstr::orig(0)];
     }
 
     let mut is_target_stack = [false; 257];
@@ -225,7 +229,7 @@ pub(crate) fn lower_function(
     let ic_count = func.ic_count as usize;
     let str_len = str_ids.len();
 
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(len + 1);
     let mut dead_query = DeadRegQuery::new();
     let mut i = 0usize;
     while i < len {
@@ -658,6 +662,8 @@ pub(crate) fn lower_function(
                 arity,
                 cur_proto_id,
                 cur_is_simple,
+                cur_init_regs,
+                funcs_len,
                 ic_count,
                 consts_len,
                 str_len,
@@ -673,6 +679,8 @@ pub(crate) fn lower_function(
                 arity,
                 cur_proto_id,
                 cur_is_simple,
+                cur_init_regs,
+                funcs_len,
                 ic_count,
                 consts_len,
                 str_len,
@@ -723,6 +731,8 @@ pub(crate) fn lower_function(
             arity,
             cur_proto_id,
             cur_is_simple,
+            cur_init_regs,
+            funcs_len,
             ic_count,
             consts_len,
             str_len,
@@ -735,6 +745,7 @@ pub(crate) fn lower_function(
     }
 
     debug_assert_eq!(out.len(), len);
+    out.push(PackedInstr::orig(len as u32));
     out
 }
 
@@ -747,6 +758,8 @@ fn lower_single(
     arity: usize,
     cur_proto_id: u32,
     cur_is_simple: bool,
+    cur_init_regs: u16,
+    funcs_len: usize,
     ic_count: usize,
     consts_len: usize,
     str_len: usize,
@@ -1007,23 +1020,28 @@ fn lower_single(
         } => {
             if proto_id == cur_proto_id && cur_is_simple {
                 let copy_n = (argc as usize).min(arity);
-                if copy_n <= num_regs
+                if copy_n <= (cur_init_regs as usize)
+                    && (cur_init_regs as usize) <= num_regs
                     && let (Some(a), Ok(c)) = (fit_reg(dst, num_regs), u8::try_from(copy_n))
                 {
+                    let d = (num_regs as u32) | ((cur_init_regs as u32) << 16);
                     if c == 0 {
-                        return PackedInstr::new(OP_CALL_SELF, a, 0, 0, num_regs as u32);
+                        return PackedInstr::new(OP_CALL_SELF, a, 0, 0, d);
                     }
                     if let Some(b) = fit_reg(args_start, num_regs)
                         && (args_start as usize) + (c as usize) <= num_regs.min(256)
                     {
-                        return PackedInstr::new(OP_CALL_SELF, a, b, c, num_regs as u32);
+                        return PackedInstr::new(OP_CALL_SELF, a, b, c, d);
                     }
                 }
             }
             match (fit_reg(dst, num_regs), u8::try_from(argc)) {
-                (Some(a), Ok(0)) => PackedInstr::new(OP_CALL_KNOWN, a, 0, 0, proto_id),
+                (Some(a), Ok(0)) if (proto_id as usize) < funcs_len => {
+                    PackedInstr::new(OP_CALL_KNOWN, a, 0, 0, proto_id)
+                }
                 (Some(a), Ok(c))
-                    if let Some(b) = fit_reg(args_start, num_regs)
+                    if (proto_id as usize) < funcs_len
+                        && let Some(b) = fit_reg(args_start, num_regs)
                         && (args_start as usize) + (argc as usize) <= num_regs =>
                 {
                     PackedInstr::new(OP_CALL_KNOWN, a, b, c, proto_id)
@@ -1612,5 +1630,504 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
             dst, has_lexical, ..
         } => !has_lexical && reg == dst,
         _ => false,
+    }
+}
+
+/// Returns `true` if `func` requires zero-initializing local registers
+/// `arity..num_regs` to `JsValue::UNDEFINED` on frame entry.
+///
+/// Returns `false` only when `is_simple`, there are no exception or return
+/// handlers, `arity <= num_regs <= 128`, and a conservative forward
+/// must-initialization dataflow pass proves that no reachable instruction can
+/// read any register before it is definitely written along every incoming path
+/// (with parameter registers `0..arity` initialized by the caller or
+/// missing-argument zeroing).
+pub(crate) fn compute_needs_reg_init(func: &FunctionProto, is_simple: bool) -> bool {
+    let num_regs = func.num_regs as usize;
+    let arity = func.arity as usize;
+    let code = &func.code;
+    let len = code.len();
+    if !is_simple
+        || !func.handlers.is_empty()
+        || !func.return_handlers.is_empty()
+        || len == 0
+        || arity > num_regs
+        || num_regs > 128
+    {
+        return true;
+    }
+    if arity == num_regs {
+        return false;
+    }
+
+    let entry_mask: u128 = if arity == 0 {
+        0
+    } else if arity == 128 {
+        !0u128
+    } else {
+        (1u128 << arity) - 1
+    };
+
+    let mut def_in: SmallVec<[u128; 64]> = smallvec::smallvec![0; len];
+    let mut visited: SmallVec<[bool; 64]> = smallvec::smallvec![false; len];
+    let mut stack: SmallVec<[usize; 32]> = SmallVec::new();
+    visited[0] = true;
+    def_in[0] = entry_mask;
+    stack.push(0);
+
+    let max_steps = len.saturating_mul(8).max(512);
+    let mut steps = 0usize;
+
+    while let Some(pc) = stack.pop() {
+        steps += 1;
+        if steps > max_steps {
+            return true;
+        }
+        let in_mask = def_in[pc];
+        let instr = code[pc];
+        let Some(read_mask) = instr_read_mask(instr, num_regs) else {
+            return true;
+        };
+        if (read_mask & !in_mask) != 0 {
+            return true;
+        }
+        let Some(write_mask) = instr_write_mask(instr, num_regs) else {
+            return true;
+        };
+        let out_mask = in_mask | write_mask;
+
+        let mut push_succ = |succ: usize| -> bool {
+            if succ >= len {
+                return false;
+            }
+            if !visited[succ] {
+                visited[succ] = true;
+                def_in[succ] = out_mask;
+                stack.push(succ);
+            } else {
+                let merged = def_in[succ] & out_mask;
+                if merged != def_in[succ] {
+                    def_in[succ] = merged;
+                    stack.push(succ);
+                }
+            }
+            true
+        };
+
+        match instr {
+            Instr::Return { .. } | Instr::Throw { .. } | Instr::ThrowTypeError { .. } => {}
+            Instr::Jump { target } => {
+                if !push_succ(target as usize) {
+                    return true;
+                }
+            }
+            Instr::JumpIfFalse { target, .. }
+            | Instr::JumpIfTrue { target, .. }
+            | Instr::JumpIfNullish { target, .. }
+            | Instr::JumpIfNotNullish { target, .. }
+            | Instr::LtJumpFalse { target, .. }
+            | Instr::LeJumpFalse { target, .. }
+            | Instr::LtIntImmJumpFalse { target, .. } => {
+                if !push_succ(pc + 1) || !push_succ(target as usize) {
+                    return true;
+                }
+            }
+            _ => {
+                if !push_succ(pc + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[inline(always)]
+fn reg_bit(reg: u16, num_regs: usize) -> Option<u128> {
+    if (reg as usize) < num_regs {
+        Some(1u128 << reg)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn range_bits(start: u16, count: u16, num_regs: usize) -> Option<u128> {
+    if count == 0 {
+        return Some(0);
+    }
+    let end = (start as usize).checked_add(count as usize)?;
+    if end > num_regs {
+        return None;
+    }
+    let bits = if count >= 128 {
+        !0u128
+    } else {
+        ((1u128 << count) - 1) << start
+    };
+    Some(bits)
+}
+
+/// Exhaustive bitmask of registers that `instr` may read (returns `None` if any
+/// operand register is out of `0..num_regs`).
+fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
+    match instr {
+        Instr::LoadConst { .. }
+        | Instr::LoadInt { .. }
+        | Instr::LoadUndef { .. }
+        | Instr::LoadNull { .. }
+        | Instr::LoadTrue { .. }
+        | Instr::LoadFalse { .. }
+        | Instr::LoadThis { .. }
+        | Instr::GetGlobal { .. }
+        | Instr::GetGlobalOrUndef { .. }
+        | Instr::GetUpval { .. }
+        | Instr::GetLocalCell { .. }
+        | Instr::ReboxLocalCell { .. }
+        | Instr::LoadNewTarget { .. }
+        | Instr::LoadArguments { .. }
+        | Instr::Jump { .. }
+        | Instr::NewObject { .. }
+        | Instr::GetTemplateObject { .. }
+        | Instr::GetSuperProp { .. }
+        | Instr::AllocPrivateBrand { .. }
+        | Instr::PopWith
+        | Instr::ThrowTypeError { .. }
+        | Instr::MakeClosure { .. }
+        | Instr::NewRegExp { .. }
+        | Instr::ImportModule { .. }
+        | Instr::LoadImportMeta { .. }
+        | Instr::Nop => Some(0),
+
+        Instr::Move { src, .. }
+        | Instr::SetGlobal { src, .. }
+        | Instr::SetUpval { src, .. }
+        | Instr::SetLocalCell { src, .. }
+        | Instr::AddIntImm { lhs: src, .. }
+        | Instr::SubIntImm { lhs: src, .. }
+        | Instr::Neg { src, .. }
+        | Instr::BitNot { src, .. }
+        | Instr::Inc { reg: src }
+        | Instr::Dec { reg: src }
+        | Instr::ToNumber { src, .. }
+        | Instr::ToString { src, .. }
+        | Instr::Not { src, .. }
+        | Instr::TypeOf { src, .. }
+        | Instr::JumpIfFalse { cond: src, .. }
+        | Instr::JumpIfTrue { cond: src, .. }
+        | Instr::JumpIfNullish { val: src, .. }
+        | Instr::JumpIfNotNullish { val: src, .. }
+        | Instr::LtIntImmJumpFalse { lhs: src, .. }
+        | Instr::GetProp { obj: src, .. }
+        | Instr::ToPropKey { src, .. }
+        | Instr::ObjectKeys { obj: src, .. }
+        | Instr::FreezeObject { obj: src }
+        | Instr::GetSuperElem { key: src, .. }
+        | Instr::PushWith { obj: src }
+        | Instr::SetWithVar { src, .. }
+        | Instr::Dispose { reg: src, .. }
+        | Instr::Return { val: src }
+        | Instr::Throw { val: src }
+        | Instr::GetIterator { src, .. }
+        | Instr::IterStep { iter: src, .. }
+        | Instr::IterClose { iter: src }
+        | Instr::Yield { val: src, .. }
+        | Instr::Await { val: src, .. }
+        | Instr::ExportBinding { val: src, .. }
+        | Instr::ReexportBinding { ns: src, .. }
+        | Instr::ExportStar { ns: src } => reg_bit(src, num_regs),
+
+        Instr::Add { lhs, rhs, .. }
+        | Instr::Sub { lhs, rhs, .. }
+        | Instr::Mul { lhs, rhs, .. }
+        | Instr::Div { lhs, rhs, .. }
+        | Instr::Rem { lhs, rhs, .. }
+        | Instr::Pow { lhs, rhs, .. }
+        | Instr::BitAnd { lhs, rhs, .. }
+        | Instr::BitOr { lhs, rhs, .. }
+        | Instr::BitXor { lhs, rhs, .. }
+        | Instr::Shl { lhs, rhs, .. }
+        | Instr::Shr { lhs, rhs, .. }
+        | Instr::Ushr { lhs, rhs, .. }
+        | Instr::StrictEq { lhs, rhs, .. }
+        | Instr::StrictNe { lhs, rhs, .. }
+        | Instr::Eq { lhs, rhs, .. }
+        | Instr::Ne { lhs, rhs, .. }
+        | Instr::Lt { lhs, rhs, .. }
+        | Instr::Le { lhs, rhs, .. }
+        | Instr::Gt { lhs, rhs, .. }
+        | Instr::Ge { lhs, rhs, .. }
+        | Instr::In { lhs, rhs, .. }
+        | Instr::InstanceOf { lhs, rhs, .. }
+        | Instr::LtJumpFalse { lhs, rhs, .. }
+        | Instr::LeJumpFalse { lhs, rhs, .. }
+        | Instr::ArrayPush { arr: lhs, val: rhs }
+        | Instr::ArraySpread { arr: lhs, src: rhs }
+        | Instr::ObjectSpread { obj: lhs, src: rhs }
+        | Instr::SetProp {
+            obj: lhs, val: rhs, ..
+        }
+        | Instr::GetElem {
+            obj: lhs, key: rhs, ..
+        }
+        | Instr::DefineOwnProp {
+            obj: lhs, val: rhs, ..
+        }
+        | Instr::DeleteElem {
+            obj: lhs, key: rhs, ..
+        }
+        | Instr::SetProto {
+            obj: lhs,
+            proto: rhs,
+        }
+        | Instr::SetHomeObject {
+            func: lhs,
+            home: rhs,
+        }
+        | Instr::SetSuperCtor {
+            func: lhs,
+            super_ctor: rhs,
+        }
+        | Instr::SetFieldInit {
+            func: lhs,
+            init_fn: rhs,
+        }
+        | Instr::GetPrivate {
+            obj: lhs,
+            brand: rhs,
+            ..
+        }
+        | Instr::HasPrivate {
+            obj: lhs,
+            brand: rhs,
+            ..
+        }
+        | Instr::MakeSuppressedError {
+            error: lhs,
+            suppressed: rhs,
+            ..
+        } => Some(reg_bit(lhs, num_regs)? | reg_bit(rhs, num_regs)?),
+
+        Instr::SetElem { obj, key, val }
+        | Instr::DefineDataProp { obj, key, val }
+        | Instr::DefineAccessor {
+            obj,
+            key,
+            func: val,
+            ..
+        }
+        | Instr::DefinePrivate {
+            obj,
+            brand: key,
+            val,
+            ..
+        }
+        | Instr::SetPrivate {
+            obj,
+            brand: key,
+            val,
+            ..
+        }
+        | Instr::CallSpread {
+            callee: obj,
+            this_reg: key,
+            args_arr: val,
+            ..
+        } => Some(reg_bit(obj, num_regs)? | reg_bit(key, num_regs)? | reg_bit(val, num_regs)?),
+
+        Instr::DynamicImport { spec, opts, .. } => {
+            let mut m = reg_bit(spec, num_regs)?;
+            if opts != u16::MAX {
+                m |= reg_bit(opts, num_regs)?;
+            }
+            Some(m)
+        }
+        Instr::GetWithVar {
+            dst, has_lexical, ..
+        } => {
+            if has_lexical {
+                reg_bit(dst, num_regs)
+            } else {
+                Some(0)
+            }
+        }
+        Instr::NewArray { start, count, .. } => range_bits(start, count, num_regs),
+        Instr::CallKnown {
+            args_start, argc, ..
+        } => range_bits(args_start, argc, num_regs),
+        Instr::Call {
+            callee,
+            args_start,
+            argc,
+            ..
+        }
+        | Instr::Construct {
+            callee,
+            args_start,
+            argc,
+            ..
+        } => Some(reg_bit(callee, num_regs)? | range_bits(args_start, argc, num_regs)?),
+        Instr::CallMethod {
+            obj,
+            args_start,
+            argc,
+            ..
+        } => Some(reg_bit(obj, num_regs)? | range_bits(args_start, argc, num_regs)?),
+        Instr::CallWithThis {
+            callee,
+            this_reg,
+            args_start,
+            argc,
+            ..
+        } => Some(
+            reg_bit(callee, num_regs)?
+                | reg_bit(this_reg, num_regs)?
+                | range_bits(args_start, argc, num_regs)?,
+        ),
+        Instr::SuperCall {
+            args_start, argc, ..
+        } => {
+            if argc == u16::MAX {
+                reg_bit(args_start, num_regs)
+            } else {
+                range_bits(args_start, argc, num_regs)
+            }
+        }
+    }
+}
+
+/// Exhaustive bitmask of registers that `instr` unconditionally writes on
+/// normal completion (returns `None` if any destination register is out of
+/// `0..num_regs`).
+fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
+    match instr {
+        Instr::LoadConst { dst, .. }
+        | Instr::LoadInt { dst, .. }
+        | Instr::LoadUndef { dst }
+        | Instr::LoadNull { dst }
+        | Instr::LoadTrue { dst }
+        | Instr::LoadFalse { dst }
+        | Instr::LoadThis { dst }
+        | Instr::Move { dst, .. }
+        | Instr::GetGlobal { dst, .. }
+        | Instr::GetGlobalOrUndef { dst, .. }
+        | Instr::GetUpval { dst, .. }
+        | Instr::GetLocalCell { dst, .. }
+        | Instr::LoadNewTarget { dst }
+        | Instr::LoadArguments { dst }
+        | Instr::Add { dst, .. }
+        | Instr::AddIntImm { dst, .. }
+        | Instr::Sub { dst, .. }
+        | Instr::SubIntImm { dst, .. }
+        | Instr::Mul { dst, .. }
+        | Instr::Div { dst, .. }
+        | Instr::Rem { dst, .. }
+        | Instr::Pow { dst, .. }
+        | Instr::Neg { dst, .. }
+        | Instr::BitNot { dst, .. }
+        | Instr::BitAnd { dst, .. }
+        | Instr::BitOr { dst, .. }
+        | Instr::BitXor { dst, .. }
+        | Instr::Shl { dst, .. }
+        | Instr::Shr { dst, .. }
+        | Instr::Ushr { dst, .. }
+        | Instr::ToNumber { dst, .. }
+        | Instr::ToString { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::TypeOf { dst, .. }
+        | Instr::StrictEq { dst, .. }
+        | Instr::StrictNe { dst, .. }
+        | Instr::Eq { dst, .. }
+        | Instr::Ne { dst, .. }
+        | Instr::Lt { dst, .. }
+        | Instr::Le { dst, .. }
+        | Instr::Gt { dst, .. }
+        | Instr::Ge { dst, .. }
+        | Instr::In { dst, .. }
+        | Instr::InstanceOf { dst, .. }
+        | Instr::NewObject { dst, .. }
+        | Instr::NewArray { dst, .. }
+        | Instr::GetProp { dst, .. }
+        | Instr::GetElem { dst, .. }
+        | Instr::ToPropKey { dst, .. }
+        | Instr::DeleteElem { dst, .. }
+        | Instr::ObjectKeys { dst, .. }
+        | Instr::GetTemplateObject { dst, .. }
+        | Instr::SuperCall { dst, .. }
+        | Instr::GetSuperProp { dst, .. }
+        | Instr::GetSuperElem { dst, .. }
+        | Instr::AllocPrivateBrand { dst }
+        | Instr::GetPrivate { dst, .. }
+        | Instr::HasPrivate { dst, .. }
+        | Instr::MakeSuppressedError { dst, .. }
+        | Instr::MakeClosure { dst, .. }
+        | Instr::Call { dst, .. }
+        | Instr::CallWithThis { dst, .. }
+        | Instr::CallMethod { dst, .. }
+        | Instr::CallKnown { dst, .. }
+        | Instr::CallSpread { dst, .. }
+        | Instr::Construct { dst, .. }
+        | Instr::GetIterator { dst, .. }
+        | Instr::Yield { dst, .. }
+        | Instr::Await { dst, .. }
+        | Instr::NewRegExp { dst, .. }
+        | Instr::ImportModule { dst, .. }
+        | Instr::DynamicImport { dst, .. }
+        | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
+
+        Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),
+        Instr::SetWithVar { handled, .. } => reg_bit(handled, num_regs),
+        Instr::IterStep {
+            dst_val, dst_done, ..
+        } => Some(reg_bit(dst_val, num_regs)? | reg_bit(dst_done, num_regs)?),
+        Instr::GetWithVar {
+            dst, has_lexical, ..
+        } => {
+            if has_lexical {
+                Some(0)
+            } else {
+                reg_bit(dst, num_regs)
+            }
+        }
+
+        Instr::SetGlobal { .. }
+        | Instr::SetUpval { .. }
+        | Instr::SetLocalCell { .. }
+        | Instr::ReboxLocalCell { .. }
+        | Instr::Jump { .. }
+        | Instr::JumpIfFalse { .. }
+        | Instr::JumpIfTrue { .. }
+        | Instr::JumpIfNullish { .. }
+        | Instr::JumpIfNotNullish { .. }
+        | Instr::LtJumpFalse { .. }
+        | Instr::LeJumpFalse { .. }
+        | Instr::LtIntImmJumpFalse { .. }
+        | Instr::ArrayPush { .. }
+        | Instr::ArraySpread { .. }
+        | Instr::ObjectSpread { .. }
+        | Instr::SetProp { .. }
+        | Instr::SetElem { .. }
+        | Instr::DefineOwnProp { .. }
+        | Instr::DefineDataProp { .. }
+        | Instr::SetProto { .. }
+        | Instr::DefineAccessor { .. }
+        | Instr::FreezeObject { .. }
+        | Instr::SetHomeObject { .. }
+        | Instr::SetSuperCtor { .. }
+        | Instr::SetFieldInit { .. }
+        | Instr::DefinePrivate { .. }
+        | Instr::SetPrivate { .. }
+        | Instr::PushWith { .. }
+        | Instr::PopWith
+        | Instr::Dispose { .. }
+        | Instr::ThrowTypeError { .. }
+        | Instr::Return { .. }
+        | Instr::Throw { .. }
+        | Instr::IterClose { .. }
+        | Instr::ExportBinding { .. }
+        | Instr::ReexportBinding { .. }
+        | Instr::ExportStar { .. }
+        | Instr::Nop => Some(0),
     }
 }
