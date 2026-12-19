@@ -211,8 +211,24 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute_module(
+struct Script<'a> {
     module: CompiledModule,
+    filename: &'a str,
+}
+
+impl Script<'_> {
+    fn prepare(self, heap: &mut Heap) -> Vm {
+        let mut vm = Vm::new(self.module, heap);
+        if self.filename != "<eval>" {
+            let path = std::path::absolute(self.filename).unwrap_or_else(|_| self.filename.into());
+            vm.set_script_referrer(path.to_string_lossy());
+        }
+        vm
+    }
+}
+
+fn execute_module(
+    script: Script<'_>,
     engine_mode: EngineMode,
     profile: bool,
     print_eval: bool,
@@ -221,16 +237,16 @@ fn execute_module(
     frontend_ms: f64,
 ) -> ExitCode {
     match engine_mode {
-        EngineMode::Vm => execute_vm(module, profile, print_eval, t0, frontend_label, frontend_ms),
+        EngineMode::Vm => execute_vm(script, profile, print_eval, t0, frontend_label, frontend_ms),
         #[cfg(feature = "jit")]
         EngineMode::Jit => {
-            execute_jit(module, profile, print_eval, t0, frontend_label, frontend_ms)
+            execute_jit(script, profile, print_eval, t0, frontend_label, frontend_ms)
         }
     }
 }
 
 fn execute_vm(
-    module: CompiledModule,
+    script: Script<'_>,
     profile: bool,
     print_eval: bool,
     t0: Instant,
@@ -239,7 +255,7 @@ fn execute_vm(
 ) -> ExitCode {
     let mut heap = Heap::new();
     let t_exec = Instant::now();
-    let mut vm = Vm::new(module, &mut heap);
+    let mut vm = script.prepare(&mut heap);
     match vm.run(&mut heap) {
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
@@ -264,7 +280,7 @@ fn execute_vm(
 
 #[cfg(feature = "jit")]
 fn execute_jit(
-    module: CompiledModule,
+    script: Script<'_>,
     profile: bool,
     print_eval: bool,
     t0: Instant,
@@ -273,7 +289,7 @@ fn execute_jit(
 ) -> ExitCode {
     let mut heap = Heap::new();
     let t_codegen = Instant::now();
-    let engine = match AotEngine::compile(&module) {
+    let engine = match AotEngine::compile(&script.module) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("JIT compilation error: {err}");
@@ -283,7 +299,7 @@ fn execute_jit(
     let codegen_ms = t_codegen.elapsed().as_secs_f64() * 1000.0;
 
     let t_exec = Instant::now();
-    let mut vm = Vm::new(module, &mut heap);
+    let mut vm = script.prepare(&mut heap);
     match engine.execute(&mut vm, &mut heap) {
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
@@ -356,7 +372,7 @@ fn run_source(
     };
     let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
     execute_module(
-        module,
+        Script { module, filename },
         engine_mode,
         profile,
         print_eval,
@@ -385,7 +401,18 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
             }
         };
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        return execute_module(module, engine_mode, profile, false, t0, "load", load_ms);
+        return execute_module(
+            Script {
+                module,
+                filename: path,
+            },
+            engine_mode,
+            profile,
+            false,
+            t0,
+            "load",
+            load_ms,
+        );
     }
 
     let source = match fs::read_to_string(path) {

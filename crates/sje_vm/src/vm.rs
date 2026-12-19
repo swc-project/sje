@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     hint::cold_path,
-    path::Path,
 };
 
 use sje_compiler::{
@@ -35,13 +34,14 @@ use crate::packed::{
     OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM,
     OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM,
     OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
-    lower_function,
+    compute_needs_reg_init, lower_function,
 };
+use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
-/// Unified inline cache state stored per IC site in [`PreparedModule::vm_ics`],
+/// Unified inline cache state stored per IC site in [`PreparedModule`],
 /// shared by the VM and `sje_aot` runtime helpers while keeping
-/// `#[repr(C)] ShapeIc` in [`PreparedModule::ics`] unchanged for inline
-/// machine-code access in `sje_aot`.
+/// `#[repr(C)] ShapeIc` tables unchanged for inline machine-code access in
+/// `sje_aot`.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum VmIc {
     #[default]
@@ -65,25 +65,317 @@ pub enum VmIc {
     },
 }
 
+/// Maximum number of inline fields handled by [`PureCtorFastPath`], matching
+/// `Heap`'s 4-slot inline object pool.
+pub const MAX_PURE_CTOR_FIELDS: usize = 4;
+
+/// Sentinel in [`PureCtorFastPath::arg_indices`] indicating that the field uses
+/// the corresponding entry from [`PureCtorFastPath::const_values`].
+const PURE_CTOR_CONST_SRC: u16 = u16::MAX;
+
+/// Sentinel in [`PreparedModule::pure_ctor_idx`] indicating that the function
+/// is not a pure field-initializer constructor.
+pub const NO_PURE_CTOR: u16 = u16::MAX;
+
+const MAX_PURE_CTOR_REGS: usize = 32;
+const MAX_PURE_CTOR_CODE_LEN: usize = 32;
+
+/// Cached fast-path descriptor for a pure field-initializer constructor
+/// (`this.k0 = v0; ...; this.k_{m-1} = v_{m-1};` with `1 <= m <= 4` distinct keys).
+///
+/// Hot cache-check and slot-mapping fields are grouped at the start so a cache
+/// hit touches a single cache line.
+#[derive(Clone, Copy, Debug)]
+pub struct PureCtorFastPath {
+    /// `Heap::proto_set_version` when `expected_proto` and `final_shape_id` were
+    /// validated (`0` = uncached).
+    pub proto_set_version: u64,
+    /// Prototype object ID validated for this cached entry.
+    pub expected_proto: ObjId,
+    /// Pre-resolved shape ID obtained by adding `keys[..field_count]` from root shape `0`.
+    pub final_shape_id: u32,
+    /// Parameter index for each field, or `u16::MAX` when initialized from `const_values[i]`.
+    pub arg_indices: [u16; MAX_PURE_CTOR_FIELDS],
+    /// Number of initialized fields (`1..=MAX_PURE_CTOR_FIELDS`).
+    pub field_count: u8,
+    /// `true` when every field `i` reads directly from `args[i]`.
+    pub all_identity_args: bool,
+    /// Distinct property keys in initialization order (`keys[..field_count]`).
+    pub keys: [StrId; MAX_PURE_CTOR_FIELDS],
+    /// Constant primitive values used when `arg_indices[i] == u16::MAX`.
+    pub const_values: [JsValue; MAX_PURE_CTOR_FIELDS],
+}
+
+impl PureCtorFastPath {
+    /// Recognizes a pure field-initializer constructor with `1..=4` distinct static
+    /// string keys, no branches/handlers/upvalues/local cells/rest/`arguments`,
+    /// and a return value guaranteed to yield `this` under `new`.
+    pub fn analyze(
+        proto: &FunctionProto,
+        str_ids: &[StrId],
+        consts: &[JsValue],
+        proto_key: StrId,
+    ) -> Option<Self> {
+        if proto.has_rest
+            || proto.is_arrow
+            || proto.is_generator
+            || proto.is_async
+            || proto.uses_arguments
+            || proto.num_local_cells != 0
+            || !proto.captured_params.is_empty()
+            || !proto.upvalues.is_empty()
+            || !proto.handlers.is_empty()
+            || !proto.return_handlers.is_empty()
+            || proto.code.is_empty()
+            || proto.code.len() > MAX_PURE_CTOR_CODE_LEN
+            || proto.arity > proto.num_regs
+            || (proto.num_regs as usize) > MAX_PURE_CTOR_REGS
+        {
+            return None;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RegState {
+            Unknown,
+            This,
+            Arg(u16),
+            Const(JsValue),
+        }
+
+        let num_regs = proto.num_regs as usize;
+        let arity = proto.arity as usize;
+        let mut regs = [RegState::Unknown; MAX_PURE_CTOR_REGS];
+        for (i, slot) in regs[..arity].iter_mut().enumerate() {
+            *slot = RegState::Arg(i as u16);
+        }
+        for slot in &mut regs[arity..num_regs] {
+            *slot = RegState::Const(JsValue::UNDEFINED);
+        }
+
+        let mut keys = [StrId(0); MAX_PURE_CTOR_FIELDS];
+        let mut arg_indices = [PURE_CTOR_CONST_SRC; MAX_PURE_CTOR_FIELDS];
+        let mut const_values = [JsValue::UNDEFINED; MAX_PURE_CTOR_FIELDS];
+        let mut field_count = 0usize;
+        let mut all_identity_args = true;
+
+        for &instr in &proto.code {
+            match instr {
+                Instr::Nop => {}
+                Instr::LoadThis { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::This;
+                }
+                Instr::Move { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    if d >= num_regs || s >= num_regs {
+                        return None;
+                    }
+                    regs[d] = regs[s];
+                }
+                Instr::LoadUndef { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::UNDEFINED);
+                }
+                Instr::LoadNull { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::NULL);
+                }
+                Instr::LoadTrue { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::TRUE);
+                }
+                Instr::LoadFalse { dst } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::FALSE);
+                }
+                Instr::LoadInt { dst, imm } => {
+                    let d = dst as usize;
+                    if d >= num_regs {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(JsValue::from_i32(imm));
+                }
+                Instr::LoadConst { dst, idx } => {
+                    let d = dst as usize;
+                    let &val = consts.get(idx as usize)?;
+                    if d >= num_regs || val.is_object_like() {
+                        return None;
+                    }
+                    regs[d] = RegState::Const(val);
+                }
+                Instr::SetProp { obj, key, val, .. } => {
+                    let (o, v) = (obj as usize, val as usize);
+                    if o >= num_regs || v >= num_regs || regs[o] != RegState::This {
+                        return None;
+                    }
+                    if field_count >= MAX_PURE_CTOR_FIELDS {
+                        return None;
+                    }
+                    let &key_id = str_ids.get(key as usize)?;
+                    if key_id == proto_key || keys[..field_count].contains(&key_id) {
+                        return None;
+                    }
+                    match regs[v] {
+                        RegState::Arg(arg_idx) => {
+                            if arg_idx as usize != field_count {
+                                all_identity_args = false;
+                            }
+                            keys[field_count] = key_id;
+                            arg_indices[field_count] = arg_idx;
+                        }
+                        RegState::Const(cval) => {
+                            all_identity_args = false;
+                            keys[field_count] = key_id;
+                            arg_indices[field_count] = PURE_CTOR_CONST_SRC;
+                            const_values[field_count] = cval;
+                        }
+                        RegState::This | RegState::Unknown => return None,
+                    }
+                    field_count += 1;
+                }
+                Instr::Return { val } => {
+                    let v = val as usize;
+                    if v >= num_regs || field_count == 0 {
+                        return None;
+                    }
+                    match regs[v] {
+                        RegState::This => {}
+                        RegState::Const(cval) if !cval.is_object_like() => {}
+                        _ => return None,
+                    }
+                    return Some(Self {
+                        proto_set_version: 0,
+                        expected_proto: ObjId(u32::MAX),
+                        final_shape_id: 0,
+                        arg_indices,
+                        field_count: field_count as u8,
+                        all_identity_args,
+                        keys,
+                        const_values,
+                    });
+                }
+                _ => return None,
+            }
+        }
+
+        None
+    }
+
+    /// Validates the prototype chain of `fid` and caches `(proto_set_version,
+    /// proto_obj, final_shape_id)`. Returns `None` if any prototype in the chain
+    /// can intercept setting one of `self.keys`.
+    #[cold]
+    #[inline(never)]
+    pub fn prepare_cache_slow(&mut self, heap: &mut Heap, fid: FuncId) -> Option<(ObjId, u32)> {
+        let proto_obj = heap.closure_prototype(fid);
+        let keys = &self.keys[..self.field_count as usize];
+        if !heap.proto_chain_allows_fast_define(proto_obj, keys) {
+            return None;
+        }
+        let final_shape_id = heap.resolve_shape_chain(keys)?;
+        self.proto_set_version = heap.proto_set_version;
+        self.expected_proto = proto_obj;
+        self.final_shape_id = final_shape_id;
+        Some((proto_obj, final_shape_id))
+    }
+
+    /// Allocates a pre-shaped inline object and populates its fields from `args`
+    /// and/or constant values.
+    #[inline(always)]
+    pub fn alloc_instance(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
+        let count = self.field_count as usize;
+        if self.all_identity_args && args.len() >= count {
+            return heap.alloc_object_with_shape_inline(
+                Some(proto_obj),
+                final_shape_id,
+                &args[..count],
+            );
+        }
+        self.alloc_instance_general(heap, proto_obj, final_shape_id, args)
+    }
+
+    #[inline]
+    fn alloc_instance_general(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
+        let count = self.field_count as usize;
+        let mut vals = [JsValue::UNDEFINED; MAX_PURE_CTOR_FIELDS];
+        let mut i = 0;
+        while i < count {
+            let arg_idx = self.arg_indices[i];
+            vals[i] = if arg_idx == PURE_CTOR_CONST_SRC {
+                self.const_values[i]
+            } else {
+                args.get(arg_idx as usize)
+                    .copied()
+                    .unwrap_or(JsValue::UNDEFINED)
+            };
+            i += 1;
+        }
+        heap.alloc_object_with_shape_inline(Some(proto_obj), final_shape_id, &vals[..count])
+    }
+}
+
 /// Compact per-function metadata cached for fast VM call dispatch.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedFuncMeta {
     pub num_regs: u16,
     pub arity: u16,
+    pub init_regs: u16,
     pub is_simple: bool,
+    pub needs_reg_init: bool,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<PreparedFuncMeta>() <= 8);
+};
 
 impl PreparedFuncMeta {
     #[inline]
     fn from_proto(proto: &FunctionProto) -> Self {
+        let is_simple = !proto.has_rest
+            && !proto.is_generator
+            && !proto.is_async
+            && proto.num_local_cells == 0
+            && !proto.uses_arguments
+            && proto.arity <= proto.num_regs;
+        let needs_reg_init = compute_needs_reg_init(proto, is_simple);
+        let init_regs = if needs_reg_init {
+            proto.num_regs
+        } else {
+            proto.arity
+        };
         Self {
             num_regs: proto.num_regs,
             arity: proto.arity,
-            is_simple: !proto.has_rest
-                && !proto.is_generator
-                && !proto.is_async
-                && proto.num_local_cells == 0
-                && !proto.uses_arguments,
+            init_regs,
+            is_simple,
+            needs_reg_init,
         }
     }
 }
@@ -91,21 +383,69 @@ impl PreparedFuncMeta {
 /// Runtime-prepared view of a [`CompiledModule`] with pre-interned strings,
 /// pre-materialized `JsValue` constants, compact 8-byte lowered bytecode, and
 /// per-function inline cache tables.
+///
+/// The backing tables are crate-private so external callers cannot shrink or
+/// replace validated bytecode tables after preparation.
 pub struct PreparedModule {
-    pub module: CompiledModule,
-    pub str_ids: Vec<StrId>,
-    pub consts: Vec<JsValue>,
-    pub ics: Vec<Vec<ShapeIc>>,
-    pub vm_ics: Vec<Vec<VmIc>>,
-    pub func_meta: Vec<PreparedFuncMeta>,
+    pub(crate) module: CompiledModule,
+    pub(crate) str_ids: Vec<StrId>,
+    pub(crate) consts: Vec<JsValue>,
+    pub(crate) ics: Vec<Vec<ShapeIc>>,
+    pub(crate) vm_ics: Vec<Vec<VmIc>>,
+    pub(crate) func_meta: Vec<PreparedFuncMeta>,
+    pub(crate) pure_ctor_indices: Vec<u16>,
+    pub(crate) pure_ctors: Vec<PureCtorFastPath>,
+    pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
-    pub global_cache: Vec<(u64, JsValue)>,
-    pub template_cache: Vec<JsValue>,
-    pub call_key: StrId,
-    pub construct_key: StrId,
+    pub(crate) global_cache: Vec<(u64, JsValue)>,
+    pub(crate) template_cache: Vec<JsValue>,
+    pub(crate) call_key: StrId,
+    pub(crate) construct_key: StrId,
 }
 
 impl PreparedModule {
+    /// Returns the underlying compiled bytecode module.
+    #[inline]
+    pub fn module(&self) -> &CompiledModule {
+        &self.module
+    }
+
+    /// Returns the pre-interned string ID table.
+    #[inline]
+    pub fn str_ids(&self) -> &[StrId] {
+        &self.str_ids
+    }
+
+    /// Returns the materialized constant pool.
+    #[inline]
+    pub fn consts(&self) -> &[JsValue] {
+        &self.consts
+    }
+
+    /// Returns the per-name global lookup cache.
+    #[inline]
+    pub fn global_cache(&self) -> &[(u64, JsValue)] {
+        &self.global_cache
+    }
+
+    /// Returns the VM inline cache slice for `proto_id`.
+    #[inline]
+    pub fn vm_ics(&self, proto_id: usize) -> &[VmIc] {
+        &self.vm_ics[proto_id]
+    }
+
+    /// Returns the pure constructor fast-path table index for `proto_id`, or
+    /// [`NO_PURE_CTOR`] if the function is not eligible.
+    #[inline]
+    pub fn pure_ctor_idx(&self, proto_id: usize) -> u16 {
+        self.pure_ctor_indices[proto_id]
+    }
+
+    /// Returns the analyzed pure constructor fast-path descriptors.
+    #[inline]
+    pub fn pure_ctors(&self) -> &[PureCtorFastPath] {
+        &self.pure_ctors
+    }
     /// Interns all module strings, lowers per-function 8-byte bytecode, and
     /// materializes constants onto `heap`.
     pub fn prepare(module: CompiledModule, heap: &mut Heap) -> Self {
@@ -145,15 +485,19 @@ impl PreparedModule {
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
         let consts_len = consts.len();
+        let funcs_len = module.functions.len();
         let packed_code: Vec<Vec<PackedInstr>> = module
             .functions
             .iter()
             .enumerate()
             .map(|(idx, f)| {
+                let meta = func_meta[idx];
                 lower_function(
                     f,
                     idx as u32,
-                    func_meta[idx].is_simple,
+                    meta.is_simple,
+                    meta.init_regs,
+                    funcs_len,
                     &str_ids,
                     consts_len,
                     length_key,
@@ -172,11 +516,40 @@ impl PreparedModule {
             ics,
             vm_ics,
             func_meta,
+            pure_ctor_indices: vec![NO_PURE_CTOR; funcs_len],
+            pure_ctors: Vec::new(),
+            pure_ctors_initialized: false,
             packed_code,
             global_cache,
             template_cache,
             call_key,
             construct_key,
+        }
+    }
+
+    /// Populates [`Self::pure_ctors`] and [`Self::pure_ctor_indices`]
+    /// once per module for AOT constructor fast paths.
+    pub fn init_pure_ctors(&mut self, proto_key: StrId) {
+        if self.pure_ctors_initialized {
+            return;
+        }
+        self.pure_ctors_initialized = true;
+        self.analyze_pure_ctors_from(0, proto_key);
+    }
+
+    fn analyze_pure_ctors_from(&mut self, start_idx: usize, proto_key: StrId) {
+        for idx in start_idx..self.module.functions.len() {
+            if self.pure_ctors.len() >= NO_PURE_CTOR as usize {
+                break;
+            }
+            let proto = &self.module.functions[idx];
+            if let Some(fast) =
+                PureCtorFastPath::analyze(proto, &self.str_ids, &self.consts, proto_key)
+            {
+                let ctor_idx = self.pure_ctors.len() as u16;
+                self.pure_ctors.push(fast);
+                self.pure_ctor_indices[idx] = ctor_idx;
+            }
         }
     }
 }
@@ -254,7 +627,11 @@ fn ensure_regs_len(regs_vec: &mut Vec<JsValue>, new_top: usize) {
 
 #[inline(always)]
 fn reg_window(regs_vec: &mut [JsValue], base: usize) -> &mut [JsValue; REG_WINDOW] {
-    (&mut regs_vec[base..base + REG_WINDOW]).try_into().unwrap()
+    debug_assert!(base + REG_WINDOW <= regs_vec.len());
+    // SAFETY: Every active frame satisfies `base + REG_WINDOW <= regs_vec.len()`
+    // via `Vm::new` (`INITIAL_REGS_LEN = 512`) and `ensure_regs_len`, and
+    // `regs_vec` never shrinks.
+    unsafe { &mut *(regs_vec.as_mut_ptr().add(base) as *mut [JsValue; REG_WINDOW]) }
 }
 
 #[cold]
@@ -265,6 +642,7 @@ fn push_simple_regs_slow(
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
+    init_regs: usize,
 ) -> usize {
     let new_base = *regs_top;
     let new_top = new_base + num_regs;
@@ -273,8 +651,8 @@ fn push_simple_regs_slow(
     if copy_n > 0 {
         regs_vec.copy_within(caller_args_start..caller_args_start + copy_n, new_base);
     }
-    if num_regs > copy_n {
-        regs_vec[new_base + copy_n..new_top].fill(JsValue::UNDEFINED);
+    if init_regs > copy_n {
+        regs_vec[new_base + copy_n..new_base + init_regs].fill(JsValue::UNDEFINED);
     }
     new_base
 }
@@ -286,43 +664,47 @@ fn push_simple_regs<'a>(
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
+    init_regs: usize,
 ) -> (usize, &'a mut [JsValue; REG_WINDOW]) {
-    debug_assert!(copy_n <= num_regs);
+    debug_assert!(copy_n <= init_regs && init_regs <= num_regs);
     let new_base = *regs_top;
     let new_top = new_base + num_regs;
     let required = new_top + REG_WINDOW;
     if required <= regs_vec.len() && copy_n <= 2 {
+        debug_assert!(copy_n == 0 || caller_args_start + copy_n <= new_base);
         *regs_top = new_top;
-        let all = &mut regs_vec[..required];
-        match copy_n {
-            0 => {
-                if num_regs > 0 {
-                    all[new_base..new_top].fill(JsValue::UNDEFINED);
+        let ptr = regs_vec.as_mut_ptr();
+        // SAFETY: `required = new_top + REG_WINDOW <= regs_vec.len()`,
+        // `caller_args_start + copy_n <= new_base` when `copy_n > 0`, and
+        // `copy_n <= init_regs <= num_regs`, so every read/write and the
+        // returned `[JsValue; REG_WINDOW]` window are strictly in bounds.
+        unsafe {
+            match copy_n {
+                0 => {}
+                1 => {
+                    *ptr.add(new_base) = *ptr.add(caller_args_start);
+                }
+                _ => {
+                    *ptr.add(new_base) = *ptr.add(caller_args_start);
+                    *ptr.add(new_base + 1) = *ptr.add(caller_args_start + 1);
                 }
             }
-            1 => {
-                let a0 = all[caller_args_start];
-                all[new_base] = a0;
-                if num_regs > 1 {
-                    all[new_base + 1..new_top].fill(JsValue::UNDEFINED);
-                }
+            if init_regs > copy_n {
+                std::slice::from_raw_parts_mut(ptr.add(new_base + copy_n), init_regs - copy_n)
+                    .fill(JsValue::UNDEFINED);
             }
-            _ => {
-                let a0 = all[caller_args_start];
-                let a1 = all[caller_args_start + 1];
-                all[new_base] = a0;
-                all[new_base + 1] = a1;
-                if num_regs > 2 {
-                    all[new_base + 2..new_top].fill(JsValue::UNDEFINED);
-                }
-            }
+            let win = &mut *(ptr.add(new_base) as *mut [JsValue; REG_WINDOW]);
+            (new_base, win)
         }
-        let win = (&mut all[new_base..new_base + REG_WINDOW])
-            .try_into()
-            .unwrap();
-        (new_base, win)
     } else {
-        let base = push_simple_regs_slow(regs_vec, regs_top, caller_args_start, copy_n, num_regs);
+        let base = push_simple_regs_slow(
+            regs_vec,
+            regs_top,
+            caller_args_start,
+            copy_n,
+            num_regs,
+            init_regs,
+        );
         (base, reg_window(regs_vec, base))
     }
 }
@@ -369,9 +751,7 @@ fn add_upval_int_imm_fast(
     imm: i32,
 ) -> Option<JsValue> {
     let uid = heap.get_closure(FuncId(closure_id)).upvalues[upval_idx];
-    let cell = heap.upvalues[uid.index()]
-        .as_mut()
-        .expect("valid UpvalueId");
+    let cell = &mut heap.upvalues[uid.index()];
     let v = cell.value;
     if v.is_i32()
         && let Some(sum) = v.as_i32_unchecked().checked_add(imm)
@@ -418,7 +798,6 @@ fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
     heap.less_eq(a, b)
 }
 
-#[cold]
 #[inline(never)]
 fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
     heap.add_str_fast(a, b)
@@ -445,7 +824,7 @@ struct LinkedModule {
 }
 
 enum ModuleEvalState {
-    Linked,
+    Linked { imports: HashMap<String, ObjId> },
     Instantiated { eval_fn: JsValue, deps: Vec<String> },
     Evaluating { eval_fn: JsValue },
     Evaluated,
@@ -454,39 +833,114 @@ enum ModuleEvalState {
 
 /// High-performance register bytecode virtual machine.
 pub struct Vm {
-    pub prepared: PreparedModule,
+    pub(crate) prepared: PreparedModule,
+    script_referrer: Option<String>,
     regs: Vec<JsValue>,
     regs_top: usize,
+    last_gc_collections: usize,
     frames: Vec<CallFrame>,
     rare_frames: Vec<FrameRareData>,
     module_cache: HashMap<String, ObjId>,
     module_key_by_ns: HashMap<ObjId, String>,
     module_meta: HashMap<String, ObjId>,
-    virtual_modules: HashMap<String, String>,
+    virtual_modules: MemoryLoader,
+    module_loader: Box<dyn ModuleLoader>,
     module_stack: Vec<String>,
     temp_roots: Vec<ObjId>,
     module_states: HashMap<String, ModuleEvalState>,
 }
 
 impl Vm {
-    /// Prepares `module` on `heap` and creates a VM ready for execution.
+    /// Prepare a VM with the default [`FileSystemLoader`].
     pub fn new(module: CompiledModule, heap: &mut Heap) -> Self {
+        Self::with_module_loader(module, heap, FileSystemLoader)
+    }
+
+    /// Prepare a VM with a host loader. The VM only uses this loader and
+    /// explicitly registered virtual modules for static and dynamic imports.
+    pub fn with_module_loader(
+        module: CompiledModule,
+        heap: &mut Heap,
+        loader: impl ModuleLoader + 'static,
+    ) -> Self {
         let prepared = PreparedModule::prepare(module, heap);
         let mut regs = Vec::with_capacity(4096);
         regs.resize(INITIAL_REGS_LEN, JsValue::UNDEFINED);
         Self {
             prepared,
+            script_referrer: None,
             regs,
             regs_top: 0,
+            last_gc_collections: heap.gc_collections,
             frames: Vec::with_capacity(128),
             rare_frames: Vec::new(),
             module_cache: HashMap::new(),
             module_key_by_ns: HashMap::new(),
             module_meta: HashMap::new(),
-            virtual_modules: HashMap::new(),
+            virtual_modules: MemoryLoader::default(),
+            module_loader: Box::new(loader),
             module_stack: Vec::new(),
             temp_roots: Vec::new(),
             module_states: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn scrub_unused_regs(&mut self) {
+        self.regs[self.regs_top..].fill(JsValue::UNDEFINED);
+    }
+
+    /// Returns a read-only view of the prepared bytecode tables.
+    #[inline]
+    pub fn prepared(&self) -> &PreparedModule {
+        &self.prepared
+    }
+
+    /// Returns a fixed-length mutable slice of the global lookup cache.
+    #[inline]
+    pub fn global_cache_mut(&mut self) -> &mut [(u64, JsValue)] {
+        &mut self.prepared.global_cache
+    }
+
+    /// Returns fixed-length mutable slices of the AOT and VM IC tables for `proto_id`.
+    #[inline]
+    pub fn ic_slots_mut(&mut self, proto_id: usize) -> (&mut [ShapeIc], &mut [VmIc]) {
+        (
+            &mut self.prepared.ics[proto_id],
+            &mut self.prepared.vm_ics[proto_id],
+        )
+    }
+
+    /// Returns a fixed-length mutable slice of the VM IC table for `proto_id`.
+    #[inline]
+    pub fn vm_ics_mut(&mut self, proto_id: usize) -> &mut [VmIc] {
+        &mut self.prepared.vm_ics[proto_id]
+    }
+
+    /// Returns mutable base pointers to each function's inline `ShapeIc` table.
+    #[inline]
+    pub fn ic_table_ptrs(&mut self) -> Vec<*mut ShapeIc> {
+        self.prepared.ics.iter_mut().map(Vec::as_mut_ptr).collect()
+    }
+
+    /// Populates pure constructor fast-path descriptors once per module.
+    #[inline]
+    pub fn init_pure_ctors(&mut self, proto_key: StrId) {
+        self.prepared.init_pure_ctors(proto_key);
+    }
+
+    /// Returns a mutable reference to the pure constructor fast-path descriptor at `ctor_idx`.
+    #[inline]
+    pub fn pure_ctor_mut(&mut self, ctor_idx: usize) -> &mut PureCtorFastPath {
+        &mut self.prepared.pure_ctors[ctor_idx]
+    }
+
+    #[inline]
+    fn sync_gc_epoch(&mut self, heap: &Heap) {
+        if self.last_gc_collections != heap.gc_collections {
+            cold_path();
+            self.scrub_unused_regs();
+            self.last_gc_collections = heap.gc_collections;
         }
     }
 
@@ -567,19 +1021,24 @@ impl Vm {
         }
     }
 
-    /// Registers an in-memory ES module source under `specifier` (used by tests and embedders).
+    /// Register a virtual source that takes precedence over the configured loader.
     pub fn register_virtual_module(
         &mut self,
         specifier: impl Into<String>,
         source: impl Into<String>,
     ) {
-        self.virtual_modules.insert(specifier.into(), source.into());
+        self.virtual_modules
+            .insert(specifier, ModuleSource::Source(source.into()));
     }
 
     /// Executes the prepared module as an ES Module with `entry_path` as its referrer key,
     /// returning its module namespace object.
     pub fn run_module(&mut self, heap: &mut Heap, entry_path: &str) -> JsResult<ObjId> {
-        let key = self.canonical_entry_key(entry_path);
+        let key = self.resolve_module_key(entry_path, None)?;
+        if let Some(&ns) = self.module_cache.get(&key) {
+            self.evaluate_module_by_key(heap, &key)?;
+            return Ok(ns);
+        }
         let root_deps: Vec<(String, bool)> = self
             .prepared
             .module
@@ -592,11 +1051,10 @@ impl Vm {
                 )
             })
             .collect();
+        heap.check_execution()?;
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
-        self.module_states
-            .insert(key.clone(), ModuleEvalState::Linked);
         let mut newly_cached = vec![(key.clone(), ns)];
         let mut linked = Vec::new();
         let dep_keys =
@@ -624,18 +1082,6 @@ impl Vm {
         heap.alloc_module_namespace()
     }
 
-    fn canonical_entry_key(&self, entry_path: &str) -> String {
-        if self.virtual_modules.contains_key(entry_path)
-            || entry_path.starts_with('<')
-            || !Path::new(entry_path).exists()
-        {
-            return entry_path.to_owned();
-        }
-        std::fs::canonicalize(entry_path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| entry_path.to_owned())
-    }
-
     fn current_module_key(&self) -> Option<&str> {
         for frame in self.frames.iter().rev() {
             if frame.rare_idx != NONE_U32
@@ -645,56 +1091,18 @@ impl Vm {
                 return Some(key.as_str());
             }
         }
-        self.module_stack.last().map(String::as_str)
+        self.module_stack
+            .last()
+            .map(String::as_str)
+            .or(self.script_referrer.as_deref())
     }
 
-    fn resolve_module_key(&self, spec: &str) -> String {
-        self.resolve_module_key_with_referrer(spec, self.current_module_key())
-    }
-
-    fn resolve_module_key_with_referrer(&self, spec: &str, referrer: Option<&str>) -> String {
-        if self.virtual_modules.contains_key(spec) || self.module_cache.contains_key(spec) {
-            return spec.to_owned();
+    fn resolve_module_key(&self, spec: &str, referrer: Option<&str>) -> JsResult<String> {
+        if let Some(key) = self.virtual_modules.find(spec, referrer) {
+            return Ok(key);
         }
-        if let Some(referrer) = referrer
-            && (spec.starts_with("./") || spec.starts_with("../"))
-        {
-            let joined = normalize_relative_spec(referrer, spec);
-            if self.virtual_modules.contains_key(&joined) || self.module_cache.contains_key(&joined)
-            {
-                return joined;
-            }
-            for ext in [".js", ".mjs", ".json"] {
-                let candidate = format!("{joined}{ext}");
-                if self.virtual_modules.contains_key(&candidate)
-                    || self.module_cache.contains_key(&candidate)
-                {
-                    return candidate;
-                }
-            }
-            let fs_path = Path::new(&joined);
-            if fs_path.exists() {
-                return std::fs::canonicalize(fs_path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(joined);
-            }
-            for ext in [".js", ".mjs", ".json"] {
-                let candidate = format!("{joined}{ext}");
-                if Path::new(&candidate).exists() {
-                    return std::fs::canonicalize(&candidate)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or(candidate);
-                }
-            }
-            return joined;
-        }
-        let fs_path = Path::new(spec);
-        if fs_path.exists() {
-            return std::fs::canonicalize(fs_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| spec.to_owned());
-        }
-        spec.to_owned()
+        self.module_loader
+            .resolve_with_cache(spec, referrer, &|key| self.module_cache.contains_key(key))
     }
 
     fn rollback_modules(&mut self, entries: &[(String, ObjId)]) {
@@ -714,11 +1122,15 @@ impl Vm {
         newly_cached: &mut Vec<(String, ObjId)>,
     ) -> JsResult<Vec<String>> {
         let mut dep_keys = Vec::with_capacity(deps.len());
+        let mut imports = HashMap::with_capacity(deps.len());
         for (spec, is_json) in deps {
-            let dep_key = self.resolve_module_key_with_referrer(spec, Some(referrer));
-            self.link_module_recursive(heap, &dep_key, spec, *is_json, linked, newly_cached)?;
+            let dep_key = self.resolve_module_key(spec, Some(referrer))?;
+            let ns = self.link_module_recursive(heap, &dep_key, *is_json, linked, newly_cached)?;
+            imports.insert(spec.clone(), ns);
             dep_keys.push(dep_key);
         }
+        self.module_states
+            .insert(referrer.to_owned(), ModuleEvalState::Linked { imports });
         Ok(dep_keys)
     }
 
@@ -726,38 +1138,46 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         key: &str,
-        spec_for_err: &str,
         is_json: bool,
         linked: &mut Vec<LinkedModule>,
         newly_cached: &mut Vec<(String, ObjId)>,
     ) -> JsResult<ObjId> {
+        heap.check_execution()?;
         if let Some(&ns) = self.module_cache.get(key) {
             return Ok(ns);
         }
-        let source = if let Some(src) = self.virtual_modules.get(key) {
-            src.clone()
-        } else {
-            std::fs::read_to_string(key)
-                .map_err(|e| JsError::error(format!("Cannot load module '{spec_for_err}': {e}")))?
+        let source = match self.virtual_modules.get(key) {
+            Some(source) => source,
+            None => self.module_loader.load(key)?,
         };
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.to_owned(), ns);
         self.module_key_by_ns.insert(ns, key.to_owned());
         newly_cached.push((key.to_owned(), ns));
 
-        if is_json || key.ends_with(".json") {
-            let parsed = sje_runtime::json::json_parse(heap, &source)?;
-            let def_key = heap.intern("default");
-            heap.set_object_prop(ns, def_key, parsed);
-            self.module_states
-                .insert(key.to_owned(), ModuleEvalState::Evaluated);
-            return Ok(ns);
-        }
-
-        self.module_states
-            .insert(key.to_owned(), ModuleEvalState::Linked);
-        let compiled =
-            compile_module_source(&source, key).map_err(|e| JsError::syntax_error(e.message))?;
+        let compiled = match source {
+            ModuleSource::Source(text) if !is_json => {
+                compile_module_source(&text, key).map_err(|e| JsError::syntax_error(e.message))?
+            }
+            ModuleSource::Json(text) | ModuleSource::Source(text) => {
+                let parsed = sje_runtime::json::json_parse(heap, &text)?;
+                let def_key = heap.intern("default");
+                heap.set_object_prop(ns, def_key, parsed);
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Evaluated);
+                return Ok(ns);
+            }
+            ModuleSource::Compiled(module) => module,
+            ModuleSource::Host(init) => {
+                for (name, value) in init(heap)? {
+                    let name = heap.intern(&name);
+                    heap.set_object_prop(ns, name, value);
+                }
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Evaluated);
+                return Ok(ns);
+            }
+        };
         let deps: Vec<(String, bool)> = compiled
             .module_deps
             .iter()
@@ -809,11 +1229,12 @@ impl Vm {
     }
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        heap.check_execution()?;
         let (eval_fn, deps) = match self.module_states.get(key) {
             Some(
                 ModuleEvalState::Evaluated
                 | ModuleEvalState::Evaluating { .. }
-                | ModuleEvalState::Linked,
+                | ModuleEvalState::Linked { .. },
             )
             | None => return Ok(()),
             Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
@@ -851,27 +1272,21 @@ impl Vm {
     }
 
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
-        let key = self.resolve_module_key(spec);
+        let key = self.resolve_module_key(spec, self.current_module_key())?;
         if let Some(&ns) = self.module_cache.get(&key) {
             self.evaluate_module_by_key(heap, &key)?;
             return Ok(ns);
         }
         let mut newly_cached = Vec::new();
         let mut linked = Vec::new();
-        let ns = match self.link_module_recursive(
-            heap,
-            &key,
-            spec,
-            is_json,
-            &mut linked,
-            &mut newly_cached,
-        ) {
-            Ok(ns) => ns,
-            Err(err) => {
-                self.rollback_modules(&newly_cached);
-                return Err(err);
-            }
-        };
+        let ns =
+            match self.link_module_recursive(heap, &key, is_json, &mut linked, &mut newly_cached) {
+                Ok(ns) => ns,
+                Err(err) => {
+                    self.rollback_modules(&newly_cached);
+                    return Err(err);
+                }
+            };
         if !linked.is_empty() {
             self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         }
@@ -892,6 +1307,7 @@ impl Vm {
         if result.is_err() {
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) | FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => {
                 Ok(v)
@@ -941,6 +1357,7 @@ impl Vm {
             self.prepared
                 .func_meta
                 .push(PreparedFuncMeta::from_proto(func));
+            self.prepared.pure_ctor_indices.push(NO_PURE_CTOR);
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -959,13 +1376,16 @@ impl Vm {
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
         let consts_len = self.prepared.consts.len();
+        let funcs_len = self.prepared.func_meta.len();
         for (local_idx, func) in module.functions.iter().enumerate() {
             let cur_proto_id = fn_off + local_idx as u32;
-            let cur_is_simple = self.prepared.func_meta[cur_proto_id as usize].is_simple;
+            let meta = self.prepared.func_meta[cur_proto_id as usize];
             self.prepared.packed_code.push(lower_function(
                 func,
                 cur_proto_id,
-                cur_is_simple,
+                meta.is_simple,
+                meta.init_regs,
+                funcs_len,
                 &self.prepared.str_ids,
                 consts_len,
                 length_key,
@@ -975,6 +1395,10 @@ impl Vm {
         self.prepared.module.strings.extend(module.strings);
         self.prepared.module.constants.extend(module.constants);
         self.prepared.module.functions.extend(module.functions);
+        if self.prepared.pure_ctors_initialized {
+            self.prepared
+                .analyze_pure_ctors_from(fn_off as usize, heap.well_known.proto_key);
+        }
         self.prepared.template_cache.resize(
             self.prepared.module.template_sites.len() + module.template_sites.len(),
             JsValue::EMPTY,
@@ -984,6 +1408,11 @@ impl Vm {
             .template_sites
             .extend(module.template_sites);
         fn_off
+    }
+
+    /// Sets the referrer for dynamic imports in the prepared script and its callbacks.
+    pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
+        self.script_referrer = Some(referrer.into());
     }
 
     /// Executes the module's top-level entry (`functions[0]`) and returns its completion value.
@@ -1006,14 +1435,17 @@ impl Vm {
         args: &[JsValue],
         construct_obj: Option<ObjId>,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
             (p.is_generator, p.is_async)
         };
         if is_gen {
-            return Ok(JsValue::from_obj_id(self.create_generator_object(
+            let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            )));
+            );
+            heap.check_execution()?;
+            return Ok(JsValue::from_obj_id(generator));
         }
         if is_async {
             return self.start_async_function(heap, proto_id, closure_id, this_val, args);
@@ -1033,6 +1465,7 @@ impl Vm {
             // Unwind any remaining frames belonging to this invocation.
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) => Ok(v),
             FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => Ok(v),
@@ -1051,14 +1484,17 @@ impl Vm {
         construct_obj: Option<ObjId>,
         new_target: JsValue,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let (is_gen, is_async) = {
             let p = &self.prepared.module.functions[proto_id as usize];
             (p.is_generator, p.is_async)
         };
         if is_gen {
-            return Ok(JsValue::from_obj_id(self.create_generator_object(
+            let generator = self.create_generator_object(
                 heap, proto_id, closure_id, this_val, args, is_async, true,
-            )));
+            );
+            heap.check_execution()?;
+            return Ok(JsValue::from_obj_id(generator));
         }
         if is_async {
             return self.start_async_function(heap, proto_id, closure_id, this_val, args);
@@ -1080,6 +1516,7 @@ impl Vm {
             // Unwind any remaining frames belonging to this invocation.
             self.unwind_frames_to(entry_depth);
         }
+        heap.check_execution()?;
         match result? {
             FrameOutcome::Returned(v) => Ok(v),
             FrameOutcome::Yielded(v) | FrameOutcome::Awaited(v) => Ok(v),
@@ -1169,6 +1606,7 @@ impl Vm {
         let result_promise = heap.alloc_promise();
         Self::set_gen_pending_promise(heap, gen_obj, Some(result_promise));
         self.drive_async_frame(heap, gen_obj, result_promise, None)?;
+        heap.check_execution()?;
         Ok(JsValue::from_obj_id(result_promise))
     }
 
@@ -1178,6 +1616,7 @@ impl Vm {
         gen_obj: ObjId,
         resume_val: Option<(JsValue, bool)>,
     ) -> JsResult<Option<JsError>> {
+        heap.before_push_frame(self.frames.len())?;
         let (
             proto_id,
             closure_id,
@@ -1270,6 +1709,7 @@ impl Vm {
         handler_pc: usize,
         ret_reg: u16,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         let (proto_id, closure_id, this_val, mut regs, local_cells, arguments_obj) = {
             let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj) else {
                 return Err(JsError::type_error("Incompatible generator receiver"));
@@ -1391,6 +1831,7 @@ impl Vm {
             Err(e) => {
                 self.unwind_frames_to(entry_depth);
                 Self::mark_gen_completed(heap, gen_obj);
+                heap.check_execution()?;
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(result_promise, ev);
             }
@@ -1504,6 +1945,7 @@ impl Vm {
                 self.unwind_frames_to(entry_depth);
                 Self::pop_async_gen_request(heap, gen_obj);
                 Self::mark_gen_completed(heap, gen_obj);
+                heap.check_execution()?;
                 let ev = error_to_js_value(heap, e);
                 heap.reject_promise(promise_id, ev);
             }
@@ -1613,9 +2055,13 @@ impl Vm {
         ret_dst: Option<usize>,
         construct_obj: Option<ObjId>,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         if self.frames.len() >= 10_000 {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
+        }
+        if let Some(dst) = ret_dst {
+            assert!(dst < self.regs.len());
         }
         let proto = &self.prepared.module.functions[proto_id as usize];
         let base = self.regs_top;
@@ -1744,20 +2190,29 @@ impl Vm {
         construct_obj: Option<ObjId>,
         module_exports: Option<ObjId>,
     ) -> JsResult<()> {
+        heap.before_push_frame(self.frames.len())?;
         if self.frames.len() >= 10_000 {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
         }
+        self.sync_gc_epoch(heap);
         let meta = self.prepared.func_meta[proto_id as usize];
         let num_regs = meta.num_regs as usize;
         let arity = meta.arity as usize;
-        let copy_n = argc.min(arity);
+        let copy_n = argc.min(arity).min(num_regs);
+        if copy_n > 0 {
+            assert!(caller_args_start + copy_n <= self.regs_top);
+        }
+        if let Some(dst) = ret_dst {
+            assert!(dst < self.regs.len());
+        }
         let (base, _) = push_simple_regs(
             &mut self.regs,
             &mut self.regs_top,
             caller_args_start,
             copy_n,
             num_regs,
+            meta.init_regs as usize,
         );
 
         let rare_idx = if meta.is_simple && module_exports.is_none() {
@@ -2010,9 +2465,10 @@ impl Vm {
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
         'frame: loop {
+            self.sync_gc_epoch(heap);
             let mut frame_idx = self.frames.len() - 1;
             let (mut proto_id, mut base, mut pc) = {
-                let f = self.frames[frame_idx];
+                let f = &self.frames[frame_idx];
                 (f.proto_id as usize, f.base as usize, f.pc as usize)
             };
 
@@ -2022,18 +2478,30 @@ impl Vm {
                 let rare_frames = &mut self.rare_frames;
                 let regs_vec = &mut self.regs;
                 let regs_top = &mut self.regs_top;
-                let mut code = prepared.packed_code[proto_id].as_slice();
-                let mut vm_ics = prepared.vm_ics[proto_id].as_slice();
+                let code_slice = prepared.packed_code[proto_id].as_slice();
+                assert!(pc < code_slice.len());
+                let mut code_ptr = code_slice.as_ptr();
+                let mut vm_ics_ptr = prepared.vm_ics[proto_id].as_ptr();
                 let mut regs: &mut [JsValue; REG_WINDOW] = reg_window(regs_vec, base);
 
                 loop {
-                    let instr = code[pc];
+                    heap.before_instruction()?;
+                    debug_assert!(pc < prepared.packed_code[proto_id].len());
+                    // SAFETY: `pc < packed_code[proto_id].len()` holds on entry
+                    // (asserted above), across packed jumps (`target < code.len()`),
+                    // sequential advance (stopped by trailing `OP_ORIG` sentinel at
+                    // `code.len()`), calls (`pc = 0 < len >= 1`), and returns
+                    // (saved `pc <= code.len()`).
+                    let instr = unsafe { *code_ptr.add(pc) };
                     pc += 1;
 
                     match instr.op() {
                         OP_NOP => {}
                         OP_LOAD_CONST => {
-                            regs[instr.a() as usize] = prepared.consts[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.consts.len());
+                            // SAFETY: `lower_single` verified `idx < consts_len` and `consts` only grows.
+                            regs[instr.a() as usize] =
+                                unsafe { *prepared.consts.get_unchecked(instr.d() as usize) };
                         }
                         OP_LOAD_INT => {
                             regs[instr.a() as usize] = JsValue::from_i32(instr.d_i32());
@@ -2051,13 +2519,20 @@ impl Vm {
                             regs[instr.a() as usize] = JsValue::FALSE;
                         }
                         OP_LOAD_THIS => {
-                            regs[instr.a() as usize] = frames[frame_idx].this_val;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            regs[instr.a() as usize] =
+                                unsafe { frames.get_unchecked(frame_idx).this_val };
                         }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
                         OP_GET_GLOBAL => {
-                            let entry = prepared.global_cache[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.global_cache.len());
+                            // SAFETY: `lower_single` verified `name < str_len`, and
+                            // `global_cache.len() == str_ids.len()` only grows.
+                            let entry =
+                                unsafe { *prepared.global_cache.get_unchecked(instr.d() as usize) };
                             if entry.0 == heap.globals_version {
                                 regs[instr.a() as usize] = entry.1;
                             } else {
@@ -2065,31 +2540,42 @@ impl Vm {
                             }
                         }
                         OP_SET_GLOBAL => {
-                            let key = prepared.str_ids[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.str_ids.len());
+                            // SAFETY: `lower_single` verified `name < str_len` and `str_ids` only grows.
+                            let key =
+                                unsafe { *prepared.str_ids.get_unchecked(instr.d() as usize) };
                             let val = regs[instr.a() as usize];
                             heap.set_global_by_id(key, val);
                         }
                         OP_GET_LOCAL_CELL => {
-                            let ridx = frames[frame_idx].rare_idx;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
                             debug_assert_ne!(ridx, NONE_U32);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             regs[instr.a() as usize] = heap.get_upvalue(uid);
                         }
                         OP_SET_LOCAL_CELL => {
-                            let ridx = frames[frame_idx].rare_idx;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
                             debug_assert_ne!(ridx, NONE_U32);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             let val = regs[instr.a() as usize];
                             heap.set_upvalue(uid, val);
                         }
                         OP_GET_UPVAL => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             let uid = heap.get_closure(FuncId(cid)).upvalues[instr.d() as usize];
                             regs[instr.a() as usize] = heap.get_upvalue(uid);
                         }
                         OP_SET_UPVAL => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             let uid = heap.get_closure(FuncId(cid)).upvalues[instr.d() as usize];
                             let val = regs[instr.a() as usize];
@@ -2615,6 +3101,7 @@ impl Vm {
                         OP_ARRAY_PUSH => {
                             if let Some(aid) = regs[instr.a() as usize].as_arr_id() {
                                 let v = regs[instr.b() as usize];
+                                heap.charge_array_growth(1)?;
                                 heap.get_array_mut(aid).elements.push(v);
                                 heap.sync_array_view(aid);
                             }
@@ -2622,9 +3109,13 @@ impl Vm {
                         OP_GET_PROP => {
                             let target = regs[instr.b() as usize];
                             if let Some(oid) = target.as_obj_id() {
-                                if let Some(val) =
-                                    vm_ics[instr.d() as usize].get_prop_fast(heap, oid)
-                                {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if let Some(val) = unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize)).get_prop_fast(heap, oid)
+                                } {
                                     regs[instr.a() as usize] = val;
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -2642,9 +3133,13 @@ impl Vm {
                                 regs[instr.a() as usize] =
                                     from_usize_len(heap.get_string(sid).utf16_len());
                             } else if let Some(oid) = target.as_obj_id() {
-                                if let Some(val) =
-                                    vm_ics[instr.d() as usize].get_prop_fast(heap, oid)
-                                {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if let Some(val) = unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize)).get_prop_fast(heap, oid)
+                                } {
                                     regs[instr.a() as usize] = val;
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -2656,12 +3151,19 @@ impl Vm {
                         OP_SET_PROP => {
                             let target = regs[instr.a() as usize];
                             let v = regs[instr.b() as usize];
-                            if let Some(oid) = target.as_obj_id()
-                                && vm_ics[instr.d() as usize].set_prop_fast(heap, oid, v)
-                            {
-                            } else {
-                                break InnerExit::Slow((pc - 1) as u32);
+                            if let Some(oid) = target.as_obj_id() {
+                                debug_assert!(
+                                    (instr.d() as usize) < prepared.vm_ics[proto_id].len()
+                                );
+                                // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[proto_id].len()`.
+                                if unsafe {
+                                    (&*vm_ics_ptr.add(instr.d() as usize))
+                                        .set_prop_fast(heap, oid, v)
+                                } {
+                                    continue;
+                                }
                             }
+                            break InnerExit::Slow((pc - 1) as u32);
                         }
                         OP_GET_ELEM => {
                             let target = regs[instr.b() as usize];
@@ -2694,9 +3196,8 @@ impl Vm {
                                     if i < arr.elements.len() {
                                         arr.elements[i] = v;
                                     } else if arr.length_writable {
-                                        arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                                        arr.elements[i] = v;
-                                        heap.sync_array_view(aid);
+                                        heap.resize_array_elements(aid, i + 1)?;
+                                        heap.get_array_mut(aid).elements[i] = v;
                                     }
                                 }
                             } else {
@@ -2706,7 +3207,10 @@ impl Vm {
                         OP_DEFINE_OWN_PROP => {
                             let target = regs[instr.a() as usize];
                             let v = regs[instr.b() as usize];
-                            let key = prepared.str_ids[instr.d() as usize];
+                            debug_assert!((instr.d() as usize) < prepared.str_ids.len());
+                            // SAFETY: `lower_single` verified `key < str_len` and `str_ids` only grows.
+                            let key =
+                                unsafe { *prepared.str_ids.get_unchecked(instr.d() as usize) };
                             if !vm_define_own_prop_fast(heap, target, key, v) {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -2716,15 +3220,21 @@ impl Vm {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = instr.c() as usize;
-                                let num_regs = instr.d() as usize;
+                                let d = instr.d();
+                                let num_regs = (d & 0xffff) as usize;
+                                let init_regs = (d >> 16) as usize;
+                                heap.before_push_frame(frames.len())?;
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
                                     regs_top,
                                     caller_args_start,
                                     copy_n,
                                     num_regs,
+                                    init_regs,
                                 );
-                                frames[frame_idx].pc = pc as u32;
+                                debug_assert_eq!(frame_idx + 1, frames.len());
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                 frames.push(CallFrame {
                                     proto_id: proto_id as u32,
                                     closure_id: NONE_U32,
@@ -2735,7 +3245,7 @@ impl Vm {
                                     rare_idx: NONE_U32,
                                     this_val: JsValue::UNDEFINED,
                                 });
-                                frame_idx = frames.len() - 1;
+                                frame_idx += 1;
                                 base = new_base;
                                 pc = 0;
                                 regs = new_regs;
@@ -2746,19 +3256,27 @@ impl Vm {
                         }
                         OP_CALL_KNOWN => {
                             let target_proto = instr.d();
-                            let meta = prepared.func_meta[target_proto as usize];
+                            debug_assert!((target_proto as usize) < prepared.func_meta.len());
+                            // SAFETY: `lower_single` verified `proto_id < funcs_len`,
+                            // and `func_meta` only grows.
+                            let meta =
+                                unsafe { *prepared.func_meta.get_unchecked(target_proto as usize) };
                             if meta.is_simple && frames.len() < 10_000 {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
+                                heap.before_push_frame(frames.len())?;
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
                                     regs_top,
                                     caller_args_start,
                                     copy_n,
                                     meta.num_regs as usize,
+                                    meta.init_regs as usize,
                                 );
-                                frames[frame_idx].pc = pc as u32;
+                                debug_assert_eq!(frame_idx + 1, frames.len());
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                 frames.push(CallFrame {
                                     proto_id: target_proto,
                                     closure_id: NONE_U32,
@@ -2772,10 +3290,15 @@ impl Vm {
                                 let target_idx = target_proto as usize;
                                 if target_idx != proto_id {
                                     proto_id = target_idx;
-                                    code = prepared.packed_code[proto_id].as_slice();
-                                    vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                    // SAFETY: `packed_code` and `vm_ics` match `func_meta.len()`.
+                                    unsafe {
+                                        code_ptr =
+                                            prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                        vm_ics_ptr =
+                                            prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                    }
                                 }
-                                frame_idx = frames.len() - 1;
+                                frame_idx += 1;
                                 base = new_base;
                                 pc = 0;
                                 regs = new_regs;
@@ -2804,14 +3327,18 @@ impl Vm {
                                     let caller_args_start = base + instr.c() as usize;
                                     let ret_dst = (base + instr.a() as usize) as u32;
                                     let copy_n = (instr.d() as usize).min(meta.arity as usize);
+                                    heap.before_push_frame(frames.len())?;
                                     let (new_base, new_regs) = push_simple_regs(
                                         regs_vec,
                                         regs_top,
                                         caller_args_start,
                                         copy_n,
                                         meta.num_regs as usize,
+                                        meta.init_regs as usize,
                                     );
-                                    frames[frame_idx].pc = pc as u32;
+                                    debug_assert_eq!(frame_idx + 1, frames.len());
+                                    // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                    unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
                                     frames.push(CallFrame {
                                         proto_id: target_proto,
                                         closure_id: fid.0,
@@ -2825,10 +3352,18 @@ impl Vm {
                                     let target_idx = target_proto as usize;
                                     if target_idx != proto_id {
                                         proto_id = target_idx;
-                                        code = prepared.packed_code[proto_id].as_slice();
-                                        vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                        // SAFETY: `target_proto` passed bounds check against
+                                        // `func_meta`, which matches `packed_code` and `vm_ics`.
+                                        unsafe {
+                                            code_ptr = prepared
+                                                .packed_code
+                                                .get_unchecked(proto_id)
+                                                .as_ptr();
+                                            vm_ics_ptr =
+                                                prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                        }
                                     }
-                                    frame_idx = frames.len() - 1;
+                                    frame_idx += 1;
                                     base = new_base;
                                     pc = 0;
                                     regs = new_regs;
@@ -2865,20 +3400,35 @@ impl Vm {
                         }
                         OP_RETURN => {
                             let mut ret_val = regs[instr.a() as usize];
-                            let finished = frames.pop().unwrap();
-                            *regs_top = finished.base as usize;
-                            if (finished.rare_idx & finished.construct_obj) != NONE_U32 {
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            let (
+                                finished_base,
+                                finished_ret_dst,
+                                finished_rare_idx,
+                                finished_construct_obj,
+                                finished_closure_id,
+                            ) = {
+                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                let f = unsafe { frames.get_unchecked(frame_idx) };
+                                (f.base, f.ret_dst, f.rare_idx, f.construct_obj, f.closure_id)
+                            };
+                            // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
+                            unsafe { frames.set_len(frame_idx) };
+                            *regs_top = finished_base as usize;
+                            if (finished_rare_idx & finished_construct_obj) != NONE_U32 {
                                 cold_path();
-                                if finished.rare_idx != NONE_U32 {
+                                if finished_rare_idx != NONE_U32 {
                                     debug_assert_eq!(
-                                        finished.rare_idx as usize,
+                                        finished_rare_idx as usize,
                                         rare_frames.len() - 1
                                     );
                                     let rare = rare_frames.pop().unwrap();
                                     if !rare.new_target.is_undefined()
-                                        && finished.closure_id().is_some_and(|cid| {
-                                            heap.get_closure(cid).super_ctor.is_some()
-                                        })
+                                        && finished_closure_id != NONE_U32
+                                        && heap
+                                            .get_closure(FuncId(finished_closure_id))
+                                            .super_ctor
+                                            .is_some()
                                     {
                                         if !ret_val.is_object_like() {
                                             if !ret_val.is_undefined() {
@@ -2893,32 +3443,44 @@ impl Vm {
                                         && !ret_val.is_object_like()
                                     {
                                         ret_val = rare.construct_val;
-                                    } else if finished.construct_obj != NONE_U32
+                                    } else if finished_construct_obj != NONE_U32
                                         && !ret_val.is_object_like()
                                     {
                                         ret_val =
-                                            JsValue::from_obj_id(ObjId(finished.construct_obj));
+                                            JsValue::from_obj_id(ObjId(finished_construct_obj));
                                     }
                                 } else if !ret_val.is_object_like() {
-                                    ret_val = JsValue::from_obj_id(ObjId(finished.construct_obj));
+                                    ret_val = JsValue::from_obj_id(ObjId(finished_construct_obj));
                                 }
                             }
-                            if frames.len() <= min_depth {
+                            if frame_idx <= min_depth {
                                 return Ok(FrameOutcome::Returned(ret_val));
                             }
-                            if finished.ret_dst != NONE_U32 {
-                                regs_vec[finished.ret_dst as usize] = ret_val;
+                            if finished_ret_dst != NONE_U32 {
+                                debug_assert!((finished_ret_dst as usize) < regs_vec.len());
+                                // SAFETY: `finished_ret_dst` was validated `< regs.len()`
+                                // on frame push and `regs_vec` never shrinks.
+                                unsafe {
+                                    *regs_vec.get_unchecked_mut(finished_ret_dst as usize) =
+                                        ret_val;
+                                }
                             }
-                            frame_idx = frames.len() - 1;
-                            let caller = frames[frame_idx];
+                            frame_idx -= 1;
+                            // SAFETY: `frame_idx` was `> min_depth >= 0`, so `frame_idx < frames.len()`.
+                            let caller = unsafe { frames.get_unchecked(frame_idx) };
                             let caller_proto = caller.proto_id as usize;
                             if caller_proto != proto_id {
                                 proto_id = caller_proto;
-                                code = prepared.packed_code[proto_id].as_slice();
-                                vm_ics = prepared.vm_ics[proto_id].as_slice();
+                                // SAFETY: Every active frame has a valid `proto_id`.
+                                unsafe {
+                                    code_ptr =
+                                        prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                    vm_ics_ptr = prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                }
                             }
                             base = caller.base as usize;
                             pc = caller.pc as usize;
+                            debug_assert!(pc < prepared.packed_code[proto_id].len());
                             regs = reg_window(regs_vec, base);
                         }
                         OP_SLOW => {
@@ -3059,7 +3621,9 @@ impl Vm {
                             }
                         }
                         OP_ADD_UPVAL_INT_IMM => {
-                            let cid = frames[frame_idx].closure_id;
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let cid = unsafe { frames.get_unchecked(frame_idx).closure_id };
                             debug_assert_ne!(cid, NONE_U32);
                             if let Some(v) = add_upval_int_imm_fast(
                                 heap,
@@ -3536,6 +4100,7 @@ impl Vm {
             Instr::ArrayPush { arr, val } => {
                 if let Some(aid) = self.regs[base + arr as usize].as_arr_id() {
                     let v = self.regs[base + val as usize];
+                    heap.charge_array_growth(1)?;
                     heap.get_array_mut(aid).elements.push(v);
                     heap.sync_array_view(aid);
                 }
@@ -4610,18 +5175,21 @@ impl Vm {
                     None
                 })
             }
-            Instr::ImportModule { dst, spec, is_json } => {
-                let spec_str = self.prepared.module.strings[spec as usize].clone();
-                let key = self.resolve_module_key(&spec_str);
-                if let Some(&ns) = self.module_cache.get(&key) {
-                    self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
-                    Ok(None)
-                } else {
-                    self.load_module(heap, &spec_str, is_json).map(|ns| {
-                        self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
-                        None
-                    })
-                }
+            Instr::ImportModule { dst, spec, .. } => {
+                // Use the namespace selected during linking, even if the host
+                // or filesystem would resolve the same name differently now.
+                let spec = &self.prepared.module.strings[spec as usize];
+                let Some(ModuleEvalState::Linked { imports }) = self
+                    .current_module_key()
+                    .and_then(|key| self.module_states.get(key))
+                else {
+                    return Err(JsError::error("Static import outside module linking"));
+                };
+                let ns = imports
+                    .get(spec)
+                    .ok_or_else(|| JsError::error(format!("Unlinked import '{spec}'")))?;
+                self.regs[base + dst as usize] = JsValue::from_obj_id(*ns);
+                Ok(None)
             }
             Instr::DynamicImport { dst, spec, opts } => {
                 let spec_val = self.regs[base + spec as usize];
@@ -4675,11 +5243,7 @@ impl Vm {
                 } else {
                     let oid = heap.alloc_object_with_proto(None);
                     let url_key = heap.intern("url");
-                    let url_str = if key.starts_with('/') {
-                        format!("file://{key}")
-                    } else {
-                        key.clone()
-                    };
+                    let url_str = self.module_loader.import_meta_url(&key);
                     let url_val = JsValue::from_str_id(heap.alloc_string(url_str));
                     heap.set_object_prop(oid, url_key, url_val);
                     self.module_meta.insert(key, oid);
@@ -4842,6 +5406,9 @@ impl Vm {
     }
 
     fn handle_exception(&mut self, heap: &mut Heap, err: &JsError, min_depth: usize) -> bool {
+        if heap.termination_reason().is_some() {
+            return false;
+        }
         let thrown = match err {
             JsError::Thrown(v) => *v,
             JsError::Runtime { kind, message } => heap.runtime_error_value(kind, message.clone()),
@@ -4867,7 +5434,7 @@ impl Vm {
     }
 
     /// Collects unreachable heap objects using all active VM and native roots.
-    pub fn maybe_gc(&self, heap: &mut Heap) {
+    pub fn maybe_gc(&mut self, heap: &mut Heap) {
         let mut roots = Vec::with_capacity(
             self.regs_top
                 + self.frames.len() * 4
@@ -4887,7 +5454,7 @@ impl Vm {
                 ModuleEvalState::Instantiated { eval_fn, .. }
                 | ModuleEvalState::Evaluating { eval_fn } => roots.push(*eval_fn),
                 ModuleEvalState::Failed(JsError::Thrown(val)) => roots.push(*val),
-                ModuleEvalState::Linked
+                ModuleEvalState::Linked { .. }
                 | ModuleEvalState::Evaluated
                 | ModuleEvalState::Failed(JsError::Runtime { .. }) => {}
             }
@@ -4929,6 +5496,11 @@ impl Vm {
             roots.push(JsValue::from_obj_id(oid));
         }
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
+        // Scrub unused register slots above `regs_top` after sweeping so
+        // functions with `needs_reg_init == false` never inherit freed heap
+        // handles into a subsequent GC cycle.
+        self.scrub_unused_regs();
+        self.last_gc_collections = heap.gc_collections;
     }
 
     fn eval_super_call(
@@ -5007,7 +5579,7 @@ impl Vm {
         if let Some(soid) = super_target.as_obj_id() {
             if let Some((_, attrs, raw)) = heap.lookup_prop_in_chain(soid, pkey) {
                 if let sje_runtime::PropKind::Accessor { get, .. } = attrs.kind {
-                    if get.is_callable() {
+                    if heap.is_callable_val(get) {
                         return self.invoke(heap, get, receiver, &[]);
                     }
                     return Ok(JsValue::UNDEFINED);
@@ -5075,31 +5647,9 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
     }
 }
 
-fn normalize_relative_spec(referrer: &str, spec: &str) -> String {
-    let base_dir = match referrer.rfind('/') {
-        Some(idx) => &referrer[..idx],
-        None => "",
-    };
-    let is_abs = base_dir.starts_with('/');
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in spec.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if is_abs {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    }
-}
-
 impl JsInvoker for Vm {
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
@@ -5114,6 +5664,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let status = match heap.get_object(gen_obj).exotic() {
             Some(ExoticObject::Generator(g)) if !g.is_async => g.status,
             _ => return Err(JsError::type_error("Incompatible generator receiver")),
@@ -5195,6 +5746,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_throw: bool,
     ) -> JsResult<()> {
+        heap.check_execution()?;
         let (is_gen, status) = match heap.get_object(gen_obj).exotic() {
             Some(ExoticObject::Generator(g)) => (g.is_generator, g.status),
             _ => return Ok(()),
@@ -5217,6 +5769,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         kind: GeneratorResumeKind,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         let step_promise = heap.alloc_promise();
         let should_drain = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) if g.is_async && g.is_generator => {
@@ -5259,6 +5812,7 @@ impl JsInvoker for Vm {
         val: JsValue,
         is_rejected: bool,
     ) -> JsResult<()> {
+        heap.check_execution()?;
         let resume = match heap.get_object_exotic_mut(gen_obj) {
             Some(ExoticObject::Generator(g)) => {
                 let r = g.awaiting_return_resume;
@@ -5298,6 +5852,7 @@ impl JsInvoker for Vm {
         this_val: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         if let Some(fid) = callee.as_func_id() {
             let cl = heap.get_closure(fid);
             let proto_id = cl.proto_id;
@@ -5353,6 +5908,7 @@ impl JsInvoker for Vm {
         args: &[JsValue],
         new_target: JsValue,
     ) -> JsResult<JsValue> {
+        heap.check_execution()?;
         if let Some(fid) = target.as_func_id() {
             let (cl_proto, is_arrow, has_super) = {
                 let cl = heap.get_closure(fid);

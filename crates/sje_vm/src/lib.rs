@@ -1,9 +1,31 @@
 //! Register bytecode VM for SJE.
+//!
+//! Use [`Heap::with_limits`] to bound VM execution. Host termination bypasses
+//! JavaScript catch handlers. Discard the VM and heap after termination.
+//! The budgets apply to the VM. Generated native code has no instruction
+//! or cancellation checkpoints.
+//!
+//! ```
+//! use sje_compiler::compile_source;
+//! use sje_runtime::{ExecutionLimits, Heap, TerminationReason};
+//! use sje_vm::Vm;
+//!
+//! let mut heap = Heap::with_limits(ExecutionLimits {
+//!     instructions: Some(1000),
+//!     ..Default::default()
+//! });
+//! let module = compile_source("while (true) {}", "plugin.js").unwrap();
+//! let mut vm = Vm::new(module, &mut heap);
+//! assert!(vm.run(&mut heap).is_err());
+//! assert_eq!(heap.termination_reason(), Some(TerminationReason::Instructions));
+//! ```
 
+mod loader;
 mod packed;
 mod vm;
 
-pub use vm::{PreparedFuncMeta, PreparedModule, Vm, VmIc};
+pub use loader::{FileSystemLoader, HostModule, MemoryLoader, ModuleLoader, ModuleSource};
+pub use vm::{NO_PURE_CTOR, PreparedFuncMeta, PreparedModule, PureCtorFastPath, Vm, VmIc};
 
 use sje_compiler::compile_source;
 use sje_runtime::{Heap, JsError, JsResult};
@@ -15,6 +37,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
     let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
+    vm.set_script_referrer(filename);
     let val = vm.run(&mut heap)?;
     Ok((val, heap))
 }
@@ -22,6 +45,7 @@ pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sje_runtime::{CancellationToken, ExecutionLimits, TerminationReason};
 
     fn run_js(src: &str) -> String {
         let module = compile_source(src, "test.js").unwrap();
@@ -70,6 +94,207 @@ mod tests {
             heap.value_to_string(val)
         };
         (out, heap.gc_collections)
+    }
+
+    fn limited_vm(src: &str, limits: ExecutionLimits) -> (Vm, Heap) {
+        let module = compile_source(src, "limit.js").unwrap();
+        let mut heap = Heap::with_limits(limits);
+        heap.enable_output_capture();
+        (Vm::new(module, &mut heap), heap)
+    }
+
+    fn terminated(src: &str, limits: ExecutionLimits) -> TerminationReason {
+        let (mut vm, mut heap) = limited_vm(src, limits);
+        assert!(vm.run(&mut heap).is_err());
+        assert!(heap.captured_output().is_empty());
+        heap.termination_reason().unwrap()
+    }
+
+    #[test]
+    fn instruction_budget() {
+        let limits = ExecutionLimits {
+            instructions: Some(200),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let reason = stop("try { for (;;) {} } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("eval('while (true) {}')");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("Promise.resolve().then(() => { for (;;) {} })");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let reason = stop("(async () => { for (;;) {} })()");
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let module = sje_compiler::compile_module_source("for (;;) {}", "entry.mjs").unwrap();
+        let mut heap = Heap::with_limits(limits);
+        let mut vm = Vm::new(module, &mut heap);
+        assert!(vm.run_module(&mut heap, "entry.mjs").is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Instructions)
+        );
+    }
+
+    #[test]
+    fn execution_boundaries() {
+        let limits = ExecutionLimits {
+            instructions: Some(0),
+            ..Default::default()
+        };
+        let reason = terminated("console.log(1)", limits);
+        assert_eq!(reason, TerminationReason::Instructions);
+
+        let limits = ExecutionLimits {
+            call_depth: Some(0),
+            ..Default::default()
+        };
+        let reason = terminated("1", limits);
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let limits = ExecutionLimits {
+            call_depth: Some(1),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm("try { throw 1 } catch (e) { e + 1 }", limits);
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(2));
+        assert_eq!(heap.termination_reason(), None);
+    }
+
+    #[test]
+    fn cancellation() {
+        use std::sync::{OnceLock, mpsc};
+        use std::time::Duration;
+
+        static STARTED: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+        let token = CancellationToken::default();
+        let limits = ExecutionLimits {
+            cancellation: Some(token.clone()),
+            ..Default::default()
+        };
+        let src = "try { started(); for (;;) {} } catch { console.log(1) }";
+        let (mut vm, mut heap) = limited_vm(src, limits);
+        let (tx, rx) = mpsc::channel();
+        STARTED.set(tx).unwrap();
+        let started = heap.register_native_fn("started", 0, |_, _, _, _| {
+            STARTED.get().unwrap().send(()).unwrap();
+            Ok(JsValue::UNDEFINED)
+        });
+        heap.set_global("started", JsValue::from_native_fn_id(started));
+        let worker = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            token.cancel();
+        });
+        let result = vm.run(&mut heap);
+        worker.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Cancelled)
+        );
+        assert!(heap.captured_output().is_empty());
+    }
+
+    #[test]
+    fn call_depth() {
+        let limits = ExecutionLimits {
+            call_depth: Some(4),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let reason = stop("function f() { f() } try { f() } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let reason = stop("function f(...a) { f(...a) } f(1)");
+        assert_eq!(reason, TerminationReason::CallDepth);
+
+        let reason = stop("function* g() { yield g().next() } g().next()");
+        assert_eq!(reason, TerminationReason::CallDepth);
+    }
+
+    #[test]
+    fn microtask_budget() {
+        let limits = ExecutionLimits {
+            microtasks: Some(2),
+            ..Default::default()
+        };
+        let src = "function f() { console.log(1); queueMicrotask(f) } queueMicrotask(f)";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Microtasks)
+        );
+        assert_eq!(heap.captured_output(), ["1", "1"]);
+        assert!(heap.drain_microtasks(&mut vm).is_err());
+        assert_eq!(heap.captured_output(), ["1", "1"]);
+
+        let reason = terminated("function f() { Promise.resolve().then(f) } f()", limits);
+        assert_eq!(reason, TerminationReason::Microtasks);
+    }
+
+    #[test]
+    fn heap_budget() {
+        let limits = ExecutionLimits {
+            heap_bytes: Some(4096),
+            ..Default::default()
+        };
+        let stop = |src| terminated(src, limits.clone());
+        let src = "for (let i = 0; i < 1000; i++) { ({ i }) }";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        heap.gc_threshold = 1;
+        assert!(vm.run(&mut heap).is_err());
+        assert!(heap.gc_collections > 0);
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::HeapBytes)
+        );
+
+        let reason = stop("try { new Uint8Array(65536) } catch { console.log(1) }");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("new ArrayBuffer(0, {maxByteLength: 65536}).resize(65536)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("'x'.repeat(65536)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("let a = []; for (let i = 0; i < 1000; i++) a.push(i)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("const a = []; a[65536] = 1");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("function f() {} for (let i = 0; i < 500; i++) queueMicrotask(f)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let reason = stop("const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, i)");
+        assert_eq!(reason, TerminationReason::HeapBytes);
+    }
+
+    #[test]
+    fn execution_after_termination() {
+        let limits = ExecutionLimits {
+            microtasks: Some(1),
+            ..Default::default()
+        };
+        let src = "console.log('run'); queueMicrotask(() => console.log(1))";
+        let (mut vm, mut heap) = limited_vm(src, limits.clone());
+        assert!(vm.run(&mut heap).is_ok());
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::Microtasks)
+        );
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(heap.captured_output(), ["run", "1", "run"]);
+
+        let (mut vm, mut heap) = limited_vm("40 + 2", limits);
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(42));
+        assert_eq!(heap.termination_reason(), None);
     }
 
     #[test]
@@ -2429,6 +2654,193 @@ mod tests {
         run_esm_with_gc(entry_src, modules, None)
     }
 
+    fn loaded_entry(src: &str, loader: impl ModuleLoader + 'static) -> (Vm, Heap) {
+        let entry = sje_compiler::compile_module_source(src, "app/main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.gc_threshold = 1;
+        let vm = Vm::with_module_loader(entry, &mut heap, loader);
+        (vm, heap)
+    }
+
+    fn run_loaded(src: &str, loader: impl ModuleLoader + 'static) -> JsResult<String> {
+        let (mut vm, mut heap) = loaded_entry(src, loader);
+        let ns = vm.run_module(&mut heap, "app/main.js")?;
+        let key = heap.intern("default");
+        let value = heap.get_object_prop(ns, key);
+        Ok(heap.value_to_string(value))
+    }
+
+    #[test]
+    fn module_sources() {
+        let mut modules = MemoryLoader::default();
+        let src = "import {answer} from 'host'; export default answer();";
+        let compiled = sje_compiler::compile_module_source(src, "app/lib.js").unwrap();
+        let bytes = sje_compiler::encode_module(&compiled);
+        let decoded = sje_compiler::decode_module(&bytes).unwrap();
+        modules.insert("app/lib.js", ModuleSource::Compiled(decoded));
+        modules.insert(
+            "host",
+            ModuleSource::Host(|heap| {
+                let id =
+                    heap.register_native_fn("answer", 0, |_, _, _, _| Ok(JsValue::from_i32(42)));
+                Ok(vec![("answer".into(), JsValue::from_native_fn_id(id))])
+            }),
+        );
+        let out = run_loaded("import n from './lib'; export default n;", modules).unwrap();
+        assert_eq!(out, "42");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("app/data", ModuleSource::Source(r#"{"x":7}"#.into()));
+        let src = "import data from './data' with { type: 'json' }; export default data.x;";
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "7");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("cfg", ModuleSource::Json(r#"{"x":8}"#.into()));
+        let out = run_loaded("export default (await import('cfg')).default.x;", modules).unwrap();
+        assert_eq!(out, "8");
+
+        let mut modules = MemoryLoader::default();
+        let src = "import {f} from '../main.js'; export default f();";
+        modules.insert("app/lib/dep.mjs", ModuleSource::Source(src.into()));
+        let src = "export function f() { return 9; } export {default} from './lib/dep';";
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "9");
+    }
+
+    #[test]
+    fn module_cycles() {
+        let src = "export function f() { return 9; } export {default} from './dep';";
+        let dep = "import {f} from './main'; export default f();";
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("app/dep.js", ModuleSource::Source(dep.into()));
+        let out = run_loaded(src, modules).unwrap();
+        assert_eq!(out, "9");
+
+        let dep = "import {f} from './entry'; export default f();";
+        let out = run_esm(src, &[("dep.js", dep)]);
+        assert_eq!(out, "9");
+    }
+
+    #[test]
+    fn module_identity() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default, Clone)]
+        struct Loader(Arc<Mutex<Vec<String>>>);
+
+        impl ModuleLoader for Loader {
+            fn resolve(&self, spec: &str, from: Option<&str>) -> JsResult<String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} -> {spec}", from.unwrap_or("root")));
+                let key = match (from, spec) {
+                    (None, "app/main.js") => "mem:main",
+                    (Some("mem:main"), "lib") => "mem:lib",
+                    (Some("mem:lib"), "./data" | "alias") => "mem:data",
+                    _ => return Err(JsError::type_error("Denied")),
+                };
+                Ok(key.into())
+            }
+
+            fn load(&self, key: &str) -> JsResult<ModuleSource> {
+                self.0.lock().unwrap().push(key.to_owned());
+                let src = match key {
+                    "mem:lib" => {
+                        "import * as ns from './data'; export async function check() { return ns === await import('alias') && ns.url; }"
+                    }
+                    "mem:data" => "export const url = import.meta.url;",
+                    _ => return Err(JsError::error("Unexpected key")),
+                };
+                Ok(ModuleSource::Source(src.into()))
+            }
+        }
+
+        let loader = Loader::default();
+        let src = "import {check} from 'lib'; export default await check();";
+        let out = run_loaded(src, loader.clone()).unwrap();
+        assert_eq!(out, "mem:data");
+        assert_eq!(
+            *loader.0.lock().unwrap(),
+            [
+                "root -> app/main.js",
+                "mem:main -> lib",
+                "mem:lib",
+                "mem:lib -> ./data",
+                "mem:data",
+                "mem:lib -> alias",
+            ]
+        );
+
+        let err = run_loaded("import 'blocked';", Loader::default()).unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let src = "export default await import('blocked').catch(e => e.name);";
+        let out = run_loaded(src, Loader::default()).unwrap();
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn module_load_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct RetryLoader(AtomicBool);
+
+        impl ModuleLoader for RetryLoader {
+            fn resolve(&self, spec: &str, _: Option<&str>) -> JsResult<String> {
+                Ok(spec.to_owned())
+            }
+
+            fn load(&self, key: &str) -> JsResult<ModuleSource> {
+                let src = match key {
+                    "outer" => "export {default} from 'inner';",
+                    "inner" if self.0.swap(true, Ordering::Relaxed) => "export default 12;",
+                    _ => return Err(JsError::type_error("Unavailable")),
+                };
+                Ok(ModuleSource::Source(src.into()))
+            }
+        }
+
+        let src = "import value from 'outer'; export default value;";
+        let (mut vm, mut heap) = loaded_entry(src, RetryLoader::default());
+        let err = vm.run_module(&mut heap, "app/main.js").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+
+        let ns = vm.run_module(&mut heap, "app/main.js").unwrap();
+        let key = heap.intern("default");
+        assert_eq!(heap.get_object_prop(ns, key).as_i32(), Some(12));
+
+        let src = "export default await import('outer').catch(e => e.name);";
+        let out = run_loaded(src, RetryLoader::default()).unwrap();
+        assert_eq!(out, "TypeError");
+
+        let mut modules = MemoryLoader::default();
+        modules.insert("bad", ModuleSource::Json("{".into()));
+        let err = run_loaded("import 'bad';", modules).unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "SyntaxError",
+                ..
+            }
+        ));
+    }
+
     fn run_esm_star_barrel(count: usize, entry_src: &str) -> String {
         let mut owned: Vec<(String, String)> = (0..count)
             .map(|i| (format!("m{i}.mjs"), format!("export const v{i} = {i};")))
@@ -2443,6 +2855,20 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         run_esm(entry_src, &refs)
+    }
+
+    #[test]
+    fn script_imports() {
+        let source = "import('../dep').then(m => console.log(m.x));";
+        let module = compile_source(source, "main.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.set_script_referrer("main.js");
+        vm.register_virtual_module("../dep.mjs", "export const x = 42;");
+        vm.register_virtual_module("dep.mjs", "export const x = 0;");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(heap.captured_output(), &["42"]);
     }
 
     #[test]
@@ -3832,12 +4258,14 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1 && p.last().is_some_and(|i| i.op() == OP_ORIG)
+                    });
             let ops = vm
                 .prepared
                 .packed_code
                 .iter()
-                .map(|code| code.iter().map(|i| i.op()).collect())
+                .map(|code| code[..code.len() - 1].iter().map(|i| i.op()).collect())
                 .collect();
             (ops, aligned)
         };
@@ -4138,7 +4566,10 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1
+                            && p.last().is_some_and(|i| i.op() == crate::packed::OP_ORIG)
+                    });
             (heap.value_to_string(val), aligned)
         };
 
@@ -4249,12 +4680,15 @@ mod tests {
                     .packed_code
                     .iter()
                     .zip(&vm.prepared.module.functions)
-                    .all(|(p, f)| p.len() == f.code.len());
+                    .all(|(p, f)| {
+                        p.len() == f.code.len() + 1
+                            && p.last().is_some_and(|i| i.op() == crate::packed::OP_ORIG)
+                    });
             let ops = vm
                 .prepared
                 .packed_code
                 .iter()
-                .map(|code| code.iter().map(|i| i.op()).collect())
+                .map(|code| code[..code.len() - 1].iter().map(|i| i.op()).collect())
                 .collect();
             (ops, aligned)
         };
@@ -4286,7 +4720,7 @@ mod tests {
                 return_handlers: Vec::new(),
                 code,
             };
-            lower_function(&func, 0, false, &[], 0, StrId(0), StrId(1))
+            lower_function(&func, 0, false, num_regs, 1, &[], 0, StrId(0), StrId(1))
                 .into_iter()
                 .map(|i| i.op())
                 .collect()
@@ -4669,7 +5103,7 @@ mod tests {
                 .prepared
                 .packed_code
                 .iter()
-                .flat_map(|c| c.iter().map(|i| i.op()))
+                .flat_map(|c| c[..c.len() - 1].iter().map(|i| i.op()))
                 .collect();
             let max_regs = vm
                 .prepared
@@ -4942,5 +5376,262 @@ mod tests {
         );
         assert_eq!(out, "250");
         assert_eq!(gcs, 0);
+    }
+
+    #[test]
+    fn string_builtins_fast_paths_and_edge_cases() {
+        let out = run_js(
+            "const a = []; a.push('x', a, null, undefined, { toString() { return 'obj'; } }); a.join('-');",
+        );
+        assert_eq!(out, "x----obj");
+
+        let out = run_js("['a', , 'b', 'café'].join('—');");
+        assert_eq!(out, "a——b—café");
+
+        let out = run_js("'a,b,,c'.split(',').join('|');");
+        assert_eq!(out, "a|b||c");
+
+        let out = run_js("'a,b,,c'.split(',', 2).join('|');");
+        assert_eq!(out, "a|b");
+
+        let out = run_js("'a,b,,c'.split(',', 0).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("'a,b,,c'.split(/,+/).join('|');");
+        assert_eq!(out, "a|b|c");
+
+        let out = run_js("'café'.split('').join('-');");
+        assert_eq!(out, "c-a-f-é");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1');");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', 9);");
+        assert_eq!(out, "-1");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', -5);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', NaN);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('', 100);");
+        assert_eq!(out, "23");
+
+        let out = run_js("'héllo café'.indexOf('café');");
+        assert_eq!(out, "6");
+
+        let out = run_js("'AbC'.toUpperCase();");
+        assert_eq!(out, "ABC");
+
+        let out = run_js("'AbC'.toLowerCase();");
+        assert_eq!(out, "abc");
+
+        let out = run_js("'café'.toUpperCase();");
+        assert_eq!(out, "CAFÉ");
+
+        let out = run_js("'CAFÉ'.toLowerCase();");
+        assert_eq!(out, "café");
+
+        let (out, gcs) = run_js_gc(
+            "const parts = []; for (let i = 0; i < 400; i++) parts.push('token-' + i);\nconst text = parts.join(',');\nconst upper = text.toUpperCase();\nlet found = 0;\nfor (let i = 0; i < 40; i++) if (text.indexOf('token-' + (i * 7)) >= 0) found++;\n[found, upper.toLowerCase().length, text.split(',').length].join(',');",
+            64,
+        );
+        assert_eq!(out, "40,3889,400");
+        assert!(gcs > 0);
+    }
+
+    #[test]
+    fn vm_skip_reg_init_and_sentinel_fetch() {
+        use sje_compiler::{CompiledModule, ExceptionHandler, FunctionProto, Instr};
+
+        let prepare_meta = |src: &str| -> Vec<PreparedFuncMeta> {
+            let module = compile_source(src, "test_reg_init.js").unwrap();
+            let mut heap = Heap::new();
+            let vm = Vm::new(module, &mut heap);
+            vm.prepared.func_meta.clone()
+        };
+
+        let make_proto = |arity: u16,
+                          num_regs: u16,
+                          handlers: Vec<ExceptionHandler>,
+                          code: Vec<Instr>|
+         -> FunctionProto {
+            FunctionProto {
+                name_str: 0,
+                arity,
+                has_rest: false,
+                is_arrow: false,
+                is_generator: false,
+                is_async: false,
+                uses_arguments: false,
+                num_regs,
+                num_local_cells: 0,
+                captured_params: Vec::new(),
+                upvalues: Vec::new(),
+                ic_count: 0,
+                handlers,
+                return_handlers: Vec::new(),
+                code,
+            }
+        };
+
+        let run_proto_with_poison =
+            |callee: FunctionProto, arg: JsValue| -> (PreparedFuncMeta, JsValue) {
+                let poison = make_proto(
+                    0,
+                    6,
+                    Vec::new(),
+                    vec![
+                        Instr::LoadInt { dst: 0, imm: 111 },
+                        Instr::LoadInt { dst: 1, imm: 222 },
+                        Instr::LoadInt { dst: 2, imm: 333 },
+                        Instr::LoadInt { dst: 3, imm: 444 },
+                        Instr::LoadInt { dst: 4, imm: 555 },
+                        Instr::LoadInt { dst: 5, imm: 666 },
+                        Instr::Return { val: 0 },
+                    ],
+                );
+                let entry = make_proto(
+                    0,
+                    3,
+                    Vec::new(),
+                    vec![
+                        Instr::CallKnown {
+                            dst: 0,
+                            proto_id: 1,
+                            args_start: 0,
+                            argc: 0,
+                        },
+                        Instr::LoadConst { dst: 1, idx: 0 },
+                        Instr::CallKnown {
+                            dst: 2,
+                            proto_id: 2,
+                            args_start: 1,
+                            argc: 1,
+                        },
+                        Instr::Return { val: 2 },
+                    ],
+                );
+                let c = match arg.as_i32() {
+                    Some(n) => sje_compiler::ConstValue::Int(n),
+                    None => sje_compiler::ConstValue::Bool(arg == JsValue::TRUE),
+                };
+                let module = CompiledModule {
+                    strings: vec![String::from("f")],
+                    constants: vec![c],
+                    functions: vec![entry, poison, callee],
+                    template_sites: Vec::new(),
+                    module_deps: Vec::new(),
+                };
+                let mut heap = Heap::new();
+                let mut vm = Vm::new(module, &mut heap);
+                let meta = vm.prepared.func_meta[2];
+                let res = vm.run(&mut heap).unwrap();
+                (meta, res)
+            };
+
+        let meta = prepare_meta(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(15);",
+        );
+        assert!(!meta[1].needs_reg_init);
+        assert_eq!(meta[1].init_regs, meta[1].arity);
+
+        let out = run_js(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(20);",
+        );
+        assert_eq!(out, "6765");
+
+        let out = run_js(
+            "function poison() { let a = 1, b = 2, c = 3, d = 4, e = 5; return a + b + c + d + e; }\nfunction opt(a, b, c) { return [a, b, c].map(v => v === undefined ? 'U' : v).join(':'); }\npoison();\nconst f = opt;\n[opt(1), opt(1, 2), opt(), f(9)].join(',');",
+        );
+        assert_eq!(out, "1:U:U,1:2:U,U:U:U,9:U:U");
+
+        let out = run_js(
+            "function poison() { let a = 10, b = 20, c = 30, d = 40; return a + b + c + d; }\nfunction uninit() { let x; return x === undefined; }\nfunction condUninit(flag) { let x; if (flag) { x = 7; } return x === undefined ? 'U' : x; }\nfunction condInit(flag) { let x; if (flag) { x = 7; } else { x = 8; } return x; }\npoison();\n[uninit(), condUninit(false), condUninit(true), condInit(false), condInit(true)].join(',');",
+        );
+        assert_eq!(out, "true,U,7,8,7");
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                Vec::new(),
+                vec![
+                    Instr::JumpIfFalse { cond: 0, target: 2 },
+                    Instr::LoadInt { dst: 1, imm: 99 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::FALSE,
+        );
+        assert!(meta.needs_reg_init);
+        assert_eq!(res, JsValue::UNDEFINED);
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                Vec::new(),
+                vec![
+                    Instr::JumpIfFalse { cond: 0, target: 3 },
+                    Instr::LoadInt { dst: 1, imm: 99 },
+                    Instr::Jump { target: 4 },
+                    Instr::LoadInt { dst: 1, imm: 42 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::FALSE,
+        );
+        assert!(!meta.needs_reg_init);
+        assert_eq!(res, JsValue::from_i32(42));
+
+        let (meta, res) = run_proto_with_poison(
+            make_proto(
+                1,
+                3,
+                vec![ExceptionHandler {
+                    try_start: 0,
+                    try_end: 2,
+                    catch_pc: 2,
+                    catch_reg: 2,
+                }],
+                vec![
+                    Instr::LoadInt { dst: 1, imm: 5 },
+                    Instr::Return { val: 1 },
+                    Instr::Return { val: 1 },
+                ],
+            ),
+            JsValue::TRUE,
+        );
+        assert!(meta.needs_reg_init);
+        assert_eq!(res, JsValue::from_i32(5));
+
+        let (out, gcs) = run_js_gc(
+            "function deepAlloc(n) { const o = { v: n, s: 'n' + n }; if (n <= 0) return o.v; return o.v + deepAlloc(n - 1); }\nfunction shallowNoAlloc(n) { if (n < 2) return n; return shallowNoAlloc(n - 1) + shallowNoAlloc(n - 2); }\nfunction mix(n) { const a = { k: n }; const r = n > 0 ? mix(n - 1) : 0; const b = { m: n + 1 }; return a.k + b.m + r; }\nconst s1 = deepAlloc(45);\nconst s2 = shallowNoAlloc(14);\nconst s3 = mix(35);\nconst s4 = deepAlloc(30);\n[s1, s2, s3, s4].join(',');",
+            2,
+        );
+        assert_eq!(out, "1035,377,1296,465");
+        assert!(gcs > 0);
+
+        let external_gc_out = {
+            let module = compile_source(
+                "function leaveObjects(n) { const a = { x: n }; const b = { y: n + 1 }; return n <= 0 ? a.x + b.y : leaveObjects(n - 1) + a.x; }\nfunction reuseFrames(n) { if (n <= 0) return { v: 1 }.v; const t = reuseFrames(n - 1); return t + ({ v: n }.v); }\nleaveObjects(20) + reuseFrames(20);",
+                "test_external_gc.js",
+            )
+            .unwrap();
+            let mut heap = Heap::new();
+            heap.gc_threshold = 2;
+            let mut vm = Vm::new(module, &mut heap);
+            let first = vm.run(&mut heap).unwrap();
+            heap.collect_garbage(&[]);
+            let second = vm.run(&mut heap).unwrap();
+            format!(
+                "{},{}",
+                heap.value_to_string(first),
+                heap.value_to_string(second)
+            )
+        };
+        assert_eq!(external_gc_out, "422,422");
     }
 }

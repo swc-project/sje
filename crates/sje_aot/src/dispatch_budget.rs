@@ -45,6 +45,8 @@ fn may_allocate_without_gc_poll(instr: Instr) -> bool {
             | Instr::Throw { .. }
             | Instr::Nop
             | Instr::SetGlobal { .. }
+            | Instr::GetUpval { .. }
+            | Instr::SetUpval { .. }
             | Instr::SetProto { .. }
             | Instr::ArrayPush { .. }
             | Instr::Call { .. }
@@ -127,7 +129,11 @@ fn compute_helper_dispatch_budget(
                     continue;
                 };
                 let v = proto_id as usize;
-                if v >= n || fn_ids[v].is_none() || argc > module.functions[v].arity {
+                if v >= n
+                    || fn_ids[v].is_none()
+                    || argc > module.functions[v].arity
+                    || !module.functions[v].upvalues.is_empty()
+                {
                     continue;
                 }
                 match state[v] {
@@ -212,6 +218,9 @@ pub(crate) struct NativeFnPlan {
     pub direct: Option<(ClFuncId, u32)>,
     /// Declared fixed parameter count of the function.
     pub arity: u16,
+    /// Whether the function captures upvalues and takes a trailing `*const u32`
+    /// upvalue ID table pointer.
+    pub has_upvalues: bool,
 }
 
 /// Plans the native function table of `module`, which helper dispatch reads
@@ -231,6 +240,7 @@ pub(crate) fn plan_native_fns(
                 _ => None,
             },
             arity: proto.arity,
+            has_upvalues: !proto.upvalues.is_empty(),
         })
         .collect()
 }

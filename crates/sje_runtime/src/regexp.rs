@@ -293,7 +293,7 @@ fn build_unicode_table(raw: &str) -> Vec<(u32, char)> {
 
 /// Ensures the required non-ASCII lookup table for `input_sid` is cached on `heap`.
 fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool) {
-    if heap.get_string(input_sid).is_ascii {
+    if heap.get_string(input_sid).is_ascii() {
         return;
     }
     let has_surrogates = if let Some(entry) = &heap.regexp_input_cache.utf16
@@ -333,7 +333,7 @@ fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool
 fn borrow_heap_input(heap: &Heap, input_sid: StrId, need_unicode: bool) -> Utf16Input<'_> {
     let js_str = heap.get_string(input_sid);
     let raw = js_str.as_str();
-    if js_str.is_ascii {
+    if js_str.is_ascii() {
         return Utf16Input {
             raw,
             is_ascii: true,
