@@ -798,7 +798,6 @@ fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
     heap.less_eq(a, b)
 }
 
-#[cold]
 #[inline(never)]
 fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
     heap.add_str_fast(a, b)

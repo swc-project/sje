@@ -5275,6 +5275,69 @@ mod tests {
     }
 
     #[test]
+    fn string_builtins_fast_paths_and_edge_cases() {
+        let out = run_js(
+            "const a = []; a.push('x', a, null, undefined, { toString() { return 'obj'; } }); a.join('-');",
+        );
+        assert_eq!(out, "x----obj");
+
+        let out = run_js("['a', , 'b', 'café'].join('—');");
+        assert_eq!(out, "a——b—café");
+
+        let out = run_js("'a,b,,c'.split(',').join('|');");
+        assert_eq!(out, "a|b||c");
+
+        let out = run_js("'a,b,,c'.split(',', 2).join('|');");
+        assert_eq!(out, "a|b");
+
+        let out = run_js("'a,b,,c'.split(',', 0).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("'a,b,,c'.split(/,+/).join('|');");
+        assert_eq!(out, "a|b|c");
+
+        let out = run_js("'café'.split('').join('-');");
+        assert_eq!(out, "c-a-f-é");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1');");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', 9);");
+        assert_eq!(out, "-1");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', -5);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', NaN);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('', 100);");
+        assert_eq!(out, "23");
+
+        let out = run_js("'héllo café'.indexOf('café');");
+        assert_eq!(out, "6");
+
+        let out = run_js("'AbC'.toUpperCase();");
+        assert_eq!(out, "ABC");
+
+        let out = run_js("'AbC'.toLowerCase();");
+        assert_eq!(out, "abc");
+
+        let out = run_js("'café'.toUpperCase();");
+        assert_eq!(out, "CAFÉ");
+
+        let out = run_js("'CAFÉ'.toLowerCase();");
+        assert_eq!(out, "café");
+
+        let (out, gcs) = run_js_gc(
+            "const parts = []; for (let i = 0; i < 400; i++) parts.push('token-' + i);\nconst text = parts.join(',');\nconst upper = text.toUpperCase();\nlet found = 0;\nfor (let i = 0; i < 40; i++) if (text.indexOf('token-' + (i * 7)) >= 0) found++;\n[found, upper.toLowerCase().length, text.split(',').length].join(',');",
+            64,
+        );
+        assert_eq!(out, "40,3889,400");
+        assert!(gcs > 0);
+    }
+
+    #[test]
     fn vm_skip_reg_init_and_sentinel_fetch() {
         use sje_compiler::{CompiledModule, ExceptionHandler, FunctionProto, Instr};
 

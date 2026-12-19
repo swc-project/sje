@@ -128,13 +128,27 @@ mod tests {
 
     #[test]
     fn i32_stack_formatting() {
+        fn exact_i32_str(n: i32) -> String {
+            let len = i32_decimal_len(n);
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 12];
+            write_i32_exact(n, &mut raw[..len]);
+            let bytes: Vec<u8> = raw[..len]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            String::from_utf8(bytes).unwrap()
+        }
+
         let mut buf = [0u8; 12];
 
         assert_eq!(format_i32_buf(0, &mut buf), "0");
         assert_eq!(format_js_i32(0), "0");
+        assert_eq!(exact_i32_str(0), "0");
 
         assert_eq!(format_i32_buf(1, &mut buf), "1");
         assert_eq!(format_i32_buf(-1, &mut buf), "-1");
+        assert_eq!(exact_i32_str(1), "1");
+        assert_eq!(exact_i32_str(-1), "-1");
 
         assert_eq!(format_i32_buf(9, &mut buf), "9");
         assert_eq!(format_i32_buf(-9, &mut buf), "-9");
@@ -145,15 +159,89 @@ mod tests {
         assert_eq!(format_i32_buf(100, &mut buf), "100");
         assert_eq!(format_i32_buf(-100, &mut buf), "-100");
 
+        assert_eq!(i32_decimal_len(9), 1);
+        assert_eq!(exact_i32_str(9), "9");
+
+        assert_eq!(i32_decimal_len(-9), 2);
+        assert_eq!(exact_i32_str(-9), "-9");
+
+        assert_eq!(i32_decimal_len(10), 2);
+        assert_eq!(exact_i32_str(10), "10");
+
+        assert_eq!(i32_decimal_len(-10), 3);
+        assert_eq!(exact_i32_str(-10), "-10");
+
+        assert_eq!(i32_decimal_len(99), 2);
+        assert_eq!(exact_i32_str(99), "99");
+
+        assert_eq!(i32_decimal_len(-99), 3);
+        assert_eq!(exact_i32_str(-99), "-99");
+
+        assert_eq!(i32_decimal_len(100), 3);
+        assert_eq!(exact_i32_str(100), "100");
+
+        assert_eq!(i32_decimal_len(-100), 4);
+        assert_eq!(exact_i32_str(-100), "-100");
+
+        assert_eq!(i32_decimal_len(999), 3);
+        assert_eq!(exact_i32_str(999), "999");
+
+        assert_eq!(i32_decimal_len(-999), 4);
+        assert_eq!(exact_i32_str(-999), "-999");
+
+        assert_eq!(i32_decimal_len(1_000), 4);
+        assert_eq!(exact_i32_str(1_000), "1000");
+
+        assert_eq!(i32_decimal_len(-1_000), 5);
+        assert_eq!(exact_i32_str(-1_000), "-1000");
+
+        assert_eq!(i32_decimal_len(9_999), 4);
+        assert_eq!(exact_i32_str(9_999), "9999");
+
+        assert_eq!(i32_decimal_len(-9_999), 5);
+        assert_eq!(exact_i32_str(-9_999), "-9999");
+
+        assert_eq!(i32_decimal_len(10_000), 5);
+        assert_eq!(exact_i32_str(10_000), "10000");
+
+        assert_eq!(i32_decimal_len(-10_000), 6);
+        assert_eq!(exact_i32_str(-10_000), "-10000");
+
+        assert_eq!(i32_decimal_len(999_999), 6);
+        assert_eq!(exact_i32_str(999_999), "999999");
+
+        assert_eq!(i32_decimal_len(-999_999), 7);
+        assert_eq!(exact_i32_str(-999_999), "-999999");
+
+        assert_eq!(i32_decimal_len(1_000_000), 7);
+        assert_eq!(exact_i32_str(1_000_000), "1000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000), 8);
+        assert_eq!(exact_i32_str(-1_000_000), "-1000000");
+
+        assert_eq!(i32_decimal_len(999_999_999), 9);
+        assert_eq!(exact_i32_str(999_999_999), "999999999");
+
+        assert_eq!(i32_decimal_len(-999_999_999), 10);
+        assert_eq!(exact_i32_str(-999_999_999), "-999999999");
+
+        assert_eq!(i32_decimal_len(1_000_000_000), 10);
+        assert_eq!(exact_i32_str(1_000_000_000), "1000000000");
+
+        assert_eq!(i32_decimal_len(-1_000_000_000), 11);
+        assert_eq!(exact_i32_str(-1_000_000_000), "-1000000000");
+
         assert_eq!(format_i32_buf(12345, &mut buf), "12345");
         assert_eq!(format_i32_buf(-12345, &mut buf), "-12345");
 
         assert_eq!(format_i32_buf(i32::MAX, &mut buf), "2147483647");
         assert_eq!(format_js_i32(i32::MAX), "2147483647");
+        assert_eq!(exact_i32_str(i32::MAX), "2147483647");
 
         assert_eq!(format_i32_buf(i32::MIN + 1, &mut buf), "-2147483647");
         assert_eq!(format_i32_buf(i32::MIN, &mut buf), "-2147483648");
         assert_eq!(format_js_i32(i32::MIN), "-2147483648");
+        assert_eq!(exact_i32_str(i32::MIN), "-2147483648");
     }
 
     #[test]
@@ -943,6 +1031,66 @@ mod tests {
 
         let res = case_conversion_matches_scalar(65_537);
         assert_eq!(res, (true, true));
+
+        fn lowercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_lowercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+
+        fn uppercase_into_bytes(input: &[u8]) -> Vec<u8> {
+            let mut into_buf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            simd_str::to_ascii_uppercase_into(input, &mut into_buf[..input.len()]);
+            into_buf[..input.len()]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+
+        let sample = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789!@#AbCdEfGhIjKlMnOpQrStUvWxY";
+
+        let lo = lowercase_into_bytes(&sample[..0]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..0]));
+        let up = uppercase_into_bytes(&sample[..0]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..0]));
+
+        let lo = lowercase_into_bytes(&sample[..1]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..1]));
+        let up = uppercase_into_bytes(&sample[..1]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..1]));
+
+        let lo = lowercase_into_bytes(&sample[..15]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..15]));
+        let up = uppercase_into_bytes(&sample[..15]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..15]));
+
+        let lo = lowercase_into_bytes(&sample[..16]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..16]));
+        let up = uppercase_into_bytes(&sample[..16]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..16]));
+
+        let lo = lowercase_into_bytes(&sample[..31]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..31]));
+        let up = uppercase_into_bytes(&sample[..31]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..31]));
+
+        let lo = lowercase_into_bytes(&sample[..32]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..32]));
+        let up = uppercase_into_bytes(&sample[..32]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..32]));
+
+        let lo = lowercase_into_bytes(&sample[..63]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..63]));
+        let up = uppercase_into_bytes(&sample[..63]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..63]));
+
+        let lo = lowercase_into_bytes(&sample[..64]);
+        assert_eq!(lo, simd_str::to_ascii_lowercase(&sample[..64]));
+        let up = uppercase_into_bytes(&sample[..64]);
+        assert_eq!(up, simd_str::to_ascii_uppercase(&sample[..64]));
     }
 
     #[test]

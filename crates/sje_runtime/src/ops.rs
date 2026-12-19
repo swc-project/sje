@@ -612,35 +612,30 @@ impl Heap {
     fn concat_str_str(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
         let sa = self.get_string(sa_id);
         let sb = self.get_string(sb_id);
-        if sa.data.is_empty() {
+        let a_len = sa.len();
+        if a_len == 0 {
             return sb_id;
         }
-        if sb.data.is_empty() {
+        let b_len = sb.len();
+        if b_len == 0 {
             return sa_id;
         }
-        let is_ascii = sa.is_ascii && sb.is_ascii;
-        let out = concat_two_strs(&sa.data, &sb.data);
-        self.alloc_string_with_ascii(out, is_ascii)
+        let is_ascii = sa.is_ascii() && sb.is_ascii();
+        let a_ptr = sa.as_bytes().as_ptr();
+        let b_ptr = sb.as_bytes().as_ptr();
+        // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
+        // remain valid while allocating the destination string.
+        unsafe { self.alloc_concat_two_raw(a_ptr, a_len, b_ptr, b_len, is_ascii) }
     }
 
     #[inline]
     fn concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
-        let mut buf = [0u8; 12];
-        let num = sje_value::format_i32_buf(n, &mut buf);
-        let sa = self.get_string(sa_id);
-        let is_ascii = sa.is_ascii;
-        let out = concat_two_strs(&sa.data, num);
-        self.alloc_string_with_ascii(out, is_ascii)
+        self.alloc_concat_str_i32(sa_id, n)
     }
 
     #[inline]
     fn concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
-        let mut buf = [0u8; 12];
-        let num = sje_value::format_i32_buf(n, &mut buf);
-        let sb = self.get_string(sb_id);
-        let is_ascii = sb.is_ascii;
-        let out = concat_two_strs(num, &sb.data);
-        self.alloc_string_with_ascii(out, is_ascii)
+        self.alloc_concat_i32_str(n, sb_id)
     }
 
     /// Fast path for JavaScript `+` on `(StrId, i32)`, `(StrId, StrId)`, and
@@ -2570,8 +2565,8 @@ impl Heap {
 
     pub(crate) fn string_char_at_value(&mut self, sid: StrId, idx: usize) -> JsValue {
         let s = self.get_string(sid);
-        if s.is_ascii {
-            let bytes = s.data.as_bytes();
+        if s.is_ascii() {
+            let bytes = s.as_bytes();
             if idx < bytes.len() {
                 let ch = bytes[idx] as char;
                 let mut buf = [0u8; 4];
@@ -2580,7 +2575,7 @@ impl Heap {
             }
             return JsValue::UNDEFINED;
         }
-        let unit = s.data.encode_utf16().nth(idx);
+        let unit = s.as_str().encode_utf16().nth(idx);
         match unit {
             Some(u) => {
                 let out = String::from_utf16_lossy(&[u]);
