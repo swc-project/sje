@@ -405,6 +405,55 @@ mod tests {
     }
 
     #[test]
+    fn iterator_callbacks() -> Result<()> {
+        let mut cx = context();
+        cx.register("double", |n: i32| n * 2)?;
+        let value = cx.eval("[1, 2].values().map(double).toArray().join(',')")?;
+        assert_eq!(cx.read::<String>(&value)?, "2,4");
+
+        cx.register("sum", |a: i32, b: i32| a + b)?;
+        let value = cx.eval("[1, 2].values().reduce(sum, 0)")?;
+        assert_eq!(cx.read::<i32>(&value)?, 3);
+
+        let iter = cx.eval("[42].values()")?;
+        cx.register("values", move || iter.clone())?;
+        let value = cx.eval("Iterator.from({ [Symbol.iterator]: values }).next().value")?;
+        assert_eq!(cx.read::<i32>(&value)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn disposal_callbacks() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = context();
+        let total = Rc::new(Cell::new(0));
+        let deferred = total.clone();
+        cx.register("release", move || deferred.set(deferred.get() + 1))?;
+        let adopted = total.clone();
+        cx.register("add", move |n: i32| adopted.set(adopted.get() + n))?;
+
+        cx.eval("var stack = new DisposableStack()")?;
+        cx.eval("stack.defer(release)")?;
+        cx.eval("stack.adopt(41, add)")?;
+        cx.eval("stack.dispose()")?;
+        assert_eq!(total.get(), 42);
+
+        cx.eval("{ using x = { [Symbol.dispose]: release }; }")?;
+        assert_eq!(total.get(), 43);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_checks() -> Result<()> {
+        let mut cx = context();
+        cx.register("matches", |n: i32| n == 42)?;
+        let value = cx.eval("42 instanceof { [Symbol.hasInstance]: matches }")?;
+        assert!(cx.read::<bool>(&value)?);
+        Ok(())
+    }
+
+    #[test]
     fn accessors() -> Result<()> {
         use std::{cell::Cell, rc::Rc};
 

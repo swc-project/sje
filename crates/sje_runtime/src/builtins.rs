@@ -636,7 +636,7 @@ fn disposable_stack_adopt(
     }
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_dispose = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");
@@ -666,7 +666,7 @@ fn disposable_stack_defer(
         ));
     }
     let on_dispose = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_dispose.is_callable() {
+    if !heap.is_callable_val(on_dispose) {
         return Err(JsError::type_error("onDispose must be a function"));
     }
     let k_items = heap.intern("__dispose_items__");

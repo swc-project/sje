@@ -2457,7 +2457,7 @@ impl Heap {
             let has_inst_sym = self.well_known_symbols.has_instance;
             let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
             if !has_inst.is_nullish() {
-                if !has_inst.is_callable() {
+                if !self.is_callable_val(has_inst) {
                     return Err(JsError::type_error("@@hasInstance is not a function"));
                 }
                 let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
@@ -2497,7 +2497,7 @@ impl Heap {
             let sync_sym = self.well_known_symbols.dispose;
             method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
         }
-        if !method.is_callable() {
+        if !self.is_callable_val(method) {
             return Err(JsError::type_error(
                 "Object is not disposable (missing Symbol.dispose method)",
             ));

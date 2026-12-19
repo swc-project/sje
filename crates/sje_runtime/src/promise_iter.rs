@@ -1724,7 +1724,7 @@ fn iterator_from(
     } else if arg.is_object_like() {
         let sym = heap.well_known_symbols.iterator;
         let method = heap.get_prop_key_invoker(invoker, arg, crate::heap::PropKey::Sym(sym))?;
-        if method.is_callable() {
+        if heap.is_callable_val(method) {
             invoker.invoke(heap, method, arg, &[])?
         } else {
             arg
@@ -1762,7 +1762,7 @@ fn iter_helper_map(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.map callback is not a function",
         ));
@@ -1787,7 +1787,7 @@ fn iter_helper_filter(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.filter predicate is not a function",
         ));
@@ -1870,7 +1870,7 @@ fn iter_helper_flat_map(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error(
             "Iterator.prototype.flatMap mapper is not a function",
         ));
@@ -1920,7 +1920,7 @@ fn iter_helper_for_each(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("forEach callback is not a function"));
     }
     let mut idx = 0usize;
@@ -1950,7 +1950,7 @@ fn iter_helper_reduce(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("reduce callback is not a function"));
     }
     let mut idx = 0usize;
@@ -2003,7 +2003,7 @@ fn iter_helper_some(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("some predicate is not a function"));
     }
     let mut idx = 0usize;
@@ -2039,7 +2039,7 @@ fn iter_helper_every(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("every predicate is not a function"));
     }
     let mut idx = 0usize;
@@ -2075,7 +2075,7 @@ fn iter_helper_find(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_callable() {
+    if !heap.is_callable_val(cb) {
         return Err(JsError::type_error("find predicate is not a function"));
     }
     let mut idx = 0usize;
