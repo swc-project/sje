@@ -1971,6 +1971,40 @@ mod tests {
     }
 
     #[test]
+    fn generator_parameter_binding() {
+        let out = run_js_err("function* g({ x }) {}\ng(null)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("async function* g([a]) {}\ng(1)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("const o = { *m({ x }) {} };\no.m(null)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const log = []; const src = { [Symbol.iterator]() { log.push('bind'); return [1][Symbol.iterator](); } };\nfunction* g([a]) { log.push('body'); yield a; }\nconst it = g(src); log.push('call'); const v = it.next().value; [log.join(','), v].join(':');",
+        );
+        assert_eq!(out, "bind,call,body:1");
+
+        let out = run_js(
+            "function* g([a]) { yield a; }\nconst it = g([1]); const r = it.return(2); [r.value, r.done, it.next().done].join(',');",
+        );
+        assert_eq!(out, "2,true,true");
+
+        let out = run_js(
+            "async function* g({ a }) { yield a; }\ng({ a: 4 }).next().then(r => console.log(r.value));",
+        );
+        assert_eq!(out, "4");
+
+        let (out, gcs) = run_js_gc(
+            "const src = { *[Symbol.iterator]() { for (let j = 0; j < 500; j++) { const x = { j }; } yield 1; yield 2; } };\nfunction* g([a, b]) { yield a + b; }\nconsole.log(g(src).next().value);",
+            100,
+        );
+        assert_eq!(out, "3");
+        assert!(gcs > 0);
+    }
+
+    #[test]
     fn map_entries_from_iterable() {
         let out = run_js(
             "let closed = 0; let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Map(it); } catch (e) {} closed;",
