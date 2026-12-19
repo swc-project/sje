@@ -6679,78 +6679,66 @@ mod tests {
 
     #[test]
     fn temporal_zoned_date_time() {
-        let out =
-            run_js("Temporal.ZonedDateTime.from('2020-01-01T12:00:00.5+05:30[+05:30]').toString()");
+        const FIXTURES: &str = "const Z = Temporal.ZonedDateTime, u = Z.from('2020-01-01T00:00[UTC]'), \
+                                d = Temporal.PlainDate.from('2020-01-01');";
+        let run = |src: &str| run_js(&format!("{FIXTURES} {src}"));
+        let run_err = |src: &str| run_js_err_name(&format!("{FIXTURES} {src}"));
+
+        let out = run("Z.from('2020-01-01T12:00:00.5+05:30[+05:30]').toString()");
         assert_eq!(out, "2020-01-01T12:00:00.5+05:30[+05:30]");
 
-        let out = run_js(
-            "new Temporal.ZonedDateTime(0n, 'etc/utc').toString({ timeZoneName: 'critical', calendarName: 'always' })",
-        );
-        assert_eq!(out, "1970-01-01T00:00:00+00:00[!Etc/UTC][u-ca=iso8601]");
+        let out = run("new Z(0n, 'etc/utc').toString({ timeZoneName: 'critical' })");
+        assert_eq!(out, "1970-01-01T00:00:00+00:00[!Etc/UTC]");
 
-        let out = run_js(
-            "Temporal.ZonedDateTime.from({ year: 2020, month: 3, day: 8, hour: 2, timeZone: 'Etc/GMT+5' }).epochMilliseconds",
-        );
-        assert_eq!(out, "1583650800000");
+        let out = run("new Z(0n, 'UTC').toString({ calendarName: 'always' })");
+        assert_eq!(out, "1970-01-01T00:00:00+00:00[UTC][u-ca=iso8601]");
 
-        let out = run_js(
-            "const z = Temporal.ZonedDateTime.from('2020-01-31T10:00[UTC]'); [z.add({ months: 1 }).toPlainDate(), z.hoursInDay, z.offset].join()",
-        );
-        assert_eq!(out, "2020-02-29,24,+00:00");
+        let out = run("Z.from({ year: 2020, month: 1, day: 1, timeZone: 'Etc/GMT+5' }).toString()");
+        assert_eq!(out, "2020-01-01T00:00:00-05:00[Etc/GMT+5]");
 
-        let out = run_js(
-            "Temporal.ZonedDateTime.from('2020-01-01T00:00[UTC]').until('2021-03-01T12:00[UTC]', { largestUnit: 'year' }).toString()",
-        );
-        assert_eq!(out, "P1Y2MT12H");
+        let out = run("Z.from('2020-01-31T10:00[UTC]').add({ months: 1 }).toString()");
+        assert_eq!(out, "2020-02-29T10:00:00+00:00[UTC]");
 
-        let out = run_js(
-            "Temporal.ZonedDateTime.from('2020-01-01T13:00[-02:00]').round('day').toString()",
-        );
-        assert_eq!(out, "2020-01-02T00:00:00-02:00[-02:00]");
-
-        let out = run_js(
-            "Temporal.ZonedDateTime.from('2020-01-01T13:00[UTC]').with({ hour: 1, offset: '+01:00' }, { offset: 'use' }).toInstant().toString()",
-        );
-        assert_eq!(out, "2020-01-01T00:00:00Z");
-
-        let out = run_js(
-            "Temporal.ZonedDateTime.from('2020-01-01T13:00[UTC]').getTimeZoneTransition('next')",
-        );
-        assert_eq!(out, "null");
-
-        let out = run_js(
-            "Temporal.Instant.from('2020-01-01T00:00Z').toZonedDateTimeISO('-08:00').toPlainDateTime().toString()",
-        );
-        assert_eq!(out, "2019-12-31T16:00:00");
-
-        let out = run_js(
-            "Temporal.PlainDate.from('2020-01-01').toZonedDateTime({ timeZone: 'UTC', plainTime: '12:00' }).epochMilliseconds",
-        );
-        assert_eq!(out, "1577880000000");
-
-        let out = run_js(
-            "Temporal.Duration.from('P1D').total({ unit: 'hour', relativeTo: Temporal.ZonedDateTime.from('2020-01-01T00:00[UTC]') })",
-        );
+        let out = run("Z.from('2020-01-31T10:00[UTC]').hoursInDay");
         assert_eq!(out, "24");
 
-        let out = run_js(
-            "Temporal.ZonedDateTime.from('2020-01-01T00:00[UTC]').equals('2020-01-01T00:00+00:00[GMT]')",
-        );
+        let out = run("Z.from('2020-01-31T10:00[-03:30]').offset");
+        assert_eq!(out, "-03:30");
+
+        let out = run("u.until('2021-03-01T12:00[UTC]', { largestUnit: 'year' }).toString()");
+        assert_eq!(out, "P1Y2MT12H");
+
+        let out = run("Z.from('2020-01-01T13:00[-02:00]').round('day').toString()");
+        assert_eq!(out, "2020-01-02T00:00:00-02:00[-02:00]");
+
+        let out = run("u.with({ hour: 1, offset: '+01:00' }, { offset: 'use' }).epochMilliseconds");
+        assert_eq!(out, "1577836800000");
+
+        let out = run("u.getTimeZoneTransition('next')");
+        assert_eq!(out, "null");
+
+        let out = run("new Temporal.Instant(0n).toZonedDateTimeISO('-08:00').toString()");
+        assert_eq!(out, "1969-12-31T16:00:00-08:00[-08:00]");
+
+        let out = run("d.toZonedDateTime({ timeZone: 'UTC', plainTime: '12:00' }).toString()");
+        assert_eq!(out, "2020-01-01T12:00:00+00:00[UTC]");
+
+        let out = run("Temporal.Duration.from('P1D').total({ unit: 'hour', relativeTo: u })");
+        assert_eq!(out, "24");
+
+        let out = run("u.equals('2020-01-01T00:00+00:00[GMT]')");
         assert_eq!(out, "true");
 
-        let out =
-            run_js_err_name("Temporal.ZonedDateTime.from('2020-01-01T00:00[America/New_York]')");
+        let out = run_err("Z.from('2020-01-01T00:00[America/New_York]')");
         assert_eq!(out, "RangeError");
 
-        let out = run_js_err_name("Temporal.ZonedDateTime.from('2020-01-01T00:00+01:00[UTC]')");
+        let out = run_err("Z.from('2020-01-01T00:00+01:00[UTC]')");
         assert_eq!(out, "RangeError");
 
-        let out = run_js_err_name("Temporal.ZonedDateTime.from({ year: 2020, month: 1, day: 1 })");
+        let out = run_err("Z.from({ year: 2020, month: 1, day: 1 })");
         assert_eq!(out, "TypeError");
 
-        let out = run_js_err_name(
-            "Temporal.ZonedDateTime.from('2020-01-01T00:00[UTC]').until('2020-01-02T00:00[+01:00]', { largestUnit: 'day' })",
-        );
+        let out = run_err("u.until('2020-01-02T00:00[+01:00]', { largestUnit: 'day' })");
         assert_eq!(out, "RangeError");
     }
 }
