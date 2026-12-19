@@ -109,42 +109,91 @@ pub enum IterKind {
     Entries,
 }
 
+/// ECMAScript Iterator Record: an iterator object and its cached `next` method.
+#[derive(Clone, Copy, Debug)]
+pub struct IteratorRecord {
+    pub iterator: JsValue,
+    /// Cached `iterator.next` method, or `None` for a built-in iterator whose `next` is
+    /// the original built-in method.
+    pub next_method: Option<JsValue>,
+}
+
 /// State of a lazy ES2025 `Iterator.prototype` helper iterator.
 #[derive(Clone, Debug)]
 pub enum IteratorHelperState {
     Map {
-        inner: JsValue,
+        inner: IteratorRecord,
         callback: JsValue,
         counter: usize,
         status: GeneratorStatus,
     },
     Filter {
-        inner: JsValue,
+        inner: IteratorRecord,
         callback: JsValue,
         counter: usize,
         status: GeneratorStatus,
     },
     Take {
-        inner: JsValue,
-        remaining: usize,
+        inner: IteratorRecord,
+        remaining: f64,
         status: GeneratorStatus,
     },
     Drop {
-        inner: JsValue,
-        remaining: usize,
+        inner: IteratorRecord,
+        remaining: f64,
         status: GeneratorStatus,
     },
     FlatMap {
-        inner: JsValue,
+        inner: IteratorRecord,
         callback: JsValue,
         counter: usize,
-        current_inner: Option<JsValue>,
+        current_inner: Option<IteratorRecord>,
         status: GeneratorStatus,
     },
-    Wrap {
-        inner: JsValue,
-        done: bool,
-    },
+    /// `Iterator.from` wrapper (`%WrapForValidIteratorPrototype%` object).
+    Wrap { inner: IteratorRecord },
+}
+
+impl IteratorRecord {
+    /// Pushes the GC-visible values of this record onto `worklist`.
+    pub fn trace(&self, worklist: &mut Vec<JsValue>) {
+        worklist.push(self.iterator);
+        if let Some(next) = self.next_method {
+            worklist.push(next);
+        }
+    }
+}
+
+impl IteratorHelperState {
+    /// Pushes the GC-visible values of this helper onto `worklist`.
+    pub fn trace(&self, worklist: &mut Vec<JsValue>) {
+        match self {
+            Self::Map {
+                inner, callback, ..
+            }
+            | Self::Filter {
+                inner, callback, ..
+            } => {
+                inner.trace(worklist);
+                worklist.push(*callback);
+            }
+            Self::Take { inner, .. } | Self::Drop { inner, .. } | Self::Wrap { inner } => {
+                inner.trace(worklist);
+            }
+            Self::FlatMap {
+                inner,
+                callback,
+                current_inner,
+                ..
+            } => {
+                inner.trace(worklist);
+                worklist.push(*callback);
+                if let Some(ci) = current_inner {
+                    ci.trace(worklist);
+                }
+            }
+        }
+    }
 }
 
 /// State of a bound function exotic object created by `Function.prototype.bind`.
