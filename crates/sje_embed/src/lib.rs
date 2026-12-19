@@ -106,6 +106,7 @@ impl Engine {
 /// A single-threaded JavaScript environment. Scripts share globals and can
 /// refer to functions from earlier evaluations. The context retains compiled
 /// scripts until drop, so keep and call a function handle for repeated work.
+/// Evaluation and function calls drain queued JavaScript microtasks before returning.
 pub struct Context {
     heap: Heap,
     vm: Vm,
@@ -125,7 +126,7 @@ impl Context {
         let result = self
             .vm
             .call_proto(&mut self.heap, entry, None, global, &[], None);
-        finish(&mut self.heap, result)
+        self.finish_execution(result)
     }
 
     /// Calls a function with an undefined receiver.
@@ -150,7 +151,19 @@ impl Context {
             .map(|v| v.raw(&self.heap))
             .collect::<Result<Vec<_>>>()?;
         let result = self.vm.invoke(&mut self.heap, callee, receiver, &args);
-        finish(&mut self.heap, result)
+        self.finish_execution(result)
+    }
+
+    fn finish_execution(&mut self, result: JsResult<JsValue>) -> Result<Value> {
+        // Root the completion (including a thrown value) before callbacks can run GC.
+        let completion = finish(&mut self.heap, result);
+        if self.heap.has_pending_microtask_work()
+            && let Err(error) = self.heap.drain_microtasks(&mut self.vm)
+            && completion.is_ok()
+        {
+            return finish(&mut self.heap, Err(error));
+        }
+        completion
     }
 
     /// Formats a value for diagnostics without invoking JavaScript.
@@ -186,6 +199,27 @@ mod tests {
         cx.collect_garbage();
         let next = cx.call(&counter, &[])?;
         assert_eq!(cx.display(&next)?, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn microtasks() -> Result<()> {
+        let mut cx = context();
+        cx.eval("var n = 0")?;
+        cx.eval("Promise.resolve().then(() => { n = 1 })")?;
+        let n = cx.eval("n")?;
+        assert_eq!(cx.display(&n)?, "1");
+
+        let start = cx.eval("() => { queueMicrotask(() => { n++ }); return () => n }")?;
+        cx.heap.gc_threshold = 1;
+        let read = cx.call(&start, &[])?;
+        let n = cx.call(&read, &[])?;
+        assert_eq!(cx.display(&n)?, "2");
+
+        let result = cx.eval("(() => { queueMicrotask(() => { n++ }); throw 42 })()");
+        assert!(matches!(result, Err(Error::Exception { .. })));
+        let n = cx.eval("n")?;
+        assert_eq!(cx.display(&n)?, "3");
         Ok(())
     }
 
