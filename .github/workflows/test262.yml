@@ -2,8 +2,8 @@ name: Test262
 
 # Runs the Test262 conformance suite against the bytecode VM and publishes the
 # pass rate in the job summary. The `test262` artifact contains the summary and
-# the result of each test that does not pass. The workflow reports only; it
-# does not fail because of failing tests. See tasks/test262/README.md.
+# the result of each test that does not pass. Pull requests fail on regressions
+# relative to the base commit. See tasks/test262/README.md.
 
 on:
   push:
@@ -13,6 +13,7 @@ on:
     types: ["opened", "reopened", "synchronize"]
     paths:
       - ".github/workflows/test262.yml"
+      - ".github/scripts/test262-regressions*.mjs"
       - ".gitmodules"
       - "Cargo.lock"
       - "Cargo.toml"
@@ -38,6 +39,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+          fetch-depth: 2
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
@@ -56,11 +58,21 @@ jobs:
             --results "$RUNNER_TEMP/test262/results.tsv"
           cat "$RUNNER_TEMP/test262/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Compare with the first parent of the PR merge commit
+        if: github.event_name == 'pull_request'
+        run: |
+          ulimit -c 0
+          git worktree add --detach "$RUNNER_TEMP/test262-base" HEAD^1
+          cargo run --manifest-path "$RUNNER_TEMP/test262-base/Cargo.toml" --release --locked -p test262 -- \
+            --test262-dir "$GITHUB_WORKSPACE/tasks/test262/test262" \
+            --results "$RUNNER_TEMP/test262/base.tsv"
+          node .github/scripts/test262-regressions.mjs \
+            "$RUNNER_TEMP/test262/base.tsv" "$RUNNER_TEMP/test262/results.tsv"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: test262
-          path: |
-            ${{ runner.temp }}/test262/summary.md
-            ${{ runner.temp }}/test262/results.tsv
+          path: ${{ runner.temp }}/test262/
           if-no-files-found: error
           retention-days: 90
