@@ -663,22 +663,59 @@ fn parse_decimal_units(units: &[u32]) -> usize {
     val
 }
 
+/// Counts the capturing groups of a pattern and reports whether any of them is named.
+///
+/// Annex B decides between a backreference and a legacy escape with these totals,
+/// so a group that appears after the escape counts too.
+fn scan_capture_groups(units: &[u32], unicode_sets: bool) -> (usize, bool) {
+    let at = |i: usize| units.get(i).copied().and_then(char::from_u32);
+    let mut count = 0;
+    let mut has_named = false;
+    let mut class_depth = 0usize;
+    let mut i = 0;
+    // Without `u` or `v`, `units` holds UTF-16 code units, so a lone surrogate is not a
+    // `char`. Treat it as an ordinary character instead of the end of the pattern.
+    while i < units.len() {
+        match at(i) {
+            Some('\\') => i += 1,
+            Some('[') if class_depth == 0 || unicode_sets => class_depth += 1,
+            Some(']') if class_depth > 0 => class_depth -= 1,
+            Some('(') if class_depth == 0 => {
+                if at(i + 1) != Some('?') {
+                    count += 1;
+                } else if at(i + 2) == Some('<') && !matches!(at(i + 3), Some('=' | '!')) {
+                    count += 1;
+                    has_named = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (count, has_named)
+}
+
 struct Parser {
     units: Vec<u32>,
     pos: usize,
     flags: RegExpFlags,
     active_mods: ModFlags,
     capture_count: usize,
+    /// Number of capturing groups in the whole pattern.
+    total_captures: usize,
+    /// Whether the pattern has a named capturing group.
+    has_named_groups: bool,
     named_groups: Vec<(String, Vec<usize>)>,
 }
 
 impl Parser {
     fn new(pattern: &str, flags: RegExpFlags) -> Self {
-        let units = if flags.unicode || flags.unicode_sets {
+        let units: Vec<u32> = if flags.unicode || flags.unicode_sets {
             pattern.chars().map(u32::from).collect()
         } else {
             pattern.encode_utf16().map(u32::from).collect()
         };
+        let (total_captures, has_named_groups) = scan_capture_groups(&units, flags.unicode_sets);
         Self {
             units,
             pos: 0,
@@ -689,6 +726,8 @@ impl Parser {
                 dot_all: flags.dot_all,
             },
             capture_count: 0,
+            total_captures,
+            has_named_groups,
             named_groups: Vec::new(),
         }
     }
@@ -1077,10 +1116,29 @@ impl Parser {
                     intersect: Vec::new(),
                 })
             }
-            Some('k') if self.peek_is('<') => {
+            Some('k') if self.peek_is('<') && (self.is_unicode() || self.has_named_groups) => {
                 self.pos += 1;
                 let name = self.parse_group_name()?;
                 Ok(Node::NamedBackref(name))
+            }
+            Some('1'..='9') if !self.is_unicode() => {
+                // Annex B: a decimal escape is a backreference only when it does not
+                // exceed the number of groups; otherwise it is a legacy octal or identity escape.
+                let start = self.pos - 1;
+                let mut end = self.pos;
+                while self
+                    .units
+                    .get(end)
+                    .is_some_and(|&d| (u32::from(b'0')..=u32::from(b'9')).contains(&d))
+                {
+                    end += 1;
+                }
+                let n = parse_decimal_units(&self.units[start..end]);
+                if n <= self.total_captures {
+                    self.pos = end;
+                    return Ok(Node::Backref(n));
+                }
+                Ok(Node::Literal(self.decode_char_escape(u, false)?))
             }
             Some(c @ '1'..='9') => {
                 let mut n = (c as u32 - '0' as u32) as usize;
@@ -1098,23 +1156,56 @@ impl Parser {
                 }
                 Ok(Node::Backref(n))
             }
-            _ => Ok(Node::Literal(self.decode_char_escape(u)?)),
+            _ => Ok(Node::Literal(self.decode_char_escape(u, false)?)),
         }
     }
 
-    fn decode_char_escape(&mut self, u: u32) -> JsResult<u32> {
+    fn is_unicode(&self) -> bool {
+        self.flags.unicode || self.flags.unicode_sets
+    }
+
+    /// Decodes the character escape whose first unit after `\` is `u`.
+    ///
+    /// Without the `u` or `v` flag, Annex B semantics apply: `\0`-`\7` start a legacy
+    /// octal escape, and `\c` that is not followed by a control letter is a literal
+    /// backslash (the `c` is read again as the next atom).
+    fn decode_char_escape(&mut self, u: u32, in_class: bool) -> JsResult<u32> {
         match char::from_u32(u) {
             Some('n') => Ok('\n' as u32),
             Some('r') => Ok('\r' as u32),
             Some('t') => Ok('\t' as u32),
             Some('f') => Ok('\x0C' as u32),
             Some('v') => Ok('\x0B' as u32),
+            Some(c @ '0'..='7') if !self.is_unicode() => {
+                let max_digits = if c <= '3' { 3 } else { 2 };
+                let mut val = u - u32::from(b'0');
+                let mut digits = 1;
+                while digits < max_digits
+                    && let Some(d) = self
+                        .peek()
+                        .filter(|d| (u32::from(b'0')..=u32::from(b'7')).contains(d))
+                {
+                    val = val * 8 + (d - u32::from(b'0'));
+                    self.pos += 1;
+                    digits += 1;
+                }
+                Ok(val)
+            }
             Some('0') => Ok(0),
             Some('c') => {
-                if let Some(ch) = self.next() {
-                    Ok(((ch as u8) % 32) as u32)
+                let control = self.peek().and_then(char::from_u32).filter(|ch| {
+                    ch.is_ascii_alphabetic()
+                        || (in_class && !self.is_unicode() && (ch.is_ascii_digit() || *ch == '_'))
+                });
+                if let Some(ch) = control {
+                    self.pos += 1;
+                    Ok(u32::from(ch) % 32)
+                } else if self.is_unicode() {
+                    Err(JsError::syntax_error("Invalid control escape in RegExp"))
                 } else {
-                    Ok('c' as u32)
+                    // Leave `c` to be read as the next atom.
+                    self.pos -= 1;
+                    Ok(u32::from(b'\\'))
                 }
             }
             Some('x') => Ok(self.try_read_hex(2).unwrap_or('x' as u32)),
@@ -1280,7 +1371,7 @@ impl Parser {
                         negated: ec == 'P',
                     })
                 }
-                _ => Ok(CharClassAtom::Single(self.decode_char_escape(eu)?)),
+                _ => Ok(CharClassAtom::Single(self.decode_char_escape(eu, true)?)),
             }
         } else {
             Ok(CharClassAtom::Single(u))

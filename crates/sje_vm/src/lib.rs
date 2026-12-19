@@ -1588,6 +1588,48 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_regexp_syntax() {
+        let out = run_js("/\u{1F600}(a)\\1/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\u{1F600}(?<n>a)\\k<n>/.test('\u{1F600}aa')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\b(\\w+) \\2\\b/.test('the the')");
+        assert_eq!(out, "false");
+
+        let out = run_js("/\\1(b)/.test('b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\12-\\14]/.test('\\x0b')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\101\\8/.test('A8')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\c1/.test('\\\\c1')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c1]/.test('\\x11')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/[\\c*]/.test('c')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\cJ/.test('\\n')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/\\k<a>/.test('k<a>')");
+        assert_eq!(out, "true");
+
+        let out = run_js("/(?<a>x)\\k<a>/.test('xx')");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new RegExp('\\\\c1', 'u');");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",
@@ -4668,6 +4710,38 @@ mod tests {
             )
         });
         assert!(!has_active_transition);
+
+        let (out, vm, heap) = run_js_inspect(
+            "function Holder(v) { this.x = v; }\nObject.defineProperty(Holder.prototype, 'y', { get() { return 0; } });\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
+        );
+        assert_eq!(out, "1,2");
+        let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::TransitionStore {
+                    proto_set_version,
+                    ..
+                } if proto_set_version == heap.proto_set_version
+            )
+        });
+        assert!(has_active_transition);
+
+        let (out, vm, heap) = run_js_inspect(
+            "function getM(o) { return o.m; }\nconst proto = { m: 1 };\nObject.defineProperty(proto, 'y', { get() { return 0; } });\nconst a = Object.create(proto);\n[getM(a), getM(a)].join(',');",
+        );
+        assert_eq!(out, "1,1");
+        let has_attrs_proto_read = vm.prepared.vm_ics.iter().flatten().any(|ic| {
+            matches!(
+                *ic,
+                VmIc::ProtoRead { attrs_version, .. } if attrs_version == heap.proto_set_version
+            )
+        });
+        assert!(has_attrs_proto_read);
+
+        let out = run_js(
+            "function getM(o) { return o.m; }\nconst proto = { m: 1 };\nObject.defineProperty(proto, 'y', { get() { return 0; } });\nconst a = Object.create(proto);\nconst before = [getM(a), getM(a)];\nObject.defineProperty(proto, 'm', { get() { return 7; } });\n[...before, getM(a)].join(',');",
+        );
+        assert_eq!(out, "1,1,7");
 
         let (out, gcs) = run_js_gc(
             "function init(o, v) { o.x = v; }\nlet sum = 0;\nfor (let i = 0; i < 20; i++) {\n  let p = {};\n  let a = Object.create(p);\n  let b = Object.create(p);\n  init(a, i);\n  init(b, i + 1);\n  sum += a.x + b.x;\n  p = null;\n  a = null;\n  b = null;\n}\nlet intercepted = 0;\nfor (let i = 0; i < 20; i++) {\n  const fp = { x: 100 };\n  Object.freeze(fp);\n  const inst = Object.create(fp);\n  init(inst, i);\n  if (!inst.hasOwnProperty('x') && inst.x === 100) intercepted++;\n}\n[sum, intercepted].join(',');",

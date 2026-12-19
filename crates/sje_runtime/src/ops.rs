@@ -1757,7 +1757,7 @@ impl Heap {
                 let mut proto_needs_check = false;
                 while let Some(pid) = cur {
                     let p = self.get_object(pid);
-                    if p.may_intercept_proto_set() {
+                    if p.may_intercept_proto_set_of(pkey) {
                         proto_needs_check = true;
                         break;
                     }
