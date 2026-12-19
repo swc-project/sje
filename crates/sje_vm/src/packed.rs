@@ -20,7 +20,7 @@ pub(crate) struct PackedInstr(u64);
 
 const _: () = assert!(std::mem::size_of::<PackedInstr>() == 8);
 
-// Dense contiguous fast opcodes (0..=78) for a compact jump table.
+// Dense contiguous fast opcodes (0..=79) for a compact jump table.
 pub(crate) const OP_NOP: u8 = 0;
 pub(crate) const OP_LOAD_CONST: u8 = 1;
 pub(crate) const OP_LOAD_INT: u8 = 2;
@@ -97,15 +97,16 @@ pub(crate) const OP_GET_LENGTH: u8 = 67;
 pub(crate) const OP_SET_PROP: u8 = 68;
 pub(crate) const OP_GET_ELEM: u8 = 69;
 pub(crate) const OP_SET_ELEM: u8 = 70;
+pub(crate) const OP_DEFINE_OWN_PROP: u8 = 71;
 
-pub(crate) const OP_CALL_SELF: u8 = 71;
-pub(crate) const OP_CALL_KNOWN: u8 = 72;
-pub(crate) const OP_CALL: u8 = 73;
-pub(crate) const OP_CALL_PUSH_1: u8 = 74;
-pub(crate) const OP_CALL_METHOD: u8 = 75;
-pub(crate) const OP_CONSTRUCT: u8 = 76;
-pub(crate) const OP_RETURN: u8 = 77;
-pub(crate) const OP_SLOW: u8 = 78;
+pub(crate) const OP_CALL_SELF: u8 = 72;
+pub(crate) const OP_CALL_KNOWN: u8 = 73;
+pub(crate) const OP_CALL: u8 = 74;
+pub(crate) const OP_CALL_PUSH_1: u8 = 75;
+pub(crate) const OP_CALL_METHOD: u8 = 76;
+pub(crate) const OP_CONSTRUCT: u8 = 77;
+pub(crate) const OP_RETURN: u8 = 78;
+pub(crate) const OP_SLOW: u8 = 79;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -689,8 +690,15 @@ fn lower_single(
             Some(a) => PackedInstr::new(OP_RETURN, a, 0, 0, 0),
             None => orig(),
         },
-        Instr::DefineOwnProp { .. }
-        | Instr::MakeClosure { .. }
+        Instr::DefineOwnProp { obj, key, val } => {
+            match (fit_reg(obj, num_regs), fit_reg(val, num_regs)) {
+                (Some(a), Some(b)) if (key as usize) < str_len => {
+                    PackedInstr::new(OP_DEFINE_OWN_PROP, a, b, 0, key)
+                }
+                _ => orig(),
+            }
+        }
+        Instr::MakeClosure { .. }
         | Instr::CallWithThis { .. }
         | Instr::ToNumber { .. }
         | Instr::ToString { .. } => PackedInstr::new(OP_SLOW, 0, 0, 0, pc as u32),

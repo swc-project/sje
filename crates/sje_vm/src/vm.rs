@@ -20,9 +20,9 @@ use smallvec::SmallVec;
 
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND, OP_BIT_NOT, OP_BIT_OR, OP_BIT_XOR, OP_CALL,
-    OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC, OP_DIV,
-    OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL,
-    OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
+    OP_CALL_KNOWN, OP_CALL_METHOD, OP_CALL_PUSH_1, OP_CALL_SELF, OP_CONSTRUCT, OP_DEC,
+    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
+    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
     OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
     OP_GT_JUMP_FALSE_FWD, OP_INC, OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK,
     OP_JUMP_IF_FALSE_FWD, OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD,
@@ -389,6 +389,25 @@ fn less_than_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
 #[inline(never)]
 fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
     heap.less_eq(a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
+    heap.add_str_fast(a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn vm_define_own_prop_fast(heap: &mut Heap, obj: JsValue, key: StrId, val: JsValue) -> bool {
+    if let Some(oid) = obj.as_obj_id()
+        && heap.get_object(oid).is_fast_shape()
+    {
+        heap.define_fast_shape_prop(oid, key, val);
+        true
+    } else {
+        false
+    }
 }
 
 struct LinkedModule {
@@ -2063,6 +2082,12 @@ impl Vm {
                                     };
                             } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.add_numbers(b);
+                            } else if let Some(res) = vm_add_str_fast(heap, a, b) {
+                                regs[instr.a() as usize] = res;
+                                if heap.alloc_since_gc >= heap.gc_threshold {
+                                    cold_path();
+                                    break InnerExit::GcSafepoint;
+                                }
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
@@ -2648,6 +2673,14 @@ impl Vm {
                                     }
                                 }
                             } else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            }
+                        }
+                        OP_DEFINE_OWN_PROP => {
+                            let target = regs[instr.a() as usize];
+                            let v = regs[instr.b() as usize];
+                            let key = prepared.str_ids[instr.d() as usize];
+                            if !vm_define_own_prop_fast(heap, target, key, v) {
                                 break InnerExit::Slow((pc - 1) as u32);
                             }
                         }
