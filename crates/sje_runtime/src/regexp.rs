@@ -9,7 +9,7 @@ use sje_value::{JsValue, ObjId, StrId, simd_str};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, NativeCallSlots},
     regexp_unicode_tables as unicode_tables,
 };
 
@@ -3330,14 +3330,9 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, sym_tag, tag_v);
 
     let ctor = heap.alloc_object();
-    let proto_key = heap.well_known.prototype;
-    heap.set_object_prop(ctor, proto_key, JsValue::from_obj_id(proto));
-    let call_key = heap.intern("__call__");
     let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
-    heap.set_object_prop(ctor, call_key, JsValue::from_native_fn_id(ctor_fn));
+    heap.init_builtin_function(ctor, NativeCallSlots::constructor(ctor_fn), Some(proto));
     install_method(heap, ctor, "escape", 1, regexp_escape);
-    let k_ctor = heap.well_known.constructor;
-    heap.set_object_prop(proto, k_ctor, JsValue::from_obj_id(ctor));
     heap.set_global("RegExp", JsValue::from_obj_id(ctor));
 }
 
