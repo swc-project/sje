@@ -617,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn builtin_property_enumerability() {
+        let desc = |target: &str, key: &str| {
+            run_js(&format!(
+                "const d = Object.getOwnPropertyDescriptor({target}, '{key}'); [d.writable, d.enumerable, d.configurable].join();"
+            ))
+        };
+
+        assert_eq!(desc("Array.prototype", "sort"), "true,false,true");
+
+        assert_eq!(desc("Array", "from"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "parseInt"), "true,false,true");
+
+        assert_eq!(desc("globalThis", "Array"), "true,false,true");
+
+        let out = run_js("Object.keys(Date.prototype).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("globalThis.answer = 42; Object.keys(globalThis).join();");
+        assert_eq!(out, "answer");
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(
