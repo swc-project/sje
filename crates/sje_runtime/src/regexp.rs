@@ -10,6 +10,7 @@ use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
     heap::{Heap, JsInvoker},
+    regexp_unicode_tables as unicode_tables,
 };
 
 /// Parsed RegExp flags bitmask.
@@ -104,7 +105,71 @@ enum CharClassAtom {
     Digit(bool), // true = \d, false = \D
     Word(bool),  // true = \w, false = \W
     Space(bool), // true = \s, false = \S
-    UnicodeProp { name: String, negated: bool },
+    /// `\p{...}` or `\P{...}`. `unicode_sets` selects the `v`-flag complement semantics
+    /// under `i`: the complement of the case-folded set rather than the case-folded
+    /// complement.
+    UnicodeProp {
+        set: UnicodePropSet,
+        negated: bool,
+        unicode_sets: bool,
+    },
+    /// A `v`-flag class set expression.
+    Expr(Box<ClassExpr>),
+}
+
+/// Single code points of a `v`-flag class set expression.
+#[derive(Clone, Debug)]
+enum ClassExpr {
+    Union(Vec<CharClassAtom>),
+    /// A nested `[^...]` class.
+    Not(Box<ClassExpr>),
+    Intersection(Vec<ClassExpr>),
+    Subtraction(Box<ClassExpr>, Vec<ClassExpr>),
+}
+
+/// A `v`-flag class set operand or expression: code points plus strings whose length is
+/// not one.
+struct ClassSet {
+    chars: ClassExpr,
+    strings: Vec<Vec<u32>>,
+    /// The static MayContainStrings value.
+    may_contain_strings: bool,
+}
+
+/// A parsed `v`-flag ClassSetOperand.
+enum Operand {
+    Char(u32),
+    Set(ClassSet),
+}
+
+impl Operand {
+    fn into_set(self) -> ClassSet {
+        match self {
+            Self::Char(c) => ClassSet {
+                chars: ClassExpr::Union(vec![CharClassAtom::Single(c)]),
+                strings: Vec::new(),
+                may_contain_strings: false,
+            },
+            Self::Set(set) => set,
+        }
+    }
+}
+
+/// Code points that a Unicode property escape matches.
+#[derive(Clone, Debug)]
+enum UnicodePropSet {
+    Any,
+    /// Union of the tables.
+    Tables(Vec<unicode_tables::Ranges>),
+}
+
+impl UnicodePropSet {
+    fn contains(&self, cp: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Tables(tables) => tables.iter().any(|t| ranges_contain(t, cp)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,8 +190,6 @@ enum Node {
     Class {
         negated: bool,
         atoms: Vec<CharClassAtom>,
-        subtract: Vec<CharClassAtom>,
-        intersect: Vec<CharClassAtom>,
     },
     AnchorStart,
     AnchorEnd,
@@ -1071,50 +1134,37 @@ impl Parser {
             Some('d') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(true)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
             Some('D') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Digit(false)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
             Some('w') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(true)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
             Some('W') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Word(false)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
             Some('s') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(true)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
             Some('S') => Ok(Node::Class {
                 negated: false,
                 atoms: vec![CharClassAtom::Space(false)],
-                subtract: Vec::new(),
-                intersect: Vec::new(),
             }),
-            Some(c @ ('p' | 'P')) if self.peek_is('{') => {
-                let prop = self.parse_braced_ident()?;
-                Ok(Node::Class {
-                    negated: false,
-                    atoms: vec![CharClassAtom::UnicodeProp {
-                        name: prop,
-                        negated: c == 'P',
-                    }],
-                    subtract: Vec::new(),
-                    intersect: Vec::new(),
-                })
+            Some(c @ ('p' | 'P')) if self.is_unicode() => {
+                match self.parse_property_escape(c == 'P')? {
+                    PropertyEscape::Chars(atom) => Ok(Node::Class {
+                        negated: false,
+                        atoms: vec![atom],
+                    }),
+                    PropertyEscape::Strings { singles, strings } => {
+                        Ok(strings_alternation(singles, strings))
+                    }
+                }
             }
             Some('k') if self.peek_is('<') && (self.is_unicode() || self.has_named_groups) => {
                 self.pos += 1;
@@ -1268,6 +1318,51 @@ impl Parser {
         Err(JsError::syntax_error("Unterminated '{...}' escape"))
     }
 
+    /// Parses the `{...}` part of `\p{...}` or `\P{...}`.
+    fn parse_property_escape(&mut self, negated: bool) -> JsResult<PropertyEscape> {
+        let text = self.parse_braced_ident()?;
+        let invalid = || JsError::syntax_error(format!("Invalid property name '{text}'"));
+        let (name, value) = match text.split_once('=') {
+            Some((name, value)) => (Some(name), value),
+            None => (None, text.as_str()),
+        };
+        let is_name_char = |c: char| c.is_ascii_alphabetic() || c == '_';
+        if value.is_empty()
+            || !value.chars().all(|c| is_name_char(c) || c.is_ascii_digit())
+            || name.is_some_and(|n| n.is_empty() || !n.chars().all(is_name_char))
+        {
+            return Err(invalid());
+        }
+        let set = match name {
+            Some("General_Category" | "gc") => general_category(value),
+            Some("Script" | "sc") => {
+                lookup(unicode_tables::SCRIPT, value).map(|t| UnicodePropSet::Tables(vec![t]))
+            }
+            Some("Script_Extensions" | "scx") => lookup(unicode_tables::SCRIPT_EXTENSIONS, value)
+                .map(|t| UnicodePropSet::Tables(vec![t])),
+            Some(_) => None,
+            None if value == "Any" => Some(UnicodePropSet::Any),
+            None => general_category(value).or_else(|| {
+                lookup(unicode_tables::BINARY, value).map(|t| UnicodePropSet::Tables(vec![t]))
+            }),
+        };
+        if let Some(set) = set {
+            return Ok(PropertyEscape::Chars(CharClassAtom::UnicodeProp {
+                set,
+                negated,
+                unicode_sets: self.flags.unicode_sets,
+            }));
+        }
+        if name.is_none()
+            && self.flags.unicode_sets
+            && !negated
+            && let Some(escape) = string_property(value)
+        {
+            return Ok(escape);
+        }
+        Err(invalid())
+    }
+
     fn parse_char_class(&mut self) -> JsResult<Node> {
         let negated = if self.peek_is('^') {
             self.pos += 1;
@@ -1275,56 +1370,26 @@ impl Parser {
         } else {
             false
         };
+        if self.flags.unicode_sets {
+            let set = self.parse_class_set_contents(negated)?;
+            if set.strings.is_empty() {
+                return Ok(Node::Class {
+                    negated: false,
+                    atoms: vec![CharClassAtom::Expr(Box::new(set.chars))],
+                });
+            }
+            return Ok(strings_alternation(
+                CharClassAtom::Expr(Box::new(set.chars)),
+                set.strings,
+            ));
+        }
         let mut atoms = Vec::new();
-        let mut subtract = Vec::new();
-        let mut intersect = Vec::new();
-        let mut mode = 0u8; // 0=normal, 1=subtract (--), 2=intersect (&&)
         while let Some(u) = self.peek() {
             if u == ']' as u32 {
                 self.pos += 1;
-                return Ok(Node::Class {
-                    negated,
-                    atoms,
-                    subtract,
-                    intersect,
-                });
-            }
-            if self.flags.unicode_sets && self.pos + 1 < self.units.len() {
-                let next_u = self.units[self.pos + 1];
-                if u == '-' as u32 && next_u == '-' as u32 {
-                    self.pos += 2;
-                    mode = 1;
-                    continue;
-                }
-                if u == '&' as u32 && next_u == '&' as u32 {
-                    self.pos += 2;
-                    mode = 2;
-                    continue;
-                }
-            }
-            // Nested `[...]` inside `v`-flag character class
-            if self.flags.unicode_sets && u == '[' as u32 {
-                self.pos += 1;
-                if let Node::Class {
-                    atoms: nested_atoms,
-                    ..
-                } = self.parse_char_class()?
-                {
-                    let target = match mode {
-                        1 => &mut subtract,
-                        2 => &mut intersect,
-                        _ => &mut atoms,
-                    };
-                    target.extend(nested_atoms);
-                }
-                continue;
+                return Ok(Node::Class { negated, atoms });
             }
             let atom = self.parse_class_atom()?;
-            let target = match mode {
-                1 => &mut subtract,
-                2 => &mut intersect,
-                _ => &mut atoms,
-            };
             if let CharClassAtom::Single(lo) = atom
                 && self.peek_is('-')
                 && self
@@ -1339,13 +1404,258 @@ impl Parser {
                             "Range out of order in character class",
                         ));
                     }
-                    target.push(CharClassAtom::Range(lo, hi));
+                    atoms.push(CharClassAtom::Range(lo, hi));
                     continue;
                 }
             }
-            target.push(atom);
+            atoms.push(atom);
         }
         Err(JsError::syntax_error("Unterminated character class"))
+    }
+
+    /// Returns whether the two units at the cursor are `op` twice, such as `&&`.
+    fn peek_double(&self, op: char) -> bool {
+        self.peek_is(op) && self.units.get(self.pos + 1) == Some(&(op as u32))
+    }
+
+    /// Parses `v`-flag ClassContents after `[` or `[^`, through the closing `]`.
+    fn parse_class_set_contents(&mut self, negated: bool) -> JsResult<ClassSet> {
+        let unterminated = || JsError::syntax_error("Unterminated character class");
+        let invalid = || JsError::syntax_error("Invalid set operation in character class");
+        let ic = self.active_mods.ignore_case;
+        if self.peek_is(']') {
+            self.pos += 1;
+            let empty = ClassExpr::Union(Vec::new());
+            return Ok(ClassSet {
+                chars: if negated {
+                    ClassExpr::Not(Box::new(empty))
+                } else {
+                    empty
+                },
+                strings: Vec::new(),
+                may_contain_strings: false,
+            });
+        }
+        let first = self.parse_class_set_operand()?;
+        let result = if self.peek_double('&') || self.peek_double('-') {
+            let op = self.units[self.pos];
+            let mut acc = first.into_set();
+            let mut operands = Vec::new();
+            loop {
+                if self.peek_is(']') {
+                    break;
+                }
+                if !(self.units.get(self.pos) == Some(&op)
+                    && self.units.get(self.pos + 1) == Some(&op))
+                {
+                    return Err(invalid());
+                }
+                self.pos += 2;
+                if op == '&' as u32 && self.peek_is('&') {
+                    return Err(invalid());
+                }
+                let operand = self.parse_class_set_operand()?.into_set();
+                operands.push(operand);
+            }
+            if op == '&' as u32 {
+                let mut ops = vec![acc.chars];
+                for o in &operands {
+                    acc.strings
+                        .retain(|s| o.strings.iter().any(|t| strings_equal(s, t, ic)));
+                }
+                acc.may_contain_strings &= operands.iter().all(|o| o.may_contain_strings);
+                ops.extend(operands.into_iter().map(|o| o.chars));
+                ClassSet {
+                    chars: ClassExpr::Intersection(ops),
+                    strings: acc.strings,
+                    may_contain_strings: acc.may_contain_strings,
+                }
+            } else {
+                for o in &operands {
+                    acc.strings
+                        .retain(|s| !o.strings.iter().any(|t| strings_equal(s, t, ic)));
+                }
+                ClassSet {
+                    chars: ClassExpr::Subtraction(
+                        Box::new(acc.chars),
+                        operands.into_iter().map(|o| o.chars).collect(),
+                    ),
+                    strings: acc.strings,
+                    may_contain_strings: acc.may_contain_strings,
+                }
+            }
+        } else {
+            // ClassUnion: operands and ranges.
+            let mut atoms = Vec::new();
+            let mut strings: Vec<Vec<u32>> = Vec::new();
+            let mut may_contain_strings = false;
+            let mut operand = first;
+            loop {
+                match operand {
+                    Operand::Char(lo) if self.peek_is('-') && !self.peek_double('-') => {
+                        self.pos += 1;
+                        let Operand::Char(hi) = self.parse_class_set_operand()? else {
+                            return Err(invalid());
+                        };
+                        if hi < lo {
+                            return Err(JsError::syntax_error(
+                                "Range out of order in character class",
+                            ));
+                        }
+                        atoms.push(CharClassAtom::Range(lo, hi));
+                    }
+                    Operand::Char(c) => atoms.push(CharClassAtom::Single(c)),
+                    Operand::Set(set) => {
+                        may_contain_strings |= set.may_contain_strings;
+                        for s in set.strings {
+                            if !strings.contains(&s) {
+                                strings.push(s);
+                            }
+                        }
+                        atoms.push(match set.chars {
+                            ClassExpr::Union(mut inner) if inner.len() == 1 => inner.pop().unwrap(),
+                            chars => CharClassAtom::Expr(Box::new(chars)),
+                        });
+                    }
+                }
+                if self.peek_is(']') {
+                    break;
+                }
+                if self.peek().is_none() {
+                    return Err(unterminated());
+                }
+                if self.peek_double('&') || self.peek_double('-') {
+                    return Err(invalid());
+                }
+                operand = self.parse_class_set_operand()?;
+            }
+            ClassSet {
+                chars: ClassExpr::Union(atoms),
+                strings,
+                may_contain_strings,
+            }
+        };
+        self.pos += 1; // `]`
+        if negated {
+            if result.may_contain_strings {
+                return Err(JsError::syntax_error(
+                    "Negated character class may contain strings",
+                ));
+            }
+            return Ok(ClassSet {
+                chars: ClassExpr::Not(Box::new(result.chars)),
+                strings: Vec::new(),
+                may_contain_strings: false,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Parses one `v`-flag ClassSetOperand (or the first character of a range).
+    fn parse_class_set_operand(&mut self) -> JsResult<Operand> {
+        let Some(u) = self.next() else {
+            return Err(JsError::syntax_error("Unterminated character class"));
+        };
+        let invalid = || JsError::syntax_error("Invalid character in character class");
+        match char::from_u32(u) {
+            Some('[') => {
+                let negated = if self.peek_is('^') {
+                    self.pos += 1;
+                    true
+                } else {
+                    false
+                };
+                Ok(Operand::Set(self.parse_class_set_contents(negated)?))
+            }
+            Some('\\') => {
+                let Some(eu) = self.next() else {
+                    return Err(JsError::syntax_error(
+                        "Trailing backslash in character class",
+                    ));
+                };
+                let ec = char::from_u32(eu);
+                let class_escape = |atom| {
+                    Ok(Operand::Set(ClassSet {
+                        chars: ClassExpr::Union(vec![atom]),
+                        strings: Vec::new(),
+                        may_contain_strings: false,
+                    }))
+                };
+                match ec {
+                    Some('d') => class_escape(CharClassAtom::Digit(true)),
+                    Some('D') => class_escape(CharClassAtom::Digit(false)),
+                    Some('w') => class_escape(CharClassAtom::Word(true)),
+                    Some('W') => class_escape(CharClassAtom::Word(false)),
+                    Some('s') => class_escape(CharClassAtom::Space(true)),
+                    Some('S') => class_escape(CharClassAtom::Space(false)),
+                    Some(c @ ('p' | 'P')) => match self.parse_property_escape(c == 'P')? {
+                        PropertyEscape::Chars(atom) => class_escape(atom),
+                        PropertyEscape::Strings { singles, strings } => {
+                            Ok(Operand::Set(ClassSet {
+                                chars: ClassExpr::Union(vec![singles]),
+                                strings,
+                                may_contain_strings: true,
+                            }))
+                        }
+                    },
+                    Some('q') if self.peek_is('{') => {
+                        self.pos += 1;
+                        self.parse_class_string_disjunction().map(Operand::Set)
+                    }
+                    Some('b') => Ok(Operand::Char(0x08)),
+                    Some(
+                        c @ ('&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@'
+                        | '`' | '~'),
+                    ) => Ok(Operand::Char(c as u32)),
+                    _ => Ok(Operand::Char(self.decode_char_escape(eu, true)?)),
+                }
+            }
+            Some('(' | ')' | ']' | '{' | '}' | '/' | '-' | '|') => Err(invalid()),
+            Some(
+                c @ ('&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '='
+                | '>' | '?' | '@' | '^' | '`' | '~'),
+            ) if self.peek_is(c) => Err(invalid()),
+            _ => Ok(Operand::Char(u)),
+        }
+    }
+
+    /// Parses the body of `\q{...}` after `{`.
+    fn parse_class_string_disjunction(&mut self) -> JsResult<ClassSet> {
+        let mut singles = Vec::new();
+        let mut strings: Vec<Vec<u32>> = Vec::new();
+        let mut current = Vec::new();
+        loop {
+            let Some(u) = self.peek() else {
+                return Err(JsError::syntax_error("Unterminated '\\q{...}' escape"));
+            };
+            if u == '|' as u32 || u == '}' as u32 {
+                self.pos += 1;
+                let s = std::mem::take(&mut current);
+                if s.len() == 1 {
+                    singles.push(CharClassAtom::Single(s[0]));
+                } else if !strings.contains(&s) {
+                    strings.push(s);
+                }
+                if u == '}' as u32 {
+                    break;
+                }
+                continue;
+            }
+            match self.parse_class_set_operand()? {
+                Operand::Char(c) => current.push(c),
+                Operand::Set(_) => {
+                    return Err(JsError::syntax_error(
+                        "Invalid character in '\\q{...}' escape",
+                    ));
+                }
+            }
+        }
+        let may_contain_strings = !strings.is_empty();
+        Ok(ClassSet {
+            chars: ClassExpr::Union(singles),
+            strings,
+            may_contain_strings,
+        })
     }
 
     fn parse_class_atom(&mut self) -> JsResult<CharClassAtom> {
@@ -1364,12 +1674,13 @@ impl Parser {
                 Some('s') => Ok(CharClassAtom::Space(true)),
                 Some('S') => Ok(CharClassAtom::Space(false)),
                 Some('b') => Ok(CharClassAtom::Single('\x08' as u32)),
-                Some(ec @ ('p' | 'P')) if self.peek_is('{') => {
-                    let name = self.parse_braced_ident()?;
-                    Ok(CharClassAtom::UnicodeProp {
-                        name,
-                        negated: ec == 'P',
-                    })
+                Some(ec @ ('p' | 'P')) if self.is_unicode() => {
+                    match self.parse_property_escape(ec == 'P')? {
+                        PropertyEscape::Chars(atom) => Ok(atom),
+                        PropertyEscape::Strings { .. } => Err(JsError::syntax_error(
+                            "Properties of strings are not supported in character classes",
+                        )),
+                    }
                 }
                 _ => Ok(CharClassAtom::Single(self.decode_char_escape(eu, true)?)),
             }
@@ -1716,14 +2027,9 @@ impl<'a> Matcher<'a> {
                     None
                 }
             }
-            Node::Class {
-                negated,
-                atoms,
-                subtract,
-                intersect,
-            } => {
+            Node::Class { negated, atoms } => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
-                if eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                if eval_class(ch, *negated, atoms, mods.ignore_case) {
                     self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
@@ -1892,14 +2198,9 @@ impl<'a> Matcher<'a> {
                     }
                     pos = next_pos;
                 }
-                Node::Class {
-                    negated,
-                    atoms,
-                    subtract,
-                    intersect,
-                } => {
+                Node::Class { negated, atoms } => {
                     let (next_pos, ch) = self.step_char(pos, reverse)?;
-                    if !eval_class(ch, *negated, atoms, subtract, intersect, mods.ignore_case) {
+                    if !eval_class(ch, *negated, atoms, mods.ignore_case) {
                         return None;
                     }
                     pos = next_pos;
@@ -2240,21 +2541,9 @@ impl<'a> Matcher<'a> {
                                 action = BacktrackAction::Backtrack;
                             }
                         }
-                        Node::Class {
-                            negated,
-                            atoms,
-                            subtract,
-                            intersect,
-                        } => {
+                        Node::Class { negated, atoms } => {
                             if let Some((next_pos, ch)) = self.step_char(pos, reverse)
-                                && eval_class(
-                                    ch,
-                                    *negated,
-                                    atoms,
-                                    subtract,
-                                    intersect,
-                                    mods.ignore_case,
-                                )
+                                && eval_class(ch, *negated, atoms, mods.ignore_case)
                             {
                                 action = BacktrackAction::Continue { pos: next_pos };
                             } else {
@@ -2442,21 +2731,9 @@ impl<'a> Matcher<'a> {
                                     break;
                                 }
                             }
-                            Node::Class {
-                                negated,
-                                atoms,
-                                subtract,
-                                intersect,
-                            } => {
+                            Node::Class { negated, atoms } => {
                                 if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
-                                    && eval_class(
-                                        ch,
-                                        *negated,
-                                        atoms,
-                                        subtract,
-                                        intersect,
-                                        mods.ignore_case,
-                                    )
+                                    && eval_class(ch, *negated, atoms, mods.ignore_case)
                                 {
                                     cur_pos = next_pos;
                                 } else {
@@ -2753,22 +3030,21 @@ fn is_word_char(c: u32) -> bool {
 }
 
 #[inline]
-fn eval_class(
-    ch: u32,
-    negated: bool,
-    atoms: &[CharClassAtom],
-    subtract: &[CharClassAtom],
-    intersect: &[CharClassAtom],
-    ignore_case: bool,
-) -> bool {
-    let mut matched = atoms.iter().any(|a| match_atom(a, ch, ignore_case));
-    if !subtract.is_empty() && subtract.iter().any(|a| match_atom(a, ch, ignore_case)) {
-        matched = false;
+fn eval_class(ch: u32, negated: bool, atoms: &[CharClassAtom], ignore_case: bool) -> bool {
+    atoms.iter().any(|a| match_atom(a, ch, ignore_case)) ^ negated
+}
+
+/// Evaluates a `v`-flag class set expression for one code point.
+fn eval_class_expr(expr: &ClassExpr, ch: u32, ignore_case: bool) -> bool {
+    match expr {
+        ClassExpr::Union(atoms) => atoms.iter().any(|a| match_atom(a, ch, ignore_case)),
+        ClassExpr::Not(inner) => !eval_class_expr(inner, ch, ignore_case),
+        ClassExpr::Intersection(ops) => ops.iter().all(|e| eval_class_expr(e, ch, ignore_case)),
+        ClassExpr::Subtraction(first, rest) => {
+            eval_class_expr(first, ch, ignore_case)
+                && !rest.iter().any(|e| eval_class_expr(e, ch, ignore_case))
+        }
     }
-    if !intersect.is_empty() && !intersect.iter().any(|a| match_atom(a, ch, ignore_case)) {
-        matched = false;
-    }
-    matched ^ negated
 }
 
 fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
@@ -2796,35 +3072,173 @@ fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
         CharClassAtom::Digit(pos) => (ch < 128 && (ch as u8).is_ascii_digit()) == *pos,
         CharClassAtom::Word(pos) => is_word_char(ch) == *pos,
         CharClassAtom::Space(pos) => char::from_u32(ch).is_some_and(char::is_whitespace) == *pos,
-        CharClassAtom::UnicodeProp { name, negated } => {
-            let m = char::from_u32(ch).is_some_and(|c| match_unicode_property(name, c));
-            m ^ *negated
-        }
+        CharClassAtom::UnicodeProp {
+            set,
+            negated,
+            unicode_sets,
+        } => match_unicode_property(set, *negated, *unicode_sets, ch, ignore_case),
+        CharClassAtom::Expr(expr) => eval_class_expr(expr, ch, ignore_case),
     }
 }
 
-fn match_unicode_property(name: &str, ch: char) -> bool {
-    match name {
-        "L" | "Letter" | "Alphabetic" => ch.is_alphabetic(),
-        "Lu" | "Uppercase_Letter" | "Uppercase" => ch.is_uppercase(),
-        "Ll" | "Lowercase_Letter" | "Lowercase" => ch.is_lowercase(),
-        "N" | "Nd" | "Number" | "Decimal_Number" => ch.is_numeric(),
-        "ASCII" => ch.is_ascii(),
-        "ASCII_Hex_Digit" | "Hex_Digit" => ch.is_ascii_hexdigit(),
-        "White_Space" | "Z" | "Zs" => ch.is_whitespace(),
-        "P" | "Punctuation" => ch.is_ascii_punctuation(),
-        "C" | "Cc" | "Control" => ch.is_control(),
-        "Script=Latin" | "sc=Latin" | "sc=Latn" => {
-            ch.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&ch)
-        }
-        "Script=Greek" | "sc=Greek" | "sc=Grek" => ('\u{0370}'..='\u{03FF}').contains(&ch),
-        "Script=Hangul" | "sc=Hangul" | "sc=Hang" => {
-            ('\u{AC00}'..='\u{D7AF}').contains(&ch) || ('\u{1100}'..='\u{11FF}').contains(&ch)
-        }
-        "Script=Han" | "sc=Han" | "sc=Hani" => ('\u{4E00}'..='\u{9FFF}').contains(&ch),
-        "Emoji" | "Extended_Pictographic" => (ch as u32) >= 0x1F300,
-        _ => ch.is_alphabetic(),
+/// Result of parsing a property escape.
+enum PropertyEscape {
+    Chars(CharClassAtom),
+    /// A property of strings: single code points plus multi-code-point strings.
+    Strings {
+        singles: CharClassAtom,
+        strings: Vec<Vec<u32>>,
+    },
+}
+
+/// Returns whether the packed `ranges` table contains `cp`.
+fn ranges_contain(ranges: &[u32], cp: u32) -> bool {
+    const START_MASK: u32 = (1 << 21) - 1;
+    let idx = ranges.partition_point(|&e| e & START_MASK <= cp);
+    idx > 0 && {
+        let e = ranges[idx - 1];
+        cp - (e & START_MASK) <= e >> 21
     }
+}
+
+fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+    table
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .ok()
+        .map(|i| table[i].1)
+}
+
+fn general_category(value: &str) -> Option<UnicodePropSet> {
+    if let Some(t) = lookup(unicode_tables::GENERAL_CATEGORY, value) {
+        return Some(UnicodePropSet::Tables(vec![t]));
+    }
+    lookup(unicode_tables::GENERAL_CATEGORY_GROUPS, value)
+        .map(|leaves| UnicodePropSet::Tables(leaves.to_vec()))
+}
+
+/// Resolves a `v`-flag property of strings such as `RGI_Emoji`.
+fn string_property(name: &str) -> Option<PropertyEscape> {
+    let parts: &[&str] = match name {
+        "RGI_Emoji" => &[
+            "Basic_Emoji",
+            "Emoji_Keycap_Sequence",
+            "RGI_Emoji_Flag_Sequence",
+            "RGI_Emoji_Modifier_Sequence",
+            "RGI_Emoji_Tag_Sequence",
+            "RGI_Emoji_ZWJ_Sequence",
+        ],
+        _ => std::slice::from_ref(&name),
+    };
+    let mut tables = Vec::new();
+    let mut strings = Vec::new();
+    for part in parts {
+        let i = unicode_tables::STRING_PROPERTIES
+            .binary_search_by(|(n, ..)| (*n).cmp(part))
+            .ok()?;
+        let (_, singles, seqs) = unicode_tables::STRING_PROPERTIES[i];
+        if !singles.is_empty() {
+            tables.push(singles);
+        }
+        strings.extend(
+            seqs.split('\n')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().map(u32::from).collect::<Vec<_>>()),
+        );
+    }
+    Some(PropertyEscape::Strings {
+        singles: CharClassAtom::UnicodeProp {
+            set: UnicodePropSet::Tables(tables),
+            negated: false,
+            unicode_sets: true,
+        },
+        strings,
+    })
+}
+
+/// Builds a node that matches the longest of `strings` first, then a code point in
+/// `singles`, then the empty string if `strings` has it.
+fn strings_alternation(singles: CharClassAtom, mut strings: Vec<Vec<u32>>) -> Node {
+    strings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let has_empty = strings.last().is_some_and(Vec::is_empty);
+    if has_empty {
+        strings.pop();
+    }
+    let mut alts: Vec<Node> = strings
+        .into_iter()
+        .map(|s| Node::Seq(s.into_iter().map(Node::Literal).collect()))
+        .collect();
+    alts.push(Node::Class {
+        negated: false,
+        atoms: vec![singles],
+    });
+    if has_empty {
+        alts.push(Node::Empty);
+    }
+    Node::Alt(alts)
+}
+
+/// Returns whether two class strings are equal, comparing case-insensitively when
+/// `ignore_case` is set.
+fn strings_equal(a: &[u32], b: &[u32], ignore_case: bool) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| x == y || (ignore_case && simple_fold(x) == simple_fold(y)))
+}
+
+/// Approximates simple case folding as the lowercase of the uppercase of `ch`.
+fn simple_fold(ch: u32) -> u32 {
+    let single = |mut it: std::char::ToLowercase| {
+        let c = it.next()?;
+        it.next().is_none().then_some(c)
+    };
+    char::from_u32(ch)
+        .and_then(|c| {
+            let mut upper = c.to_uppercase();
+            let u = upper.next()?;
+            if upper.next().is_some() {
+                return None;
+            }
+            single(u.to_lowercase())
+        })
+        .map_or(ch, u32::from)
+}
+
+/// Returns `ch` and the code points that differ from it only by simple case mapping.
+fn case_variants(ch: u32) -> impl Iterator<Item = u32> {
+    fn single(mut it: impl Iterator<Item = char>) -> Option<char> {
+        let c = it.next()?;
+        it.next().is_none().then_some(c)
+    }
+    let c = char::from_u32(ch);
+    let lower = c.and_then(|c| single(c.to_lowercase()));
+    let upper = c.and_then(|c| single(c.to_uppercase()));
+    let lower_of_upper = upper.and_then(|c| single(c.to_lowercase()));
+    let upper_of_lower = lower.and_then(|c| single(c.to_uppercase()));
+    std::iter::once(ch).chain(
+        [lower, upper, lower_of_upper, upper_of_lower]
+            .into_iter()
+            .flatten()
+            .map(u32::from),
+    )
+}
+
+fn match_unicode_property(
+    set: &UnicodePropSet,
+    negated: bool,
+    unicode_sets: bool,
+    ch: u32,
+    ignore_case: bool,
+) -> bool {
+    if !ignore_case {
+        return set.contains(ch) != negated;
+    }
+    if negated && !unicode_sets {
+        // `u` flag: the complement is not case-closed, so match when any case variant
+        // of `ch` is outside the set.
+        return case_variants(ch).any(|c| !set.contains(c));
+    }
+    case_variants(ch).any(|c| set.contains(c)) != negated
 }
 
 // ============================================================================
