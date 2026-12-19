@@ -1095,6 +1095,11 @@ mod tests {
         let out = run_js("function g(f) { { function f() {} } return f; }\ng(1);");
         assert_eq!(out, "1");
 
+        let out = run_js(
+            "function g() { { using r = null; function h() { return r; } return h(); } }\ng();",
+        );
+        assert_eq!(out, "null");
+
         let out = run_js("(function () { 'use strict'; { function f() {} } return typeof f; })();");
         assert_eq!(out, "undefined");
 

@@ -2971,9 +2971,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         cur.scope_depth -= 1;
     }
 
-    /// Binds the `let`, `const`, and `class` names that `stmt` declares in the current scope
-    /// before the scope's code runs, so closures created earlier in the scope (such as hoisted
-    /// function declarations) resolve these names to the scope's bindings.
+    /// Binds the `let`, `const`, `using`, `await using`, and `class` names that `stmt` declares
+    /// in the current scope before the scope's code runs, so closures created earlier in the
+    /// scope (such as hoisted function declarations) resolve these names to the scope's
+    /// bindings. A `using` declaration still registers its resource when it runs.
     fn predeclare_lexical_stmt(&mut self, stmt: Stmt<B>) {
         let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
             return;
@@ -2982,8 +2983,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::VariableDeclaration(vd) => {
                 let is_const = match vd.kind(self.ast) {
                     VariableKind::Let => false,
-                    VariableKind::Const => true,
-                    _ => return,
+                    VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing => true,
+                    VariableKind::Var => return,
                 };
                 let mut names = Vec::new();
                 self.collect_var_decl_idents(vd, &mut names);
