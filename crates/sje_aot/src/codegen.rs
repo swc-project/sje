@@ -11,8 +11,8 @@ use std::{
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Block, FuncRef, Function, InstBuilder, MachMemFlags, Signature, StackSlot,
-        StackSlotData, StackSlotKind, Value,
+        AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, Signature,
+        StackSlot, StackSlotData, StackSlotKind, Value,
         condcodes::{FloatCC, IntCC},
         types,
     },
@@ -2189,11 +2189,6 @@ fn lower_function<M: Module>(
     pc_blocks.clear();
     pc_blocks.resize(proto.code.len() + 1, None);
     let entry_block = b.create_block();
-    // `init_block` defines the registers and links the root frame once per call.
-    // `body_block` holds the first instruction, which a loop can jump back to.
-    let init_block = b.create_block();
-    let body_block = b.create_block();
-    pc_blocks[0] = Some(body_block);
     for &instr in &proto.code {
         if let Some(t) = instr_jump_target(instr) {
             let t = t as usize;
@@ -2218,7 +2213,9 @@ fn lower_function<M: Module>(
 
     // Fast prologue: if this function has an unboxed twin and all arguments
     // match its numeric domain, execute the unboxed native twin immediately.
+    // Only split an `init_block` when a twin prologue branches to it.
     if let Some(twin_ref) = i32_twin_ref {
+        let init_block = b.create_block();
         let mut all_int = emit_is_i32(&mut b, entry_params[2]);
         for i in 1..proto.arity as usize {
             let ok = emit_is_i32(&mut b, entry_params[2 + i]);
@@ -2242,11 +2239,9 @@ fn lower_function<M: Module>(
         let res_i32 = b.ins().ireduce(types::I32, raw);
         let boxed = emit_box_i32(&mut b, res_i32);
         b.ins().return_(&[boxed]);
-    } else {
-        b.ins().jump(init_block, &[]);
-    }
 
-    b.switch_to_block(init_block);
+        b.switch_to_block(init_block);
+    }
 
     let undef_val = b
         .ins()
@@ -2295,8 +2290,12 @@ fn lower_function<M: Module>(
         None
     };
 
-    b.ins().jump(body_block, &[]);
-    b.switch_to_block(body_block);
+    // Only split a dedicated `body_block` when PC 0 is a jump target so loops
+    // jumping back to PC 0 do not re-run register init or root-frame linking.
+    if let Some(body_block) = pc_blocks[0] {
+        b.ins().jump(body_block, &[]);
+        b.switch_to_block(body_block);
+    }
 
     let mut terminated = false;
     let code_len = proto.code.len();
@@ -3558,8 +3557,7 @@ fn emit_get_prop_ic_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, p, ic_v]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[res.into()]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -3649,8 +3647,7 @@ fn emit_set_prop_ic_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, k, val, p, ic_v]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
 }
@@ -3716,8 +3713,7 @@ fn emit_get_elem_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[res.into()]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -3780,8 +3776,7 @@ fn emit_set_elem_inline(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, obj, key, val]);
     let res = b.inst_results(call)[0];
-    emit_exc_check(b, res, exc_block);
-    b.ins().jump(merge_blk, &[]);
+    emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
     b.switch_to_block(merge_blk);
 }
@@ -3936,6 +3931,20 @@ fn emit_exc_check(b: &mut FunctionBuilder<'_>, val: Value, exc_block: Block) {
     b.switch_to_block(ok_block);
 }
 
+#[inline]
+fn emit_exc_check_or_jump(
+    b: &mut FunctionBuilder<'_>,
+    val: Value,
+    exc_block: Block,
+    next_block: Block,
+    next_args: &[BlockArg],
+) {
+    let is_exc = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, val, EXCEPTION_SENTINEL as i64);
+    b.ins().brif(is_exc, exc_block, &[], next_block, next_args);
+}
+
 #[derive(Clone, Copy)]
 enum IntArithOp {
     Add,
@@ -3991,8 +4000,7 @@ fn emit_float_arith_binop(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4040,8 +4048,7 @@ fn emit_float_arith_imm(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4074,8 +4081,7 @@ fn emit_float_neg(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4127,8 +4133,7 @@ fn emit_int_rem(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4171,25 +4176,11 @@ fn emit_int_arith_binop(
         }
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow (or `-0.0` in Mul) without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, ci);
-    let rf = match op {
-        IntArithOp::Add => b.ins().fadd(af, cf),
-        IntArithOp::Sub => b.ins().fsub(af, cf),
-        IntArithOp::Mul => b.ins().fmul(af, cf),
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     if matches!(op, IntArithOp::Add) {
@@ -4199,8 +4190,7 @@ fn emit_int_arith_binop(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4235,25 +4225,11 @@ fn emit_int_arith_imm(
         b.ins().ssub_overflow(ai, imm_v)
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
-
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, imm_v);
-    let rf = if is_add {
-        b.ins().fadd(af, cf)
-    } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
 
     b.switch_to_block(slow_blk);
     let boxed_imm = b
@@ -4266,8 +4242,7 @@ fn emit_int_arith_imm(
     }
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4300,32 +4275,17 @@ fn emit_int_inc_dec(
         b.ins().ssub_overflow(ai, one)
     };
     let ok_blk = b.create_block();
-    let ovf_blk = b.create_block();
-    b.set_cold_block(ovf_blk);
-    b.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+    b.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
 
     b.switch_to_block(ok_blk);
     let boxed = emit_box_i32(b, res_i32);
     b.ins().jump(merge_blk, &[boxed.into()]);
 
-    // Inline f64 promotion on i32 overflow without a C call.
-    b.switch_to_block(ovf_blk);
-    let af = b.ins().fcvt_from_sint(types::F64, ai);
-    let cf = b.ins().fcvt_from_sint(types::F64, one);
-    let rf = if is_inc {
-        b.ins().fadd(af, cf)
-    } else {
-        b.ins().fsub(af, cf)
-    };
-    let f_bits = b.ins().bitcast(types::I64, MachMemFlags::new(), rf);
-    b.ins().jump(merge_blk, &[f_bits.into()]);
-
     b.switch_to_block(slow_blk);
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4433,8 +4393,7 @@ fn emit_bit_binop(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
@@ -4467,8 +4426,7 @@ fn emit_bitnot_fast(
     roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, a]);
     let slow_res = b.inst_results(call)[0];
-    emit_exc_check(b, slow_res, exc_block);
-    b.ins().jump(merge_blk, &[slow_res.into()]);
+    emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     b.block_params(merge_blk)[0]
