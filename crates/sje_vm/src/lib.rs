@@ -1218,6 +1218,56 @@ mod tests {
         assert_eq!(out, "true,false");
     }
 
+    /// Runs `src` after a `class` declaration `C` built from `body`, and returns the
+    /// attributes of the own property `key` of `target` as
+    /// `"<writable>,<enumerable>,<configurable>,<accessor parts>"`.
+    fn class_element_attrs(body: &str, target: &str, key: &str) -> String {
+        run_js(&format!(
+            "class C {{ {body} }}\nconst d = Object.getOwnPropertyDescriptor({target}, {key});\n[d.writable, d.enumerable, d.configurable, typeof d.get, typeof d.set].join(',');"
+        ))
+    }
+
+    #[test]
+    fn class_element_descriptors() {
+        let out = class_element_attrs("m() {}", "C.prototype", "'m'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("static m() {}", "C", "'m'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("*g() {}", "C.prototype", "'g'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("async a() {}", "C.prototype", "'a'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("['c' + 1]() {}", "C.prototype", "'c1'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("static [Symbol.iterator]() {}", "C", "Symbol.iterator");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = class_element_attrs("get x() { return 1; } set x(v) {}", "C.prototype", "'x'");
+        assert_eq!(out, ",false,true,function,function");
+
+        let out = class_element_attrs("static set x(v) {}", "C", "'x'");
+        assert_eq!(out, ",false,true,undefined,function");
+
+        let out = class_element_attrs("get m() { return 1; } m() {}", "C.prototype", "'m'");
+        assert_eq!(out, "true,false,true,undefined,undefined");
+
+        let out = run_js(
+            "class C { m() {} static s() {} }\nconst keys = []; for (const k in new C()) keys.push(k);\n[keys.length, C.propertyIsEnumerable('s')].join(',');",
+        );
+        assert_eq!(out, "0,false");
+
+        let out = run_js_err_name("class C { static ['prototype']() {} }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("class C { static get ['prototype']() {} }");
+        assert_eq!(out, "TypeError");
+    }
+
     #[test]
     fn iterator_wrapper_return() {
         let out = run_js(

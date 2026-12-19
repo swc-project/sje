@@ -7,12 +7,12 @@ use std::{
 
 use sje_compiler::{
     CompiledModule, ConstValue, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, Instr,
-    compile_module_source, compile_source,
+    METHOD_KIND_GET, METHOD_KIND_SET, compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, NativeFn,
-    PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsResult, MethodKind,
+    NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
     from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
@@ -4822,6 +4822,23 @@ impl Vm {
                     heap.get_closure_mut(fid).field_init = Some(fi);
                 }
                 Ok(None)
+            }
+            Instr::DefineMethod {
+                obj,
+                key,
+                func,
+                kind,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let pkey = heap.to_prop_key(self.regs[base + key as usize]);
+                let fn_val = self.regs[base + func as usize];
+                let kind = match kind {
+                    METHOD_KIND_GET => MethodKind::Getter,
+                    METHOD_KIND_SET => MethodKind::Setter,
+                    _ => MethodKind::Method,
+                };
+                heap.define_method_property(target, pkey, fn_val, kind)
+                    .map(|()| None)
             }
             Instr::SetFunctionName { func, key, prefix } => {
                 let func_val = self.regs[base + func as usize];
