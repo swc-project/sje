@@ -1037,6 +1037,24 @@ mod tests {
         let out = run_js("typeof neverDeclaredBefore;");
         assert_eq!(out, "undefined");
 
+        let out = run_js("{ var x = 1; }\nx;");
+        assert_eq!(out, "1");
+
+        let out = run_js("for (var i = 0; i < 2; i++) {}\ni;");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f() { return x; }\nif (true) { var x = 1; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("var x = 1;\n{ var x; }\nx;");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { for (var a = 0 in {}); return a; }\nf();");
+        assert_eq!(out, "0");
+
+        let out = run_js("function f() { var s; for (var a = 1 in s = a, {}); return s; }\nf();");
+        assert_eq!(out, "1");
+
         let out =
             run_js("const x = 1; let err = ''; try { x = 2; } catch (e) { err = e.name; }\nerr;");
         assert_eq!(out, "TypeError");
@@ -1068,6 +1086,64 @@ mod tests {
             "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
         );
         assert_eq!(out, "outer-fin,caught:err");
+    }
+
+    #[test]
+    fn block_function_declarations() {
+        let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
+        assert_eq!(out, "function");
+
+        let out =
+            run_js("function g() { { let x = 1; function h() { return x; } return h(); } }\ng();");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("function g() { let x = 1; function h() { return x; } return h(); }\ng();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function g() { const r = [f]; { function f() { return 1; } } r.push(f()); return r.join(','); }\ng();",
+        );
+        assert_eq!(out, ",1");
+
+        let out = run_js("function g() { if (true) function f() { return 2; } return f(); }\ng();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function g() { switch (1) { case 1: function f() { return 3; } } return f(); }\ng();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js("function g() { let f = 1; { function f() {} } return f; }\ng();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function g(f) { { function f() {} } return f; }\ng(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function g() { { using r = null; function h() { return r; } return h(); } }\ng();",
+        );
+        assert_eq!(out, "null");
+
+        let out = run_js(
+            "class C { static { var x = 1; function f() { return x; } this.x = f(); } }\nC.x;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("(function () { 'use strict'; { function f() {} } return typeof f; })();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("const r = typeof f;\n{ function f() {} }\n[r, typeof f].join(',');");
+        assert_eq!(out, "undefined,function");
+
+        let out =
+            run_js("{ function f() { return 'inner'; } }\nfunction f() { return 'outer'; }\nf();");
+        assert_eq!(out, "inner");
+
+        let out = run_js(
+            "(function () { 'use strict'; eval('{ function f() {} }'); return typeof f; })();",
+        );
+        assert_eq!(out, "undefined");
     }
 
     #[test]
@@ -1331,6 +1407,25 @@ mod tests {
             "const f = new Function('a', 'b', 'return a * b + 1'); [eval('2 + 3 * 4'), f(6, 7)].join(',');",
         );
         assert_eq!(out, "14,43");
+
+        let out = run_js_err_name("(function () { 'use strict'; eval('with ({}) {}'); })();");
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js("(function () { eval('with ({}) {}'); return 'ok'; })();");
+        assert_eq!(out, "ok");
+
+        let out = run_js("(function () { 'use strict'; return eval('1 + 1'); })();");
+        assert_eq!(out, "2");
+
+        let out = run_js("(function () { 'use strict'; return eval('#!\\n1'); })();");
+        assert_eq!(out, "1");
+
+        let out = run_js("(function () { 'use strict'; return eval(5); })();");
+        assert_eq!(out, "5");
+
+        let out =
+            run_js("eval = x => x;\n(function () { 'use strict'; return eval('hello'); })();");
+        assert_eq!(out, "hello");
 
         let out = run_js(
             "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); }\nlog.join(',');",
