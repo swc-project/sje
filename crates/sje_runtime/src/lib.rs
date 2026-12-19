@@ -14,6 +14,7 @@ pub mod promise_iter;
 pub mod proxy_reflect;
 pub mod regexp;
 pub mod shape;
+pub mod temporal;
 pub mod weak;
 
 pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayState};

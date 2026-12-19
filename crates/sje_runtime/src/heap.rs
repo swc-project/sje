@@ -1339,6 +1339,8 @@ pub struct BuiltinPrototypes {
     pub typed_array_base_proto: ObjId,
     pub typed_array_protos: [ObjId; 12],
     pub date_proto: ObjId,
+    /// Prototypes of the Temporal types, indexed by `temporal::Kind`.
+    pub temporal_protos: [ObjId; crate::temporal::KIND_COUNT],
     /// Prototypes of the errors named in [`NATIVE_ERROR_NAMES`], in the same order.
     pub native_error_protos: [ObjId; 8],
 }
@@ -1650,6 +1652,8 @@ impl Heap {
             alloc_proto(Some(typed_array_base_proto)),
         ];
         let date_proto = alloc_proto(Some(object_proto));
+        let temporal_protos: [ObjId; crate::temporal::KIND_COUNT] =
+            std::array::from_fn(|_| alloc_proto(Some(object_proto)));
         let global_obj = alloc_proto(Some(object_proto));
 
         let mut symbols = Vec::with_capacity(32);
@@ -1741,6 +1745,7 @@ impl Heap {
                 typed_array_base_proto,
                 typed_array_protos,
                 date_proto,
+                temporal_protos,
                 native_error_protos,
             },
             object_ctor: None,
@@ -5085,6 +5090,9 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         worklist.push(JsValue::from_obj_id(self.protos.date_proto));
+        for p in self.protos.temporal_protos {
+            worklist.push(JsValue::from_obj_id(p));
+        }
         for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
@@ -5362,7 +5370,7 @@ impl Heap {
                                     ExoticObject::TypedArray(ta) => {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
-                                    ExoticObject::Date(_) => {}
+                                    ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
                                     ExoticObject::ModuleNamespace(ns) => {
                                         for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
                                             worklist.push(JsValue::from_str_id(exp_name));

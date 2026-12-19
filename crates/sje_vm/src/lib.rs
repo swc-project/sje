@@ -5747,6 +5747,78 @@ mod tests {
     }
 
     #[test]
+    fn temporal_duration() {
+        let out = run_js("new Temporal.Duration(1, 2, 3, 4, 5, 6, 7, 8, 9, 10).toString()");
+        assert_eq!(out, "P1Y2M3W4DT5H6M7.00800901S");
+
+        let out = run_js("Temporal.Duration.from('-PT1.5H').toString()");
+        assert_eq!(out, "-PT1H30M");
+
+        let out = run_js(
+            "Temporal.Duration.from({ hours: 90 }).round({ largestUnit: 'day' }).toString()",
+        );
+        assert_eq!(out, "P3DT18H");
+
+        let out = run_js(
+            "Temporal.Duration.from('P1M').round({ largestUnit: 'day', relativeTo: '2020-01-31' }).days",
+        );
+        assert_eq!(out, "29");
+
+        let out = run_js(
+            "Temporal.Duration.from('P1M').total({ unit: 'hour', relativeTo: '2020-02-01T00:00+05:30[+05:30]' })",
+        );
+        assert_eq!(out, "696");
+
+        let out = run_js("Temporal.Duration.from('PT1H').add({ minutes: 90 }).toString()");
+        assert_eq!(out, "PT2H30M");
+
+        let out = run_js("Temporal.Duration.compare('P1D', 'PT25H')");
+        assert_eq!(out, "-1");
+
+        let out = run_js(
+            "Temporal.Duration.from('PT1.987654321S').toString({ fractionalSecondDigits: 2, roundingMode: 'halfExpand' })",
+        );
+        assert_eq!(out, "PT1.99S");
+
+        let out = run_js("Temporal.Duration.from('PT1M30S').total('seconds')");
+        assert_eq!(out, "90");
+
+        let out = run_js("Temporal.Duration.from('PT0S').negated().blank");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.prototype.toString.call(Temporal.Duration.prototype)");
+        assert_eq!(out, "[object Temporal.Duration]");
+
+        let out = run_js(
+            "Object.getOwnPropertyDescriptor(Temporal.Duration.prototype, 'years').get.name",
+        );
+        assert_eq!(out, "get years");
+
+        let out = run_js(
+            "Object.keys(Temporal).length + Object.keys(Temporal.Duration.prototype).length",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js_err_name("Temporal.Duration(1)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new Temporal.Duration(1, -1)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("new Temporal.Duration(0.5)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Temporal.Duration.prototype.years");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Temporal.Duration.from('P1Y').round('day')");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("+Temporal.Duration.from('P1Y')");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn string_builtins_fast_paths_and_edge_cases() {
         let out = run_js(
             "const a = []; a.push('x', a, null, undefined, { toString() { return 'obj'; } }); a.join('-');",
