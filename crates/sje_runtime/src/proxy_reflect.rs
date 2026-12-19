@@ -2056,8 +2056,10 @@ impl Heap {
                         if arr.frozen {
                             return Ok(false);
                         }
-                        let exists = idx < arr.elements.len();
-                        if !exists && (!arr.length_writable || !arr.extensible) {
+                        // A hole is in bounds but is not an own property.
+                        let in_bounds = idx < arr.elements.len();
+                        let exists = in_bounds && !arr.elements[idx].is_empty();
+                        if (!in_bounds && !arr.length_writable) || (!exists && !arr.extensible) {
                             return Ok(false);
                         }
                         let has_extra_desc = self
@@ -2075,11 +2077,13 @@ impl Heap {
                                     && configurable == Some(true)
                             };
                         if !has_extra_desc && keeps_default_attrs {
-                            if !exists {
+                            if !in_bounds {
                                 self.resize_array_elements(aid, idx + 1)?;
                             }
                             if let Some(v) = value {
                                 self.get_array_mut(aid).elements[idx] = v;
+                            } else if !exists {
+                                self.get_array_mut(aid).elements[idx] = JsValue::UNDEFINED;
                             }
                             return Ok(true);
                         }

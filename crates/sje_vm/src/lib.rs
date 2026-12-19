@@ -5907,6 +5907,21 @@ mod tests {
         let out = run_js("const a = [0, , 2].slice();\n[a.length, 1 in a, a[2]].join(',');");
         assert_eq!(out, "3,false,2");
 
+        let out = run_js(
+            "const a = [];\na.length = 1;\nObject.defineProperty(a, '0', {});\n[Object.hasOwn(a, '0'), a[0]].join(',');",
+        );
+        assert_eq!(out, "true,");
+
+        let out = run_js(
+            "const a = [0, , 2];\nObject.defineProperty(a, '1', { value: 5 });\nconst d = Object.getOwnPropertyDescriptor(a, '1');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "5,false,false,false");
+
+        let out = run_js(
+            "const a = [0, , 2];\nObject.preventExtensions(a);\n[Reflect.defineProperty(a, '1', { value: 5 }), 1 in a].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
         let out =
             run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
         assert_eq!(out, "0,2");
