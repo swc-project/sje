@@ -5276,20 +5276,50 @@ mod tests {
         let out = run_js("['a', , 'b', 'café'].join('—');");
         assert_eq!(out, "a——b—café");
 
-        let out = run_js(
-            "const s = 'a,b,,c'; [s.split(',').join('|'), s.split(',', 2).join('|'), s.split(',', 0).length, s.split(/,+/).join('|'), 'café'.split('').join('-')].join(';');",
-        );
-        assert_eq!(out, "a|b||c;a|b;0;a|b|c;c-a-f-é");
+        let out = run_js("'a,b,,c'.split(',').join('|');");
+        assert_eq!(out, "a|b||c");
 
-        let out = run_js(
-            "const s = 'token-0,token-1,token-2'; [s.indexOf('token-1'), s.indexOf('token-1', 9), s.indexOf('token-1', -5), s.indexOf('token-1', NaN), s.indexOf('', 100), 'héllo café'.indexOf('café')].join(',');",
-        );
-        assert_eq!(out, "8,-1,8,8,23,6");
+        let out = run_js("'a,b,,c'.split(',', 2).join('|');");
+        assert_eq!(out, "a|b");
 
-        let out = run_js(
-            "['AbC'.toUpperCase(), 'AbC'.toLowerCase(), 'café'.toUpperCase(), 'CAFÉ'.toLowerCase()].join(',');",
-        );
-        assert_eq!(out, "ABC,abc,CAFÉ,café");
+        let out = run_js("'a,b,,c'.split(',', 0).length;");
+        assert_eq!(out, "0");
+
+        let out = run_js("'a,b,,c'.split(/,+/).join('|');");
+        assert_eq!(out, "a|b|c");
+
+        let out = run_js("'café'.split('').join('-');");
+        assert_eq!(out, "c-a-f-é");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1');");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', 9);");
+        assert_eq!(out, "-1");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', -5);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('token-1', NaN);");
+        assert_eq!(out, "8");
+
+        let out = run_js("'token-0,token-1,token-2'.indexOf('', 100);");
+        assert_eq!(out, "23");
+
+        let out = run_js("'héllo café'.indexOf('café');");
+        assert_eq!(out, "6");
+
+        let out = run_js("'AbC'.toUpperCase();");
+        assert_eq!(out, "ABC");
+
+        let out = run_js("'AbC'.toLowerCase();");
+        assert_eq!(out, "abc");
+
+        let out = run_js("'café'.toUpperCase();");
+        assert_eq!(out, "CAFÉ");
+
+        let out = run_js("'CAFÉ'.toLowerCase();");
+        assert_eq!(out, "café");
 
         let (out, gcs) = run_js_gc(
             "const parts = []; for (let i = 0; i < 400; i++) parts.push('token-' + i);\nconst text = parts.join(',');\nconst upper = text.toUpperCase();\nlet found = 0;\nfor (let i = 0; i < 40; i++) if (text.indexOf('token-' + (i * 7)) >= 0) found++;\n[found, upper.toLowerCase().length, text.split(',').length].join(',');",
