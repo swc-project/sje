@@ -1365,17 +1365,17 @@ impl Heap {
         self.push_temp_root(target);
         self.push_temp_root(handler);
         let res = (|| -> JsResult<bool> {
-            if let Some(trap) = self.get_proxy_trap(invoker, handler, "isExtensible")? {
-                let res = invoker.invoke(self, trap, handler, &[target])?;
-                return Ok(self.to_boolean(res));
+            let Some(trap) = self.get_proxy_trap(invoker, handler, "isExtensible")? else {
+                return self.is_extensible_val(invoker, target);
+            };
+            let res = invoker.invoke(self, trap, handler, &[target])?;
+            let trap_result = self.to_boolean(res);
+            if trap_result != self.is_extensible_val(invoker, target)? {
+                return Err(JsError::type_error(
+                    "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target",
+                ));
             }
-            if let Some(toid) = target.as_obj_id() {
-                if self.is_proxy_obj(toid) {
-                    return self.proxy_is_extensible(invoker, toid);
-                }
-                return Ok(self.get_object(toid).is_extensible());
-            }
-            Ok(true)
+            Ok(trap_result)
         })();
         self.truncate_temp_roots(root_mark);
         res
@@ -1394,20 +1394,284 @@ impl Heap {
         self.push_temp_root(target);
         self.push_temp_root(handler);
         let res = (|| -> JsResult<bool> {
-            if let Some(trap) = self.get_proxy_trap(invoker, handler, "preventExtensions")? {
-                let res = invoker.invoke(self, trap, handler, &[target])?;
-                return Ok(self.to_boolean(res));
+            let Some(trap) = self.get_proxy_trap(invoker, handler, "preventExtensions")? else {
+                return self.prevent_extensions_val(invoker, target);
+            };
+            let res = invoker.invoke(self, trap, handler, &[target])?;
+            let trap_result = self.to_boolean(res);
+            if trap_result && self.is_extensible_val(invoker, target)? {
+                return Err(JsError::type_error(
+                    "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible",
+                ));
             }
-            if let Some(toid) = target.as_obj_id() {
-                if self.is_proxy_obj(toid) {
-                    return self.proxy_prevent_extensions(invoker, toid);
+            Ok(trap_result)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Returns the object that holds the own properties of the function, `Map`,
+    /// `Set`, or `Error` value `target`, if it has one.
+    fn extra_props_of(&self, target: JsValue) -> Option<ObjId> {
+        match target.as_func_id() {
+            Some(fid) => self.get_closure(fid).extra_props,
+            None => self.aux_extra_props(target),
+        }
+    }
+
+    /// Moves every built-in own property of the function, `Map`, `Set`, or `Error`
+    /// value `target` into its extra properties object and returns that object.
+    ///
+    /// After this, the extra properties object holds every own property of `target`
+    /// except the `prototype` of a closure, so integrity flags set on it apply to
+    /// all of them. Returns `None` for other values.
+    fn materialize_own_props(&mut self, target: JsValue) -> Option<ObjId> {
+        if target.is_function() || target.is_native_fn() {
+            self.materialize_builtin_fn_prop(target, self.well_known.length);
+            self.materialize_builtin_fn_prop(target, self.well_known.name);
+        }
+        let extra = match target.as_func_id() {
+            Some(fid) => match self.get_closure(fid).extra_props {
+                Some(id) => id,
+                None => {
+                    let id = self.alloc_object();
+                    self.get_closure_mut(fid).extra_props = Some(id);
+                    id
                 }
-                self.object_prevent_extensions(toid);
+            },
+            None => self.ensure_aux_extra_props(target)?,
+        };
+        if let Some(eid) = target.as_err_id() {
+            self.seed_error_builtin_prop(eid, extra, PropKey::Str(self.well_known.message));
+            self.seed_error_builtin_prop(eid, extra, PropKey::Str(self.well_known.stack));
+        }
+        Some(extra)
+    }
+
+    /// Returns whether `oid` is a non-`Proxy` object whose own properties all follow
+    /// the ordinary object rules, so that its integrity flags describe them fully.
+    fn has_ordinary_own_props(&self, oid: ObjId) -> bool {
+        !matches!(
+            self.get_object(oid).exotic(),
+            Some(
+                ExoticObject::Proxy(_)
+                    | ExoticObject::TypedArray(_)
+                    | ExoticObject::ModuleNamespace(_)
+            )
+        )
+    }
+
+    /// Runs `[[IsExtensible]]` on the object `target`.
+    pub fn is_extensible_val(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id() {
+            return match self.get_object(oid).exotic() {
+                Some(ExoticObject::Proxy(_)) => self.proxy_is_extensible(invoker, oid),
+                Some(ExoticObject::ModuleNamespace(_)) => Ok(false),
+                _ => Ok(self.get_object(oid).is_extensible()),
+            };
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return Ok(self.get_array(aid).extensible);
+        }
+        if !target.is_object_like() {
+            return Ok(false);
+        }
+        Ok(self
+            .extra_props_of(target)
+            .is_none_or(|extra| self.get_object(extra).is_extensible()))
+    }
+
+    /// Runs `[[PreventExtensions]]` on the object `target` and returns whether it
+    /// succeeded.
+    pub fn prevent_extensions_val(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id() {
+            match self.get_object(oid).exotic() {
+                Some(ExoticObject::Proxy(_)) => {
+                    return self.proxy_prevent_extensions(invoker, oid);
+                }
+                Some(ExoticObject::ModuleNamespace(_)) => return Ok(true),
+                // A TypedArray whose length can change cannot become non-extensible
+                // (`IsTypedArrayFixedLength`).
+                Some(ExoticObject::TypedArray(ta)) => {
+                    let resizable_buffer = matches!(
+                        self.get_object(ta.buffer).exotic(),
+                        Some(ExoticObject::ArrayBuffer(buf))
+                            if buf.max_byte_length.is_some() && !buf.shared
+                    );
+                    if ta.length.is_none() || resizable_buffer {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+            self.object_prevent_extensions(oid);
+            return Ok(true);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            self.array_prevent_extensions(aid);
+            return Ok(true);
+        }
+        let Some(extra) = self.materialize_own_props(target) else {
+            return Ok(false);
+        };
+        self.object_prevent_extensions(extra);
+        Ok(true)
+    }
+
+    /// Runs `SetIntegrityLevel(target, level)` on the object `target`, where `frozen`
+    /// selects the `frozen` level over `sealed`. Returns `false` when `target`
+    /// rejects `[[PreventExtensions]]`, and throws `TypeError` when it rejects a
+    /// property redefinition.
+    pub fn set_integrity_level(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        frozen: bool,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id()
+            && self.has_ordinary_own_props(oid)
+        {
+            if frozen {
+                self.object_freeze(oid);
+            } else {
+                self.object_seal(oid);
+            }
+            return Ok(true);
+        }
+        if let Some(aid) = target.as_arr_id()
+            && frozen
+        {
+            self.array_freeze(aid);
+            return Ok(true);
+        }
+        if !target.is_object_like() {
+            return Ok(false);
+        }
+        if !target.is_object()
+            && !target.is_array()
+            && let Some(extra) = self.materialize_own_props(target)
+        {
+            if frozen {
+                self.object_freeze(extra);
+                if let Some(fid) = target.as_func_id() {
+                    self.get_closure_mut(fid).prototype_writable = false;
+                }
+            } else {
+                self.object_seal(extra);
+            }
+            return Ok(true);
+        }
+        if !self.prevent_extensions_val(invoker, target)? {
+            return Ok(false);
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        let res = (|| -> JsResult<bool> {
+            let keys = self.own_property_keys_val(invoker, target)?;
+            for key in keys {
+                let mut desc = PropertyDescriptor {
+                    configurable: Some(false),
+                    ..PropertyDescriptor::default()
+                };
+                if frozen {
+                    let Some(current) = self.get_own_property_val(invoker, target, key)? else {
+                        continue;
+                    };
+                    if current.get.is_none() && current.set.is_none() {
+                        desc.writable = Some(false);
+                    }
+                }
+                if !self.define_own_property_with_descriptor(invoker, target, key, desc)? {
+                    return Err(JsError::type_error("Cannot redefine property"));
+                }
             }
             Ok(true)
         })();
         self.truncate_temp_roots(root_mark);
         res
+    }
+
+    /// Runs `TestIntegrityLevel(target, level)` on the object `target`, where
+    /// `frozen` selects the `frozen` level over `sealed`.
+    pub fn test_integrity_level(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        frozen: bool,
+    ) -> JsResult<bool> {
+        if let Some(oid) = target.as_obj_id()
+            && self.has_ordinary_own_props(oid)
+        {
+            return Ok(if frozen {
+                self.object_is_frozen(oid)
+            } else {
+                self.object_is_sealed(oid)
+            });
+        }
+        if let Some(aid) = target.as_arr_id()
+            && self.get_array(aid).frozen
+        {
+            return Ok(true);
+        }
+        if self.is_extensible_val(invoker, target)? {
+            return Ok(false);
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(target);
+        let res = (|| -> JsResult<bool> {
+            let keys = self.own_property_keys_val(invoker, target)?;
+            for key in keys {
+                let Some(current) = self.get_own_property_val(invoker, target, key)? else {
+                    continue;
+                };
+                if current.configurable == Some(true) || (frozen && current.writable == Some(true))
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Runs `[[OwnPropertyKeys]]` on the object `target`.
+    fn own_property_keys_val(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+    ) -> JsResult<Vec<PropKey>> {
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
+            return self.proxy_own_keys(invoker, oid);
+        }
+        self.ordinary_own_keys(target)
+    }
+
+    /// Runs `[[GetOwnProperty]]` on the object `target`, returning `None` when it
+    /// has no own property `key`.
+    ///
+    /// The returned values are not rooted; root them before the next allocation.
+    fn get_own_property_val(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+    ) -> JsResult<Option<PropertyDescriptor>> {
+        let desc = self.get_own_property_descriptor_val(invoker, target, key)?;
+        if desc.is_undefined() {
+            return Ok(None);
+        }
+        self.to_property_descriptor(invoker, desc).map(Some)
     }
 
     /// Dispatches `[[GetOwnProperty]]` through a `Proxy` trap.
@@ -2660,17 +2924,7 @@ fn reflect_is_extensible(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "isExtensible")?;
-    let ok = if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            heap.proxy_is_extensible(invoker, oid)?
-        } else {
-            heap.get_object(oid).is_extensible()
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        heap.get_array(aid).extensible
-    } else {
-        true
-    };
+    let ok = heap.is_extensible_val(invoker, target)?;
     Ok(JsValue::from_bool(ok))
 }
 
@@ -2682,19 +2936,7 @@ fn reflect_prevent_extensions(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "preventExtensions")?;
-    let ok = if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            heap.proxy_prevent_extensions(invoker, oid)?
-        } else {
-            heap.object_prevent_extensions(oid);
-            true
-        }
-    } else {
-        if let Some(aid) = target.as_arr_id() {
-            heap.array_prevent_extensions(aid);
-        }
-        true
-    };
+    let ok = heap.prevent_extensions_val(invoker, target)?;
     Ok(JsValue::from_bool(ok))
 }
 
