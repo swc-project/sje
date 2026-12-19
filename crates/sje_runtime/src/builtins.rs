@@ -2110,34 +2110,55 @@ fn string_to_upper_case(
 
 fn string_trim(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim().to_owned();
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    trim_this_string(heap, invoker, this_val, str::trim)
 }
 
 fn string_trim_start(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim_start().to_owned();
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    trim_this_string(heap, invoker, this_val, str::trim_start)
 }
 
 fn string_trim_end(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    let out = s.trim_end().to_owned();
+    trim_this_string(heap, invoker, this_val, str::trim_end)
+}
+
+/// Applies `trim` to `ToString(RequireObjectCoercible(this))`.
+///
+/// Object receivers go through their user-defined `toString` / `valueOf`, so that
+/// `trimLeft` / `trimRight` (the same function objects as `trimStart` / `trimEnd`)
+/// keep generic receiver behavior. A primitive string receiver needs no conversion,
+/// and an untrimmed string is returned without a copy.
+fn trim_this_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    trim: fn(&str) -> &str,
+) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
+    let sid = heap.to_string_checked(invoker, this_val)?;
+    let s = heap.get_str(sid);
+    let trimmed = trim(s);
+    if trimmed.len() == s.len() {
+        return Ok(JsValue::from_str_id(sid));
+    }
+    let out = trimmed.to_owned();
     Ok(JsValue::from_str_id(heap.alloc_string(out)))
 }
 

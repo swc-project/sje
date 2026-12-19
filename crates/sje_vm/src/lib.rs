@@ -1631,6 +1631,18 @@ mod tests {
         let out = run_js("String.prototype.trimRight === String.prototype.trimEnd");
         assert_eq!(out, "true");
 
+        let out = run_js("String.prototype.trimLeft.call({ toString() { return ' x '; } })");
+        assert_eq!(out, "x ");
+
+        let out = run_js("String.prototype.trimRight.call({ toString() { return ' x '; } })");
+        assert_eq!(out, " x");
+
+        let out = run_js("String.prototype.trim.call({ toString() { return ' x '; } })");
+        assert_eq!(out, "x");
+
+        let out = run_js_err_name("String.prototype.trimStart.call(Symbol())");
+        assert_eq!(out, "TypeError");
+
         let out = run_js("Object.getOwnPropertyDescriptor(String.prototype, 'anchor').enumerable");
         assert_eq!(out, "false");
 
