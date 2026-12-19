@@ -1,7 +1,7 @@
 //! Register analyses of native-eligible functions that choose which registers
 //! a runtime call must root: the registers that the call reads or that are
 //! live after it, except the registers that cannot hold a heap reference and
-//! the registers that still hold an argument, which the caller roots.
+//! the registers that still hold an argument or `this`, which the caller roots.
 
 use sje_compiler::{ConstValue, FunctionProto, Instr};
 
@@ -52,6 +52,27 @@ impl RegSetTable {
             current,
             num_regs,
         }
+    }
+
+    /// Returns the number of registers set in row `pc` below `num_regs`.
+    #[inline]
+    pub(crate) fn count_row(&self, pc: usize, num_regs: usize) -> usize {
+        let row = self.row(pc);
+        let mut total = 0usize;
+        for (i, &w) in row.iter().enumerate() {
+            let base = i * 64;
+            if base >= num_regs {
+                break;
+            }
+            let rem = num_regs - base;
+            let masked = if rem >= 64 {
+                w
+            } else {
+                w & ((1u64 << rem) - 1)
+            };
+            total += masked.count_ones() as usize;
+        }
+        total
     }
 }
 
@@ -423,18 +444,44 @@ fn transfer_non_heap(instr: Instr, def: InstrDef, constants: &[ConstValue], know
     }
 }
 
-/// Updates `args`, the registers known to hold an unchanged argument, for the
-/// effect of `instr`.
-fn transfer_args(instr: Instr, def: InstrDef, args: &mut [u64]) {
+/// Updates `caller_rooted`, the registers known to hold an unchanged argument
+/// or `this` (both rooted by the caller), for the effect of `instr`.
+fn transfer_caller_rooted(instr: Instr, def: InstrDef, caller_rooted: &mut [u64]) {
     match instr {
         Instr::Move { dst, src } => {
-            let value = slice_contains(args, src);
-            slice_set(args, dst, value);
+            let value = slice_contains(caller_rooted, src);
+            slice_set(caller_rooted, dst, value);
+        }
+        Instr::LoadThis { dst } => {
+            slice_set(caller_rooted, dst, true);
         }
         _ => match def {
             InstrDef::None => {}
-            InstrDef::Reg(r) => slice_set(args, r, false),
-            InstrDef::Unknown => args.fill(0),
+            InstrDef::Reg(r) => slice_set(caller_rooted, r, false),
+            InstrDef::Unknown => caller_rooted.fill(0),
+        },
+    }
+}
+
+/// Updates `known`, the registers known to hold a non-exotic heap value
+/// (`NewObject`, `NewArray`, or `MakeClosure`), for which `DefineOwnProp`
+/// cannot invoke JavaScript (`Proxy` traps or `TypedArray` coercions) and
+/// therefore cannot trigger GC.
+fn transfer_non_exotic(instr: Instr, def: InstrDef, known: &mut [u64]) {
+    match instr {
+        Instr::NewObject { dst, .. }
+        | Instr::NewArray { dst, .. }
+        | Instr::MakeClosure { dst, .. } => {
+            slice_set(known, dst, true);
+        }
+        Instr::Move { dst, src } => {
+            let value = slice_contains(known, src);
+            slice_set(known, dst, value);
+        }
+        _ => match def {
+            InstrDef::None => {}
+            InstrDef::Reg(r) => slice_set(known, r, false),
+            InstrDef::Unknown => known.fill(0),
         },
     }
 }
@@ -588,8 +635,8 @@ impl LivenessScratch {
             *out_w &= !nh_w;
         }
 
-        // Exclude registers known to still hold an unchanged argument.
-        if proto.arity > 0 {
+        // Exclude registers known to still hold an unchanged argument or `this`.
+        if proto.arity > 0 || code.iter().any(|i| matches!(i, Instr::LoadThis { .. })) {
             entry.fill(0);
             for r in 0..proto.arity.min(proto.num_regs) {
                 slice_insert(entry, r);
@@ -600,12 +647,38 @@ impl LivenessScratch {
                 &mut self.live_in,
                 entry,
                 scratch,
-                |pc, instr, args| {
-                    transfer_args(instr, self.defs[pc], args);
+                |pc, instr, caller_rooted| {
+                    transfer_caller_rooted(instr, self.defs[pc], caller_rooted);
                 },
             );
             for (out_w, &arg_w) in self.call_roots.words.iter_mut().zip(&self.live_in.words) {
                 *out_w &= !arg_w;
+            }
+        }
+
+        // `DefineOwnProp` on a known non-exotic target (`NewObject`, `NewArray`,
+        // or `MakeClosure`) never runs JS or triggers GC, so it needs no root spills.
+        if code
+            .iter()
+            .any(|i| matches!(i, Instr::DefineOwnProp { .. }))
+        {
+            entry.fill(0);
+            forward_must_into(
+                code,
+                has_backward_jump,
+                &mut self.live_in,
+                entry,
+                scratch,
+                |pc, instr, known| {
+                    transfer_non_exotic(instr, self.defs[pc], known);
+                },
+            );
+            for (pc, &instr) in code.iter().enumerate() {
+                if let Instr::DefineOwnProp { obj, .. } = instr
+                    && slice_contains(self.live_in.row(pc), obj)
+                {
+                    self.call_roots.row_mut(pc).fill(0);
+                }
             }
         }
 
@@ -720,10 +793,27 @@ mod tests {
             &mut live_in,
             &entry,
             &mut scratch,
-            |pc, instr, args| transfer_args(instr, defs[pc], args),
+            |pc, instr, args| transfer_caller_rooted(instr, defs[pc], args),
         );
         for (out_w, &arg_w) in call_roots.words.iter_mut().zip(&live_in.words) {
             *out_w &= !arg_w;
+        }
+
+        entry.fill(0);
+        forward_must_into(
+            code,
+            true,
+            &mut live_in,
+            &entry,
+            &mut scratch,
+            |pc, instr, known| transfer_non_exotic(instr, defs[pc], known),
+        );
+        for (pc, &instr) in code.iter().enumerate() {
+            if let Instr::DefineOwnProp { obj, .. } = instr
+                && slice_contains(live_in.row(pc), obj)
+            {
+                call_roots.row_mut(pc).fill(0);
+            }
         }
 
         (call_roots, live_out)

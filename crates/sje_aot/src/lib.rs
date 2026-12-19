@@ -590,6 +590,18 @@ mod tests {
         !engine.native_fns[idx].ptr.is_null()
     }
 
+    fn proto_needs_root_frame(src: &str, name: &str) -> bool {
+        let module = compile_source(src, "root_frame.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_eq!(engine.compiled_count, engine.total_count);
+        let proto = module
+            .functions
+            .iter()
+            .find(|proto| module.strings[proto.name_str as usize] == name)
+            .unwrap();
+        codegen::needs_root_frame(&module, proto)
+    }
+
     #[test]
     fn native_frames_are_gc_roots() {
         // `vmOnly` uses `arguments`, so the VM runs it and collects garbage
@@ -733,6 +745,72 @@ mod tests {
         assert!(helper_dispatch_entry(src, "Point"));
         assert!(helper_dispatch_entry(src, "add"));
         assert!(!helper_dispatch_entry(src, "churn"));
+        assert!(!proto_needs_root_frame(src, "Point"));
+        assert!(proto_needs_root_frame(src, "add"));
+
+        let need = proto_needs_root_frame("function f(a,b,c){return{a,b,c}}", "f");
+        assert!(!need);
+
+        let need = proto_needs_root_frame("function f(a){return{get x(){return 1},x:a}}", "f");
+        assert!(!need);
+
+        // Leaf constructor with elided RootFrame under eager GC, including a prototype setter that triggers GC.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcNow() { return [arguments.length, {}]; }\nfunction Point(x, y) { this.x = x; this.y = y; }\nObject.defineProperty(Point.prototype, 'x', { set(v) { gcNow(); this._x = v; }, get() { return this._x; }, configurable: true });\nfunction main() { const p = new Point({ a: 11 }, { b: 31 }); return p.x.a + p.y.b; }\nmain();",
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // Leaf constructor + method call loop with heap-allocated string/object args under eager GC.
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const d = new Point(3, 4); for (let i = 0; i < 30; i++) p = p.add(d); return p.x + p.y; }\nrun();",
+            1,
+        );
+        assert_eq!(out, "213");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // Fast-shape DefineOwnProp object literals with string concat and mid-literal GC.
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function label(i) { return 'item' + i; }\nconst makeLabel = label;\nfunction records(n) { const out = []; for (let i = 0; i < n; i++) out.push({ id: i, name: makeLabel(i), score: i * 1.5 }); return out[n - 1].id + ':' + out[n - 1].name + ':' + out[n - 1].score; }\nrecords(120);",
+            1,
+        );
+        assert_eq!(out, "119:item119:178.5");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // DefineOwnProp on an accessor-replaced object literal under eager GC.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcNow() { return [arguments.length, {}]; }\nfunction build() { const acc = { get x() { return 1; }, x: (gcNow(), 40), y: 2 }; return acc.x + acc.y; }\nbuild();",
+        );
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // DefineOwnProp on a dictionary-mode object literal under eager GC.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function gcNow() { return [arguments.length, {}]; }\nfunction build() { const dict = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: 15, p16: 16, p17: 17, p18: 18, p19: 19, p20: 20, p21: 21, p22: 22, p23: 23, p24: 24, p25: 25, p26: 26, p27: 27, p28: 28, p29: 29, p30: 30, p31: 31, p32: (gcNow(), 32) }; return dict.p32; }\nbuild();",
+        );
+        assert_eq!(out, "32");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // sje_rt_add with both primitive string concat and valueOf() object allocating/triggering GC.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function run() { const keep = { tag: 'ok' }; const arr = [10, 20]; const obj = { valueOf() { const tmp = []; for (let i = 0; i < 64; i++) tmp.push({ k: i }); return eval('12'); } }; const s = 'n=' + (obj + arr[0]) + ':' + keep.tag + ':' + arr[1]; return s; }\nrun();",
+        );
+        assert_eq!(out, "n=22:ok:20");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        // NewObject and NewArray slab growth keeps fast_objects_ptr and fast_arrays_ptr refreshed.
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function grow() { const objs = []; const arrs = []; for (let i = 0; i < 200; i++) { objs.push({ v: i }); arrs.push([i, i + 1]); } return objs[199].v + arrs[199][1]; }\ngrow();",
+            64,
+        );
+        assert_eq!(out, "399");
+        assert!(native_roots_unlinked(&mut heap));
     }
 
     #[test]

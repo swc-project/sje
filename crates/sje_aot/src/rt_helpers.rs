@@ -256,7 +256,9 @@ unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         let res = heap.add_checked(vm, va, vb);
-        (*ctx).refresh_views();
+        if va.is_object_like() || vb.is_object_like() {
+            (*ctx).refresh_views();
+        }
         (*ctx).finish(res)
     }
 }
@@ -502,20 +504,26 @@ unsafe extern "C" fn sje_rt_dec(ctx: *mut AotContext, a: u64) -> u64 {
 
 unsafe extern "C" fn sje_rt_to_number(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
+        let val = v(a);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.to_number_checked(vm, v(a)).map(JsValue::from_number);
-        (*ctx).refresh_views();
+        let res = heap.to_number_checked(vm, val).map(JsValue::from_number);
+        if val.is_object_like() {
+            (*ctx).refresh_views();
+        }
         (*ctx).finish(res)
     }
 }
 
 unsafe extern "C" fn sje_rt_to_string(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
+        let val = v(a);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.to_string_checked(vm, v(a)).map(JsValue::from_str_id);
-        (*ctx).refresh_views();
+        let res = heap.to_string_checked(vm, val).map(JsValue::from_str_id);
+        if val.is_object_like() {
+            (*ctx).refresh_views();
+        }
         (*ctx).finish(res)
     }
 }
@@ -600,8 +608,9 @@ unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val:
 
 unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     unsafe {
-        let id = (*ctx).heap().alloc_object_with_capacity(cap as usize);
-        (*ctx).refresh_views();
+        let heap = (*ctx).heap();
+        let id = heap.alloc_object_with_capacity(cap as usize);
+        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
         JsValue::from_obj_id(id).raw_bits()
     }
 }
@@ -609,8 +618,9 @@ unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
 unsafe extern "C" fn sje_rt_new_array(ctx: *mut AotContext, ptr: *const u64, count: u32) -> u64 {
     unsafe {
         let elems = args_slice(ptr, count).to_vec();
-        let id = (*ctx).heap().alloc_array(elems);
-        (*ctx).refresh_views();
+        let heap = (*ctx).heap();
+        let id = heap.alloc_array(elems);
+        (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
         JsValue::from_arr_id(id).raw_bits()
     }
 }
@@ -846,7 +856,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
             Vec::new()
         };
         let id = heap.alloc_array(keys);
-        (*ctx).refresh_views();
+        (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
         JsValue::from_arr_id(id).raw_bits()
     }
 }
