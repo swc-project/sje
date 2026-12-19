@@ -1929,7 +1929,7 @@ impl Heap {
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
-                        if !arr.length_writable {
+                        if !arr.length_writable || !arr.extensible {
                             return Ok(());
                         }
                         self.resize_array_elements(aid, idx.saturating_add(1))?;

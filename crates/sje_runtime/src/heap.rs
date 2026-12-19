@@ -1163,6 +1163,12 @@ impl JsObject {
     }
 }
 
+/// The largest length that the dense storage of one array can hold.
+///
+/// Arrays store every index up to their length, so a length near `u32::MAX`
+/// would fill many gigabytes. V8 limits its dense element storage similarly.
+pub const MAX_DENSE_ARRAY_LENGTH: usize = 1 << 27;
+
 /// Heap-allocated dense JavaScript array.
 #[derive(Clone, Debug)]
 pub struct JsArray {
@@ -1170,6 +1176,9 @@ pub struct JsArray {
     pub extra_props: Option<ObjId>,
     pub length_writable: bool,
     pub frozen: bool,
+    /// Whether new elements can be added. A non-extensible array always has
+    /// non-extensible `extra_props`, which rejects new non-index properties.
+    pub extensible: bool,
 }
 
 impl JsArray {
@@ -1180,6 +1189,7 @@ impl JsArray {
             extra_props: None,
             length_writable: true,
             frozen: false,
+            extensible: true,
         }
     }
 }
@@ -3012,8 +3022,15 @@ impl Heap {
     }
 
     /// Resizes the backing storage after the caller has checked array attributes.
+    ///
+    /// Throws a `RangeError` when `len` exceeds [`MAX_DENSE_ARRAY_LENGTH`].
     #[inline]
     pub fn resize_array_elements(&mut self, id: ArrId, len: usize) -> JsResult<()> {
+        if len > MAX_DENSE_ARRAY_LENGTH {
+            return Err(crate::error::JsError::range_error(
+                "Cannot allocate array storage",
+            ));
+        }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
         self.get_array_mut(id)
             .elements
@@ -3928,7 +3945,13 @@ impl Heap {
                 && let Some(idx) =
                     crate::proxy_reflect::parse_canonical_array_index(self.get_str(s))
             {
-                let elems = &mut self.get_array_mut(aid).elements;
+                let arr = self.get_array_mut(aid);
+                if idx >= arr.elements.len() && !arr.extensible {
+                    return Err(crate::error::JsError::type_error(
+                        "Cannot add property, object is not extensible",
+                    ));
+                }
+                let elems = &mut arr.elements;
                 if idx >= elems.len() {
                     elems.resize(idx + 1, JsValue::UNDEFINED);
                 }
@@ -4289,9 +4312,25 @@ impl Heap {
         let arr = self.get_array_mut(arr_id);
         arr.frozen = true;
         arr.length_writable = false;
+        arr.extensible = false;
         if let Some(extra) = self.get_array(arr_id).extra_props {
             self.object_freeze(extra);
         }
+        self.sync_array_view(arr_id);
+    }
+
+    /// Makes `arr_id` non-extensible (`Object.preventExtensions` on an array).
+    pub fn array_prevent_extensions(&mut self, arr_id: ArrId) {
+        let extra = match self.get_array(arr_id).extra_props {
+            Some(extra) => extra,
+            None => {
+                let extra = self.alloc_object();
+                self.get_array_mut(arr_id).extra_props = Some(extra);
+                extra
+            }
+        };
+        self.object_prevent_extensions(extra);
+        self.get_array_mut(arr_id).extensible = false;
         self.sync_array_view(arr_id);
     }
 

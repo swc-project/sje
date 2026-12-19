@@ -646,6 +646,36 @@ mod tests {
     }
 
     #[test]
+    fn define_property_on_any_object() {
+        let out =
+            run_js("let a = [1]; Object.defineProperty(a, '0', { get() { return 2; } }); a[0];");
+        assert_eq!(out, "2");
+
+        let out = run_js("let m = new Map(); Object.defineProperty(m, 'x', { value: 1 }); m.x;");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("let f = function () {}; Object.defineProperties(f, { x: { value: 1 } }); f.x;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let a = []; Object.defineProperties(a, [{ value: 1, enumerable: true }]); [a.length, a[0]].join()",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "let log = []; let desc = new Proxy({}, { has(t, k) { log.push(k); return false; } }); Object.defineProperty({}, 'x', desc); log.join();",
+        );
+        assert_eq!(out, "enumerable,configurable,value,writable,get,set");
+
+        let out = run_js_err_name("Object.defineProperties({}, 'a');");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.defineProperty([], 'length', { get() {} });");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn bigint_symbols_and_property_descriptors() {
         assert_eq!(
             run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),
@@ -1720,6 +1750,22 @@ mod tests {
         );
         assert_eq!(out, "7:false");
         assert!(gcs > 0);
+    }
+
+    #[test]
+    fn map_entries_from_iterable() {
+        let out = run_js(
+            "let closed = 0; let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Map(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "let closed = 0; let entry = { get 0() { throw 1; } }; let it = { [Symbol.iterator]() { return { next() { return { value: entry, done: false }; }, return() { closed++; return {}; } }; } }; try { new WeakMap(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("[...new Map([[1, 'a'], [1, 'b'], [2, 'c']])].join();");
+        assert_eq!(out, "1,b,2,c");
     }
 
     #[test]
@@ -5019,6 +5065,23 @@ mod tests {
     }
 
     #[test]
+    fn array_extensibility() {
+        let out = run_js(
+            "let a = [1]; Object.preventExtensions(a); a[1] = 2; a.x = 3; a[0] = 4; [Object.isExtensible(a), a.length, a[0], a.x].join()",
+        );
+        assert_eq!(out, "false,1,4,");
+
+        let out = run_js(
+            "let a = [1]; Reflect.preventExtensions(a); [Reflect.isExtensible(a), Reflect.defineProperty(a, '1', { value: 2 }), Reflect.defineProperty(a, 'x', { value: 3 })].join()",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out =
+            run_js_err_name("'use strict'; let a = []; Object.preventExtensions(a); a.push(1);");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn array_property_keys() {
         let out = run_js("let a = [1, 2]; a['01'] = 3; [a[1], a['01'], a.length].join()");
         assert_eq!(out, "2,3,2");
@@ -5040,6 +5103,9 @@ mod tests {
             "let a = []; a['9007199254740990'] = 7; [a.length, a['9007199254740990']].join()",
         );
         assert_eq!(out, "0,7");
+
+        let out = run_js_err_name("let a = []; a[2 ** 31] = 1;");
+        assert_eq!(out, "RangeError");
     }
 
     #[test]

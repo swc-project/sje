@@ -2858,6 +2858,18 @@ mod tests {
         assert_eq!(vm, "2,5,undefined");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both(
+            "function f(a, i) { return a[i]; }\nconst a = [1]; Object.defineProperty(a, 'x', { value: 0 }); Object.defineProperty(a, '0', { get() { return 2; } });\nf(a, 0);",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(a, i) { return a[i]; }\nconst a = [1]; a.x = 0; Object.defineProperty(a, '0', { get() { return 3; } });\nf(a, 0);",
+        );
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
+
         let (is_err, output) = run_aot_native_err(
             "function f(a) { for (let i = 0; i < 1; i++) a.push(3); return a.length; }\nconst a = [1, 2]; Reflect.defineProperty(a, 'length', { writable: false });\nf(a); console.log('after');",
         );
