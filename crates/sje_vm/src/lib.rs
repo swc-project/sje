@@ -5494,6 +5494,12 @@ mod tests {
         );
         assert_eq!(out, "true,false,true");
 
+        let out = run_esm(
+            "import * as ns from './m.mjs'; Object.preventExtensions(ns); export default [Object.isExtensible(ns), Reflect.defineProperty(ns, 'extra', { value: 1 }), 'extra' in ns].join();",
+            &[("m.mjs", "export const a = 1;")],
+        );
+        assert_eq!(out, "false,false,false");
+
         let out = run_js_err_name("Object.freeze(new Uint8Array(1));");
         assert_eq!(out, "TypeError");
 

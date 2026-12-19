@@ -1505,7 +1505,9 @@ impl Heap {
                 Some(ExoticObject::Proxy(_)) => {
                     return self.proxy_prevent_extensions(invoker, oid);
                 }
-                Some(ExoticObject::ModuleNamespace(_)) => return Ok(true),
+                // A namespace is always non-extensible; set the flag on its backing
+                // object too so that ordinary property definitions reject new keys.
+                Some(ExoticObject::ModuleNamespace(_)) => {}
                 // A TypedArray whose length can change cannot become non-extensible
                 // (`IsTypedArrayFixedLength`).
                 Some(ExoticObject::TypedArray(ta)) => {
