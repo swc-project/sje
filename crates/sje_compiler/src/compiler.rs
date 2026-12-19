@@ -1012,6 +1012,18 @@ enum FnName<'a> {
     Key { reg: u16, prefix: u16 },
 }
 
+/// Property part of a member assignment target whose reference was evaluated before the
+/// value to store.
+#[derive(Clone, Copy, Debug)]
+enum MemberTargetKey<'a> {
+    /// A private name `#name`.
+    Private(&'a str),
+    /// A property name known at compile time, as an interned string id.
+    Static(u32),
+    /// A computed property key value held in a register.
+    Computed(u16),
+}
+
 #[derive(Clone, Copy, Debug)]
 enum VarStorage {
     /// Stored directly in a flat register of the current function.
@@ -3607,6 +3619,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
             // Destructuring binding pattern
             let save = self.cur().next_reg;
+            let locals_before = self.cur().locals.len();
             let val_reg = self.cur_mut().alloc_reg();
             if let Some(expr) = init {
                 self.compile_expr_into(expr, val_reg)?;
@@ -3620,7 +3633,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 true,
                 kind == VariableKind::Var,
             )?;
-            self.cur_mut().next_reg = save;
+            // Keep the registers when the pattern declared new locals, for example in a
+            // `for (let { a } = o; ...)` head, where the bindings are not hoisted.
+            if self.cur().locals.len() == locals_before {
+                self.cur_mut().next_reg = save;
+            }
         }
         Ok(())
     }
@@ -3712,7 +3729,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     declare,
                     is_var,
                 )?;
-                self.cur_mut().next_reg = save;
+                // Registers that the target allocated for new local bindings must stay
+                // reserved.
+                if !declare {
+                    self.cur_mut().next_reg = save;
+                }
                 Ok(())
             }
             BindingPatternData::ArrayPattern(arr_pat) => {
@@ -3807,21 +3828,53 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             BindingPatternData::ObjectPattern(obj_pat) => {
+                // RequireObjectCoercible(value).
+                let coercible = self.cur_mut().emit(Instr::JumpIfNotNullish {
+                    val: val_reg,
+                    target: 0,
+                });
+                let msg = self.intern_str("Cannot destructure 'undefined' or 'null'.");
+                self.cur_mut().emit(Instr::ThrowTypeError { msg });
+                let after_check = self.cur().current_pc();
+                self.cur_mut().patch_jump(coercible, after_check);
+                let save_outer = self.cur().next_reg;
+                let rest = obj_pat.rest(self.ast);
+                // With a rest element, collect the property keys that the pattern reads so
+                // that the rest object excludes them.
+                let excluded_reg = if rest.is_some() {
+                    let reg = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::NewArray {
+                        dst: reg,
+                        start: 0,
+                        count: 0,
+                    });
+                    Some(reg)
+                } else {
+                    None
+                };
                 for id in obj_pat.properties(self.ast).iter() {
                     let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
                     let item_reg = self.cur_mut().alloc_reg();
-                    if prop.computed(self.ast) {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
-                        self.cur_mut().emit(Instr::GetElem {
-                            dst: item_reg,
-                            obj: val_reg,
-                            key: key_reg,
-                        });
-                    } else if let Some(key_str) = self.static_property_key_name(prop.key(self.ast))
-                    {
+                    let static_key = if prop.computed(self.ast) {
+                        None
+                    } else {
+                        self.static_property_key_name(prop.key(self.ast))
+                    };
+                    if let Some(key_str) = static_key {
                         let key_id = self.intern_cow(key_str);
+                        if let Some(excluded) = excluded_reg {
+                            let key_reg = self.cur_mut().alloc_reg();
+                            let cid = self.add_const(ConstValue::Str(key_id));
+                            self.cur_mut().emit(Instr::LoadConst {
+                                dst: key_reg,
+                                idx: cid,
+                            });
+                            self.cur_mut().emit(Instr::ArrayPush {
+                                arr: excluded,
+                                val: key_reg,
+                            });
+                        }
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: item_reg,
@@ -3832,6 +3885,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
+                        if let Some(excluded) = excluded_reg {
+                            // Convert the key once, so the rest object excludes the same key
+                            // that the property read used.
+                            self.cur_mut().emit(Instr::ToPropKey {
+                                dst: key_reg,
+                                src: key_reg,
+                            });
+                            self.cur_mut().emit(Instr::ArrayPush {
+                                arr: excluded,
+                                val: key_reg,
+                            });
+                        }
                         self.cur_mut().emit(Instr::GetElem {
                             dst: item_reg,
                             obj: val_reg,
@@ -3845,7 +3910,50 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         declare,
                         is_var,
                     )?;
-                    self.cur_mut().next_reg = save;
+                    // Registers that the nested pattern allocated for new local bindings
+                    // must stay reserved.
+                    if !declare {
+                        self.cur_mut().next_reg = save;
+                    }
+                }
+                if let (Some(rest), Some(excluded)) = (rest, excluded_reg) {
+                    let target = rest.argument(self.ast);
+                    // ECMA-262 RestDestructuringAssignmentEvaluation evaluates a member
+                    // target reference before it copies the properties.
+                    let member_target = if declare {
+                        None
+                    } else {
+                        self.member_assignment_target(target)
+                    };
+                    if let Some(mem) = member_target {
+                        let obj_reg = self.cur_mut().alloc_reg();
+                        self.compile_expr_into(mem.object(self.ast), obj_reg)?;
+                        let key = self.compile_member_target_key(mem)?;
+                        let rest_reg = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::ObjectRest {
+                            dst: rest_reg,
+                            src: val_reg,
+                            excluded,
+                        });
+                        self.emit_member_store(obj_reg, key, rest_reg)?;
+                    } else {
+                        let rest_reg = self.cur_mut().alloc_reg();
+                        self.cur_mut().emit(Instr::ObjectRest {
+                            dst: rest_reg,
+                            src: val_reg,
+                            excluded,
+                        });
+                        self.bind_pattern_with_kind(
+                            target,
+                            rest_reg,
+                            is_global_top,
+                            declare,
+                            is_var,
+                        )?;
+                    }
+                }
+                if !declare {
+                    self.cur_mut().next_reg = save_outer;
                 }
                 Ok(())
             }
@@ -6544,30 +6652,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
                 let obj_reg = self.compile_operand(mem.object(self.ast))?;
-                if !mem.computed(self.ast)
-                    && let Some(pname) = self.private_key_name(mem.property(self.ast))
-                {
-                    self.emit_set_private(obj_reg, pname, val_reg)?;
-                } else if !mem.computed(self.ast)
-                    && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(key_name);
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::SetProp {
-                        obj: obj_reg,
-                        key: key_id,
-                        val: val_reg,
-                        ic,
-                    });
-                } else {
-                    let key_reg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
-                    self.cur_mut().emit(Instr::SetElem {
-                        obj: obj_reg,
-                        key: key_reg,
-                        val: val_reg,
-                    });
-                }
+                let key = self.compile_member_target_key(mem)?;
+                self.emit_member_store(obj_reg, key, val_reg)?;
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -6575,6 +6661,74 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 message: "Unsupported assignment target".to_owned(),
             }),
         }
+    }
+
+    /// Evaluates the property part of the member assignment target `mem`. A computed key is
+    /// evaluated into a newly allocated register.
+    fn compile_member_target_key(
+        &mut self,
+        mem: MemberExpression<B>,
+    ) -> Result<MemberTargetKey<'a>, CompileError> {
+        if !mem.computed(self.ast)
+            && let Some(pname) = self.private_key_name(mem.property(self.ast))
+        {
+            Ok(MemberTargetKey::Private(pname))
+        } else if !mem.computed(self.ast)
+            && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
+        {
+            Ok(MemberTargetKey::Static(self.intern_cow(key_name)))
+        } else {
+            let key_reg = self.cur_mut().alloc_reg();
+            self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+            Ok(MemberTargetKey::Computed(key_reg))
+        }
+    }
+
+    /// Stores `val_reg` to the property `key` of the object in `obj_reg`.
+    fn emit_member_store(
+        &mut self,
+        obj_reg: u16,
+        key: MemberTargetKey<'a>,
+        val_reg: u16,
+    ) -> Result<(), CompileError> {
+        match key {
+            MemberTargetKey::Private(pname) => self.emit_set_private(obj_reg, pname, val_reg)?,
+            MemberTargetKey::Static(key_id) => {
+                let ic = self.cur_mut().alloc_ic();
+                self.cur_mut().emit(Instr::SetProp {
+                    obj: obj_reg,
+                    key: key_id,
+                    val: val_reg,
+                    ic,
+                });
+            }
+            MemberTargetKey::Computed(key_reg) => {
+                self.cur_mut().emit(Instr::SetElem {
+                    obj: obj_reg,
+                    key: key_reg,
+                    val: val_reg,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the member expression of a destructuring assignment target whose reference
+    /// ECMA-262 evaluates before the value to assign. A `super` member is not returned.
+    fn member_assignment_target(&self, pat: BindingPattern<B>) -> Option<MemberExpression<B>> {
+        let BindingPatternData::SimpleAssignmentTarget(target) = self.ast.binding_pattern_data(pat)
+        else {
+            return None;
+        };
+        let SimpleAssignmentTargetData::MemberExpression(mem) =
+            self.ast.simple_assignment_target_data(target)
+        else {
+            return None;
+        };
+        if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
+            return None;
+        }
+        Some(mem)
     }
 
     fn compile_member_get(

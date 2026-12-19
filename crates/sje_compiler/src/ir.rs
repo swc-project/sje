@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=118`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=119`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -349,6 +349,14 @@ pub enum Instr {
         obj: u16,
         src: u16,
     } = 57,
+    /// Creates the rest object of an object destructuring pattern in `dst`: a new ordinary
+    /// object with ECMA-262 `CopyDataProperties(dst, src, excluded)`, where `excluded` holds
+    /// an array of the property keys that the pattern already read.
+    ObjectRest {
+        dst: u16,
+        src: u16,
+        excluded: u16,
+    } = 118,
     GetProp {
         dst: u16,
         obj: u16,
@@ -543,7 +551,7 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
         ctx: u32,
-    } = 118,
+    } = 119,
     CallMethod {
         dst: u16,
         obj: u16,

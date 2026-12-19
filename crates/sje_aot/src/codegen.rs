@@ -433,6 +433,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
+            | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
@@ -7297,6 +7298,7 @@ fn lower_function(
             | Instr::SetWithVar { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
+            | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }

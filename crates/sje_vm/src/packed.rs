@@ -1472,6 +1472,11 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             suppressed: rhs,
             ..
         }
+        | Instr::ObjectRest {
+            src: lhs,
+            excluded: rhs,
+            ..
+        }
         | Instr::SetFunctionName {
             func: lhs,
             key: rhs,
@@ -1625,6 +1630,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetPrivate { dst, .. }
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
+        | Instr::ObjectRest { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
         | Instr::DirectEval { dst, .. }
@@ -1926,6 +1932,11 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             suppressed: rhs,
             ..
         }
+        | Instr::ObjectRest {
+            src: lhs,
+            excluded: rhs,
+            ..
+        }
         | Instr::SetFunctionName {
             func: lhs,
             key: rhs,
@@ -2096,6 +2107,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetPrivate { dst, .. }
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
+        | Instr::ObjectRest { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
         | Instr::DirectEval { dst, .. }

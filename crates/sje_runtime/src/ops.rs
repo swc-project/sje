@@ -1325,6 +1325,84 @@ impl Heap {
         res
     }
 
+    /// Copies own enumerable properties from `src_val` onto the new ordinary object
+    /// `dst_oid` per ECMA-262 `CopyDataProperties(dst, src, excluded)`, skipping the
+    /// keys in `excluded`.
+    ///
+    /// This creates the rest object of an object destructuring pattern. Unlike
+    /// [`Heap::copy_data_properties`], it also reads proxies, arrays, functions, and
+    /// strings, and it never reads an excluded property.
+    pub fn copy_data_properties_excluding(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        dst_oid: ObjId,
+        src_val: JsValue,
+        excluded: &[PropKey],
+    ) -> JsResult<()> {
+        if src_val.is_nullish() {
+            return Ok(());
+        }
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(JsValue::from_obj_id(dst_oid));
+        self.push_temp_root(src_val);
+        let res = (|| -> JsResult<()> {
+            let plain_oid = src_val.as_obj_id().filter(|&oid| !self.is_proxy_obj(oid));
+            let keys = if let Some(oid) = src_val.as_obj_id()
+                && self.is_proxy_obj(oid)
+            {
+                self.proxy_own_keys(invoker, oid)?
+            } else if src_val.is_string() {
+                let len = self.get_property_invoker(invoker, src_val, self.well_known.length)?;
+                let len = self.to_number(len) as usize;
+                (0..len)
+                    .map(|i| PropKey::Str(self.intern(&i.to_string())))
+                    .collect()
+            } else {
+                self.ordinary_own_keys(src_val)?
+            };
+            for &key in &keys {
+                self.push_temp_root(match key {
+                    PropKey::Str(s) => JsValue::from_str_id(s),
+                    PropKey::Sym(s) => JsValue::from_sym_id(s),
+                });
+            }
+            let k_enum = self.intern("enumerable");
+            for key in keys {
+                if excluded.contains(&key) {
+                    continue;
+                }
+                let enumerable = if let Some(oid) = plain_oid {
+                    self.get_own_prop_attrs(oid, key)
+                        .is_some_and(|a| a.enumerable)
+                } else if src_val.is_string() {
+                    // Only the index keys are listed; they are enumerable.
+                    true
+                } else {
+                    let desc = self.get_own_property_descriptor_val(invoker, src_val, key)?;
+                    if desc.is_undefined() {
+                        false
+                    } else {
+                        let is_enum = self.get_property_invoker(invoker, desc, k_enum)?;
+                        self.to_boolean(is_enum)
+                    }
+                };
+                if !enumerable {
+                    continue;
+                }
+                let v = self.get_prop_key_invoker(invoker, src_val, key)?;
+                match key {
+                    PropKey::Str(s) => self.set_object_prop(dst_oid, s, v),
+                    PropKey::Sym(s) => {
+                        self.set_object_symbol_prop(dst_oid, s, v);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
     /// Unified property read for string or symbol keys with accessor getter support.
     pub fn get_prop_key_invoker(
         &mut self,
@@ -1597,12 +1675,8 @@ impl Heap {
                 let proto = self.closure_prototype(fid);
                 return Ok(JsValue::from_obj_id(proto));
             }
-            if key == self.well_known.name && self.get_closure(fid).name_slot == FnNameSlot::Builtin
-            {
-                return Ok(JsValue::from_str_id(self.get_closure(fid).name));
-            }
-            if key == self.well_known.length {
-                return Ok(JsValue::from_i32(self.get_closure(fid).arity as i32));
+            if self.is_builtin_fn_prop(target, key) {
+                return Ok(self.builtin_fn_prop_value(target, key));
             }
             if let Some(extra) = self.get_closure(fid).extra_props
                 && self.has_own_object_prop(extra, key)
@@ -1627,11 +1701,8 @@ impl Heap {
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
-            if key == self.well_known.name && self.native_fn(nid).name_slot == FnNameSlot::Builtin {
-                return Ok(JsValue::from_str_id(self.native_fn(nid).name));
-            }
-            if key == self.well_known.length {
-                return Ok(JsValue::from_i32(self.native_fn(nid).arity as i32));
+            if self.is_builtin_fn_prop(target, key) {
+                return Ok(self.builtin_fn_prop_value(target, key));
             }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -1929,7 +2000,7 @@ impl Heap {
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
                     if grew {
-                        if !arr.length_writable {
+                        if !arr.length_writable || !arr.extensible {
                             return Ok(());
                         }
                         self.resize_array_elements(aid, idx.saturating_add(1))?;
@@ -1974,7 +2045,7 @@ impl Heap {
                 return Ok(());
             }
             if let PropKey::Str(key) = pkey
-                && self.is_builtin_fn_name(target, key)
+                && self.is_builtin_fn_prop(target, key)
             {
                 return Ok(());
             }
@@ -2031,7 +2102,7 @@ impl Heap {
 
         if let Some(nid) = target.as_native_fn_id() {
             if let PropKey::Str(key) = pkey
-                && self.is_builtin_fn_name(target, key)
+                && self.is_builtin_fn_prop(target, key)
             {
                 return Ok(());
             }
@@ -2514,9 +2585,9 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
-            if key_id == self.well_known.name {
-                if self.is_builtin_fn_name(target, key_id) {
-                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+            if self.fn_prop_slot(target, key_id).is_some() {
+                if self.is_builtin_fn_prop(target, key_id) {
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                     return true;
                 }
                 let deleted = self
@@ -2524,7 +2595,7 @@ impl Heap {
                     .extra_props
                     .is_none_or(|extra| self.delete_object_prop(extra, key_id));
                 if deleted {
-                    self.get_closure_mut(fid).name_slot = FnNameSlot::Removed;
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                 }
                 return deleted;
             }
@@ -2534,9 +2605,9 @@ impl Heap {
             return true;
         }
         if let Some(nid) = target.as_native_fn_id() {
-            if key_id == self.well_known.name {
-                if self.is_builtin_fn_name(target, key_id) {
-                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+            if self.fn_prop_slot(target, key_id).is_some() {
+                if self.is_builtin_fn_prop(target, key_id) {
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                     return true;
                 }
                 let deleted = self
@@ -2544,7 +2615,7 @@ impl Heap {
                     .extra_props
                     .is_none_or(|extra| self.delete_object_prop(extra, key_id));
                 if deleted {
-                    self.native_fn_mut(nid).name_slot = FnNameSlot::Removed;
+                    self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
                 }
                 return deleted;
             }

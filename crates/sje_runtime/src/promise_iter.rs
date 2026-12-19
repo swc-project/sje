@@ -12,6 +12,11 @@ use crate::{
     heap::{Heap, IteratorKindNextFns, JsInvoker, NativeFn, PropKey, PropKind},
 };
 
+/// Adds one key and value entry to a collection for
+/// [`Heap::add_entries_from_iterable`].
+pub type AddEntry<'a> =
+    dyn FnMut(&mut Heap, &mut dyn JsInvoker, JsValue, JsValue) -> JsResult<()> + 'a;
+
 pub use crate::exotic::IteratorRecord;
 
 /// Creates an `{ value, done }` IteratorResult object.
@@ -1086,6 +1091,58 @@ impl Heap {
         }
         let _ = self.iterator_close(invoker, iter);
         self.truncate_temp_roots(root_mark);
+    }
+
+    /// Reads the key and value of each entry of `iterable` and passes them to `add`,
+    /// one entry at a time, per ECMA-262 `AddEntriesFromIterable`.
+    ///
+    /// Closes the iterator when an entry is not an object, reading an entry
+    /// throws, or `add` throws.
+    pub fn add_entries_from_iterable(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        iterable: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        let record = self.get_iterator_record(invoker, iterable, false)?;
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(record.iterator);
+        if let Some(next) = record.next_method {
+            self.push_temp_root(next);
+        }
+        let res = loop {
+            let item = match self.iterator_record_step(invoker, record) {
+                Ok((_, true)) => break Ok(()),
+                Ok((item, false)) => item,
+                Err(e) => break Err(e),
+            };
+            let entry_mark = self.temp_roots_mark();
+            self.push_temp_root(item);
+            let added = self.add_entry(invoker, item, add);
+            self.truncate_temp_roots(entry_mark);
+            if let Err(e) = added {
+                self.iterator_close_on_error(invoker, record.iterator, &e);
+                break Err(e);
+            }
+        };
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    fn add_entry(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        item: JsValue,
+        add: &mut AddEntry<'_>,
+    ) -> JsResult<()> {
+        if !item.is_object_like() {
+            return Err(JsError::type_error("Iterator value is not an entry object"));
+        }
+        let k = self.get_element_invoker(invoker, item, JsValue::from_i32(0))?;
+        self.push_temp_root(k);
+        let v = self.get_element_invoker(invoker, item, JsValue::from_i32(1))?;
+        self.push_temp_root(v);
+        add(self, invoker, k, v)
     }
 
     /// Collects all items from any ECMAScript iterable into a `Vec<JsValue>`.
