@@ -375,6 +375,11 @@ mod tests {
         assert_eq!(out, "g,1");
 
         let out = run_js(
+            "class C { static get name() { return 'g'; } static set x(v) {} }\n[Object.getOwnPropertyDescriptor(C, 'name').enumerable, C.propertyIsEnumerable('x')].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js(
             "const k = Object.keys; const ok = delete k.name; [ok, k.hasOwnProperty('name'), JSON.stringify(k.name)].join(',');",
         );
         assert_eq!(out, r#"true,false,"""#);

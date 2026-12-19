@@ -589,7 +589,9 @@ impl Heap {
                 id
             }
         };
-        self.object_define_accessor(extra, key, func, is_setter);
+        // Only a class body defines accessors on a function, and class members are
+        // not enumerable.
+        self.object_define_accessor_with_enumerable(extra, key, func, is_setter, false);
     }
 
     fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {

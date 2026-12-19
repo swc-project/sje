@@ -3598,6 +3598,19 @@ impl Heap {
         func: JsValue,
         is_setter: bool,
     ) {
+        self.object_define_accessor_with_enumerable(obj_id, key, func, is_setter, true);
+    }
+
+    /// Defines or updates a getter or setter accessor on `obj_id` with the given
+    /// `enumerable` attribute. A class `static` accessor uses `enumerable: false`.
+    pub(crate) fn object_define_accessor_with_enumerable(
+        &mut self,
+        obj_id: ObjId,
+        key: PropKey,
+        func: JsValue,
+        is_setter: bool,
+        enumerable: bool,
+    ) {
         let existing = self
             .get_object(obj_id)
             .attrs()
@@ -3617,7 +3630,7 @@ impl Heap {
         self.force_set_own_raw_value(obj_id, key, JsValue::UNDEFINED);
         let new_attrs = PropAttrs {
             kind: PropKind::Accessor { get, set },
-            enumerable: true,
+            enumerable,
             configurable: true,
         };
         self.get_object_mut(obj_id)
