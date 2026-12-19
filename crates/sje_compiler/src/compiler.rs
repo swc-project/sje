@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use swc_next_allocator::{Allocator, Idx, vec::ArenaVec};
+use swc_next_allocator::{Allocator, Idx};
 use swc_next_ecma_ast::*;
 use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
 use swc_next_ecma_semantic::{
@@ -33,6 +33,45 @@ impl std::fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// Internal compilation failure inside `ModuleCompiler`.
+///
+/// Boxing `CompileError` keeps `Result<T, CompileFailure>` to 16 bytes so hot
+/// compilation paths return in registers, while `Bail` and `NeedCaptureScan`
+/// drive single-pass fast-path fallback and lazy per-function capture scanning.
+enum CompileFailure {
+    /// Bail out of the single-pass fast path and retry with full semantic analysis.
+    Bail,
+    /// A nested function was encountered inside `fn_stack[1]` before capture
+    /// analysis ran on that function; unwind to `fn_stack[1]`, scan captures,
+    /// and recompile that function once.
+    NeedCaptureScan,
+    /// Hard compilation error.
+    Error(Box<CompileError>),
+}
+
+impl CompileFailure {
+    #[cold]
+    #[inline(never)]
+    fn error(message: impl Into<String>) -> Self {
+        Self::Error(Box::new(CompileError {
+            message: message.into(),
+        }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_error(self) -> CompileError {
+        match self {
+            Self::Error(e) => *e,
+            Self::Bail | Self::NeedCaptureScan => {
+                unreachable!("fast-path bail signal cannot escape full semantic compilation")
+            }
+        }
+    }
+}
+
+type CompileResult<T = ()> = Result<T, CompileFailure>;
 
 /// Parses, semantically checks, compiles, and optimizes JavaScript script source code
 /// into a [`CompiledModule`].
@@ -100,24 +139,155 @@ const STRING_POOL_LINEAR_THRESHOLD: usize = 24;
 /// Maximum entries kept inline before spilling `KnownFunctions` / `ConstGlobals` to hash tables.
 const SMALL_LINEAR_THRESHOLD: usize = 16;
 
+/// Lookup table mapping `NodeKind as u8` to fast-path classification:
+/// - `0`: disallowed construct (fall back to full semantic analysis)
+/// - `1`: allowed non-function node
+/// - `2`: allowed function node (`Function` or `ArrowFunctionExpression`)
+const FAST_NODE_KIND_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    const ALLOWED: &[NodeKind] = &[
+        NodeKind::Program,
+        NodeKind::ThisExpression,
+        NodeKind::StringLiteral,
+        NodeKind::NumericLiteral,
+        NodeKind::BigIntLiteral,
+        NodeKind::BooleanLiteral,
+        NodeKind::NullLiteral,
+        NodeKind::TemplateLiteral,
+        NodeKind::TemplateElement,
+        NodeKind::IdentifierReference,
+        NodeKind::BindingIdentifier,
+        NodeKind::IdentifierName,
+        NodeKind::BinaryExpression,
+        NodeKind::LogicalExpression,
+        NodeKind::ConditionalExpression,
+        NodeKind::UnaryExpression,
+        NodeKind::UpdateExpression,
+        NodeKind::AssignmentExpression,
+        NodeKind::VariableDeclaration,
+        NodeKind::VariableDeclarator,
+        NodeKind::IfStatement,
+        NodeKind::ForStatement,
+        NodeKind::BreakStatement,
+        NodeKind::ContinueStatement,
+        NodeKind::ExpressionStatement,
+        NodeKind::ReturnStatement,
+        NodeKind::ThrowStatement,
+        NodeKind::DebuggerStatement,
+        NodeKind::EmptyStatement,
+        NodeKind::FunctionBody,
+        NodeKind::BlockStatement,
+        NodeKind::WhileStatement,
+        NodeKind::DoWhileStatement,
+        NodeKind::FormalParameters,
+        NodeKind::FormalParameter,
+        NodeKind::ArrayExpression,
+        NodeKind::ObjectExpression,
+        NodeKind::SpreadElement,
+        NodeKind::ObjectProperty,
+        NodeKind::ParenthesizedExpression,
+        NodeKind::SequenceExpression,
+        NodeKind::MemberExpression,
+        NodeKind::CallExpression,
+        NodeKind::ChainExpression,
+        NodeKind::TaggedTemplateExpression,
+        NodeKind::NewExpression,
+    ];
+    let mut i = 0;
+    while i < ALLOWED.len() {
+        lut[ALLOWED[i] as usize] = 1;
+        i += 1;
+    }
+    lut[NodeKind::Function as usize] = 2;
+    lut[NodeKind::ArrowFunctionExpression as usize] = 2;
+    lut
+};
+
+/// Flat O(node_count) prefilter over `ast.node_kinds()`.
+///
+/// Returns `Some(total_fn_count)` when every node kind in the AST is in the
+/// fast-path whitelist, where `total_fn_count` is the count of `Function` and
+/// `ArrowFunctionExpression` nodes. Returns `None` on the first disallowed kind.
+#[inline]
+fn fast_prefilter_script<B>(ast: &Ast<'_, B>) -> Option<usize> {
+    let mut fn_count = 0usize;
+    for &kind in &ast.node_kinds().raw {
+        let tag = FAST_NODE_KIND_LUT[kind as usize];
+        if tag == 0 {
+            return None;
+        }
+        fn_count += (tag >> 1) as usize;
+    }
+    Some(fn_count)
+}
+
 #[derive(Clone, Copy)]
-struct FastBinding<'a> {
+enum FastFnBody<B> {
+    Block(FunctionBody<B>),
+    Expr(Expr<B>),
+}
+
+#[derive(Clone, Copy)]
+struct FastCaptureBinding<'a> {
     name: &'a str,
     decl_node: NodeId,
     fn_depth: u16,
-    scope_depth: u16,
 }
 
-#[derive(Clone, Copy)]
-struct FastTopFn<'a> {
-    name: &'a str,
-    written: bool,
+/// Maximum top-level bindings kept inline in [`FastState`] before spilling.
+const FAST_TOP_BINDINGS_INLINE: usize = 8;
+
+/// Inline state for single-pass fast compilation without `swc_next_ecma_semantic`.
+struct FastState<'a> {
+    /// Whether the script contains any function/arrow nodes beyond top-level
+    /// function declarations. When `false`, zero closures exist anywhere.
+    has_non_top_fns: bool,
+    /// True while recompiling `fn_stack[1]` after targeted capture scanning.
+    in_capture_scanned_fn: bool,
+    /// Number of valid entries in `top_bindings_inline`.
+    top_bindings_len: u8,
+    /// Captured `NodeId`s for the currently compiling `fn_stack[1]` function
+    /// (and functions nested inside it).
+    captured: Vec<NodeId>,
+    /// Top-level binding names (top-level function declarations + top-level
+    /// `let`/`const`) for duplicate detection.
+    top_bindings_inline: [&'a str; FAST_TOP_BINDINGS_INLINE],
+    top_bindings_overflow: Vec<&'a str>,
 }
 
-struct FastAnalysis<'a> {
-    fn_scope_count: usize,
-    captured: ArenaVec<'a, NodeId>,
-    top_fns: ArenaVec<'a, FastTopFn<'a>>,
+impl<'a> FastState<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            has_non_top_fns: false,
+            in_capture_scanned_fn: false,
+            top_bindings_len: 0,
+            captured: Vec::new(),
+            top_bindings_inline: [""; FAST_TOP_BINDINGS_INLINE],
+            top_bindings_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn insert_top_binding(&mut self, name: &'a str) -> CompileResult {
+        let inline_len = usize::from(self.top_bindings_len);
+        let total = inline_len + self.top_bindings_overflow.len();
+        if total >= FAST_ANALYZE_LINEAR_LIMIT {
+            return Err(CompileFailure::Bail);
+        }
+        if self.top_bindings_inline[..inline_len].contains(&name)
+            || self.top_bindings_overflow.contains(&name)
+        {
+            return Err(CompileFailure::Bail);
+        }
+        if inline_len < FAST_TOP_BINDINGS_INLINE {
+            self.top_bindings_inline[inline_len] = name;
+            self.top_bindings_len += 1;
+        } else {
+            self.top_bindings_overflow.push(name);
+        }
+        Ok(())
+    }
 }
 
 thread_local! {
@@ -181,29 +351,24 @@ fn compile_with_source_type(
 
         let is_module = source_type == SourceType::Module;
 
-        // Fast path for clean non-strict JS scripts: single-pass whitelist analyzer
-        // that proves no scope-dependent early syntax errors can occur while
-        // computing captured variables and immutable top-level functions directly.
-        // Direct eval code with call-site early errors needs the full semantic model.
+        // Fast path for clean non-strict JS scripts: flat O(node_count) NodeKind
+        // prefilter followed by single-pass compilation with inline early-error,
+        // binding, and CallKnown checks, plus lazy per-function capture scanning
+        // only when a nested closure is encountered. Direct eval code with
+        // call-site early errors needs the full semantic model.
         let needs_eval_checks = eval_ctx.is_some_and(|ctx| {
             ctx.in_class_field_initializer || (!ctx.strict && !ctx.lexical_names.is_empty())
         });
         if !is_module && !needs_eval_checks {
-            let fast_result: Result<Result<CompiledModule, CompileError>, ()> =
-                parsed.ast.with(|ast| {
-                    let fast = fast_analyze_script(allocator, ast)?;
-                    let semantic = SemanticData::Fast {
-                        captured: &fast.captured,
-                        top_fns: &fast.top_fns,
-                    };
-                    let mut ctx = ModuleCompiler::new_fast(ast, semantic, fast.fn_scope_count);
-                    let res = ctx
-                        .compile_program(ast.root_program())
-                        .map(|()| ctx.finish());
-                    Ok(res)
-                });
-            if let Ok(res) = fast_result {
-                return res;
+            let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
+                let total_fn_count = fast_prefilter_script(ast)?;
+                let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                ctx.compile_program(ast.root_program())
+                    .ok()
+                    .map(|()| ctx.finish())
+            });
+            if let Some(module) = fast_result {
+                return Ok(module);
             }
         }
 
@@ -233,7 +398,8 @@ fn compile_with_source_type(
         }
         parsed.ast.with(|ast| {
             let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
-            ctx.compile_program(ast.root_program())?;
+            ctx.compile_program(ast.root_program())
+                .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
         })
     })?;
@@ -300,125 +466,58 @@ fn check_direct_eval_early_errors(
     Ok(())
 }
 
-/// Single-pass whitelist analyzer for non-strict JavaScript scripts.
+/// Targeted capture-only scanner for a single top-level function (`fn_stack[1]`)
+/// invoked lazily on the single-pass fast path only when a nested function or
+/// arrow expression is encountered inside it.
 ///
-/// Succeeds (`Ok(FastAnalysis)`) only when the entire AST is guaranteed free of
-/// all ECMAScript early syntax errors checked by `swc_next_ecma_semantic` with
-/// `SyntaxChecks::all()`. Any unrecognized construct, strict directive, `var`,
-/// `using`, `class`, `RegExpLiteral`, `delete`, non-simple parameter, redeclaration,
-/// or TDZ-after-closure declaration returns `Err(())` so compilation falls back to
-/// `swc_next_ecma_semantic::analyze` for exact diagnostics and full semantics.
-fn fast_analyze_script<'a, B: Copy>(
-    allocator: &'a Allocator,
+/// Populates `captured` with the `BindingIdentifier` `NodeId`s of locals and
+/// parameters referenced across a function boundary, and bails (`CompileFailure::Bail`)
+/// on any TDZ-after-closure declaration or disallowed nested construct.
+struct FastCaptureScanner<'a, 'c, B> {
     ast: &'a Ast<'a, B>,
-) -> Result<FastAnalysis<'a>, ()> {
-    let program = ast.root_program();
-    if !program.directives(ast).is_empty() {
-        return Err(());
-    }
-
-    let body = program.body(ast);
-    let mut analyzer = FastAnalyzer {
-        ast,
-        bindings: ArenaVec::with_capacity_in(16, allocator),
-        top_fns: ArenaVec::new_in(allocator),
-        captured: ArenaVec::new_in(allocator),
-        fn_depth: 0,
-        scope_depth: 0,
-        loop_depth: 0,
-        fn_count: 0,
-        has_outer_locals: false,
-    };
-
-    // Pass 1: Register top-level function declarations so forward writes and
-    // collisions with top-level lexical bindings are detected.
-    for id in body.iter() {
-        let stmt = ast.get_node_in_sub_range(id);
-        if let StmtData::Declaration(decl) = ast.stmt_data(stmt)
-            && let DeclData::Function(func) = ast.decl_data(decl)
-        {
-            if func.r#async(ast) || func.generator(ast) {
-                return Err(());
-            }
-            let Some(ident) = func.id(ast) else {
-                return Err(());
-            };
-            if analyzer.top_fns.len() >= FAST_ANALYZE_LINEAR_LIMIT {
-                return Err(());
-            }
-            let name = ast.get_utf8(ident.name(ast));
-            for b in &analyzer.bindings {
-                if b.name == name {
-                    return Err(());
-                }
-            }
-            analyzer.bindings.push(FastBinding {
-                name,
-                decl_node: ident.node_id().into_raw(),
-                fn_depth: 0,
-                scope_depth: 0,
-            });
-            analyzer.top_fns.push(FastTopFn {
-                name,
-                written: false,
-            });
-        }
-    }
-
-    // Pass 2: Walk every top-level statement.
-    for id in body.iter() {
-        let stmt = ast.get_node_in_sub_range(id);
-        if let StmtData::Declaration(decl) = ast.stmt_data(stmt)
-            && let DeclData::Function(func) = ast.decl_data(decl)
-        {
-            analyzer.visit_function(func, true)?;
-        } else {
-            analyzer.visit_stmt(stmt, 0, 0)?;
-        }
-    }
-
-    Ok(FastAnalysis {
-        fn_scope_count: analyzer.fn_count,
-        captured: analyzer.captured,
-        top_fns: analyzer.top_fns,
-    })
-}
-
-struct FastAnalyzer<'a, B> {
-    ast: &'a Ast<'a, B>,
-    bindings: ArenaVec<'a, FastBinding<'a>>,
-    top_fns: ArenaVec<'a, FastTopFn<'a>>,
-    captured: ArenaVec<'a, NodeId>,
+    bindings: Vec<FastCaptureBinding<'a>>,
+    captured: &'c mut Vec<NodeId>,
     fn_depth: u16,
-    scope_depth: u16,
-    loop_depth: u16,
     fn_count: usize,
-    has_outer_locals: bool,
 }
 
-impl<'a, B: Copy> FastAnalyzer<'a, B> {
-    #[inline]
-    fn mark_captured(&mut self, decl_node: NodeId) -> Result<(), ()> {
-        if self.captured.contains(&decl_node) {
-            return Ok(());
+impl<'a, 'c, B: Copy> FastCaptureScanner<'a, 'c, B> {
+    fn scan(
+        ast: &'a Ast<'a, B>,
+        params: FormalParameters<B>,
+        body: FastFnBody<B>,
+        captured: &'c mut Vec<NodeId>,
+    ) -> CompileResult {
+        captured.clear();
+        let mut scanner = Self {
+            ast,
+            bindings: Vec::with_capacity(8),
+            captured,
+            fn_depth: 1,
+            fn_count: 1,
+        };
+        scanner.visit_params(params, 0)?;
+        match body {
+            FastFnBody::Block(fb) => {
+                for id in fb.body(ast).iter() {
+                    let stmt = ast.get_node_in_sub_range(id);
+                    scanner.visit_stmt(stmt, 0, 1)?;
+                }
+                Ok(())
+            }
+            FastFnBody::Expr(expr) => scanner.visit_expr(expr),
         }
-        if self.captured.len() >= FAST_ANALYZE_LINEAR_LIMIT {
-            return Err(());
-        }
-        self.captured.push(decl_node);
-        Ok(())
     }
 
     #[inline]
-    fn record_read_ref(&mut self, name: &'a str) -> Result<(), ()> {
+    fn record_ref(&mut self, name: &'a str) -> CompileResult {
         for b in self.bindings.iter().rev() {
-            if b.scope_depth == 0 {
-                break;
-            }
             if b.name == name {
-                if b.fn_depth < self.fn_depth {
-                    let decl_node = b.decl_node;
-                    return self.mark_captured(decl_node);
+                if b.fn_depth < self.fn_depth && !self.captured.contains(&b.decl_node) {
+                    if self.captured.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+                        return Err(CompileFailure::Bail);
+                    }
+                    self.captured.push(b.decl_node);
                 }
                 return Ok(());
             }
@@ -426,78 +525,58 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
         Ok(())
     }
 
-    #[inline]
-    fn record_write_ref(&mut self, name: &'a str) -> Result<(), ()> {
-        if self.has_outer_locals {
-            for b in self.bindings.iter().rev() {
-                if b.scope_depth == 0 {
-                    break;
-                }
-                if b.name == name {
-                    if b.fn_depth < self.fn_depth {
-                        let decl_node = b.decl_node;
-                        return self.mark_captured(decl_node);
-                    }
-                    return Ok(());
-                }
-            }
-            for tf in &mut self.top_fns {
-                if !tf.written && tf.name == name {
-                    tf.written = true;
-                    break;
-                }
-            }
-            return Ok(());
-        }
-
-        if !self.top_fns.is_empty() {
-            let mut top_idx = None;
-            for (i, tf) in self.top_fns.iter().enumerate() {
-                if !tf.written && tf.name == name {
-                    top_idx = Some(i);
-                    break;
-                }
-            }
-            if let Some(i) = top_idx {
-                for b in self.bindings.iter().rev() {
-                    if b.scope_depth == 0 {
-                        break;
-                    }
-                    if b.name == name {
-                        return Ok(());
-                    }
-                }
-                self.top_fns[i].written = true;
-            }
-        }
-        Ok(())
-    }
-
-    fn push_simple_binding(
+    fn push_binding(
         &mut self,
         ident: BindingIdentifier<B>,
         scope_binding_start: usize,
         forbid_let_name: bool,
-    ) -> Result<(), ()> {
+    ) -> CompileResult {
         let name = self.ast.get_utf8(ident.name(self.ast));
         if forbid_let_name && name == "let" {
-            return Err(());
+            return Err(CompileFailure::Bail);
         }
         let scope_bindings = &self.bindings[scope_binding_start..];
         if scope_bindings.len() >= FAST_ANALYZE_LINEAR_LIMIT {
-            return Err(());
+            return Err(CompileFailure::Bail);
         }
         for b in scope_bindings {
             if b.name == name {
-                return Err(());
+                return Err(CompileFailure::Bail);
             }
         }
-        self.bindings.push(FastBinding {
+        self.bindings.push(FastCaptureBinding {
             name,
             decl_node: ident.node_id().into_raw(),
             fn_depth: self.fn_depth,
-            scope_depth: self.scope_depth,
         });
+        Ok(())
+    }
+
+    fn visit_params(
+        &mut self,
+        params: FormalParameters<B>,
+        scope_binding_start: usize,
+    ) -> CompileResult {
+        if params.rest(self.ast).is_some() {
+            return Err(CompileFailure::Bail);
+        }
+        for id in params.items(self.ast).iter() {
+            let item = self.ast.get_node_in_sub_range(id);
+            let FormalParameterItemData::FormalParameter(fp) =
+                self.ast.formal_parameter_item_data(item)
+            else {
+                return Err(CompileFailure::Bail);
+            };
+            if fp.initializer(self.ast).is_some() || !fp.decorators(self.ast).is_empty() {
+                return Err(CompileFailure::Bail);
+            }
+            let FormalParameterPatternData::BindingIdentifier(ident) =
+                self.ast.formal_parameter_pattern_data(fp.pattern(self.ast))
+            else {
+                return Err(CompileFailure::Bail);
+            };
+            self.push_binding(ident, scope_binding_start, false)?;
+        }
         Ok(())
     }
 
@@ -506,27 +585,27 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
         var_decl: VariableDeclaration<B>,
         scope_binding_start: usize,
         scope_entry_fn_count: usize,
-    ) -> Result<(), ()> {
+    ) -> CompileResult {
         if !matches!(
             var_decl.kind(self.ast),
             VariableKind::Let | VariableKind::Const
         ) {
-            return Err(());
+            return Err(CompileFailure::Bail);
         }
         for id in var_decl.declarators(self.ast).iter() {
             // Any lexical binding declared after a nested function in a local scope
             // (including in an earlier declarator's initializer) could be forward-
             // referenced by that closure (TDZ capture); defer to full semantic.
-            if self.scope_depth > 0 && self.fn_count != scope_entry_fn_count {
-                return Err(());
+            if self.fn_count != scope_entry_fn_count {
+                return Err(CompileFailure::Bail);
             }
             let decl = self.ast.get_node_in_sub_range(id);
             let BindingPatternData::BindingIdentifier(ident) =
                 self.ast.binding_pattern_data(decl.id(self.ast))
             else {
-                return Err(());
+                return Err(CompileFailure::Bail);
             };
-            self.push_simple_binding(ident, scope_binding_start, true)?;
+            self.push_binding(ident, scope_binding_start, true)?;
             if let Some(init) = decl.init(self.ast) {
                 self.visit_expr(init)?;
             }
@@ -534,116 +613,51 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
         Ok(())
     }
 
-    fn visit_params(
-        &mut self,
-        params: FormalParameters<B>,
-        scope_binding_start: usize,
-    ) -> Result<(), ()> {
-        if params.rest(self.ast).is_some() {
-            return Err(());
-        }
-        for id in params.items(self.ast).iter() {
-            let item = self.ast.get_node_in_sub_range(id);
-            let FormalParameterItemData::FormalParameter(fp) =
-                self.ast.formal_parameter_item_data(item)
-            else {
-                return Err(());
-            };
-            if fp.initializer(self.ast).is_some() || !fp.decorators(self.ast).is_empty() {
-                return Err(());
-            }
-            let FormalParameterPatternData::BindingIdentifier(ident) =
-                self.ast.formal_parameter_pattern_data(fp.pattern(self.ast))
-            else {
-                return Err(());
-            };
-            self.push_simple_binding(ident, scope_binding_start, false)?;
-        }
-        Ok(())
-    }
-
-    fn visit_function(&mut self, func: Function<B>, is_top_level_decl: bool) -> Result<(), ()> {
-        if func.r#async(self.ast) || func.generator(self.ast) {
-            return Err(());
-        }
-        if !is_top_level_decl && func.id(self.ast).is_some() {
-            return Err(());
+    fn visit_nested_function(&mut self, func: Function<B>) -> CompileResult {
+        if func.r#async(self.ast) || func.generator(self.ast) || func.id(self.ast).is_some() {
+            return Err(CompileFailure::Bail);
         }
         let body = func.body(self.ast);
-        if !body.directives(self.ast).is_empty() {
-            return Err(());
-        }
-
-        let saved_fn_depth = self.fn_depth;
-        let saved_scope_depth = self.scope_depth;
-        let saved_loop_depth = self.loop_depth;
-        let saved_has_outer_locals = self.has_outer_locals;
         let saved_bindings_len = self.bindings.len();
-
-        self.has_outer_locals = self.bindings.last().is_some_and(|b| b.scope_depth > 0);
         self.fn_count += 1;
         self.fn_depth += 1;
-        self.scope_depth += 1;
-        self.loop_depth = 0;
-
-        let fn_entry_fn_count = self.fn_count;
+        let entry_fn_count = self.fn_count;
         let res = (|| {
             self.visit_params(func.params(self.ast), saved_bindings_len)?;
             for id in body.body(self.ast).iter() {
                 let stmt = self.ast.get_node_in_sub_range(id);
-                self.visit_stmt(stmt, saved_bindings_len, fn_entry_fn_count)?;
+                self.visit_stmt(stmt, saved_bindings_len, entry_fn_count)?;
             }
             Ok(())
         })();
-
         self.bindings.truncate(saved_bindings_len);
-        self.fn_depth = saved_fn_depth;
-        self.scope_depth = saved_scope_depth;
-        self.loop_depth = saved_loop_depth;
-        self.has_outer_locals = saved_has_outer_locals;
+        self.fn_depth -= 1;
         res
     }
 
-    fn visit_arrow(&mut self, arrow: ArrowFunctionExpression<B>) -> Result<(), ()> {
+    fn visit_nested_arrow(&mut self, arrow: ArrowFunctionExpression<B>) -> CompileResult {
         if arrow.r#async(self.ast) {
-            return Err(());
+            return Err(CompileFailure::Bail);
         }
-
-        let saved_fn_depth = self.fn_depth;
-        let saved_scope_depth = self.scope_depth;
-        let saved_loop_depth = self.loop_depth;
-        let saved_has_outer_locals = self.has_outer_locals;
         let saved_bindings_len = self.bindings.len();
-
-        self.has_outer_locals = self.bindings.last().is_some_and(|b| b.scope_depth > 0);
         self.fn_count += 1;
         self.fn_depth += 1;
-        self.scope_depth += 1;
-        self.loop_depth = 0;
-
-        let fn_entry_fn_count = self.fn_count;
+        let entry_fn_count = self.fn_count;
         let res = (|| {
             self.visit_params(arrow.params(self.ast), saved_bindings_len)?;
             match self.ast.arrow_function_body_data(arrow.body(self.ast)) {
                 ArrowFunctionBodyData::FunctionBody(body) => {
-                    if !body.directives(self.ast).is_empty() {
-                        return Err(());
-                    }
                     for id in body.body(self.ast).iter() {
                         let stmt = self.ast.get_node_in_sub_range(id);
-                        self.visit_stmt(stmt, saved_bindings_len, fn_entry_fn_count)?;
+                        self.visit_stmt(stmt, saved_bindings_len, entry_fn_count)?;
                     }
                     Ok(())
                 }
                 ArrowFunctionBodyData::Expr(expr) => self.visit_expr(expr),
             }
         })();
-
         self.bindings.truncate(saved_bindings_len);
-        self.fn_depth = saved_fn_depth;
-        self.scope_depth = saved_scope_depth;
-        self.loop_depth = saved_loop_depth;
-        self.has_outer_locals = saved_has_outer_locals;
+        self.fn_depth -= 1;
         res
     }
 
@@ -652,10 +666,13 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
         mut stmt: Stmt<B>,
         scope_binding_start: usize,
         scope_entry_fn_count: usize,
-    ) -> Result<(), ()> {
+    ) -> CompileResult {
         loop {
             match self.ast.stmt_data(stmt) {
-                StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => return Ok(()),
+                StmtData::EmptyStatement(_)
+                | StmtData::DebuggerStatement(_)
+                | StmtData::BreakStatement(_)
+                | StmtData::ContinueStatement(_) => return Ok(()),
                 StmtData::ExpressionStatement(es) => {
                     return self.visit_expr(es.expression(self.ast));
                 }
@@ -663,22 +680,20 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                     DeclData::VariableDeclaration(vd) => {
                         return self.visit_var_decl(vd, scope_binding_start, scope_entry_fn_count);
                     }
-                    _ => return Err(()),
+                    _ => return Err(CompileFailure::Bail),
                 },
                 StmtData::BlockStatement(block) => {
                     let saved_len = self.bindings.len();
                     let entry_fn_count = self.fn_count;
-                    self.scope_depth += 1;
                     let mut res = Ok(());
                     for id in block.body(self.ast).iter() {
                         let s = self.ast.get_node_in_sub_range(id);
-                        if self.visit_stmt(s, saved_len, entry_fn_count).is_err() {
-                            res = Err(());
+                        if let Err(e) = self.visit_stmt(s, saved_len, entry_fn_count) {
+                            res = Err(e);
                             break;
                         }
                     }
                     self.bindings.truncate(saved_len);
-                    self.scope_depth -= 1;
                     return res;
                 }
                 StmtData::IfStatement(ifs) => {
@@ -697,7 +712,6 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                 StmtData::ForStatement(f) => {
                     let saved_len = self.bindings.len();
                     let entry_fn_count = self.fn_count;
-                    self.scope_depth += 1;
                     let res = (|| {
                         if let Some(init) = f.init(self.ast) {
                             match self.ast.for_statement_init_data(init) {
@@ -713,98 +727,65 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                         if let Some(update) = f.update(self.ast) {
                             self.visit_expr(update)?;
                         }
-                        self.loop_depth += 1;
-                        let body_res = self.visit_stmt(f.body(self.ast), saved_len, entry_fn_count);
-                        self.loop_depth -= 1;
-                        body_res
+                        self.visit_stmt(f.body(self.ast), saved_len, entry_fn_count)
                     })();
                     self.bindings.truncate(saved_len);
-                    self.scope_depth -= 1;
                     return res;
                 }
                 StmtData::WhileStatement(w) => {
                     self.visit_expr(w.test(self.ast))?;
-                    self.loop_depth += 1;
-                    let res = self.visit_stmt(
+                    return self.visit_stmt(
                         w.body(self.ast),
                         scope_binding_start,
                         scope_entry_fn_count,
                     );
-                    self.loop_depth -= 1;
-                    return res;
                 }
                 StmtData::DoWhileStatement(dw) => {
-                    self.loop_depth += 1;
-                    let res = self.visit_stmt(
-                        dw.body(self.ast),
-                        scope_binding_start,
-                        scope_entry_fn_count,
-                    );
-                    self.loop_depth -= 1;
-                    res?;
+                    self.visit_stmt(dw.body(self.ast), scope_binding_start, scope_entry_fn_count)?;
                     return self.visit_expr(dw.test(self.ast));
                 }
                 StmtData::ReturnStatement(ret) => {
-                    if self.fn_depth == 0 {
-                        return Err(());
-                    }
                     if let Some(arg) = ret.argument(self.ast) {
                         return self.visit_expr(arg);
                     }
                     return Ok(());
                 }
-                StmtData::ThrowStatement(t) => {
-                    return self.visit_expr(t.argument(self.ast));
-                }
-                StmtData::BreakStatement(brk) => {
-                    if brk.label(self.ast).is_some() || self.loop_depth == 0 {
-                        return Err(());
-                    }
-                    return Ok(());
-                }
-                StmtData::ContinueStatement(cont) => {
-                    if cont.label(self.ast).is_some() || self.loop_depth == 0 {
-                        return Err(());
-                    }
-                    return Ok(());
-                }
-                _ => return Err(()),
+                StmtData::ThrowStatement(t) => return self.visit_expr(t.argument(self.ast)),
+                _ => return Err(CompileFailure::Bail),
             }
         }
     }
 
     #[inline]
-    fn visit_member(&mut self, mem: MemberExpression<B>) -> Result<(), ()> {
+    fn visit_member(&mut self, mem: MemberExpression<B>) -> CompileResult {
+        self.visit_expr(mem.object(self.ast))?;
         if mem.computed(self.ast) {
-            self.visit_expr(mem.object(self.ast))?;
             match self.ast.property_key_data(mem.property(self.ast)) {
                 PropertyKeyData::Expr(e) => self.visit_expr(e),
-                PropertyKeyData::IdentifierName(_) => Err(()),
+                PropertyKeyData::IdentifierName(_) => Err(CompileFailure::Bail),
             }
         } else {
-            if !matches!(
-                self.ast.property_key_data(mem.property(self.ast)),
-                PropertyKeyData::IdentifierName(_)
-            ) {
-                return Err(());
-            }
-            self.visit_expr(mem.object(self.ast))
+            Ok(())
         }
     }
 
     #[inline]
-    fn visit_simple_assign_target(&mut self, target: SimpleAssignmentTarget<B>) -> Result<(), ()> {
+    fn visit_simple_assign_target(&mut self, target: SimpleAssignmentTarget<B>) -> CompileResult {
         match self.ast.simple_assignment_target_data(target) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
-                let name = self.ast.get_utf8(ident.name(self.ast));
-                self.record_write_ref(name)
+                if self.fn_depth > 1 {
+                    let name = self.ast.get_utf8(ident.name(self.ast));
+                    self.record_ref(name)
+                } else {
+                    Ok(())
+                }
             }
             SimpleAssignmentTargetData::MemberExpression(mem) => self.visit_member(mem),
-            _ => Err(()),
+            _ => Err(CompileFailure::Bail),
         }
     }
 
-    fn visit_expr(&mut self, mut expr: Expr<B>) -> Result<(), ()> {
+    fn visit_expr(&mut self, mut expr: Expr<B>) -> CompileResult {
         loop {
             match self.ast.expr_data(expr) {
                 ExprData::NumericLiteral(_)
@@ -814,9 +795,9 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                 | ExprData::ThisExpression(_)
                 | ExprData::BigIntLiteral(_) => return Ok(()),
                 ExprData::IdentifierReference(ident) => {
-                    if self.has_outer_locals {
+                    if self.fn_depth > 1 {
                         let name = self.ast.get_utf8(ident.name(self.ast));
-                        return self.record_read_ref(name);
+                        return self.record_ref(name);
                     }
                     return Ok(());
                 }
@@ -830,7 +811,7 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                 }
                 ExprData::UnaryExpression(un) => {
                     if un.operator(self.ast) == UnaryOperator::Delete {
-                        return Err(());
+                        return Err(CompileFailure::Bail);
                     }
                     expr = un.argument(self.ast);
                 }
@@ -841,7 +822,7 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                     let AssignmentTargetData::SimpleAssignmentTarget(simple) =
                         self.ast.assignment_target_data(assign.left(self.ast))
                     else {
-                        return Err(());
+                        return Err(CompileFailure::Bail);
                     };
                     self.visit_simple_assign_target(simple)?;
                     expr = assign.right(self.ast);
@@ -851,37 +832,20 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                     self.visit_expr(cond.consequent(self.ast))?;
                     expr = cond.alternate(self.ast);
                 }
-                ExprData::ParenthesizedExpression(p) => {
-                    expr = p.expression(self.ast);
-                }
-                ExprData::ChainExpression(c) => {
-                    expr = c.expression(self.ast);
-                }
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::ChainExpression(c) => expr = c.expression(self.ast),
                 ExprData::MemberExpression(mem) => {
                     if mem.computed(self.ast) {
                         self.visit_expr(mem.object(self.ast))?;
                         match self.ast.property_key_data(mem.property(self.ast)) {
                             PropertyKeyData::Expr(e) => expr = e,
-                            PropertyKeyData::IdentifierName(_) => return Err(()),
+                            PropertyKeyData::IdentifierName(_) => return Err(CompileFailure::Bail),
                         }
                     } else {
-                        if !matches!(
-                            self.ast.property_key_data(mem.property(self.ast)),
-                            PropertyKeyData::IdentifierName(_)
-                        ) {
-                            return Err(());
-                        }
                         expr = mem.object(self.ast);
                     }
                 }
                 ExprData::CallExpression(call) => {
-                    // A direct eval call records its scope context from the full semantic model.
-                    if let ExprData::IdentifierReference(ident) =
-                        self.ast.expr_data(call.callee(self.ast))
-                        && self.ast.get_utf8(ident.name(self.ast)) == "eval"
-                    {
-                        return Err(());
-                    }
                     let args = call.arguments(self.ast);
                     if args.is_empty() {
                         expr = call.callee(self.ast);
@@ -941,29 +905,9 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                                 if p.computed(self.ast) {
                                     match self.ast.property_key_data(p.key(self.ast)) {
                                         PropertyKeyData::Expr(e) => self.visit_expr(e)?,
-                                        PropertyKeyData::IdentifierName(_) => return Err(()),
-                                    }
-                                } else if !p.method(self.ast)
-                                    && !p.shorthand(self.ast)
-                                    && p.kind(self.ast) == PropertyKind::Init
-                                {
-                                    match self.ast.property_key_data(p.key(self.ast)) {
-                                        PropertyKeyData::IdentifierName(ident)
-                                            if self.ast.get_utf8(ident.name(self.ast))
-                                                == "__proto__" =>
-                                        {
-                                            return Err(());
+                                        PropertyKeyData::IdentifierName(_) => {
+                                            return Err(CompileFailure::Bail);
                                         }
-                                        PropertyKeyData::Expr(e) => {
-                                            if let ExprData::StringLiteral(s) =
-                                                self.ast.expr_data(e)
-                                                && self.ast.get_wtf8(s.value(self.ast)).as_bytes()
-                                                    == b"__proto__"
-                                            {
-                                                return Err(());
-                                            }
-                                        }
-                                        _ => {}
                                     }
                                 }
                                 self.visit_expr(p.value(self.ast))?;
@@ -994,9 +938,9 @@ impl<'a, B: Copy> FastAnalyzer<'a, B> {
                     }
                     return Ok(());
                 }
-                ExprData::Function(func) => return self.visit_function(func, false),
-                ExprData::ArrowFunctionExpression(arrow) => return self.visit_arrow(arrow),
-                _ => return Err(()),
+                ExprData::Function(func) => return self.visit_nested_function(func),
+                ExprData::ArrowFunctionExpression(arrow) => return self.visit_nested_arrow(arrow),
+                _ => return Err(CompileFailure::Bail),
             }
         }
     }
@@ -1361,6 +1305,44 @@ impl<'a, B> FunctionBuilder<'a, B> {
         storage
     }
 
+    /// Declares a lexical binding on the single-pass fast path, reusing the
+    /// same-scope scan to reject duplicates and scopes exceeding the linear limit.
+    fn declare_local_fast(
+        &mut self,
+        name: Cow<'a, str>,
+        captured: bool,
+        is_const: bool,
+    ) -> CompileResult<VarStorage> {
+        let mut count = 0usize;
+        for b in self.locals.iter().rev() {
+            if b.scope_depth != self.scope_depth {
+                break;
+            }
+            if b.name == name {
+                return Err(CompileFailure::Bail);
+            }
+            count += 1;
+            if count >= FAST_ANALYZE_LINEAR_LIMIT {
+                return Err(CompileFailure::Bail);
+            }
+        }
+        let storage = if captured {
+            let slot = self.num_local_cells;
+            self.num_local_cells += 1;
+            VarStorage::LocalCell(slot)
+        } else {
+            let reg = self.alloc_reg();
+            VarStorage::LocalReg(reg)
+        };
+        self.locals.push(LocalBinding {
+            name,
+            storage,
+            scope_depth: self.scope_depth,
+            is_const,
+        });
+        Ok(storage)
+    }
+
     fn lookup_local(&self, name: &str) -> Option<VarStorage> {
         self.lookup_local_with_depth(name).map(|(s, _)| s)
     }
@@ -1707,10 +1689,7 @@ impl<'a> ConstGlobals<'a> {
 }
 
 enum SemanticData<'a, 's> {
-    Fast {
-        captured: &'s [NodeId],
-        top_fns: &'s [FastTopFn<'a>],
-    },
+    Fast(FastState<'a>),
     Full {
         semantic: &'s Semantic<'a>,
         /// Unbranded view of the same AST, used only to read names of `semantic` symbols.
@@ -1761,14 +1740,10 @@ struct ModuleCompiler<'a, 's, B> {
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
-    fn new_fast(
-        ast: &'a Ast<'a, B>,
-        semantic: SemanticData<'a, 's>,
-        fn_scope_count: usize,
-    ) -> Self {
+    fn new_fast(ast: &'a Ast<'a, B>, fn_scope_count: usize) -> Self {
         Self {
             ast,
-            semantic,
+            semantic: SemanticData::Fast(FastState::new()),
             strings: Vec::with_capacity(16),
             string_map: FxHashMap::default(),
             constants: Vec::new(),
@@ -1845,10 +1820,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     #[inline]
+    fn is_fast(&self) -> bool {
+        matches!(self.semantic, SemanticData::Fast(_))
+    }
+
+    #[inline]
     fn is_captured(&self, raw_id: NodeId) -> bool {
         match &self.semantic {
-            SemanticData::Fast { captured, .. } => {
-                !captured.is_empty() && captured.contains(&raw_id)
+            SemanticData::Fast(fast) => {
+                !fast.captured.is_empty() && fast.captured.contains(&raw_id)
             }
             SemanticData::Full {
                 semantic, captured, ..
@@ -1861,9 +1841,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    fn scan_fast_fn_captures(
+        &mut self,
+        params: FormalParameters<B>,
+        body: FastFnBody<B>,
+    ) -> CompileResult {
+        let SemanticData::Fast(fast) = &mut self.semantic else {
+            return Ok(());
+        };
+        FastCaptureScanner::scan(self.ast, params, body, &mut fast.captured)
+    }
+
     fn is_symbol_captured(&self, sym: SymbolId) -> bool {
         match &self.semantic {
-            SemanticData::Fast { .. } => false,
+            SemanticData::Fast(_) => false,
             SemanticData::Full { captured, .. } => !captured.is_empty() && captured.contains(sym),
         }
     }
@@ -1930,13 +1921,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         None
     }
 
-    fn resolve_private_or_err(&self, pname: &str) -> Result<(String, u32), CompileError> {
-        self.resolve_private_slot(pname)
-            .ok_or_else(|| CompileError {
-                message: format!(
-                    "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
-                ),
-            })
+    fn resolve_private_or_err(&self, pname: &str) -> CompileResult<(String, u32)> {
+        self.resolve_private_slot(pname).ok_or_else(|| {
+            CompileFailure::error(format!(
+                "SyntaxError: Private field '#{pname}' must be declared in an enclosing class"
+            ))
+        })
     }
 
     fn alloc_private_slot(&mut self, name: &'a str) -> u32 {
@@ -1963,7 +1953,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().next_reg = save;
     }
 
-    fn emit_get_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+    fn emit_get_private(&mut self, dst: u16, obj: u16, pname: &str) -> CompileResult {
         let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
         let save = self.cur().next_reg;
         let brand = self.cur_mut().alloc_reg();
@@ -1978,7 +1968,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn emit_set_private(&mut self, obj: u16, pname: &str, val: u16) -> Result<(), CompileError> {
+    fn emit_set_private(&mut self, obj: u16, pname: &str, val: u16) -> CompileResult {
         let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
         let save = self.cur().next_reg;
         let brand = self.cur_mut().alloc_reg();
@@ -1993,7 +1983,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn emit_has_private(&mut self, dst: u16, obj: u16, pname: &str) -> Result<(), CompileError> {
+    fn emit_has_private(&mut self, dst: u16, obj: u16, pname: &str) -> CompileResult {
         let (brand_var, slot_id) = self.resolve_private_or_err(pname)?;
         let save = self.cur().next_reg;
         let brand = self.cur_mut().alloc_reg();
@@ -2128,7 +2118,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_program(&mut self, program: Program<B>) -> Result<(), CompileError> {
+    fn compile_program(&mut self, program: Program<B>) -> CompileResult {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
@@ -2176,38 +2166,50 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 _ => (None, None),
             };
-            if let Some(func) = func_opt
-                && let Some(id) = func.id(self.ast)
-            {
-                let name = self.ast.get_utf8(id.name(self.ast));
-                let proto_id = self.reserve_proto();
+            if let Some(func) = func_opt {
+                if let Some(id) = func.id(self.ast) {
+                    let name = self.ast.get_utf8(id.name(self.ast));
+                    if let SemanticData::Fast(fast) = &mut self.semantic {
+                        if func.generator(self.ast) || func.r#async(self.ast) {
+                            return Err(CompileFailure::Bail);
+                        }
+                        fast.insert_top_binding(name)?;
+                    }
+                    let proto_id = self.reserve_proto();
 
-                // Eligible for CallKnown if script top-level & never written to.
-                if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
-                    match &self.semantic {
-                        SemanticData::Fast { top_fns, .. } => {
-                            if top_fns.iter().any(|tf| !tf.written && tf.name == name) {
+                    // Eligible for CallKnown if script top-level & never written to.
+                    // On the fast path, speculatively register every top-level function
+                    // and bail if any global write targets a registered name.
+                    if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
+                        match &self.semantic {
+                            SemanticData::Fast(_) => {
                                 self.known_functions.insert(None, name, proto_id);
                             }
-                        }
-                        SemanticData::Full { semantic, .. } => {
-                            if let Some(sym_id) = semantic.symbol_of(id.node_id().into_raw()) {
-                                // A linked symbol (such as an Annex B block-level function that
-                                // updates this binding) can also reassign it.
-                                let never_reassigned = semantic.linked_symbols(sym_id).count() == 1
-                                    && semantic
-                                        .uses(sym_id)
-                                        .iter()
-                                        .all(|&r| !semantic.reference(r).flags.is_write());
-                                if never_reassigned {
-                                    self.known_functions.insert(Some(sym_id), name, proto_id);
+                            SemanticData::Full { semantic, .. } => {
+                                if let Some(sym_id) = semantic.symbol_of(id.node_id().into_raw()) {
+                                    // A linked symbol (such as an Annex B block-level function
+                                    // that updates this binding) can also reassign it.
+                                    let never_reassigned = semantic.linked_symbols(sym_id).count()
+                                        == 1
+                                        && semantic
+                                            .uses(sym_id)
+                                            .iter()
+                                            .all(|&r| !semantic.reference(r).flags.is_write());
+                                    if never_reassigned {
+                                        self.known_functions.insert(Some(sym_id), name, proto_id);
+                                    }
                                 }
                             }
                         }
                     }
+                    hoisted_fns.push((func, proto_id, name, default_export_name));
+                } else if self.is_fast() {
+                    return Err(CompileFailure::Bail);
                 }
-                hoisted_fns.push((func, proto_id, name, default_export_name));
             }
+        }
+        if let SemanticData::Fast(fast) = &mut self.semantic {
+            fast.has_non_top_fns = self.fn_scope_count > hoisted_fns.len();
         }
 
         // In ES Modules, Phase 1 (`functions[0]`, `<module_init>`) wires static imports and
@@ -2536,7 +2538,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn emit_store_var(&mut self, name: &'a str, src: u16) {
+    fn emit_store_var(&mut self, name: &'a str, src: u16) -> CompileResult {
         let with_limit = self.cur().inner_with_count(name);
         if with_limit > 0 {
             let name_id = self.intern_str(name);
@@ -2553,12 +2555,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 target: 0,
             });
             self.cur_mut().next_reg = save;
-            self.emit_store_var_lexical(name, src);
+            self.emit_store_var_lexical(name, src)?;
             let after = self.cur().current_pc();
             self.cur_mut().patch_jump(skip, after);
-            return;
+            return Ok(());
         }
-        self.emit_store_var_lexical(name, src);
+        self.emit_store_var_lexical(name, src)
     }
 
     /// Returns `true` if resolving `name` from the current scope refers directly
@@ -2575,7 +2577,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         false
     }
 
-    fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) {
+    fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some((storage, scope_depth, is_const)) =
             self.fn_stack[fn_idx].lookup_local_full(name)
@@ -2583,14 +2585,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if is_const {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
-                return;
+                return Ok(());
             }
             let sync_export = self.is_module && fn_idx == 0 && scope_depth == 1;
             self.emit_store_storage(storage, src);
             if sync_export {
                 self.emit_live_export_sync(name, src);
             }
-            return;
+            return Ok(());
         }
 
         let mut outer_match = None;
@@ -2605,7 +2607,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if is_const {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
-                return;
+                return Ok(());
             }
             let sync_export = self.is_module && idx == 0 && scope_depth == 1;
             let (storage, _) = self
@@ -2615,7 +2617,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if sync_export {
                 self.emit_live_export_sync(name, src);
             }
-            return;
+            return Ok(());
         }
 
         if (!self.const_globals.is_empty() && self.const_globals.contains(name))
@@ -2623,11 +2625,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         {
             let msg = self.intern_str("Assignment to constant variable.");
             self.cur_mut().emit(Instr::ThrowTypeError { msg });
-            return;
+            return Ok(());
+        }
+
+        if self.is_fast()
+            && !self.known_functions.is_empty()
+            && self.known_functions.get_by_name(name).is_some()
+        {
+            return Err(CompileFailure::Bail);
         }
 
         let name_id = self.intern_str(name);
         self.cur_mut().emit(Instr::SetGlobal { name: name_id, src });
+        Ok(())
     }
 
     fn emit_live_export_sync(&mut self, local_name: &str, val_reg: u16) {
@@ -2811,7 +2821,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_import_decl(&mut self, imp: ImportDeclaration<B>) -> Result<(), CompileError> {
+    fn compile_import_decl(&mut self, imp: ImportDeclaration<B>) -> CompileResult {
         let spec_str = self
             .ast
             .get_wtf8(imp.source(self.ast).value(self.ast))
@@ -2872,7 +2882,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_export_named(&mut self, exp: ExportNamedDeclaration<B>) -> Result<(), CompileError> {
+    fn compile_export_named(&mut self, exp: ExportNamedDeclaration<B>) -> CompileResult {
         if let Some(decl) = exp.declaration(self.ast) {
             return self.compile_decl(decl);
         }
@@ -2934,10 +2944,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_export_default(
-        &mut self,
-        exp: ExportDefaultDeclaration<B>,
-    ) -> Result<(), CompileError> {
+    fn compile_export_default(&mut self, exp: ExportDefaultDeclaration<B>) -> CompileResult {
         let save = self.cur().next_reg;
         let dst = self.cur_mut().alloc_reg();
         match self
@@ -2974,7 +2981,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_export_all(&mut self, exp: ExportAllDeclaration<B>) -> Result<(), CompileError> {
+    fn compile_export_all(&mut self, exp: ExportAllDeclaration<B>) -> CompileResult {
         let spec_str = self
             .ast
             .get_wtf8(exp.source(self.ast).value(self.ast))
@@ -3202,14 +3209,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Binds the name of the function declaration in `stmt`, if any, in the current block
     /// scope. Returns whether `stmt` declares a function.
-    fn declare_block_function(&mut self, stmt: Stmt<B>) -> bool {
+    ///
+    /// The fast path has no Annex B.3.2 `var` bindings, so it bails on a block-level function.
+    fn declare_block_function(&mut self, stmt: Stmt<B>) -> CompileResult<bool> {
         let Some((_, id)) = self.block_function_decl(stmt) else {
-            return false;
+            return Ok(false);
         };
+        if self.is_fast() {
+            return Err(CompileFailure::Bail);
+        }
         let name = self.ast.get_utf8(id.name(self.ast));
         let captured = self.is_captured(id.node_id().into_raw());
         self.cur_mut().declare_local(Cow::Borrowed(name), captured);
-        true
+        Ok(true)
     }
 
     /// Second pass of BlockDeclarationInstantiation over a statement list whose function names
@@ -3219,11 +3231,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Lexical names are bound only when declared before a function. The VM has no temporal
     /// dead zone, so a name declared after every function stays unbound until its declaration
     /// runs, and earlier references to it still throw a `ReferenceError`.
-    fn instantiate_block_stmt(
-        &mut self,
-        stmt: Stmt<B>,
-        pending: &mut usize,
-    ) -> Result<(), CompileError> {
+    fn instantiate_block_stmt(&mut self, stmt: Stmt<B>, pending: &mut usize) -> CompileResult {
         if *pending == 0 {
             return Ok(());
         }
@@ -3249,14 +3257,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Performs BlockDeclarationInstantiation for the statement list of a block in the
     /// current scope.
-    fn instantiate_block_declarations(
-        &mut self,
-        stmts: SubRange<Stmt<B>>,
-    ) -> Result<(), CompileError> {
+    fn instantiate_block_declarations(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
         let mut pending = 0;
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
-            pending += usize::from(self.declare_block_function(stmt));
+            pending += usize::from(self.declare_block_function(stmt)?);
         }
         for id in stmts.iter() {
             if pending == 0 {
@@ -3269,7 +3274,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Compiles a statement list that forms its own block scope.
-    fn compile_block_body(&mut self, stmts: SubRange<Stmt<B>>) -> Result<(), CompileError> {
+    fn compile_block_body(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
         self.enter_scope();
         self.instantiate_block_declarations(stmts)?;
         for id in stmts.iter() {
@@ -3282,12 +3287,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Compiles an `if` clause. A function declaration in a clause (Annex B.3.3) behaves as
     /// if it were the only statement of a block.
-    fn compile_if_clause(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
+    fn compile_if_clause(&mut self, stmt: Stmt<B>) -> CompileResult {
         if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
             && matches!(self.ast.decl_data(decl), DeclData::Function(_))
         {
             self.enter_scope();
-            let mut pending = usize::from(self.declare_block_function(stmt));
+            let mut pending = usize::from(self.declare_block_function(stmt)?);
             self.instantiate_block_stmt(stmt, &mut pending)?;
             self.compile_stmt(stmt)?;
             self.leave_scope();
@@ -3451,7 +3456,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         loop_from: usize,
         min_loop_depth: usize,
         dispose: bool,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let mut popped = PoppedCleanup {
             finallies: Vec::new(),
             unwinds: Vec::new(),
@@ -3473,7 +3478,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         min_loop_depth: usize,
         dispose: bool,
         popped: &mut PoppedCleanup<'a, B>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let mut disposals = dispose.then_some(EmittedDisposals {
             below: u32::MAX,
             steps: Vec::new(),
@@ -3532,7 +3537,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         min_loop_depth: usize,
         mut disposals: Option<&mut EmittedDisposals>,
         popped: &mut PoppedCleanup<'a, B>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         while self
             .cur()
             .finally_stack
@@ -3588,7 +3593,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Emits a return completion with the value in `val`, running the enclosing
     /// cleanup code (iterator closing, disposals, and `finally` blocks) first.
-    fn emit_return_completion(&mut self, val: u16) -> Result<(), CompileError> {
+    fn emit_return_completion(&mut self, val: u16) -> CompileResult {
         if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
             self.emit_generator_return_exit(val);
             return Ok(());
@@ -3689,7 +3694,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Compiles `yield* arg` into `dst`, delegating `next`, `throw`, and `return`
     /// resumptions to the inner iterator.
-    fn compile_yield_star(&mut self, arg: Option<Expr<B>>, dst: u16) -> Result<(), CompileError> {
+    fn compile_yield_star(&mut self, arg: Option<Expr<B>>, dst: u16) -> CompileResult {
         let save = self.cur().next_reg;
         let is_async = self.cur().is_async;
         let src_reg = self.cur_mut().alloc_reg();
@@ -3896,7 +3901,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_stmt(&mut self, stmt: Stmt<B>) -> Result<(), CompileError> {
+    fn compile_stmt(&mut self, stmt: Stmt<B>) -> CompileResult {
         match self.ast.stmt_data(stmt) {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
             StmtData::BlockStatement(block) => self.compile_block_body(block.body(self.ast)),
@@ -3986,10 +3991,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
+                } else if self.is_fast() {
+                    Err(CompileFailure::Bail)
                 } else {
-                    Err(CompileError {
-                        message: "SyntaxError: Illegal break statement".to_owned(),
-                    })
+                    Err(CompileFailure::error(
+                        "SyntaxError: Illegal break statement",
+                    ))
                 }
             }
             StmtData::ContinueStatement(cont) => {
@@ -4009,13 +4016,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
+                } else if self.is_fast() {
+                    Err(CompileFailure::Bail)
                 } else {
-                    Err(CompileError {
-                        message: "SyntaxError: Illegal continue statement".to_owned(),
-                    })
+                    Err(CompileFailure::error(
+                        "SyntaxError: Illegal continue statement",
+                    ))
                 }
             }
             StmtData::ReturnStatement(ret) => {
+                if self.is_fast() && self.cur().is_top_level {
+                    return Err(CompileFailure::Bail);
+                }
                 let save = self.cur().next_reg;
                 let dst = self.cur_mut().alloc_reg();
                 if let Some(arg) = ret.argument(self.ast) {
@@ -4056,16 +4068,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::ExportNamedDeclaration(exp) => self.compile_export_named(exp),
             StmtData::ExportDefaultDeclaration(exp) => self.compile_export_default(exp),
             StmtData::ExportAllDeclaration(exp) => self.compile_export_all(exp),
-            _ => Err(CompileError {
-                message: "Unsupported statement syntax in SJE v1".to_owned(),
-            }),
+            _ => Err(CompileFailure::error(
+                "Unsupported statement syntax in SJE v1",
+            )),
         }
     }
 
-    fn compile_decl(&mut self, decl: Decl<B>) -> Result<(), CompileError> {
+    fn compile_decl(&mut self, decl: Decl<B>) -> CompileResult {
         match self.ast.decl_data(decl) {
             DeclData::VariableDeclaration(var_decl) => self.compile_var_decl(var_decl),
             DeclData::Function(func) => {
+                if self.is_fast() {
+                    return Err(CompileFailure::Bail);
+                }
                 if let Some(id) = func.id(self.ast)
                     && self.hoisted_block_fns.contains(&id.node_id().into_raw())
                 {
@@ -4133,8 +4148,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_var_decl(&mut self, var_decl: VariableDeclaration<B>) -> Result<(), CompileError> {
+    fn compile_var_decl(&mut self, var_decl: VariableDeclaration<B>) -> CompileResult {
         let kind = var_decl.kind(self.ast);
+        if self.is_fast() && !matches!(kind, VariableKind::Let | VariableKind::Const) {
+            return Err(CompileFailure::Bail);
+        }
         let is_const = matches!(
             kind,
             VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
@@ -4152,10 +4170,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if let BindingPatternData::BindingIdentifier(ident) = self.ast.binding_pattern_data(pat)
             {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                if self.is_fast() && name == "let" {
+                    return Err(CompileFailure::Bail);
+                }
                 let binding_fn_name = Some(FnName::Static(Cow::Borrowed(name)));
                 let is_global =
                     is_global_top || (kind == VariableKind::Var && self.script_var_is_global(name));
                 if is_global && !is_using {
+                    if let SemanticData::Fast(fast) = &mut self.semantic {
+                        fast.insert_top_binding(name)?;
+                    }
                     let save = self.cur().next_reg;
                     let tmp = self.cur_mut().alloc_reg();
                     let name_id = self.intern_str(name);
@@ -4202,11 +4226,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         Some(s) => s,
                         None => {
                             let captured = self.is_captured(ident.node_id().into_raw());
-                            self.cur_mut().declare_local_with_const(
-                                Cow::Borrowed(name),
-                                captured,
-                                is_const,
-                            )
+                            if self.is_fast() {
+                                self.cur_mut().declare_local_fast(
+                                    Cow::Borrowed(name),
+                                    captured,
+                                    is_const,
+                                )?
+                            } else {
+                                self.cur_mut().declare_local_with_const(
+                                    Cow::Borrowed(name),
+                                    captured,
+                                    is_const,
+                                )
+                            }
                         }
                     };
                     match storage {
@@ -4292,6 +4324,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 continue;
             }
 
+            if self.is_fast() {
+                return Err(CompileFailure::Bail);
+            }
+
             // Destructuring binding pattern
             let save = self.cur().next_reg;
             let locals_before = self.cur().locals.len();
@@ -4323,7 +4359,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         val_reg: u16,
         is_global_top: bool,
         declare: bool,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false)
     }
 
@@ -4334,7 +4370,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
         is_var: bool,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
@@ -4370,7 +4406,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                 } else {
-                    self.emit_store_var(name, val_reg);
+                    self.emit_store_var(name, val_reg)?;
                 }
                 Ok(())
             }
@@ -4639,11 +4675,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_while(
-        &mut self,
-        w: WhileStatement<B>,
-        label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    fn compile_while(&mut self, w: WhileStatement<B>, label: Option<&'a str>) -> CompileResult {
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -4681,7 +4713,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         dw: DoWhileStatement<B>,
         label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -4713,11 +4745,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_for(
-        &mut self,
-        f: ForStatement<B>,
-        label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    fn compile_for(&mut self, f: ForStatement<B>, label: Option<&'a str>) -> CompileResult {
         self.enter_scope();
         let mut rebox_cells: Vec<u16> = Vec::new();
         if let Some(init) = f.init(self.ast) {
@@ -4795,11 +4823,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_for_of(
-        &mut self,
-        fof: ForOfStatement<B>,
-        label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    fn compile_for_of(&mut self, fof: ForOfStatement<B>, label: Option<&'a str>) -> CompileResult {
         let is_await = fof.r#await(self.ast);
         let outer_scope_depth = self.cur().scope_depth;
         self.enter_scope();
@@ -5002,11 +5026,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_for_in(
-        &mut self,
-        fin: ForInStatement<B>,
-        label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    fn compile_for_in(&mut self, fin: ForInStatement<B>, label: Option<&'a str>) -> CompileResult {
         self.enter_scope();
         let obj_reg = self.cur_mut().alloc_reg();
         let keys_reg = self.cur_mut().alloc_reg();
@@ -5085,11 +5105,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn bind_for_left(
-        &mut self,
-        left: ForStatementLeft<B>,
-        val_reg: u16,
-    ) -> Result<(), CompileError> {
+    fn bind_for_left(&mut self, left: ForStatementLeft<B>, val_reg: u16) -> CompileResult {
         match self.ast.for_statement_left_data(left) {
             ForStatementLeftData::VariableDeclaration(vd) => {
                 if let Some(first) = vd.declarators(self.ast).iter().next() {
@@ -5110,11 +5126,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_switch(
-        &mut self,
-        sw: SwitchStatement<B>,
-        label: Option<&'a str>,
-    ) -> Result<(), CompileError> {
+    fn compile_switch(&mut self, sw: SwitchStatement<B>, label: Option<&'a str>) -> CompileResult {
         let save = self.cur().next_reg;
         let disc_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(sw.discriminant(self.ast), disc_reg)?;
@@ -5128,7 +5140,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let case = self.ast.get_node_in_sub_range(id);
             for cid in case.consequent(self.ast).iter() {
                 let s = self.ast.get_node_in_sub_range(cid);
-                pending += usize::from(self.declare_block_function(s));
+                pending += usize::from(self.declare_block_function(s)?);
             }
         }
         for id in cases.iter() {
@@ -5203,7 +5215,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_try(&mut self, try_stmt: TryStatement<B>) -> Result<(), CompileError> {
+    fn compile_try(&mut self, try_stmt: TryStatement<B>) -> CompileResult {
         let handler = try_stmt.handler(self.ast);
         let finalizer = try_stmt.finalizer(self.ast);
         let fin_stmts: Option<SubRange<Stmt<B>>> = finalizer.map(|fin| fin.body(self.ast));
@@ -5321,7 +5333,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         reserved_proto_id: Option<u32>,
         is_arrow: bool,
         inferred_name: Option<Cow<'a, str>>,
-    ) -> Result<u32, CompileError> {
+    ) -> CompileResult<u32> {
+        if let SemanticData::Fast(fast) = &self.semantic {
+            if func.r#async(self.ast) || func.generator(self.ast) {
+                return Err(CompileFailure::Bail);
+            }
+            if reserved_proto_id.is_none() && func.id(self.ast).is_some() {
+                return Err(CompileFailure::Bail);
+            }
+            if self.fn_stack.len() == 1 {
+                if self.cur().scope_depth > 0 {
+                    return Err(CompileFailure::Bail);
+                }
+            } else if !fast.in_capture_scanned_fn {
+                return Err(CompileFailure::NeedCaptureScan);
+            }
+        }
+
         let proto_id = match reserved_proto_id {
             Some(id) => id,
             None => self.reserve_proto(),
@@ -5353,7 +5381,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         arrow: ArrowFunctionExpression<B>,
         inferred_name: Option<Cow<'a, str>>,
-    ) -> Result<u32, CompileError> {
+    ) -> CompileResult<u32> {
+        if let SemanticData::Fast(fast) = &self.semantic {
+            if arrow.r#async(self.ast) {
+                return Err(CompileFailure::Bail);
+            }
+            if self.fn_stack.len() == 1 {
+                if self.cur().scope_depth > 0 {
+                    return Err(CompileFailure::Bail);
+                }
+            } else if !fast.in_capture_scanned_fn {
+                return Err(CompileFailure::NeedCaptureScan);
+            }
+        }
+
         let proto_id = self.reserve_proto();
         let name_str = self.intern_cow(inferred_name.unwrap_or(Cow::Borrowed("")));
         let params = arrow.params(self.ast);
@@ -5382,7 +5423,75 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_arrow: bool,
         is_generator: bool,
         is_async: bool,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
+        let can_rewind = matches!(
+            &self.semantic,
+            SemanticData::Fast(fast) if fast.has_non_top_fns && !fast.in_capture_scanned_fn
+        ) && self.fn_stack.len() == 1;
+
+        if !can_rewind {
+            return self.compile_callable_body_once(
+                proto_id,
+                name_str,
+                params,
+                body,
+                is_arrow,
+                is_generator,
+                is_async,
+            );
+        }
+
+        let saved_functions_len = self.functions.len();
+        let saved_template_sites_len = self.template_sites.len();
+        match self.compile_callable_body_once(
+            proto_id,
+            name_str,
+            params,
+            body,
+            is_arrow,
+            is_generator,
+            is_async,
+        ) {
+            Ok(()) => Ok(()),
+            Err(CompileFailure::NeedCaptureScan) => {
+                debug_assert_eq!(self.fn_stack.len(), 2);
+                let _ = self.pop_builder();
+                self.functions.truncate(saved_functions_len);
+                self.template_sites.truncate(saved_template_sites_len);
+                self.scan_fast_fn_captures(params, FastFnBody::Block(body))?;
+                if let SemanticData::Fast(fast) = &mut self.semantic {
+                    fast.in_capture_scanned_fn = true;
+                }
+                let res = self.compile_callable_body_once(
+                    proto_id,
+                    name_str,
+                    params,
+                    body,
+                    is_arrow,
+                    is_generator,
+                    is_async,
+                );
+                if let SemanticData::Fast(fast) = &mut self.semantic {
+                    fast.in_capture_scanned_fn = false;
+                    fast.captured.clear();
+                }
+                res
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_callable_body_once(
+        &mut self,
+        proto_id: u32,
+        name_str: u32,
+        params: FormalParameters<B>,
+        body: FunctionBody<B>,
+        is_arrow: bool,
+        is_generator: bool,
+        is_async: bool,
+    ) -> CompileResult {
         let items = params.items(self.ast);
         let rest = params.rest(self.ast);
         let arity = items.len() as u16;
@@ -5394,61 +5503,69 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.bind_formal_params(items, rest)?;
 
-        // Hoist inner function declarations
         let stmts = body.body(self.ast);
 
         self.hoist_var_declarations(stmts);
 
-        let mut hoisted = Vec::new();
-        for id in stmts.iter() {
-            let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
-                && let DeclData::Function(f) = self.ast.decl_data(decl)
-                && let Some(id) = f.id(self.ast)
-            {
-                let fname = self.ast.get_utf8(id.name(self.ast));
-                let captured = self.is_captured(id.node_id().into_raw());
-                let storage = self.cur_mut().declare_local(Cow::Borrowed(fname), captured);
-                let inner_id = self.reserve_proto();
-                hoisted.push((f, inner_id, storage));
+        if self.is_fast() {
+            // Fast path forbids nested function declarations; compile_decl bails if one appears.
+            for id in stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                self.compile_stmt(stmt)?;
             }
-        }
-        // Compile each function after binding the lexical names declared before it, so its
-        // body resolves them to this function's bindings (see `instantiate_block_stmt`).
-        let mut hoisted = hoisted.into_iter();
-        let mut pending = hoisted.len();
-        for id in stmts.iter() {
-            if pending == 0 {
-                break;
+        } else {
+            // Hoist inner function declarations
+            let mut hoisted = Vec::new();
+            for id in stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                    && let DeclData::Function(f) = self.ast.decl_data(decl)
+                    && let Some(id) = f.id(self.ast)
+                {
+                    let fname = self.ast.get_utf8(id.name(self.ast));
+                    let captured = self.is_captured(id.node_id().into_raw());
+                    let storage = self.cur_mut().declare_local(Cow::Borrowed(fname), captured);
+                    let inner_id = self.reserve_proto();
+                    hoisted.push((f, inner_id, storage));
+                }
             }
-            let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
-                && let DeclData::Function(f) = self.ast.decl_data(decl)
-                && f.id(self.ast).is_some()
-            {
-                let (f, inner_id, storage) = hoisted.next().expect("hoisted function");
-                pending -= 1;
-                self.compile_function_into(f, Some(inner_id), false, None)?;
-                let tmp = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::MakeClosure {
-                    dst: tmp,
-                    proto_id: inner_id,
-                });
-                self.emit_store_storage(storage, tmp);
-                self.cur_mut().next_reg = tmp;
-            } else {
-                self.predeclare_lexical_stmt(stmt);
+            // Compile each function after binding the lexical names declared before it, so its
+            // body resolves them to this function's bindings (see `instantiate_block_stmt`).
+            let mut hoisted = hoisted.into_iter();
+            let mut pending = hoisted.len();
+            for id in stmts.iter() {
+                if pending == 0 {
+                    break;
+                }
+                let stmt = self.ast.get_node_in_sub_range(id);
+                if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                    && let DeclData::Function(f) = self.ast.decl_data(decl)
+                    && f.id(self.ast).is_some()
+                {
+                    let (f, inner_id, storage) = hoisted.next().expect("hoisted function");
+                    pending -= 1;
+                    self.compile_function_into(f, Some(inner_id), false, None)?;
+                    let tmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::MakeClosure {
+                        dst: tmp,
+                        proto_id: inner_id,
+                    });
+                    self.emit_store_storage(storage, tmp);
+                    self.cur_mut().next_reg = tmp;
+                } else {
+                    self.predeclare_lexical_stmt(stmt);
+                }
             }
-        }
 
-        for id in stmts.iter() {
-            let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
-                && matches!(self.ast.decl_data(decl), DeclData::Function(_))
-            {
-                continue;
+            for id in stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                    && matches!(self.ast.decl_data(decl), DeclData::Function(_))
+                {
+                    continue;
+                }
+                self.compile_stmt(stmt)?;
             }
-            self.compile_stmt(stmt)?;
         }
 
         self.emit_using_scope_exit(0);
@@ -5634,7 +5751,55 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         expr: Expr<B>,
         is_arrow: bool,
         is_async: bool,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
+        let can_rewind = matches!(
+            &self.semantic,
+            SemanticData::Fast(fast) if fast.has_non_top_fns && !fast.in_capture_scanned_fn
+        ) && self.fn_stack.len() == 1;
+
+        if !can_rewind {
+            return self.compile_callable_body_expr_once(
+                proto_id, name_str, params, expr, is_arrow, is_async,
+            );
+        }
+
+        let saved_functions_len = self.functions.len();
+        let saved_template_sites_len = self.template_sites.len();
+        match self
+            .compile_callable_body_expr_once(proto_id, name_str, params, expr, is_arrow, is_async)
+        {
+            Ok(()) => Ok(()),
+            Err(CompileFailure::NeedCaptureScan) => {
+                debug_assert_eq!(self.fn_stack.len(), 2);
+                let _ = self.pop_builder();
+                self.functions.truncate(saved_functions_len);
+                self.template_sites.truncate(saved_template_sites_len);
+                self.scan_fast_fn_captures(params, FastFnBody::Expr(expr))?;
+                if let SemanticData::Fast(fast) = &mut self.semantic {
+                    fast.in_capture_scanned_fn = true;
+                }
+                let res = self.compile_callable_body_expr_once(
+                    proto_id, name_str, params, expr, is_arrow, is_async,
+                );
+                if let SemanticData::Fast(fast) = &mut self.semantic {
+                    fast.in_capture_scanned_fn = false;
+                    fast.captured.clear();
+                }
+                res
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn compile_callable_body_expr_once(
+        &mut self,
+        proto_id: u32,
+        name_str: u32,
+        params: FormalParameters<B>,
+        expr: Expr<B>,
+        is_arrow: bool,
+        is_async: bool,
+    ) -> CompileResult {
         let items = params.items(self.ast);
         let rest = params.rest(self.ast);
         let arity = items.len() as u16;
@@ -5658,7 +5823,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         self.cur_mut().in_formal_params = true;
         let res = self.bind_formal_params_inner(items, rest);
         self.cur_mut().in_formal_params = false;
@@ -5669,17 +5834,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
+        let is_fast = self.is_fast();
         for (i, id) in items.iter().enumerate() {
             let item = self.ast.get_node_in_sub_range(id);
             let param_reg = i as u16;
             let FormalParameterItemData::FormalParameter(fp) =
                 self.ast.formal_parameter_item_data(item)
             else {
+                if is_fast {
+                    return Err(CompileFailure::Bail);
+                }
                 continue;
             };
 
             if let Some(init) = fp.initializer(self.ast) {
+                if is_fast {
+                    return Err(CompileFailure::Bail);
+                }
                 let save = self.cur().next_reg;
                 let undef_reg = self.cur_mut().alloc_reg();
                 let eq_reg = self.cur_mut().alloc_reg();
@@ -5709,6 +5881,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if let Some(rest_param) = rest {
+            if is_fast {
+                return Err(CompileFailure::Bail);
+            }
             let rest_reg = items.len() as u16;
             self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg)?;
         }
@@ -5719,10 +5894,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         pat: FormalParameterPattern<B>,
         param_reg: u16,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                if self.is_fast() {
+                    let locals = &self.cur().locals;
+                    if locals.len() >= FAST_ANALYZE_LINEAR_LIMIT
+                        || locals.iter().any(|b| b.name == name)
+                    {
+                        return Err(CompileFailure::Bail);
+                    }
+                }
                 let captured = self.is_captured(ident.node_id().into_raw());
                 if captured {
                     let slot = self.cur().num_local_cells;
@@ -5745,10 +5928,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             FormalParameterPatternData::ArrayPattern(ap) => {
+                if self.is_fast() {
+                    return Err(CompileFailure::Bail);
+                }
                 let bp = unsafe { BindingPattern::from_node_id_unchecked(ap.node_id()) };
                 self.bind_pattern(bp, param_reg, false, true)
             }
             FormalParameterPatternData::ObjectPattern(op) => {
+                if self.is_fast() {
+                    return Err(CompileFailure::Bail);
+                }
                 let bp = unsafe { BindingPattern::from_node_id_unchecked(op.node_id()) };
                 self.bind_pattern(bp, param_reg, false, true)
             }
@@ -5764,7 +5953,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         dst: u16,
         bind_decl: bool,
         inferred_name: Option<FnName<'a>>,
-    ) -> Result<Option<&'a str>, CompileError> {
+    ) -> CompileResult<Option<&'a str>> {
         let name = cls
             .id(self.ast)
             .map(|id| self.ast.get_utf8(id.name(self.ast)));
@@ -6338,7 +6527,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         fn_reg: u16,
         md: MethodDefinition<B>,
         precomputed_key: Option<u16>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let key_reg = if let Some(kreg) = precomputed_key {
             kreg
         } else {
@@ -6397,7 +6586,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         expr: Expr<B>,
         dst: u16,
         name: Option<FnName<'a>>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let (Some(name), Some(def)) = (name, self.anonymous_fn_def(expr)) else {
             return self.compile_expr_into(expr, dst);
         };
@@ -6517,7 +6706,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         None
     }
 
-    fn compile_expr_into(&mut self, expr: Expr<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_expr_into(&mut self, expr: Expr<B>, dst: u16) -> CompileResult {
         match self.ast.expr_data(expr) {
             ExprData::ParenthesizedExpression(p) => {
                 self.compile_expr_into(p.expression(self.ast), dst)
@@ -6536,9 +6725,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::BigIntLiteral(bi) => {
                 let val = bi
                     .value(self.ast)
-                    .ok_or_else(|| CompileError {
-                        message: "SyntaxError: Invalid BigInt literal".to_owned(),
-                    })?
+                    .ok_or_else(|| CompileFailure::error("SyntaxError: Invalid BigInt literal"))?
                     .to_string();
                 let str_id = self.intern_cow(Cow::Owned(val));
                 let idx = self.add_const(ConstValue::BigInt(str_id));
@@ -6641,6 +6828,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         Ok(())
                     }
                     UnaryOperator::Delete => {
+                        if self.is_fast() {
+                            return Err(CompileFailure::Bail);
+                        }
                         if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg) {
                             let save = self.cur().next_reg;
                             let obj_reg = self.cur_mut().alloc_reg();
@@ -6874,13 +7064,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 });
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported expression syntax in SJE v1".to_owned(),
-            }),
+            _ => Err(CompileFailure::error(
+                "Unsupported expression syntax in SJE v1",
+            )),
         }
     }
 
-    fn compile_binary(&mut self, bin: BinaryExpression<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_binary(&mut self, bin: BinaryExpression<B>, dst: u16) -> CompileResult {
         let op = bin.operator(self.ast);
         let left_expr = bin.left(self.ast);
         let right_expr = bin.right(self.ast);
@@ -6960,7 +7150,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Evaluates `expr` into a register, returning an existing local register
     /// directly with zero copy when `expr` is a non-captured local identifier!
-    fn compile_operand(&mut self, expr: Expr<B>) -> Result<u16, CompileError> {
+    fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
             if let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name) {
@@ -6972,7 +7162,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(r)
     }
 
-    fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_update(&mut self, upd: UpdateExpression<B>, dst: u16) -> CompileResult {
         let is_inc = upd.operator(self.ast) == UpdateOperator::Increment;
         let prefix = upd.prefix(self.ast);
         let arg = upd.argument(self.ast);
@@ -7028,7 +7218,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     Instr::Dec { reg: cur_val }
                 });
-                self.emit_store_var(name, cur_val);
+                self.emit_store_var(name, cur_val)?;
                 if prefix {
                     self.cur_mut().emit(Instr::Move { dst, src: cur_val });
                 }
@@ -7113,17 +7303,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported update target".to_owned(),
-            }),
+            _ => Err(CompileFailure::error("Unsupported update target")),
         }
     }
 
-    fn compile_assignment(
-        &mut self,
-        assign: AssignmentExpression<B>,
-        dst: u16,
-    ) -> Result<(), CompileError> {
+    fn compile_assignment(&mut self, assign: AssignmentExpression<B>, dst: u16) -> CompileResult {
         let op = assign.operator(self.ast);
         let left = assign.left(self.ast);
         let right = assign.right(self.ast);
@@ -7154,9 +7338,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let AssignmentTargetData::SimpleAssignmentTarget(simple) =
             self.ast.assignment_target_data(left)
         else {
-            return Err(CompileError {
-                message: "Invalid left-hand side in compound assignment".to_owned(),
-            });
+            return Err(CompileFailure::error(
+                "Invalid left-hand side in compound assignment",
+            ));
         };
 
         match self.ast.simple_assignment_target_data(simple) {
@@ -7174,12 +7358,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 };
                 if let Some(skip) = self.emit_logical_assign_guard(op, dst, lhs) {
                     self.compile_named_expr_into(right, dst, fn_name)?;
-                    self.emit_store_var(name, dst);
+                    self.emit_store_var(name, dst)?;
                     let after = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip, after);
                 } else {
                     self.emit_compound_op(op, dst, lhs, right)?;
-                    self.emit_store_var(name, dst);
+                    self.emit_store_var(name, dst)?;
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -7263,9 +7447,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported compound assignment target".to_owned(),
-            }),
+            _ => Err(CompileFailure::error(
+                "Unsupported compound assignment target",
+            )),
         }
     }
 
@@ -7310,7 +7494,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         dst: u16,
         lhs: u16,
         right: Expr<B>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match op {
             AssignmentOperator::LogicalAndAssign => {
                 if dst != lhs {
@@ -7378,7 +7562,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         target: AssignmentTarget<B>,
         val_reg: u16,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match self.ast.assignment_target_data(target) {
             AssignmentTargetData::SimpleAssignmentTarget(s) => self.store_simple_target(s, val_reg),
             AssignmentTargetData::ArrayAssignmentTarget(ap) => {
@@ -7396,11 +7580,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         target: SimpleAssignmentTarget<B>,
         val_reg: u16,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match self.ast.simple_assignment_target_data(target) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
-                self.emit_store_var(name, val_reg);
+                self.emit_store_var(name, val_reg)?;
                 Ok(())
             }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
@@ -7411,9 +7595,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
-            _ => Err(CompileError {
-                message: "Unsupported assignment target".to_owned(),
-            }),
+            _ => Err(CompileFailure::error("Unsupported assignment target")),
         }
     }
 
@@ -7422,7 +7604,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_member_target_key(
         &mut self,
         mem: MemberExpression<B>,
-    ) -> Result<MemberTargetKey<'a>, CompileError> {
+    ) -> CompileResult<MemberTargetKey<'a>> {
         if !mem.computed(self.ast)
             && let Some(pname) = self.private_key_name(mem.property(self.ast))
         {
@@ -7444,7 +7626,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         obj_reg: u16,
         key: MemberTargetKey<'a>,
         val_reg: u16,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match key {
             MemberTargetKey::Private(pname) => self.emit_set_private(obj_reg, pname, val_reg)?,
             MemberTargetKey::Static(key_id) => {
@@ -7485,11 +7667,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Some(mem)
     }
 
-    fn compile_member_get(
-        &mut self,
-        mem: MemberExpression<B>,
-        dst: u16,
-    ) -> Result<(), CompileError> {
+    fn compile_member_get(&mut self, mem: MemberExpression<B>, dst: u16) -> CompileResult {
         let save = self.cur().next_reg;
         if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
             if !mem.computed(self.ast)
@@ -7552,7 +7730,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_chain_root(&mut self, expr: Expr<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_chain_root(&mut self, expr: Expr<B>, dst: u16) -> CompileResult {
         let mut short_jumps = Vec::new();
         self.compile_chain_step(expr, dst, &mut short_jumps)?;
         if !short_jumps.is_empty() {
@@ -7573,7 +7751,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         expr: Expr<B>,
         dst: u16,
         short_jumps: &mut Vec<usize>,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         match self.ast.expr_data(expr) {
             ExprData::ParenthesizedExpression(p) => {
                 self.compile_chain_step(p.expression(self.ast), dst, short_jumps)
@@ -7617,10 +7795,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::CallExpression(call) => {
+                let callee = call.callee(self.ast);
+                if self.is_fast()
+                    && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+                    && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+                {
+                    return Err(CompileFailure::Bail);
+                }
                 let save = self.cur().next_reg;
                 let this_reg = self.cur_mut().alloc_reg();
                 let callee_reg = self.cur_mut().alloc_reg();
-                let callee = call.callee(self.ast);
                 if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
                     self.compile_chain_step(mem.object(self.ast), this_reg, short_jumps)?;
                     if mem.optional(self.ast) {
@@ -7736,7 +7920,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         tagged: TaggedTemplateExpression<B>,
         dst: u16,
-    ) -> Result<(), CompileError> {
+    ) -> CompileResult {
         let save = self.cur().next_reg;
         let tag_expr = tagged.tag(self.ast);
         let this_reg = self.cur_mut().alloc_reg();
@@ -7806,7 +7990,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_call(&mut self, call: CallExpression<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_call(&mut self, call: CallExpression<B>, dst: u16) -> CompileResult {
+        let callee = call.callee(self.ast);
+        if self.is_fast()
+            && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+            && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+        {
+            return Err(CompileFailure::Bail);
+        }
         let args = call.arguments(self.ast);
         let has_spread = args.iter().any(|id| {
             matches!(
@@ -7814,7 +8005,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 ArgumentData::SpreadElement(_)
             )
         });
-        let callee = call.callee(self.ast);
 
         // `super(...)` constructor call
         if matches!(self.ast.expr_data(callee), ExprData::Super(_)) {
@@ -7946,7 +8136,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let name = self.ast.get_utf8(ident.name(self.ast));
             if self.resolve_variable(name).is_none() {
                 let known_proto = match &self.semantic {
-                    SemanticData::Fast { .. } => self.known_functions.get_by_name(name),
+                    SemanticData::Fast(_) => self.known_functions.get_by_name(name),
                     SemanticData::Full { semantic, .. } => semantic
                         .reference_of(ident.node_id().into_raw())
                         .and_then(|rid| {
@@ -8129,6 +8319,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
+            } else if self.is_fast() {
+                return Err(CompileFailure::Bail);
             }
         }
         self.cur_mut().emit(Instr::Call {
@@ -8228,7 +8420,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         ctx
     }
 
-    fn compile_new(&mut self, new_expr: NewExpression<B>, dst: u16) -> Result<(), CompileError> {
+    fn compile_new(&mut self, new_expr: NewExpression<B>, dst: u16) -> CompileResult {
         let save = self.cur().next_reg;
         let callee_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(new_expr.callee(self.ast), callee_reg)?;
@@ -8240,6 +8432,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
+            } else if self.is_fast() {
+                return Err(CompileFailure::Bail);
             }
         }
         self.cur_mut().emit(Instr::Construct {
@@ -8252,11 +8446,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_array_literal(
-        &mut self,
-        arr: ArrayExpression<B>,
-        dst: u16,
-    ) -> Result<(), CompileError> {
+    fn compile_array_literal(&mut self, arr: ArrayExpression<B>, dst: u16) -> CompileResult {
         let elements = arr.elements(self.ast);
         let has_spread = elements.iter().any(|id| {
             self.ast.get_node_in_sub_range(id).is_some_and(|a| {
@@ -8316,11 +8506,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    fn compile_object_literal(
-        &mut self,
-        obj: ObjectExpression<B>,
-        dst: u16,
-    ) -> Result<(), CompileError> {
+    fn compile_object_literal(&mut self, obj: ObjectExpression<B>, dst: u16) -> CompileResult {
         let props = obj.properties(self.ast);
 
         self.cur_mut().emit(Instr::NewObject {
@@ -8375,6 +8561,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         && !p.method(self.ast)
                         && !p.shorthand(self.ast)
                         && static_key.as_deref() == Some("__proto__");
+                    if is_proto_setter && self.is_fast() {
+                        return Err(CompileFailure::Bail);
+                    }
                     let fn_name = match (&static_key, key_reg) {
                         _ if is_proto_setter => None,
                         (Some(k), _) if prefix.is_empty() => Some(FnName::Static(k.clone())),
@@ -8386,6 +8575,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         (None, None) => None,
                     };
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
+                    // A method, getter, or setter uses the object as its [[HomeObject]], so that
+                    // `super` in its body refers to the prototype of the object. Only a function
+                    // that reads a `super` property observes its [[HomeObject]].
+                    if (p.method(self.ast) || kind != PropertyKind::Init)
+                        && self.closure_uses_super_property(val_reg)
+                    {
+                        self.cur_mut().emit(Instr::SetHomeObject {
+                            func: val_reg,
+                            home: dst,
+                        });
+                    }
                     if kind == PropertyKind::Get || kind == PropertyKind::Set {
                         let key_reg = match (key_reg, static_key) {
                             (Some(key_reg), _) => key_reg,
@@ -8429,6 +8629,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Returns `true` if the closure that the current function last created in `reg` reads a
+    /// `super` property, directly or through a nested arrow function.
+    fn closure_uses_super_property(&self, reg: u16) -> bool {
+        fn uses_super(functions: &[FunctionProto], proto_id: u32) -> bool {
+            functions[proto_id as usize]
+                .code
+                .iter()
+                .any(|instr| match *instr {
+                    Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+                    Instr::MakeClosure { proto_id, .. } => {
+                        functions[proto_id as usize].is_arrow && uses_super(functions, proto_id)
+                    }
+                    _ => false,
+                })
+        }
+        self.cur()
+            .code
+            .iter()
+            .rev()
+            .find_map(|instr| match *instr {
+                Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
+                _ => None,
+            })
+            .is_some_and(|proto_id| uses_super(&self.functions, proto_id))
+    }
+
     fn static_property_key_name(&self, key: PropertyKey<B>) -> Option<Cow<'a, str>> {
         match self.ast.property_key_data(key) {
             PropertyKeyData::IdentifierName(id) => {
@@ -8449,11 +8675,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn compile_property_key_expr(
-        &mut self,
-        key: PropertyKey<B>,
-        dst: u16,
-    ) -> Result<(), CompileError> {
+    fn compile_property_key_expr(&mut self, key: PropertyKey<B>, dst: u16) -> CompileResult {
         match self.ast.property_key_data(key) {
             PropertyKeyData::IdentifierName(id) => {
                 let s = self.ast.get_utf8(id.name(self.ast));
@@ -8818,7 +9040,8 @@ mod tests {
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
                     let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false);
-                    ctx.compile_program(ast.root_program())?;
+                    ctx.compile_program(ast.root_program())
+                        .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())
                 })
             })?;
@@ -8839,7 +9062,12 @@ mod tests {
                 parsed.diagnostics.is_empty()
                     && parsed
                         .ast
-                        .with(|ast| fast_analyze_script(allocator, ast).is_ok())
+                        .with(|ast| {
+                            let total_fn_count = fast_prefilter_script(ast)?;
+                            let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                            ctx.compile_program(ast.root_program()).ok()
+                        })
+                        .is_some()
             })
         }
 
@@ -8865,14 +9093,28 @@ mod tests {
             true,
         );
 
+        assert_parity("const make = (x) => () => x;\nmake(5)();", true);
+
         assert_parity(
-            "function f(x) { return x + 1; }\nf = (x) => x + 2;\nf(1);",
+            "function selfRef() { const g = () => g; return g(); }\nselfRef();",
             true,
         );
 
         assert_parity(
-            "function f(x) { return x + 1; }\nfunction g() { f = (x) => x + 2; }\ng();\nf(1);",
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nnew Point(1, 2).add(new Point(3, 4));",
             true,
+        );
+
+        assert_parity(
+            "function f(x) { return x + 1; }\nf = (x) => x + 2;\nf(1);",
+            false,
+        );
+
+        assert_parity("function f(x) { return x + 1; }\nf++;\nf;", false);
+
+        assert_parity(
+            "function f(x) { return x + 1; }\nfunction g() { f = (x) => x + 2; }\ng();\nf(1);",
+            false,
         );
 
         assert_parity(
@@ -8885,7 +9127,7 @@ mod tests {
             true,
         );
 
-        assert_parity("{ let x = 1; const g = () => x + 1; g(); }", true);
+        assert_parity("{ let x = 1; const g = () => x + 1; g(); }", false);
 
         assert_parity(
             "function f() { let g; for (let i = 0; i < 3; i++) { g = () => i; } return g(); }\nf();",
@@ -8904,9 +9146,40 @@ mod tests {
 
         assert_parity("{ const g = () => x; let x = 1; g(); }", false);
 
+        assert_parity(
+            "function f() { function g() { return 1; } return g(); }\nf();",
+            false,
+        );
+
+        assert_parity("const f = function named() { return 1; };\nf();", false);
+
+        assert_parity("function f(a = 1) { return a; }\nf();", false);
+
+        assert_parity("const o = { a: 1 };\ndelete o.a;", false);
+
         assert_parity("'use strict';\nfunction f(x) { return x; }\nf(1);", false);
 
         assert_parity("const o = { __proto__: null };\no;", false);
+
+        assert_parity(
+            include_str!("../../../tasks/benchmark/fixtures/fib.js"),
+            true,
+        );
+
+        assert_parity(
+            include_str!("../../../tasks/benchmark/fixtures/loops.js"),
+            true,
+        );
+
+        assert_parity(
+            include_str!("../../../tasks/benchmark/fixtures/objects.js"),
+            true,
+        );
+
+        assert_parity(
+            include_str!("../../../tasks/benchmark/fixtures/strings.js"),
+            true,
+        );
     }
 
     #[test]
@@ -8923,7 +9196,15 @@ mod tests {
 
         assert!(is_err("function f(a) { let a = 1; }"));
 
+        assert!(is_err("function f() { let a = 1; let a = 2; }"));
+
+        assert!(is_err("{ let a = 1; let a = 2; }"));
+
         assert!(is_err("let let = 1;"));
+
+        assert!(is_err("return 1;"));
+
+        assert!(is_err("{ return 1; }"));
 
         assert!(is_err("break;"));
 
@@ -8931,6 +9212,10 @@ mod tests {
 
         assert!(is_err(
             "for (let i = 0; i < 1; i++) { const f = () => { break; }; }"
+        ));
+
+        assert!(is_err(
+            "function outer() { for (let i = 0; i < 1; i++) { const f = () => { break; }; } }"
         ));
 
         assert!(is_err(
