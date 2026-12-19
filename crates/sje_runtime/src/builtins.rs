@@ -7,6 +7,7 @@ use num_traits::{FromPrimitive, Signed};
 use sje_value::{JsValue, StrId, simd_str};
 
 use crate::{
+    array_proto,
     error::{JsError, JsResult},
     heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
     json::{json_parse, json_stringify},
@@ -255,22 +256,22 @@ fn install_array(heap: &mut Heap) {
         ("concat", 1, array_concat),
         ("join", 1, array_join),
         ("reverse", 0, array_reverse),
-        ("indexOf", 2, array_index_of),
-        ("lastIndexOf", 2, array_last_index_of),
-        ("includes", 2, array_includes),
-        ("forEach", 1, array_for_each),
-        ("map", 1, array_map),
-        ("filter", 1, array_filter),
-        ("reduce", 1, array_reduce),
-        ("reduceRight", 1, array_reduce_right),
-        ("some", 1, array_some),
-        ("every", 1, array_every),
-        ("find", 1, array_find),
-        ("findIndex", 1, array_find_index),
-        ("fill", 3, array_fill),
-        ("flat", 1, array_flat),
-        ("sort", 1, array_sort),
-        ("toString", 0, array_to_string),
+        ("indexOf", 1, array_proto::index_of),
+        ("lastIndexOf", 1, array_proto::last_index_of),
+        ("includes", 1, array_proto::includes),
+        ("forEach", 1, array_proto::for_each),
+        ("map", 1, array_proto::map),
+        ("filter", 1, array_proto::filter),
+        ("reduce", 1, array_proto::reduce),
+        ("reduceRight", 1, array_proto::reduce_right),
+        ("some", 1, array_proto::some),
+        ("every", 1, array_proto::every),
+        ("find", 1, array_proto::find),
+        ("findIndex", 1, array_proto::find_index),
+        ("fill", 1, array_proto::fill),
+        ("flat", 0, array_proto::flat),
+        ("sort", 1, array_proto::sort),
+        ("toString", 0, array_proto::to_string),
     ];
     for &(name, arity, func) in methods {
         let id = install_method_on_obj(heap, proto, name, arity, func);
@@ -284,6 +285,35 @@ fn install_array(heap: &mut Heap) {
     let call_key = heap.intern("__call__");
     heap.set_object_prop(obj, call_key, JsValue::from_native_fn_id(call_fn));
     heap.set_global("Array", JsValue::from_obj_id(obj));
+
+    // `Array.prototype.constructor` and the `Array[@@species]` accessor, which
+    // `ArraySpeciesCreate` reads.
+    let ctor_key = PropKey::Str(heap.well_known.constructor);
+    let ctor_val = JsValue::from_obj_id(obj);
+    let _ = heap.object_define_own_property(
+        proto,
+        ctor_key,
+        Some(ctor_val),
+        Some(true),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    );
+    let getter = heap.register_native_fn("get [Symbol.species]", 0, array_proto::species_getter);
+    let species_key = PropKey::Sym(heap.well_known_symbols.species);
+    let _ = heap.object_define_own_property(
+        obj,
+        species_key,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(getter)),
+        Some(JsValue::UNDEFINED),
+        Some(false),
+        Some(true),
+    );
+    heap.array_ctor = Some(obj);
+    heap.array_species_getter = Some(getter);
 }
 
 fn install_object(heap: &mut Heap) {
@@ -338,6 +368,7 @@ fn install_object(heap: &mut Heap) {
             ),
             ("valueOf", 0, object_proto_value_of),
             ("toString", 0, object_proto_to_string),
+            ("toLocaleString", 0, object_proto_to_locale_string),
         ],
     );
 
@@ -2599,14 +2630,13 @@ fn builtin_array_ctor(
 }
 
 fn array_is_array(
-    _: &mut Heap,
+    heap: &mut Heap,
     _: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    Ok(JsValue::from_bool(
-        args.first().copied().is_some_and(JsValue::is_array),
-    ))
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(array_proto::is_array(heap, v)?))
 }
 
 fn array_from(
@@ -2671,43 +2701,15 @@ fn array_of(
     Ok(JsValue::from_arr_id(heap.alloc_array(args.to_vec())))
 }
 
-fn require_array(this_val: JsValue) -> JsResult<sje_value::ArrId> {
-    this_val
-        .as_arr_id()
-        .ok_or_else(|| JsError::type_error("Array method requires an Array receiver"))
-}
-
-#[inline]
-fn require_mutable_array(heap: &Heap, this_val: JsValue) -> JsResult<sje_value::ArrId> {
-    let aid = require_array(this_val)?;
-    if heap.array_is_frozen(aid) {
-        return Err(JsError::type_error("Cannot modify frozen array"));
-    }
-    Ok(aid)
-}
-
-#[inline]
-fn array_uses_property_ops(heap: &Heap, aid: sje_value::ArrId) -> bool {
-    let arr = heap.get_array(aid);
-    arr.extra_props.is_some() || !arr.length_writable
-}
-
 fn array_push(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    if array_uses_property_ops(heap, aid) {
-        let mut len = heap.get_array(aid).elements.len();
-        for &arg in args {
-            heap.array_set_index_strict(invoker, aid, len, arg)?;
-            len += 1;
-        }
-        heap.array_set_length_strict(aid, len)?;
-        return Ok(JsValue::from_number(len as f64));
-    }
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+        return array_proto::push(heap, invoker, this_val, args);
+    };
     heap.charge_array_growth(args.len())?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.extend_from_slice(args);
@@ -2720,21 +2722,11 @@ fn array_pop(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
-    _: &[JsValue],
+    args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    if array_uses_property_ops(heap, aid) {
-        let len = heap.get_array(aid).elements.len();
-        if len == 0 {
-            heap.array_set_length_strict(aid, 0)?;
-            return Ok(JsValue::UNDEFINED);
-        }
-        let new_len = len - 1;
-        let popped = heap.array_get_index(invoker, aid, new_len)?;
-        heap.array_delete_index_strict(invoker, aid, new_len)?;
-        heap.array_set_length_strict(aid, new_len)?;
-        return Ok(popped);
-    }
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+        return array_proto::pop(heap, invoker, this_val, args);
+    };
     let popped = heap
         .get_array_mut(aid)
         .elements
@@ -2748,31 +2740,11 @@ fn array_shift(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
-    _: &[JsValue],
+    args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    if array_uses_property_ops(heap, aid) {
-        let len = heap.get_array(aid).elements.len();
-        if len == 0 {
-            heap.array_set_length_strict(aid, 0)?;
-            return Ok(JsValue::UNDEFINED);
-        }
-        let first = heap.array_get_index(invoker, aid, 0)?;
-        let root_mark = heap.temp_roots_mark();
-        heap.push_temp_root(first);
-        let res = (|| -> JsResult<()> {
-            for k in 1..len {
-                let from_val = heap.array_get_index(invoker, aid, k)?;
-                heap.array_set_index_strict(invoker, aid, k - 1, from_val)?;
-            }
-            heap.array_delete_index_strict(invoker, aid, len - 1)?;
-            heap.array_set_length_strict(aid, len - 1)?;
-            Ok(())
-        })();
-        heap.truncate_temp_roots(root_mark);
-        res?;
-        return Ok(first);
-    }
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+        return array_proto::shift(heap, invoker, this_val, args);
+    };
     let elems = &mut heap.get_array_mut(aid).elements;
     let res = if elems.is_empty() {
         JsValue::UNDEFINED
@@ -2789,22 +2761,9 @@ fn array_unshift(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    if array_uses_property_ops(heap, aid) {
-        let len = heap.get_array(aid).elements.len();
-        let arg_count = args.len();
-        if arg_count > 0 {
-            for k in (0..len).rev() {
-                let from_val = heap.array_get_index(invoker, aid, k)?;
-                heap.array_set_index_strict(invoker, aid, k + arg_count, from_val)?;
-            }
-            for (j, &val) in args.iter().enumerate() {
-                heap.array_set_index_strict(invoker, aid, j, val)?;
-            }
-        }
-        heap.array_set_length_strict(aid, len + arg_count)?;
-        return Ok(JsValue::from_number((len + arg_count) as f64));
-    }
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+        return array_proto::unshift(heap, invoker, this_val, args);
+    };
     heap.charge_array_growth(args.len())?;
     let elems = &mut heap.get_array_mut(aid).elements;
     elems.splice(0..0, args.iter().copied());
@@ -2813,20 +2772,37 @@ fn array_unshift(
     Ok(from_usize_len(len))
 }
 
+/// Returns `true` if every argument in `args[..n]` is absent, `undefined`, or an
+/// `i32`, so `to_int32_val` gives the same result as `ToIntegerOrInfinity`.
+#[inline]
+fn int_args_are_simple(args: &[JsValue], n: usize) -> bool {
+    args.iter()
+        .take(n)
+        .all(|v| v.is_undefined() || v.as_i32().is_some())
+}
+
 fn array_at(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let Some(aid) =
+        array_proto::plain_array(heap, this_val).filter(|_| int_args_are_simple(args, 1))
+    else {
+        return array_proto::at(heap, invoker, this_val, args);
+    };
     let idx_raw = args
         .first()
         .copied()
         .map(|v| heap.to_int32_val(v))
         .unwrap_or(0);
-    let len = heap.get_array(aid).elements.len() as i32;
-    let idx = if idx_raw < 0 { len + idx_raw } else { idx_raw };
+    let len = heap.get_array(aid).elements.len() as i64;
+    let idx = if idx_raw < 0 {
+        len + idx_raw as i64
+    } else {
+        idx_raw as i64
+    };
     if idx < 0 || idx >= len {
         Ok(JsValue::UNDEFINED)
     } else {
@@ -2840,12 +2816,16 @@ fn array_slice(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let len = heap.get_array(aid).elements.len() as i32;
-    let resolve = |v: Option<JsValue>, default: i32| -> usize {
+    let Some(aid) = array_proto::plain_array(heap, this_val)
+        .filter(|&aid| int_args_are_simple(args, 2) && array_proto::species_is_default(heap, aid))
+    else {
+        return array_proto::slice(heap, invoker, this_val, args);
+    };
+    let len = heap.get_array(aid).elements.len() as i64;
+    let resolve = |v: Option<JsValue>, default: i64| -> usize {
         let i = match v {
             Some(x) if !x.is_undefined() => {
-                let n = heap.to_int32_val(x);
+                let n = heap.to_int32_val(x) as i64;
                 if n < 0 { (len + n).max(0) } else { n.min(len) }
             }
             _ => default,
@@ -2868,61 +2848,28 @@ fn array_splice(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let len = heap.get_array(aid).elements.len() as i32;
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val)
+        .filter(|&aid| int_args_are_simple(args, 2) && array_proto::species_is_default(heap, aid))
+    else {
+        return array_proto::splice(heap, invoker, this_val, args);
+    };
+    let len = heap.get_array(aid).elements.len() as i64;
     let start = args
         .first()
         .copied()
         .map(|v| {
-            let n = heap.to_int32_val(v);
+            let n = heap.to_int32_val(v) as i64;
             if n < 0 { (len + n).max(0) } else { n.min(len) }
         })
         .unwrap_or(0) as usize;
-    let delete_count = if args.len() < 2 {
-        (len as usize).saturating_sub(start)
-    } else {
-        heap.to_int32_val(args[1])
-            .clamp(0, (len as usize - start) as i32) as usize
+    let delete_count = match args.len() {
+        0 => 0,
+        1 => (len as usize).saturating_sub(start),
+        _ => heap
+            .to_int32_val(args[1])
+            .clamp(0, (len as usize - start) as i32) as usize,
     };
     let insert = if args.len() > 2 { &args[2..] } else { &[] };
-    if heap.array_is_frozen(aid) {
-        return Err(JsError::type_error("Cannot modify frozen array"));
-    }
-    if array_uses_property_ops(heap, aid) {
-        let len = len as usize;
-        let item_count = insert.len();
-        let root_len = heap.temp_roots.len();
-        let res = (|| {
-            let mut removed = Vec::with_capacity(delete_count);
-            for k in 0..delete_count {
-                let val = heap.array_get_index(invoker, aid, start + k)?;
-                heap.temp_roots.push(val);
-                removed.push(val);
-            }
-            if item_count < delete_count {
-                for k in start..(len - delete_count) {
-                    let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
-                    heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
-                }
-                for k in (len - delete_count + item_count..len).rev() {
-                    heap.array_delete_index_strict(invoker, aid, k)?;
-                }
-            } else if item_count > delete_count {
-                for k in (start..(len - delete_count)).rev() {
-                    let from_val = heap.array_get_index(invoker, aid, k + delete_count)?;
-                    heap.array_set_index_strict(invoker, aid, k + item_count, from_val)?;
-                }
-            }
-            for (i, &val) in insert.iter().enumerate() {
-                heap.array_set_index_strict(invoker, aid, start + i, val)?;
-            }
-            heap.array_set_length_strict(aid, len - delete_count + item_count)?;
-            Ok(removed)
-        })();
-        heap.temp_roots.truncate(root_len);
-        let removed = res?;
-        return Ok(JsValue::from_arr_id(heap.alloc_array(removed)));
-    }
     heap.charge_array_growth(insert.len().saturating_sub(delete_count))?;
     let removed: Vec<JsValue> = heap
         .get_array_mut(aid)
@@ -2939,26 +2886,24 @@ fn array_concat(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let root_len = heap.temp_roots.len();
-    let res = (|| {
-        let mut out = heap.array_read_all(invoker, aid)?;
-        if !args.is_empty() {
-            heap.temp_roots.extend_from_slice(&out);
-            for &arg in args {
-                if let Some(other) = arg.as_arr_id() {
-                    let items = heap.array_read_all(invoker, other)?;
-                    heap.temp_roots.extend_from_slice(&items);
-                    out.extend(items);
-                } else {
-                    out.push(arg);
-                }
-            }
+    let fast = array_proto::plain_array(heap, this_val).filter(|&aid| {
+        let spreadable = heap.well_known_symbols.is_concat_spreadable;
+        array_proto::species_is_default(heap, aid)
+            && !heap.has_object_symbol_prop(heap.protos.array_proto, spreadable)
+            && args
+                .iter()
+                .all(|&arg| !arg.is_object_like() || array_proto::plain_array(heap, arg).is_some())
+    });
+    let Some(aid) = fast else {
+        return array_proto::concat(heap, invoker, this_val, args);
+    };
+    let mut out = heap.get_array(aid).elements.clone();
+    for &arg in args {
+        match arg.as_arr_id() {
+            Some(other) => out.extend_from_slice(&heap.get_array(other).elements),
+            None => out.push(arg),
         }
-        Ok(out)
-    })();
-    heap.temp_roots.truncate(root_len);
-    let out = res?;
+    }
     Ok(JsValue::from_arr_id(heap.alloc_array(out)))
 }
 
@@ -2968,7 +2913,9 @@ fn array_join(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
+    let Some(aid) = this_val.as_arr_id() else {
+        return array_proto::join(heap, invoker, this_val, args);
+    };
     enum JoinSep {
         Comma,
         Str(StrId),
@@ -2990,7 +2937,7 @@ fn array_join(
             }
         }
     };
-    if heap.active_array_joins.contains(&aid) {
+    if heap.active_array_joins.contains(&this_val) {
         return Ok(JsValue::from_str_id(heap.well_known.empty));
     }
     if len == 0 {
@@ -3219,7 +3166,7 @@ fn array_join(
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
-    heap.active_array_joins.push(aid);
+    heap.active_array_joins.push(this_val);
     let res = (|| -> JsResult<String> {
         let mut out = String::new();
         for idx in 0..len {
@@ -3248,558 +3195,13 @@ fn array_reverse(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
-    _: &[JsValue],
+    args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    if heap.get_array(aid).extra_props.is_some() {
-        let len = heap.get_array(aid).elements.len();
-        for lower in 0..(len / 2) {
-            let upper = len - lower - 1;
-            let root_mark = heap.temp_roots_mark();
-            let step_res = (|| -> JsResult<()> {
-                let lower_val = heap.array_get_index(invoker, aid, lower)?;
-                heap.push_temp_root(lower_val);
-                let upper_val = heap.array_get_index(invoker, aid, upper)?;
-                heap.push_temp_root(upper_val);
-                heap.array_set_index_strict(invoker, aid, lower, upper_val)?;
-                heap.array_set_index_strict(invoker, aid, upper, lower_val)?;
-                Ok(())
-            })();
-            heap.truncate_temp_roots(root_mark);
-            step_res?;
-        }
-        return Ok(this_val);
-    }
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+        return array_proto::reverse(heap, invoker, this_val, args);
+    };
     heap.get_array_mut(aid).elements.reverse();
     Ok(this_val)
-}
-
-fn array_index_of(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len() as i32;
-    let from = args
-        .get(1)
-        .copied()
-        .map(|v| {
-            let i = heap.to_int32_val(v);
-            if i < 0 { (len + i).max(0) } else { i }
-        })
-        .unwrap_or(0) as usize;
-    let len_usize = len as usize;
-    for idx in from..len_usize {
-        let el = heap.array_read_index(invoker, aid, idx)?;
-        if heap.strict_eq(el, target) {
-            return Ok(JsValue::from_i32(idx as i32));
-        }
-    }
-    Ok(JsValue::from_i32(-1))
-}
-
-fn array_last_index_of(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len() as i32;
-    if len == 0 {
-        return Ok(JsValue::from_i32(-1));
-    }
-    let from = args
-        .get(1)
-        .copied()
-        .map(|v| {
-            let i = heap.to_int32_val(v);
-            if i < 0 { len + i } else { i.min(len - 1) }
-        })
-        .unwrap_or(len - 1);
-    if from < 0 {
-        return Ok(JsValue::from_i32(-1));
-    }
-    for idx in (0..=from as usize).rev() {
-        let el = heap.array_read_index(invoker, aid, idx)?;
-        if heap.strict_eq(el, target) {
-            return Ok(JsValue::from_i32(idx as i32));
-        }
-    }
-    Ok(JsValue::from_i32(-1))
-}
-
-fn array_includes(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    for idx in 0..len {
-        let el = heap.array_read_index(invoker, aid, idx)?;
-        if heap.same_value_zero(el, target) {
-            return Ok(JsValue::TRUE);
-        }
-    }
-    Ok(JsValue::FALSE)
-}
-
-fn array_for_each(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn array_map(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    let out_id = heap.alloc_array(Vec::with_capacity(len));
-    let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
-    let res = (|| -> JsResult<()> {
-        for i in 0..len {
-            let el = heap.array_read_index(invoker, aid, i)?;
-            let mapped = invoker.invoke(
-                heap,
-                cb,
-                this_arg,
-                &[el, JsValue::from_i32(i as i32), this_val],
-            )?;
-            heap.charge_array_growth(1)?;
-            heap.get_array_mut(out_id).elements.push(mapped);
-        }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    res?;
-    heap.sync_array_view(out_id);
-    Ok(JsValue::from_arr_id(out_id))
-}
-
-fn array_filter(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    let out_id = heap.alloc_array(Vec::new());
-    let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
-    let el_slot = heap.push_gc_root(JsValue::UNDEFINED);
-    let res = (|| -> JsResult<()> {
-        for i in 0..len {
-            let el = heap.array_read_index(invoker, aid, i)?;
-            heap.temp_roots[el_slot] = el;
-            let keep = invoker.invoke(
-                heap,
-                cb,
-                this_arg,
-                &[el, JsValue::from_i32(i as i32), this_val],
-            )?;
-            if heap.to_boolean(keep) {
-                heap.charge_array_growth(1)?;
-                heap.get_array_mut(out_id).elements.push(el);
-            }
-        }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    res?;
-    heap.sync_array_view(out_id);
-    Ok(JsValue::from_arr_id(out_id))
-}
-
-fn array_reduce(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    let (mut acc, start) = if args.len() >= 2 {
-        (args[1], 0)
-    } else {
-        if len == 0 {
-            return Err(JsError::type_error(
-                "Reduce of empty array with no initial value",
-            ));
-        }
-        (heap.array_read_index(invoker, aid, 0)?, 1)
-    };
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(acc);
-    let res = (|| {
-        for i in start..len {
-            let el = heap.array_read_index(invoker, aid, i)?;
-            acc = invoker.invoke(
-                heap,
-                cb,
-                JsValue::UNDEFINED,
-                &[acc, el, JsValue::from_i32(i as i32), this_val],
-            )?;
-            heap.temp_roots[root_len] = acc;
-        }
-        Ok(acc)
-    })();
-    heap.temp_roots.truncate(root_len);
-    res
-}
-
-fn array_reduce_right(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    let (mut acc, start_rev) = if args.len() >= 2 {
-        (args[1], len)
-    } else {
-        if len == 0 {
-            return Err(JsError::type_error(
-                "Reduce of empty array with no initial value",
-            ));
-        }
-        (heap.array_read_index(invoker, aid, len - 1)?, len - 1)
-    };
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(acc);
-    let res = (|| {
-        for i in (0..start_rev).rev() {
-            let el = heap.array_read_index(invoker, aid, i)?;
-            acc = invoker.invoke(
-                heap,
-                cb,
-                JsValue::UNDEFINED,
-                &[acc, el, JsValue::from_i32(i as i32), this_val],
-            )?;
-            heap.temp_roots[root_len] = acc;
-        }
-        Ok(acc)
-    })();
-    heap.temp_roots.truncate(root_len);
-    res
-}
-
-fn array_some(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let res = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        if heap.to_boolean(res) {
-            return Ok(JsValue::TRUE);
-        }
-    }
-    Ok(JsValue::FALSE)
-}
-
-fn array_every(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let res = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        if !heap.to_boolean(res) {
-            return Ok(JsValue::FALSE);
-        }
-    }
-    Ok(JsValue::TRUE)
-}
-
-fn array_find(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    let el_slot = heap.push_gc_root(JsValue::UNDEFINED);
-    let found = (|| -> JsResult<JsValue> {
-        for i in 0..len {
-            let el = heap.array_read_index(invoker, aid, i)?;
-            heap.temp_roots[el_slot] = el;
-            let res = invoker.invoke(
-                heap,
-                cb,
-                this_arg,
-                &[el, JsValue::from_i32(i as i32), this_val],
-            )?;
-            if heap.to_boolean(res) {
-                return Ok(el);
-            }
-        }
-        Ok(JsValue::UNDEFINED)
-    })();
-    heap.truncate_gc_roots(el_slot);
-    found
-}
-
-fn array_find_index(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len();
-    for i in 0..len {
-        let el = heap.array_read_index(invoker, aid, i)?;
-        let res = invoker.invoke(
-            heap,
-            cb,
-            this_arg,
-            &[el, JsValue::from_i32(i as i32), this_val],
-        )?;
-        if heap.to_boolean(res) {
-            return Ok(JsValue::from_i32(i as i32));
-        }
-    }
-    Ok(JsValue::from_i32(-1))
-}
-
-fn array_fill(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let len = heap.get_array(aid).elements.len() as i32;
-    let resolve = |v: Option<JsValue>, default: i32| -> usize {
-        let i = match v {
-            Some(x) if !x.is_undefined() => {
-                let n = heap.to_int32_val(x);
-                if n < 0 { (len + n).max(0) } else { n.min(len) }
-            }
-            _ => default,
-        };
-        i as usize
-    };
-    let start = resolve(args.get(1).copied(), 0);
-    let end = resolve(args.get(2).copied(), len);
-    if heap.array_is_frozen(aid) {
-        return Err(JsError::type_error("Cannot modify frozen array"));
-    }
-    if start < end {
-        if heap.get_array(aid).extra_props.is_some() {
-            for k in start..end {
-                heap.array_set_index_strict(invoker, aid, k, val)?;
-            }
-        } else {
-            heap.get_array_mut(aid).elements[start..end].fill(val);
-        }
-    }
-    Ok(this_val)
-}
-
-fn array_flat(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_array(this_val)?;
-    let depth = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_int32_val(v).max(0) as usize)
-        .unwrap_or(1);
-    let source_len = heap.get_array(aid).elements.len();
-    let root_mark = heap.temp_roots_mark();
-    let res = (|| -> JsResult<Vec<JsValue>> {
-        let mut out = Vec::new();
-        flatten_into(heap, invoker, aid, source_len, depth, &mut out)?;
-        Ok(out)
-    })();
-    let out = res.map(|vals| JsValue::from_arr_id(heap.alloc_array(vals)));
-    heap.truncate_temp_roots(root_mark);
-    out
-}
-
-fn flatten_into(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    aid: sje_value::ArrId,
-    source_len: usize,
-    depth: usize,
-    out: &mut Vec<JsValue>,
-) -> JsResult<()> {
-    for idx in 0..source_len {
-        let Some(raw) = heap.get_array(aid).elements.get(idx).copied() else {
-            continue;
-        };
-        if raw.is_empty() {
-            let has_extra = heap.get_array(aid).extra_props.is_some_and(|extra| {
-                let key = heap.intern(&idx.to_string());
-                heap.has_own_object_prop(extra, key)
-            });
-            if !has_extra {
-                continue;
-            }
-        }
-        let el = heap.array_read_index(invoker, aid, idx)?;
-        heap.push_temp_root(el);
-        if depth > 0
-            && let Some(sub) = el.as_arr_id()
-        {
-            let sub_len = heap.get_array(sub).elements.len();
-            flatten_into(heap, invoker, sub, sub_len, depth - 1, out)?;
-        } else {
-            out.push(el);
-        }
-    }
-    Ok(())
-}
-
-fn array_sort(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let aid = require_mutable_array(heap, this_val)?;
-    let cmp = args.first().copied().filter(|v| !v.is_undefined());
-    let mut elems = heap.array_read_all(invoker, aid)?;
-    let root_mark = heap.push_gc_roots(&elems);
-    if let Some(cmp_fn) = cmp {
-        heap.push_gc_root(cmp_fn);
-    }
-    let sort_res = (|| {
-        if let Some(cmp_fn) = cmp {
-            // Stable merge sort with JS comparator.
-            merge_sort_js(&mut elems, heap, invoker, cmp_fn)?;
-        } else {
-            let mut keyed: Vec<(String, JsValue)> = elems
-                .into_iter()
-                .map(|v| (heap.value_to_string(v), v))
-                .collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            elems = keyed.into_iter().map(|(_, v)| v).collect();
-        }
-        if heap.array_is_frozen(aid) {
-            return Err(JsError::type_error("Cannot modify frozen array"));
-        }
-        if heap.get_array(aid).extra_props.is_some() {
-            for (i, v) in elems.into_iter().enumerate() {
-                heap.array_set_index_strict(invoker, aid, i, v)?;
-            }
-        } else {
-            heap.get_array_mut(aid).elements = elems;
-            heap.sync_array_view(aid);
-        }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    sort_res?;
-    Ok(this_val)
-}
-
-fn merge_sort_js(
-    slice: &mut [JsValue],
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    cmp_fn: JsValue,
-) -> JsResult<()> {
-    let n = slice.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let mid = n / 2;
-    merge_sort_js(&mut slice[..mid], heap, invoker, cmp_fn)?;
-    merge_sort_js(&mut slice[mid..], heap, invoker, cmp_fn)?;
-    let mut merged = Vec::with_capacity(n);
-    let (mut i, mut j) = (0, mid);
-    while i < mid && j < n {
-        let ord = invoker.invoke(heap, cmp_fn, JsValue::UNDEFINED, &[slice[i], slice[j]])?;
-        if heap.to_number(ord) <= 0.0 {
-            merged.push(slice[i]);
-            i += 1;
-        } else {
-            merged.push(slice[j]);
-            j += 1;
-        }
-    }
-    merged.extend_from_slice(&slice[i..mid]);
-    merged.extend_from_slice(&slice[j..n]);
-    slice.copy_from_slice(&merged);
-    Ok(())
-}
-
-fn array_to_string(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    array_join(heap, invoker, this_val, &[])
 }
 
 // --- Object ---
@@ -4889,7 +4291,27 @@ fn object_proto_value_of(
     Ok(this_val)
 }
 
-fn object_proto_to_string(
+/// `Object.prototype.toLocaleString`: `Invoke(this, "toString")`.
+fn object_proto_to_locale_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.prototype.toLocaleString called on null or undefined",
+        ));
+    }
+    let k_to_string = heap.well_known.to_string;
+    let f = heap.get_property_invoker(invoker, this_val, k_to_string)?;
+    if !heap.is_callable_val(f) {
+        return Err(JsError::type_error("toString is not a function"));
+    }
+    invoker.invoke(heap, f, this_val, &[])
+}
+
+pub(crate) fn object_proto_to_string(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
@@ -4907,7 +4329,7 @@ fn object_proto_to_string(
         let s = format!("[object {}]", heap.get_str(sid));
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }
-    let tag = if this_val.is_array() {
+    let tag = if array_proto::is_array(heap, this_val)? {
         "[object Array]"
     } else if this_val.is_string() {
         "[object String]"

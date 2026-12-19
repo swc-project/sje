@@ -1460,13 +1460,13 @@ impl Heap {
                 let len = self.get_array(aid).elements.len();
                 return Ok(from_usize_len(len));
             }
-            if let Some(&method) = self.array_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
-            }
             if let Some(extra) = self.get_array(aid).extra_props
                 && self.has_own_object_prop(extra, key)
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
+            }
+            if let Some(&method) = self.array_methods.get(&key) {
+                return Ok(JsValue::from_native_fn_id(method));
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 let elems = &self.get_array(aid).elements;

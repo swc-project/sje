@@ -1498,6 +1498,10 @@ pub struct Heap {
     pub well_known_symbols: WellKnownSymbols,
     pub protos: BuiltinPrototypes,
     pub object_ctor: Option<ObjId>,
+    /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
+    pub array_ctor: Option<ObjId>,
+    /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
+    pub array_species_getter: Option<NativeFnId>,
     pub global_obj: ObjId,
     pub globals: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every mutation to `globals`.
@@ -1544,8 +1548,9 @@ pub struct Heap {
     pub(crate) temp_roots: Vec<JsValue>,
     host_owner: Option<Rc<()>>,
     host_roots: Vec<Weak<JsValue>>,
-    /// Active arrays currently being joined by `Array.prototype.join` (cycle guard).
-    pub(crate) active_array_joins: Vec<ArrId>,
+    /// Receivers currently being converted by `Array.prototype.join` or
+    /// `Array.prototype.toLocaleString` (cycle guard).
+    pub(crate) active_array_joins: Vec<JsValue>,
     /// Re-entrant call depth in `Error.prototype.toString` (host stack overflow guard).
     pub(crate) error_to_string_depth: u32,
 
@@ -1765,6 +1770,8 @@ impl Heap {
                 native_error_protos,
             },
             object_ctor: None,
+            array_ctor: None,
+            array_species_getter: None,
             global_obj,
             globals: FxHashMap::default(),
             globals_version: 1,
@@ -5085,9 +5092,7 @@ impl Heap {
                 marked.strs.insert(desc.0);
             }
         }
-        for &aid in &self.active_array_joins {
-            worklist.push(JsValue::from_arr_id(aid));
-        }
+        worklist.extend_from_slice(&self.active_array_joins);
         for nf in &self.native_fns {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));
@@ -5132,6 +5137,9 @@ impl Heap {
             worklist.push(JsValue::from_obj_id(p));
         }
         if let Some(oid) = self.object_ctor {
+            worklist.push(JsValue::from_obj_id(oid));
+        }
+        if let Some(oid) = self.array_ctor {
             worklist.push(JsValue::from_obj_id(oid));
         }
         let mut frame = self.native_roots;
