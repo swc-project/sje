@@ -2673,6 +2673,11 @@ fn function_to_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if !heap.is_callable_val(this_val) {
+        return Err(JsError::type_error(
+            "Function.prototype.toString requires a callable receiver",
+        ));
+    }
     let name = if let Some(fid) = this_val.as_func_id() {
         heap.get_str(heap.get_closure(fid).name).to_owned()
     } else if let Some(nid) = this_val.as_native_fn_id() {

@@ -632,6 +632,21 @@ mod tests {
     }
 
     #[test]
+    fn function_to_string() {
+        let result = run_js_err_name("Function.prototype.toString.call({})");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.toString.call(1)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js("typeof Function.prototype.toString.call(new Proxy(() => {}, {}))");
+        assert_eq!(result, "string");
+
+        let result = run_js("typeof Math.abs.toString()");
+        assert_eq!(result, "string");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let out = run_js(
             "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f, 'prototype'); [f.hasOwnProperty('prototype'), d.value === f.prototype, d.writable, d.enumerable, d.configurable].join(',');",
