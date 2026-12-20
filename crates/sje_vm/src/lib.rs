@@ -4189,6 +4189,16 @@ mod tests {
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
     }
 
+    #[test]
+    fn typed_array_compare_fn() {
+        assert_eq!(run_js_err("new Uint8Array(0).toSorted(null)"), "TypeError");
+
+        assert_eq!(
+            run_js("new Uint8Array([2, 1]).sort(undefined).join()"),
+            "1,2"
+        );
+    }
+
     /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3]` whose `constructor` has
     /// `species` as its `Symbol.species`.
     fn run_typed_array_species(species: &str, expr: &str) -> String {

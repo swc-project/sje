@@ -2961,9 +2961,20 @@ fn ta_sort_elems(
     Ok(())
 }
 
+/// Returns the `comparefn` argument of `sort` or `toSorted`, or throws a
+/// `TypeError` when it is neither `undefined` nor callable.
+fn compare_fn_arg(heap: &Heap, args: &[JsValue]) -> JsResult<Option<JsValue>> {
+    match args.first().copied().filter(|v| !v.is_undefined()) {
+        Some(cmp) if !heap.is_callable_val(cmp) => Err(JsError::type_error(
+            "The comparison function must be either a function or undefined",
+        )),
+        cmp => Ok(cmp),
+    }
+}
+
 fn ta_sort(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let cmp = compare_fn_arg(h, a)?;
     let (oid, _, len) = require_ta(h, t)?;
-    let cmp = a.first().copied().filter(|v| !v.is_undefined());
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
     ta_sort_elems(h, inv, &mut elems, cmp)?;
     for (i, v) in elems.into_iter().enumerate() {
@@ -2978,8 +2989,8 @@ fn ta_to_sorted(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
+    let cmp = compare_fn_arg(h, a)?;
     let (oid, kind, len) = require_ta(h, t)?;
-    let cmp = a.first().copied().filter(|v| !v.is_undefined());
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
     ta_sort_elems(h, inv, &mut elems, cmp)?;
     let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
