@@ -7362,14 +7362,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ArrayExpression(arr) => self.compile_array_literal(arr, dst),
             ExprData::ObjectExpression(obj) => self.compile_object_literal(obj, dst),
             ExprData::Function(func) => {
-                let inner_binding = func.id(self.ast).map(|id| {
+                let inner_binding = func.id(self.ast).and_then(|id| {
+                    // Allocating a cell for an unused name would force otherwise
+                    // native functions to fall back to the interpreter.
+                    if let SemanticData::Full { semantic, .. } = &self.semantic
+                        && let Some(symbol) = semantic.symbol_of(id.node_id().into_raw())
+                        && semantic.uses(symbol).is_empty()
+                    {
+                        return None;
+                    }
                     let name = self.ast.get_utf8(id.name(self.ast));
                     self.enter_scope();
-                    self.cur_mut().declare_binding(
+                    Some(self.cur_mut().declare_binding(
                         Cow::Borrowed(name),
                         true,
                         BindingKind::FunctionName,
-                    )
+                    ))
                 });
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
