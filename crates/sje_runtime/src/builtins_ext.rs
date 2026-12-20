@@ -1469,33 +1469,129 @@ fn number_to_exponential(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let n = h.this_number_value(t, "Number.prototype.toExponential")?;
+    let fd = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let digits = h.to_number_checked(inv, fd)?;
     if !n.is_finite() {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
         ));
     }
-    let formatted = if let Some(&fd) = a.first()
-        && !fd.is_undefined()
-    {
-        let digits = h.to_number_checked(inv, fd)?.trunc() as i32;
-        if !(0..=100).contains(&digits) {
-            return Err(JsError::range_error(
-                "toExponential() argument must be between 0 and 100",
-            ));
-        }
-        format_js_exp(n, digits as usize)
-    } else {
+    let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(JsError::range_error(
+            "toExponential() argument must be between 0 and 100",
+        ));
+    }
+    let formatted = if fd.is_undefined() {
         format_js_exp_auto(n)
+    } else {
+        format_js_exp(n, digits as usize)
     };
     Ok(JsValue::from_str_id(h.alloc_string(formatted)))
 }
 
+/// Formats the finite `n` with `digits` digits after the decimal point in
+/// exponential notation for `Number.prototype.toExponential`. A tie rounds to the
+/// larger magnitude, as ECMA-262 specifies.
 fn format_js_exp(n: f64, digits: usize) -> String {
-    let raw = format!("{n:.digits$e}");
-    normalize_exp_sign(raw)
+    let sign = if n < 0.0 { "-" } else { "" };
+    let x = n.abs();
+    if x == 0.0 {
+        let zeros = "0".repeat(digits);
+        let frac = if digits == 0 {
+            String::new()
+        } else {
+            format!(".{zeros}")
+        };
+        return format!("{sign}0{frac}e+0");
+    }
+    // 800 digits hold the exact decimal expansion of any `f64`, so the first
+    // dropped digit decides the rounding.
+    let exact = format!("{x:.800e}");
+    let (mant, exp) = exact.split_once('e').expect("exponential format");
+    let mut exp: i32 = exp.parse().expect("exponent");
+    let all: Vec<u8> = mant.bytes().filter(|&b| b != b'.').collect();
+    let mut kept = all[..=digits].to_vec();
+    if all[digits + 1] >= b'5' && round_up_decimal(&mut kept) {
+        kept.insert(0, b'1');
+        kept.pop();
+        exp += 1;
+    }
+    let kept = String::from_utf8(kept).expect("ASCII digits");
+    let (head, tail) = kept.split_at(1);
+    let frac = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(".{tail}")
+    };
+    let exp_sign = if exp < 0 { "-" } else { "+" };
+    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+}
+
+/// Adds one unit in the last place to the ASCII decimal digits `digits`. Returns
+/// `true` when the carry leaves the first digit, which leaves all digits `0`.
+fn round_up_decimal(digits: &mut [u8]) -> bool {
+    for d in digits.iter_mut().rev() {
+        if *d == b'9' {
+            *d = b'0';
+        } else if d.is_ascii_digit() {
+            *d += 1;
+            return false;
+        }
+    }
+    true
+}
+
+/// Formats the finite `n`, whose magnitude is below 10^21, with `digits` digits
+/// after the decimal point for `Number.prototype.toFixed`. A tie rounds to the
+/// larger magnitude, as ECMA-262 specifies.
+pub(crate) fn format_js_fixed(n: f64, digits: usize) -> String {
+    let sign = if n < 0.0 { "-" } else { "" };
+    let x = n.abs();
+    if !is_fixed_tie(x, digits) {
+        return format!("{sign}{x:.digits$}");
+    }
+    // Rust rounds a tie to even. A tie has exactly `digits + 1` fraction digits,
+    // so this string is exact; round its last digit `5` up.
+    let exact = format!("{x:.*}", digits + 1);
+    let mut kept = exact.as_bytes()[..exact.len() - 1].to_vec();
+    if kept.last() == Some(&b'.') {
+        kept.pop();
+    }
+    let carry = round_up_decimal(&mut kept);
+    let kept = String::from_utf8(kept).expect("ASCII digits");
+    if carry {
+        format!("{sign}1{kept}")
+    } else {
+        format!("{sign}{kept}")
+    }
+}
+
+/// Returns whether the positive finite `x` lies exactly halfway between two
+/// multiples of 10^-`digits`: `x * 10^digits * 2` is an odd integer.
+fn is_fixed_tie(x: f64, digits: usize) -> bool {
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    let (mut m, mut e) = if biased == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1 << 52), biased - 1075)
+    };
+    if m == 0 {
+        return false;
+    }
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    // x * 10^d * 2 = m * 5^d * 2^(d + e + 1) with an odd m, which is an odd
+    // integer exactly when d + e + 1 is 0.
+    m & 1 == 1 && e == -(digits as i32 + 1)
 }
 
 fn format_js_exp_auto(n: f64) -> String {
+    // `-0` formats as `0e+0`.
+    let n = if n == 0.0 { 0.0 } else { n };
     let raw = format!("{n:e}");
     normalize_exp_sign(raw)
 }

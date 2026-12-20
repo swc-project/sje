@@ -9229,6 +9229,33 @@ mod tests {
     }
 
     #[test]
+    fn number_fixed_and_exponential_format() {
+        let out = run_js(
+            "[(0.5).toFixed(0), (2.5).toFixed(0), (1.25).toFixed(1), (1.005).toFixed(2)].join();",
+        );
+        assert_eq!(out, "1,3,1.3,1.00");
+
+        let out = run_js(
+            "[(-0).toFixed(1), (-1.5).toFixed(0), (1e21).toFixed(2), NaN.toFixed(1)].join();",
+        );
+        assert_eq!(out, "0.0,-2,1e+21,NaN");
+
+        let out = run_js_err_name("NaN.toFixed(Infinity);");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("(1).toFixed(Symbol());");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "[(25).toExponential(0), (-0).toExponential(), (-0).toExponential(1), (0.00015).toExponential(1)].join();",
+        );
+        assert_eq!(out, "3e+1,0e+0,0.0e+0,1.5e-4");
+
+        let out = run_js_err_name("NaN.toExponential({ valueOf() { throw new SyntaxError(); } });");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn object_to_string_builtin_tags() {
         let out = run_js("Object.prototype.toString.call(Math);");
         assert_eq!(out, "[object Math]");
