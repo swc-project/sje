@@ -12,6 +12,7 @@ pub mod global_env;
 pub mod heap;
 pub mod json;
 mod limits;
+mod module_namespace;
 pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
@@ -20,6 +21,7 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod string_proto;
 pub mod temporal;
 pub mod weak;
 pub mod wrapper;
@@ -29,8 +31,8 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 pub use error::{JsError, JsResult};
 pub use exotic::{
     AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
-    ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
+    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
+    PromiseState, PromiseStatus,
 };
 pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};
@@ -41,6 +43,7 @@ pub use heap::{
     PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
+pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
@@ -297,6 +300,7 @@ mod tests {
             length_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this: None,
             is_arrow: false,

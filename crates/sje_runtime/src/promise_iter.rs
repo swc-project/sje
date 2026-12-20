@@ -1796,6 +1796,11 @@ fn string_iterator(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String.prototype[Symbol.iterator] called on null or undefined",
+        ));
+    }
     let sid = heap.to_string_checked(invoker, this_val)?;
     let it = heap.alloc_string_iterator(sid);
     Ok(JsValue::from_obj_id(it))

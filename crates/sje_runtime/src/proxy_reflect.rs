@@ -210,7 +210,7 @@ impl Heap {
                 && self.is_builtin_closure_prototype(fid, s)
                 && !self.get_closure(fid).prototype_writable
             {
-                let proto = JsValue::from_obj_id(self.closure_prototype(fid));
+                let proto = self.closure_prototype_value(fid);
                 if !self.same_value(trap_result, proto) {
                     return Err(JsError::type_error(
                         "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
@@ -371,6 +371,10 @@ impl Heap {
         if let Some(oid) = target.as_obj_id() {
             if self.is_proxy_obj(oid) {
                 return self.proxy_set(invoker, oid, key, val, receiver);
+            }
+            if self.is_module_namespace(oid) {
+                // `[[Set]]` of a module namespace object always fails.
+                return Ok(false);
             }
             if let PropKey::Str(s) = key
                 && matches!(
@@ -551,6 +555,7 @@ impl Heap {
             return Ok(self.get_own_prop_attrs_val(target, key));
         };
         if !self.is_proxy_obj(oid) {
+            self.check_module_export_initialized(oid, key)?;
             return Ok(self.get_own_prop_attrs(oid, key));
         }
         let desc = self.proxy_get_own_property_descriptor(invoker, oid, key)?;
@@ -975,6 +980,15 @@ impl Heap {
                 return res;
             }
             if let PropKey::Str(s) = key
+                && self.is_module_namespace(recv_oid)
+            {
+                // `[[DefineOwnProperty]]` of the namespace accepts only the current value
+                // of an export.
+                return Ok(self
+                    .module_export_get(recv_oid, s)?
+                    .is_some_and(|current| self.same_value(current, val)));
+            }
+            if let PropKey::Str(s) = key
                 && matches!(
                     self.get_object(recv_oid).exotic(),
                     Some(ExoticObject::TypedArray(_))
@@ -1066,9 +1080,7 @@ impl Heap {
                     if !self.get_closure(fid).prototype_writable {
                         return Ok(false);
                     }
-                    if let Some(pid) = val.as_obj_id() {
-                        self.get_closure_mut(fid).prototype = Some(pid);
-                    }
+                    self.set_closure_prototype_value(fid, val);
                     return Ok(true);
                 }
                 if self.is_builtin_fn_prop(receiver, s) {
@@ -2206,14 +2218,11 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key {
                 if self.is_builtin_closure_prototype(fid, s) {
-                    let proto = self.closure_prototype(fid);
+                    let proto = self.closure_prototype_value(fid);
                     let writable = self.get_closure(fid).prototype_writable;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_obj_id(proto),
-                        writable,
-                        false,
-                        false,
-                    )));
+                    return Ok(JsValue::from_obj_id(
+                        self.alloc_data_descriptor_obj(proto, writable, false, false),
+                    ));
                 }
                 if self.is_builtin_fn_prop(target, s) {
                     let value = self.builtin_fn_prop_value(target, s);
@@ -2297,6 +2306,16 @@ impl Heap {
         };
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
+        }
+        if let PropKey::Str(k) = key
+            && self.is_module_namespace(oid)
+        {
+            return Ok(match self.module_export_get(oid, k)? {
+                Some(value) => {
+                    JsValue::from_obj_id(self.alloc_data_descriptor_obj(value, true, true, false))
+                }
+                None => JsValue::UNDEFINED,
+            });
         }
         if let PropKey::Str(k) = key
             && matches!(
@@ -2398,6 +2417,9 @@ impl Heap {
                 return Ok(!self
                     .proxy_get_own_property_descriptor(invoker, oid, PropKey::Str(key))?
                     .is_undefined());
+            }
+            if self.is_module_namespace(oid) {
+                return Ok(self.module_export_get(oid, key)?.is_some());
             }
             return Ok(self.has_own_object_prop(oid, key));
         }
@@ -2548,6 +2570,11 @@ impl Heap {
                 let desc_obj = JsValue::from_obj_id(self.alloc_descriptor_obj(desc));
                 self.push_temp_root(desc_obj);
                 return self.proxy_define_property(invoker, oid, key, desc_obj);
+            }
+            if let (Some(oid), PropKey::Str(s)) = (target.as_obj_id(), key)
+                && self.is_module_namespace(oid)
+            {
+                return self.module_namespace_define_own_property(oid, s, &desc);
             }
             let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
@@ -2710,17 +2737,15 @@ impl Heap {
                                 return Ok(false);
                             }
                             if let Some(v) = value {
-                                let cur = JsValue::from_obj_id(self.closure_prototype(fid));
+                                let cur = self.closure_prototype_value(fid);
                                 if !self.same_value(v, cur) {
                                     return Ok(false);
                                 }
                             }
                             return Ok(true);
                         }
-                        if let Some(v) = value
-                            && let Some(pid) = v.as_obj_id()
-                        {
-                            self.get_closure_mut(fid).prototype = Some(pid);
+                        if let Some(v) = value {
+                            self.set_closure_prototype_value(fid, v);
                         }
                         if writable == Some(false) {
                             self.get_closure_mut(fid).prototype_writable = false;
@@ -3127,7 +3152,8 @@ fn reflect_construct(
     res
 }
 
-fn extract_array_like(
+/// `CreateListFromArrayLike(val)` (ECMA-262 §7.3.18) for an argument list.
+pub(crate) fn extract_array_like(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     val: JsValue,
@@ -3140,10 +3166,13 @@ fn extract_array_like(
     if let Some(aid) = val.as_arr_id() {
         return heap.array_read_all(invoker, aid);
     }
-    let k_len = heap.well_known.length;
-    let len_v = heap.get_property_invoker(invoker, val, k_len)?;
-    let len = heap.to_uint32_val(len_v) as usize;
-    let mut out = Vec::with_capacity(len);
+    let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
+    let Ok(len) = u32::try_from(len) else {
+        return Err(JsError::range_error("Too many arguments in function call"));
+    };
+    let len = len as usize;
+    // Reserve a bounded amount: the elements are read one at a time.
+    let mut out = Vec::with_capacity(len.min(1024));
     let root_mark = heap.temp_roots_mark();
     let res = (|| -> JsResult<()> {
         for i in 0..len {

@@ -367,6 +367,15 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             range(uses, args_start, argc);
             InstrDef::Reg(dst)
         }
+        Instr::ConstructSpread {
+            dst,
+            callee,
+            args_arr,
+        } => {
+            slice_insert(uses, callee);
+            slice_insert(uses, args_arr);
+            InstrDef::Reg(dst)
+        }
         Instr::CallSpread {
             dst,
             callee,

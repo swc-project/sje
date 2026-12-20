@@ -37,6 +37,12 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         target: JsValue,
     ) -> JsResult<(ArrId, bool)> {
+        if let Some(oid) = target.as_obj_id()
+            && self.is_module_namespace(oid)
+        {
+            // Reading the descriptor of an export in its temporal dead zone throws.
+            self.check_module_exports_initialized(oid)?;
+        }
         let (keys, state, proxy) = match self.for_in_own_keys_fast(target) {
             Some((keys, state)) => (keys, state, false),
             None => {

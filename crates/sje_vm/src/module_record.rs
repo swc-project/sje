@@ -56,13 +56,55 @@ impl SourceRecord {
     }
 }
 
-/// The result of ResolveExport. A binding is a module key and a binding name, where `None` is
-/// the namespace object of the module.
+/// The result of ResolveExport.
 #[derive(Debug, PartialEq, Eq)]
 enum Resolution<'a> {
-    Binding(&'a str, Option<&'a str>),
+    /// A binding of the module with this key.
+    Binding(&'a str, BindingName<'a>),
     NotFound,
     Ambiguous,
+}
+
+impl<'a> Resolution<'a> {
+    /// The binding that the module `key` stores under the export name `name`.
+    fn local(key: &'a str, name: &'a str) -> Self {
+        Self::Binding(
+            key,
+            BindingName::Local {
+                local: name,
+                export: name,
+            },
+        )
+    }
+}
+
+/// The binding name of a resolved export.
+#[derive(Clone, Copy, Debug, Eq)]
+enum BindingName<'a> {
+    /// The local binding `local`. The module stores its value under the export name
+    /// `export`, which does not take part in comparisons.
+    Local { local: &'a str, export: &'a str },
+    /// The namespace object of the module.
+    Namespace,
+}
+
+impl PartialEq for BindingName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local { local: a, .. }, Self::Local { local: b, .. }) => a == b,
+            (Self::Namespace, Self::Namespace) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The target of an export of a module namespace object.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportTarget<'a> {
+    /// The binding that the module with key `module` stores under its export name `name`.
+    Local { module: &'a str, name: &'a str },
+    /// The namespace object of the module with this key.
+    Namespace(&'a str),
 }
 
 /// The module records of the module graph, keyed by module key.
@@ -131,14 +173,13 @@ impl ModuleRecords {
     ) -> Resolution<'a> {
         let Some((key, record)) = self.records.get_key_value(key) else {
             // A module without a static record cannot be checked. Accept the import.
-            return Resolution::Binding(key, Some(export_name));
+            return Resolution::local(key, export_name);
         };
         let record = match record {
             ModuleLinkRecord::Synthetic(names) => {
-                return if names.iter().any(|name| name == export_name) {
-                    Resolution::Binding(key, Some(export_name))
-                } else {
-                    Resolution::NotFound
+                return match names.iter().find(|name| *name == export_name) {
+                    Some(name) => Resolution::local(key, name),
+                    None => Resolution::NotFound,
                 };
             }
             ModuleLinkRecord::Source(record) => record,
@@ -150,16 +191,22 @@ impl ModuleRecords {
         resolve_set.push((key, export_name));
         for (name, local) in &record.local_exports {
             if name == export_name {
-                return Resolution::Binding(key, Some(local));
+                return Resolution::Binding(
+                    key,
+                    BindingName::Local {
+                        local,
+                        export: name,
+                    },
+                );
             }
         }
         for (name, request, import_name) in &record.indirect_exports {
             if name == export_name {
                 let Some(imported) = self.imported_module(key, request) else {
-                    return Resolution::Binding(key, Some(export_name));
+                    return Resolution::local(key, name);
                 };
                 return match import_name {
-                    None => Resolution::Binding(imported, None),
+                    None => Resolution::Binding(imported, BindingName::Namespace),
                     Some(import_name) => self.resolve_export(imported, import_name, resolve_set),
                 };
             }
@@ -186,6 +233,74 @@ impl ModuleRecords {
             }
         }
         star_resolution
+    }
+
+    /// ECMA-262 GetExportedNames. `export_star_set` holds the modules whose star exports the
+    /// current call already visits.
+    fn exported_names<'a>(
+        &'a self,
+        key: &'a str,
+        export_star_set: &mut Vec<&'a str>,
+    ) -> Vec<&'a str> {
+        let record = match self.records.get(key) {
+            None => return Vec::new(),
+            Some(ModuleLinkRecord::Synthetic(names)) => {
+                return names.iter().map(String::as_str).collect();
+            }
+            Some(ModuleLinkRecord::Source(record)) => record,
+        };
+        if export_star_set.contains(&key) {
+            // A circular `export *` request.
+            return Vec::new();
+        }
+        export_star_set.push(key);
+        let mut names: Vec<&str> = record
+            .local_exports
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(
+                record
+                    .indirect_exports
+                    .iter()
+                    .map(|(name, ..)| name.as_str()),
+            )
+            .collect();
+        for request in &record.star_exports {
+            let Some(imported) = self.imported_module(key, request) else {
+                continue;
+            };
+            for name in self.exported_names(imported, export_star_set) {
+                if name != "default" && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Returns the exports of the namespace object of the module `key` (ECMA-262
+    /// GetModuleNamespace steps 3.b-d): each export name that resolves to a binding, without
+    /// the ambiguous names of `export *`, and the target of the name.
+    pub(crate) fn namespace_exports<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Vec<(&'a str, ExportTarget<'a>)> {
+        let mut exports = Vec::new();
+        for name in self.exported_names(key, &mut Vec::new()) {
+            if let Resolution::Binding(module, binding) =
+                self.resolve_export(key, name, &mut Vec::new())
+            {
+                let target = match binding {
+                    BindingName::Local { export, .. } => ExportTarget::Local {
+                        module,
+                        name: export,
+                    },
+                    BindingName::Namespace => ExportTarget::Namespace(module),
+                };
+                exports.push((name, target));
+            }
+        }
+        exports
     }
 }
 
