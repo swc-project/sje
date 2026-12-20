@@ -4947,7 +4947,11 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
-                let this_val = self.frames[frame_idx].this_val;
+                // An uninitialized `this` of a derived constructor is not passed on.
+                let this_val = match self.frames[frame_idx].this_val {
+                    v if v.is_empty() => JsValue::UNDEFINED,
+                    v => v,
+                };
                 let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
@@ -5261,6 +5265,22 @@ impl Vm {
                     self.regs[base + dst as usize] = val;
                     None
                 }),
+            Instr::SuperCallFrom {
+                dst,
+                func,
+                args_start,
+                argc,
+            } => {
+                let func_val = self.regs[base + func as usize];
+                let new_target = self.regs[base + func as usize + 1];
+                self.eval_super_call_from(
+                    heap, frame_idx, func_val, new_target, base, args_start, argc,
+                )
+                .map(|val| {
+                    self.regs[base + dst as usize] = val;
+                    None
+                })
+            }
             Instr::GetSuperProp { dst, key } => {
                 let key_id = self.prepared.str_ids[key as usize];
                 self.eval_super_get(heap, frame_idx, JsValue::from_str_id(key_id))
@@ -5982,17 +6002,138 @@ impl Vm {
         let res_val = self.construct_value_with_new_target(heap, sc, &args, effective_new_target);
         heap.truncate_temp_roots(root_mark);
         let res_val = res_val?;
-        let effective_this = if res_val.is_object_like() {
-            self.frames[frame_idx].this_val = res_val;
-            self.ensure_top_frame_rare(frame_idx).construct_val = res_val;
-            res_val
-        } else {
-            self.frames[frame_idx].this_val
-        };
-        if let Some(fi) = field_init {
-            self.invoke(heap, fi, effective_this, &[])?;
+        // ECMA-262 BindThisValue: `this` must not be bound yet.
+        if !self.frames[frame_idx].this_val.is_empty() {
+            return Err(super_called_twice());
         }
-        Ok(effective_this)
+        self.frames[frame_idx].this_val = res_val;
+        self.ensure_top_frame_rare(frame_idx).construct_val = res_val;
+        if let Some(fi) = field_init {
+            self.invoke(heap, fi, res_val, &[])?;
+        }
+        Ok(res_val)
+    }
+
+    /// Runs `super(...)` in an arrow function nested in the derived class constructor `func`,
+    /// whose call has the `new.target` value `new_target` (`Instr::SuperCallFrom`).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_super_call_from(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        func: JsValue,
+        new_target: JsValue,
+        base: usize,
+        args_start: u16,
+        argc: u16,
+    ) -> JsResult<JsValue> {
+        let Some(fid) = func.as_func_id() else {
+            return Err(JsError::reference_error("super() outside constructor"));
+        };
+        // The `this` binding of the constructor call: local cell 0 of the constructor, which
+        // its arrow functions capture as upvalue 0 (see `Instr::SuperCallFrom`).
+        let this_cell = match self.frames[frame_idx].closure_id() {
+            Some(cur) if heap.get_closure(cur).is_arrow => {
+                heap.get_closure(cur).upvalues.first().copied()
+            }
+            _ => self
+                .frame_rare(frame_idx)
+                .and_then(|r| r.local_cells.first().copied()),
+        };
+        let Some(this_cell) = this_cell else {
+            return Err(JsError::reference_error("super() outside constructor"));
+        };
+        let res_val = self.construct_super(heap, fid, new_target, base, args_start, argc)?;
+        // ECMA-262 BindThisValue: `this` must not be bound yet.
+        if !heap.get_upvalue(this_cell).is_empty() {
+            return Err(super_called_twice());
+        }
+        heap.set_upvalue(this_cell, res_val);
+        // When the constructor call is still running, bind `this` in its frame too, so that
+        // the constructor reads it and returns it. Its local cell 0 identifies the call.
+        let ctor_frame = (0..self.frames.len()).rev().find(|&idx| {
+            self.frame_rare(idx)
+                .is_some_and(|r| r.local_cells.first() == Some(&this_cell))
+        });
+        if let Some(ctor_frame) = ctor_frame {
+            self.frames[ctor_frame].this_val = res_val;
+            let rare_idx = self.frames[ctor_frame].rare_idx;
+            self.rare_frames[rare_idx as usize].construct_val = res_val;
+        }
+        self.run_field_init(heap, fid, res_val)?;
+        Ok(res_val)
+    }
+
+    /// Constructs the superclass of the derived class constructor `fid` with `new_target`
+    /// and the arguments of a `SuperCall` instruction (ECMA-262 SuperCall steps 3-6).
+    fn construct_super(
+        &mut self,
+        heap: &mut Heap,
+        fid: FuncId,
+        new_target: JsValue,
+        base: usize,
+        args_start: u16,
+        argc: u16,
+    ) -> JsResult<JsValue> {
+        // ECMA-262 GetSuperConstructor: the `[[Prototype]]` of the active function.
+        let sc = heap.ordinary_prototype_of(JsValue::from_func_id(fid));
+        if !heap.is_constructor_val(sc) {
+            return Err(JsError::type_error(
+                "Super constructor is not a constructor",
+            ));
+        }
+        let args: Vec<JsValue> = if argc == u16::MAX {
+            match self.regs[base + args_start as usize].as_arr_id() {
+                Some(aid) => heap.get_array(aid).elements.clone(),
+                None => Vec::new(),
+            }
+        } else {
+            self.regs[base + args_start as usize..base + args_start as usize + argc as usize]
+                .to_vec()
+        };
+        let root_mark = heap.temp_roots_mark();
+        for &arg in &args {
+            heap.push_temp_root(arg);
+        }
+        let res_val = self.construct_value_with_new_target(heap, sc, &args, new_target);
+        heap.truncate_temp_roots(root_mark);
+        res_val
+    }
+
+    /// Runs the field initializer of the class constructor `fid` on `this_val`
+    /// (ECMA-262 InitializeInstanceElements).
+    fn run_field_init(&mut self, heap: &mut Heap, fid: FuncId, this_val: JsValue) -> JsResult<()> {
+        if let Some(fi) = heap.get_closure(fid).field_init {
+            let root_mark = heap.temp_roots_mark();
+            heap.push_temp_root(this_val);
+            let res = self.invoke(heap, fi, this_val, &[]);
+            heap.truncate_temp_roots(root_mark);
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Returns the `this` value of the frame `frame_idx` for a super property reference
+    /// (ECMA-262 GetThisBinding), which throws in a derived constructor before `super()`.
+    ///
+    /// An arrow function created in a derived constructor before `super()` captured an
+    /// uninitialized `this`. Its upvalue 0 is the `this` binding of the constructor, which
+    /// `super()` initialized since then (see `Instr::SuperCallFrom`).
+    fn super_receiver(&self, heap: &Heap, frame_idx: usize) -> JsResult<JsValue> {
+        let receiver = self.frames[frame_idx].this_val;
+        if !receiver.is_empty() {
+            return Ok(receiver);
+        }
+        let lexical = self.frames[frame_idx]
+            .closure_id()
+            .map(|fid| heap.get_closure(fid))
+            .filter(|cl| cl.is_arrow)
+            .and_then(|cl| cl.upvalues.first())
+            .map(|&uv| heap.get_upvalue(uv))
+            .filter(|v| !v.is_empty());
+        lexical.ok_or_else(this_before_super)
     }
 
     /// Returns the base of a super property reference in the running function (ECMA-262
@@ -6021,7 +6162,7 @@ impl Vm {
         frame_idx: usize,
         key: JsValue,
     ) -> JsResult<JsValue> {
-        let receiver = self.frames[frame_idx].this_val;
+        let receiver = self.super_receiver(heap, frame_idx)?;
         // ECMA-262 MakeSuperPropertyReference gets the base before GetValue converts the key.
         let Some(super_target) = self.super_base(heap, frame_idx)? else {
             return Ok(JsValue::UNDEFINED);
@@ -6063,7 +6204,7 @@ impl Vm {
             )));
         }
         let pkey = heap.to_prop_key_invoker(self, key)?;
-        let receiver = self.frames[frame_idx].this_val;
+        let receiver = self.super_receiver(heap, frame_idx)?;
         let Some((val, strict)) = set else {
             return heap.get_prop_key_with_receiver_invoker(self, base, pkey, receiver);
         };
@@ -6471,11 +6612,13 @@ impl JsInvoker for Vm {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
             if has_super {
+                // The `this` binding of a derived constructor is uninitialized until
+                // `super()` binds it (ECMA-262 OrdinaryCallBindThis is not performed).
                 return self.call_proto_with_new_target(
                     heap,
                     cl_proto,
                     Some(fid),
-                    JsValue::UNDEFINED,
+                    JsValue::EMPTY,
                     args,
                     None,
                     new_target,
@@ -6853,4 +6996,18 @@ impl VmIc {
             to_shape,
         };
     }
+}
+
+/// The error of `super()` when the `this` binding is already initialized (ECMA-262
+/// BindThisValue).
+#[cold]
+fn super_called_twice() -> JsError {
+    JsError::reference_error("Super constructor may only be called once")
+}
+
+/// The error of reading `this` in a derived constructor before `super()` (ECMA-262
+/// GetThisBinding).
+#[cold]
+fn this_before_super() -> JsError {
+    JsError::reference_error("Must call super constructor in derived class before accessing 'this'")
 }

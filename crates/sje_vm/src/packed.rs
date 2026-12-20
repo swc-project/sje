@@ -1637,6 +1637,20 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
                 reg_in_range(reg, args_start, argc)
             }
         }
+        Instr::SuperCallFrom {
+            func,
+            args_start,
+            argc,
+            ..
+        } => {
+            reg == func
+                || reg == func.wrapping_add(1)
+                || if argc == u16::MAX {
+                    reg == args_start
+                } else {
+                    reg_in_range(reg, args_start, argc)
+                }
+        }
     }
 }
 
@@ -1701,6 +1715,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ForInHas { state: dst, .. }
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
+        | Instr::SuperCallFrom { dst, .. }
         | Instr::GetSuperProp { dst, .. }
         | Instr::GetSuperBase { dst }
         | Instr::GetSuperRef { dst, .. }
@@ -2150,6 +2165,20 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
                 range_bits(args_start, argc, num_regs)
             }
         }
+        Instr::SuperCallFrom {
+            func,
+            args_start,
+            argc,
+            ..
+        } => Some(
+            reg_bit(func, num_regs)?
+                | reg_bit(func.wrapping_add(1), num_regs)?
+                | if argc == u16::MAX {
+                    reg_bit(args_start, num_regs)?
+                } else {
+                    range_bits(args_start, argc, num_regs)?
+                },
+        ),
     }
 }
 
@@ -2215,6 +2244,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ForInHas { state: dst, .. }
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
+        | Instr::SuperCallFrom { dst, .. }
         | Instr::GetSuperProp { dst, .. }
         | Instr::GetSuperBase { dst }
         | Instr::GetSuperRef { dst, .. }
