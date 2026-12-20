@@ -907,26 +907,31 @@ unsafe extern "C" fn sje_rt_declare_globals(ctx: *mut AotContext, decls_idx: u32
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) -> u64 {
+unsafe extern "C" fn sje_rt_set_global(
+    ctx: *mut AotContext,
+    name_idx: u32,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
         let heap = (*ctx).heap();
         if heap.try_set_global_binding_fast(key, v(val)) {
             return JsValue::UNDEFINED.raw_bits();
         }
-        set_global_slow(ctx, key, val)
+        set_global_slow(ctx, key, val, strict != 0)
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64) -> u64 {
+unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64, strict: bool) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         // Assigning to an accessor property of the global object can run JavaScript code.
         let res = heap
-            .set_global_binding(vm, key, v(val))
+            .set_global_binding(vm, key, v(val), strict)
             .map(|()| JsValue::UNDEFINED);
         (*ctx).refresh_views();
         (*ctx).finish(res)

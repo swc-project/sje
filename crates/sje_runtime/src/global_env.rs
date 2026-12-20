@@ -159,16 +159,23 @@ impl Heap {
         }
     }
 
-    /// Assigns `value` to the global binding `key` (ECMA-262 SetMutableBinding of the global
-    /// environment). Also initializes a global lexical binding whose declaration runs.
+    /// Assigns `value` to the global binding `key` (ECMA-262 PutValue and SetMutableBinding of
+    /// the global environment) from code that is strict mode code when `strict` is set. Also
+    /// initializes a global lexical binding whose declaration runs.
     ///
-    /// Creates a property of the global object when no global binding has the name.
+    /// Creates a property of the global object when no global binding has the name, except in
+    /// strict mode code, which throws a `ReferenceError`. A failed `[[Set]]` on the global
+    /// object throws a `TypeError` in strict mode code and does nothing in other code.
     pub fn set_global_binding(
         &mut self,
         invoker: &mut dyn JsInvoker,
         key: StrId,
         value: JsValue,
+        strict: bool,
     ) -> JsResult<()> {
+        if self.try_set_global_binding_fast(key, value) {
+            return Ok(());
+        }
         if let Some(binding) = self.global_lexicals.get_mut(&key) {
             if binding.value != JsValue::EMPTY && !binding.mutable {
                 return Err(JsError::type_error("Assignment to constant variable."));
@@ -177,12 +184,17 @@ impl Heap {
             self.bump_globals_version();
             return Ok(());
         }
-        if self.try_set_global_binding_fast(key, value) {
-            return Ok(());
-        }
         let global = JsValue::from_obj_id(self.global_obj);
-        self.set_prop_key_invoker(invoker, global, PropKey::Str(key), value)
-            .map(|_| ())
+        if strict && !self.has_property_invoker(invoker, global, JsValue::from_str_id(key))? {
+            return Err(JsError::reference_error(format!(
+                "{} is not defined",
+                self.get_str(key)
+            )));
+        }
+        if !self.set_prop_key_invoker(invoker, global, PropKey::Str(key), value)? && strict {
+            return Err(self.failed_assignment_error(PropKey::Str(key)));
+        }
+        Ok(())
     }
 
     /// Deletes the global binding `key` (ECMA-262 DeleteBinding of the global environment)

@@ -4969,6 +4969,12 @@ mod tests {
 
     #[test]
     fn global_object_bindings() {
+        fn strict_err(src: &str) -> String {
+            run_js(&format!(
+                "'use strict'; try {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"
+            ))
+        }
+
         assert_eq!(run_js("globalThis.x = 1; x"), "1");
 
         assert_eq!(
@@ -4981,6 +4987,19 @@ mod tests {
         assert_eq!(run_js("x = 1; globalThis.x"), "1");
 
         assert_eq!(run_js("NaN = 1; String(NaN)"), "NaN");
+
+        assert_eq!(strict_err("NaN = 1"), "TypeError");
+
+        assert_eq!(strict_err("undefined = 1"), "TypeError");
+
+        assert_eq!(
+            strict_err("Object.defineProperty(globalThis, 'x', { get() { return 1; } }); x = 2"),
+            "TypeError"
+        );
+
+        assert_eq!(strict_err("notDeclared = 1"), "ReferenceError");
+
+        assert_eq!(run_js_err("notDeclared = 1"), "ok");
 
         assert_eq!(
             run_js(

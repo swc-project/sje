@@ -4087,7 +4087,8 @@ impl Vm {
             Instr::SetGlobal { name, src } => {
                 let key = self.prepared.str_ids[name as usize];
                 let val = self.regs[base + src as usize];
-                heap.set_global_binding(self, key, val)?;
+                let strict = self.prepared.module.functions[proto_id].strict;
+                heap.set_global_binding(self, key, val, strict)?;
                 Ok(None)
             }
             Instr::GetLocalCell { dst, slot } => {
