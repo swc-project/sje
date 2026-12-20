@@ -1123,6 +1123,26 @@ mod tests {
         );
         assert_eq!(out, "0,1,2");
 
+        let out = run_js(
+            "const fns = []; for (let i of [0, 1, 2]) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1,2");
+
+        let out = run_js(
+            "const fns = []; for (const k in { a: 1, b: 2 }) { fns.push(() => k); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "const fns = []; for (var i = 0; i < 3; i++) { let x = i; fns.push(() => x); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1,2");
+
+        let out = run_js(
+            "const fns = []; let i = 0; while (i < 2) { const x = i++; function g() { return x; } fns.push(g); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1");
+
         let out = run_js("function f(x) { const get = () => x; 99; var x; return get(); }\nf(1);");
         assert_eq!(out, "1");
 
