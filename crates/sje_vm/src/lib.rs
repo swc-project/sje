@@ -8200,6 +8200,19 @@ mod tests {
         let out = run_js("JSON.stringify({ ...[1, 2] });");
         assert_eq!(out, "{\"0\":1,\"1\":2}");
 
+        let out = run_js_err_name("Proxy({}, {});");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const r = Proxy.revocable({}, {}); r.revoke(); typeof new Proxy(r.proxy, r.proxy);",
+        );
+        assert_eq!(out, "object");
+
+        let out = run_js(
+            "const { revoke } = Proxy.revocable({}, {}); [revoke.length, JSON.stringify(revoke.name), Object.getOwnPropertyNames(revoke).join(',')].join('|');",
+        );
+        assert_eq!(out, "0|\"\"|length,name");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );
