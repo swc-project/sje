@@ -12497,6 +12497,12 @@ mod tests {
 
     #[test]
     fn string_prototype_utf16_indices() {
+        let out = run_js("'aé😀'.split('').map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "97,233,55357,56832");
+
+        let out = run_js("'aé😀'.split('', 3)[2].split('')[0].charCodeAt(0)");
+        assert_eq!(out, "55357");
+
         let out = run_js("'a\\u{1F600}b'.charAt(3)");
         assert_eq!(out, "b");
 

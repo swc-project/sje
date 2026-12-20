@@ -3016,7 +3016,7 @@ impl Heap {
         parts
     }
 
-    /// Splits a heap string into individual character strings without cloning the haystack.
+    /// Splits a heap string into UTF-16 code units without cloning the haystack.
     pub fn split_string_chars(&mut self, hay_id: StrId, limit: usize) -> Vec<JsValue> {
         debug_assert!(limit > 0);
         let hay_js_str = self.strings[hay_id.index()].take().expect("valid StrId");
@@ -3035,11 +3035,12 @@ impl Heap {
             parts
         } else {
             let mut parts = Vec::new();
-            let mut buf = [0u8; 4];
-            for ch in hay.chars().take(limit) {
-                let s = ch.encode_utf8(&mut buf);
-                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
-                parts.push(JsValue::from_str_id(id));
+            let units = self.unpaired_strings.get(&hay_id).cloned();
+            let mut push = |unit| parts.push(JsValue::from_str_id(self.alloc_utf16(&[unit])));
+            if let Some(units) = units {
+                units.iter().copied().take(limit).for_each(&mut push);
+            } else {
+                hay.encode_utf16().take(limit).for_each(&mut push);
             }
             parts
         };
