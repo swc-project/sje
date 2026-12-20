@@ -133,36 +133,134 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 }
 
 #[inline(always)]
+fn first_match_in_quad<S: Simd>(
+    m0: S::mask8s,
+    m1: S::mask8s,
+    m2: S::mask8s,
+    m3: S::mask8s,
+) -> usize {
+    let lanes = S::u8s::LEN;
+    let b0 = m0.to_bitmask();
+    if b0 != 0 {
+        return b0.trailing_zeros() as usize;
+    }
+    let b1 = m1.to_bitmask();
+    if b1 != 0 {
+        return lanes + b1.trailing_zeros() as usize;
+    }
+    let b2 = m2.to_bitmask();
+    if b2 != 0 {
+        return lanes * 2 + b2.trailing_zeros() as usize;
+    }
+    lanes * 3 + m3.to_bitmask().trailing_zeros() as usize
+}
+
+#[cold]
+#[inline(never)]
+fn find_byte_in_block<S: Simd>(
+    simd: S,
+    block: &[u8],
+    base_offset: usize,
+    needle: u8,
+) -> Option<usize> {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let lanes = S::u8s::LEN;
+            let quad = lanes * 4;
+            let target = S::u8s::splat(simd, needle);
+            let mut offset = base_offset;
+            for chunk in block.chunks_exact(quad) {
+                let m0 = S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
+                let m1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
+                let m2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
+                let m3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]).simd_eq(target);
+                if ((m0 | m1) | (m2 | m3)).any_true() {
+                    return Some(offset + first_match_in_quad::<S>(m0, m1, m2, m3));
+                }
+                offset += quad;
+            }
+            None
+        },
+    )
+}
+
+#[inline(always)]
 fn find_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> Option<usize> {
     let lanes = S::u8s::LEN;
+    if haystack.len() < lanes {
+        return haystack.iter().position(|&b| b == needle);
+    }
+
     let quad = lanes * 4;
     let target = S::u8s::splat(simd, needle);
-    let mut offset = 0;
-    let mut quad_chunks = haystack.chunks_exact(quad);
-    for chunk in &mut quad_chunks {
-        let m0 = S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
-        let m1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
-        let m2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
-        let m3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]).simd_eq(target);
+
+    let (rem, mut offset) = if haystack.len() >= quad {
+        // Check the first `quad` bytes before entering wide blocks so early
+        // matches exit without scanning a full block.
+        let m0 = S::u8s::from_slice(simd, &haystack[..lanes]).simd_eq(target);
+        let m1 = S::u8s::from_slice(simd, &haystack[lanes..lanes * 2]).simd_eq(target);
+        let m2 = S::u8s::from_slice(simd, &haystack[lanes * 2..lanes * 3]).simd_eq(target);
+        let m3 = S::u8s::from_slice(simd, &haystack[lanes * 3..quad]).simd_eq(target);
         if ((m0 | m1) | (m2 | m3)).any_true() {
-            let b0 = m0.to_bitmask();
-            if b0 != 0 {
-                return Some(offset + b0.trailing_zeros() as usize);
-            }
-            let b1 = m1.to_bitmask();
-            if b1 != 0 {
-                return Some(offset + lanes + b1.trailing_zeros() as usize);
-            }
-            let b2 = m2.to_bitmask();
-            if b2 != 0 {
-                return Some(offset + lanes * 2 + b2.trailing_zeros() as usize);
-            }
-            let b3 = m3.to_bitmask();
-            return Some(offset + lanes * 3 + b3.trailing_zeros() as usize);
+            return Some(first_match_in_quad::<S>(m0, m1, m2, m3));
         }
-        offset += quad;
-    }
-    let mut chunks = quad_chunks.remainder().chunks_exact(lanes);
+
+        let mut rem = &haystack[quad..];
+        if rem.is_empty() {
+            return None;
+        }
+
+        let mut offset = quad;
+        let oct = lanes * 8;
+        let block_len = oct * 8;
+        if rem.len() >= block_len {
+            // Bitwise OR on equality masks is monotone: as long as a block has
+            // no match, `acc0..acc3` remain all-false and need no reset between
+            // blocks.
+            let false_mask = S::mask8s::splat(simd, false);
+            let mut acc0 = false_mask;
+            let mut acc1 = false_mask;
+            let mut acc2 = false_mask;
+            let mut acc3 = false_mask;
+
+            let mut blocks = rem.chunks_exact(block_len);
+            for block in &mut blocks {
+                for chunk in block.chunks_exact(oct) {
+                    acc0 |= S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
+                    acc1 |= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
+                    acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
+                    acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4]).simd_eq(target);
+                    acc0 |= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5]).simd_eq(target);
+                    acc1 |= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6]).simd_eq(target);
+                    acc2 |= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7]).simd_eq(target);
+                    acc3 |= S::u8s::from_slice(simd, &chunk[lanes * 7..]).simd_eq(target);
+                }
+                if ((acc0 | acc1) | (acc2 | acc3)).any_true() {
+                    return find_byte_in_block(simd, block, offset, needle);
+                }
+                offset += block_len;
+            }
+            rem = blocks.remainder();
+        }
+
+        let mut quad_chunks = rem.chunks_exact(quad);
+        for chunk in &mut quad_chunks {
+            let m0 = S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
+            let m1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
+            let m2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
+            let m3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]).simd_eq(target);
+            if ((m0 | m1) | (m2 | m3)).any_true() {
+                return Some(offset + first_match_in_quad::<S>(m0, m1, m2, m3));
+            }
+            offset += quad;
+        }
+        (quad_chunks.remainder(), offset)
+    } else {
+        (haystack, 0)
+    };
+
+    let mut chunks = rem.chunks_exact(lanes);
     for chunk in &mut chunks {
         let m = S::u8s::from_slice(simd, chunk).simd_eq(target);
         if m.any_true() {
@@ -170,11 +268,16 @@ fn find_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> Option<usize
         }
         offset += lanes;
     }
-    chunks
-        .remainder()
-        .iter()
-        .position(|&b| b == needle)
-        .map(|i| offset + i)
+
+    if !chunks.remainder().is_empty() {
+        let last_pos = haystack.len() - lanes;
+        let m = S::u8s::from_slice(simd, &haystack[last_pos..]).simd_eq(target);
+        if m.any_true() {
+            return Some(last_pos + m.to_bitmask().trailing_zeros() as usize);
+        }
+    }
+
+    None
 }
 
 /// Background byte-frequency rank table (lower = rarer) for English prose,
@@ -1017,4 +1120,267 @@ fn needs_json_escape_simd<S: Simd>(simd: S, input: &[u8]) -> bool {
     };
 
     tail.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_byte_block_boundaries() {
+        fn find_simd_direct(haystack: &[u8], needle: u8) -> Option<usize> {
+            dispatch!(level(), simd => find_byte_simd(simd, haystack, needle))
+        }
+
+        fn find_at(len: usize, pos: usize) -> (Option<usize>, Option<usize>) {
+            let mut buf = vec![b'a'; len];
+            buf[pos] = b'z';
+            (find_byte(&buf, b'z'), find_simd_direct(&buf, b'z'))
+        }
+
+        fn find_first_of_two(len: usize, first: usize, second: usize) -> Option<usize> {
+            let mut buf = vec![b'a'; len];
+            buf[first] = b'z';
+            buf[second] = b'z';
+            find_byte(&buf, b'z')
+        }
+
+        fn find_absent(len: usize) -> (Option<usize>, Option<usize>) {
+            let buf = vec![b'a'; len];
+            (find_byte(&buf, b'z'), find_simd_direct(&buf, b'z'))
+        }
+
+        fn first_mismatch_for_len(len: usize) -> Option<(usize, Option<usize>, Option<usize>)> {
+            let mut buf = vec![b'a'; len];
+            if find_byte(&buf, b'z').is_some() || find_simd_direct(&buf, b'z').is_some() {
+                return Some((
+                    usize::MAX,
+                    find_byte(&buf, b'z'),
+                    find_simd_direct(&buf, b'z'),
+                ));
+            }
+            for pos in 0..len {
+                buf[pos] = b'z';
+                let got_pub = find_byte(&buf, b'z');
+                let got_simd = find_simd_direct(&buf, b'z');
+                buf[pos] = b'a';
+                if got_pub != Some(pos) || got_simd != Some(pos) {
+                    return Some((pos, got_pub, got_simd));
+                }
+            }
+            None
+        }
+
+        fn first_mismatch_across_lens(
+            range: core::ops::RangeInclusive<usize>,
+        ) -> Option<(usize, usize)> {
+            for len in range {
+                if let Some((pos, _, _)) = first_mismatch_for_len(len) {
+                    return Some((len, pos));
+                }
+            }
+            None
+        }
+
+        let res = find_absent(0);
+        assert_eq!(res, (None, None));
+
+        let res = first_mismatch_across_lens(1..=140);
+        assert_eq!(res, None);
+
+        let res = find_at(16, 0);
+        assert_eq!(res, (Some(0), Some(0)));
+
+        let res = find_at(16, 15);
+        assert_eq!(res, (Some(15), Some(15)));
+
+        let res = find_at(64, 0);
+        assert_eq!(res, (Some(0), Some(0)));
+
+        let res = find_at(64, 15);
+        assert_eq!(res, (Some(15), Some(15)));
+
+        let res = find_at(64, 16);
+        assert_eq!(res, (Some(16), Some(16)));
+
+        let res = find_at(64, 31);
+        assert_eq!(res, (Some(31), Some(31)));
+
+        let res = find_at(64, 32);
+        assert_eq!(res, (Some(32), Some(32)));
+
+        let res = find_at(64, 48);
+        assert_eq!(res, (Some(48), Some(48)));
+
+        let res = find_at(64, 63);
+        assert_eq!(res, (Some(63), Some(63)));
+
+        let res = find_absent(64);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(128);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(256);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(1_087);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(1_088);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(1_089);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(2_112);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(2_175);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(2_176);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(2_177);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(4_224);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(4_351);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(4_352);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(4_353);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(8_448);
+        assert_eq!(res, (None, None));
+
+        let res = find_absent(8_511);
+        assert_eq!(res, (None, None));
+
+        let res = find_at(1_088, 63);
+        assert_eq!(res, (Some(63), Some(63)));
+
+        let res = find_at(1_088, 64);
+        assert_eq!(res, (Some(64), Some(64)));
+
+        let res = find_at(1_088, 1_087);
+        assert_eq!(res, (Some(1_087), Some(1_087)));
+
+        let res = find_at(1_089, 1_087);
+        assert_eq!(res, (Some(1_087), Some(1_087)));
+
+        let res = find_at(1_089, 1_088);
+        assert_eq!(res, (Some(1_088), Some(1_088)));
+
+        let res = find_at(1_151, 1_088);
+        assert_eq!(res, (Some(1_088), Some(1_088)));
+
+        let res = find_at(1_151, 1_150);
+        assert_eq!(res, (Some(1_150), Some(1_150)));
+
+        let res = find_at(2_176, 127);
+        assert_eq!(res, (Some(127), Some(127)));
+
+        let res = find_at(2_176, 128);
+        assert_eq!(res, (Some(128), Some(128)));
+
+        let res = find_at(2_176, 2_175);
+        assert_eq!(res, (Some(2_175), Some(2_175)));
+
+        let res = find_at(2_177, 2_176);
+        assert_eq!(res, (Some(2_176), Some(2_176)));
+
+        let res = find_at(4_352, 255);
+        assert_eq!(res, (Some(255), Some(255)));
+
+        let res = find_at(4_352, 256);
+        assert_eq!(res, (Some(256), Some(256)));
+
+        let res = find_at(4_352, 4_351);
+        assert_eq!(res, (Some(4_351), Some(4_351)));
+
+        let res = find_at(4_353, 4_352);
+        assert_eq!(res, (Some(4_352), Some(4_352)));
+
+        let res = find_at(9_000, 0);
+        assert_eq!(res, (Some(0), Some(0)));
+
+        let res = find_at(9_000, 63);
+        assert_eq!(res, (Some(63), Some(63)));
+
+        let res = find_at(9_000, 64);
+        assert_eq!(res, (Some(64), Some(64)));
+
+        let res = find_at(9_000, 1_087);
+        assert_eq!(res, (Some(1_087), Some(1_087)));
+
+        let res = find_at(9_000, 1_088);
+        assert_eq!(res, (Some(1_088), Some(1_088)));
+
+        let res = find_at(9_000, 2_111);
+        assert_eq!(res, (Some(2_111), Some(2_111)));
+
+        let res = find_at(9_000, 2_112);
+        assert_eq!(res, (Some(2_112), Some(2_112)));
+
+        let res = find_at(9_000, 2_175);
+        assert_eq!(res, (Some(2_175), Some(2_175)));
+
+        let res = find_at(9_000, 2_176);
+        assert_eq!(res, (Some(2_176), Some(2_176)));
+
+        let res = find_at(9_000, 4_223);
+        assert_eq!(res, (Some(4_223), Some(4_223)));
+
+        let res = find_at(9_000, 4_224);
+        assert_eq!(res, (Some(4_224), Some(4_224)));
+
+        let res = find_at(9_000, 4_351);
+        assert_eq!(res, (Some(4_351), Some(4_351)));
+
+        let res = find_at(9_000, 4_352);
+        assert_eq!(res, (Some(4_352), Some(4_352)));
+
+        let res = find_at(9_000, 8_447);
+        assert_eq!(res, (Some(8_447), Some(8_447)));
+
+        let res = find_at(9_000, 8_448);
+        assert_eq!(res, (Some(8_448), Some(8_448)));
+
+        let res = find_at(9_000, 8_999);
+        assert_eq!(res, (Some(8_999), Some(8_999)));
+
+        let res = find_first_of_two(9_000, 5, 40);
+        assert_eq!(res, Some(5));
+
+        let res = find_first_of_two(9_000, 64, 1_087);
+        assert_eq!(res, Some(64));
+
+        let res = find_first_of_two(9_000, 1_087, 1_088);
+        assert_eq!(res, Some(1_087));
+
+        let res = find_first_of_two(9_000, 1_088, 2_111);
+        assert_eq!(res, Some(1_088));
+
+        let res = find_first_of_two(9_000, 2_176, 4_351);
+        assert_eq!(res, Some(2_176));
+
+        let res = find_first_of_two(9_000, 8_985, 8_999);
+        assert_eq!(res, Some(8_985));
+
+        let res = first_mismatch_for_len(1_160);
+        assert_eq!(res, None);
+
+        let res = first_mismatch_for_len(2_260);
+        assert_eq!(res, None);
+
+        let res = first_mismatch_for_len(4_430);
+        assert_eq!(res, None);
+    }
 }
