@@ -5296,6 +5296,42 @@ mod tests {
     }
 
     #[test]
+    fn proxy_own_keys() {
+        fn keys(result: &str) -> String {
+            run_js(&format!(
+                "Reflect.ownKeys(new Proxy({{}}, {{ownKeys() {{ return {result} }} }})).join(',')"
+            ))
+        }
+
+        fn error(result: &str) -> String {
+            run_js_err_name(&format!(
+                "Reflect.ownKeys(new Proxy({{}}, {{ownKeys() {{ return {result} }} }}))"
+            ))
+        }
+
+        let result = keys("{0:'x', length:{valueOf() { return 1.9 }}}");
+        assert_eq!(result, "x");
+
+        let result = error("{length:{valueOf() { throw new RangeError() }}}");
+        assert_eq!(result, "RangeError");
+
+        let result = keys("{length:-1}");
+        assert_eq!(result, "");
+
+        let result = error("{length:4294967296, get 0() { throw new RangeError() }}");
+        assert_eq!(result, "RangeError");
+
+        let result = error("{length:Infinity}");
+        assert_eq!(result, "TypeError");
+
+        let result = error("{length:2, 0:42, get 1() { throw new RangeError() }}");
+        assert_eq!(result, "TypeError");
+
+        let result = error("{length:3, 0:'x', 1:'x', get 2() { throw new RangeError() }}");
+        assert_eq!(result, "RangeError");
+    }
+
+    #[test]
     fn proxy_and_reflect() {
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",

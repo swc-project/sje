@@ -1207,10 +1207,18 @@ impl Heap {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "ownKeys")? {
                 let arr_val = invoker.invoke(self, trap, handler, &[target])?;
                 self.push_temp_root(arr_val);
-                let items = extract_array_like(self, invoker, arr_val)?;
-                let mut out = Vec::with_capacity(items.len());
-                let mut remaining = FxHashSet::default();
-                for item in items {
+                if !arr_val.is_object_like() {
+                    return Err(JsError::type_error(
+                        "Proxy ownKeys trap must return an object",
+                    ));
+                }
+                let len = crate::array_proto::length_of_array_like(self, invoker, arr_val)?;
+                // CreateListFromArrayLike validates each key before reading the
+                // next. The reported length can be up to 2^53 - 1.
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let item =
+                        self.get_element_invoker(invoker, arr_val, JsValue::from_number(i as f64))?;
                     let key = if let Some(sym) = item.as_sym_id() {
                         PropKey::Sym(sym)
                     } else if let Some(s) = item.as_str_id() {
@@ -1221,12 +1229,13 @@ impl Heap {
                         ));
                     };
                     self.push_temp_root(self.prop_key_to_js(key));
-                    if !remaining.insert(key) {
-                        return Err(JsError::type_error(
-                            "Proxy ownKeys trap returned a duplicate key",
-                        ));
-                    }
                     out.push(key);
+                }
+                let mut remaining: FxHashSet<_> = out.iter().copied().collect();
+                if remaining.len() != out.len() {
+                    return Err(JsError::type_error(
+                        "Proxy ownKeys trap returned a duplicate key",
+                    ));
                 }
                 let extensible = self.is_extensible_val(invoker, target)?;
                 let keys = self.own_property_keys_val(invoker, target)?;
