@@ -1102,6 +1102,9 @@ struct FunctionBuilder<'a, B> {
     strict: bool,
     /// Whether this function, or an arrow function nested in it, reads `this`.
     uses_this: bool,
+    /// Whether the bindings of a `for-in` or `for-of` head are being declared. These
+    /// bindings are created again in each iteration.
+    in_loop_head: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1160,6 +1163,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_field_init: false,
             strict: false,
             uses_this: false,
+            in_loop_head: false,
         }
     }
 
@@ -1287,6 +1291,18 @@ impl<'a, B> FunctionBuilder<'a, B> {
         }
     }
 
+    /// Allocates the cell slot of a new captured binding. Inside a loop, the binding's
+    /// scope runs once per iteration, so the slot gets a fresh cell each time the
+    /// declaration is reached; closures from earlier iterations keep their own cells.
+    fn alloc_binding_cell(&mut self) -> VarStorage {
+        let slot = self.num_local_cells;
+        self.num_local_cells += 1;
+        if self.in_loop_head || self.loops.iter().any(|l| !l.is_switch) {
+            self.emit(Instr::ReboxLocalCell { slot });
+        }
+        VarStorage::LocalCell(slot)
+    }
+
     fn declare_local(&mut self, name: Cow<'a, str>, captured: bool) -> VarStorage {
         self.declare_local_with_const(name, captured, false)
     }
@@ -1306,9 +1322,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             }
         }
         let storage = if captured {
-            let slot = self.num_local_cells;
-            self.num_local_cells += 1;
-            VarStorage::LocalCell(slot)
+            self.alloc_binding_cell()
         } else {
             let reg = self.alloc_reg();
             VarStorage::LocalReg(reg)
@@ -1344,9 +1358,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             }
         }
         let storage = if captured {
-            let slot = self.num_local_cells;
-            self.num_local_cells += 1;
-            VarStorage::LocalCell(slot)
+            self.alloc_binding_cell()
         } else {
             let reg = self.alloc_reg();
             VarStorage::LocalReg(reg)
@@ -4959,7 +4971,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let try_depth = self.cur().try_exclusions.len();
         self.cur_mut().try_exclusions.push(Vec::new());
-        self.bind_for_left(fof.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5121,7 +5133,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             key: idx_reg,
         });
 
-        self.bind_for_left(fin.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5147,6 +5159,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.leave_scope();
         Ok(())
+    }
+
+    /// Binds the head of a `for-in` or `for-of` loop for one iteration. A lexical
+    /// declaration gets new bindings in each iteration, so that closures created in
+    /// the loop body capture the value of their own iteration.
+    fn bind_for_left_per_iteration(
+        &mut self,
+        left: ForStatementLeft<B>,
+        val_reg: u16,
+    ) -> CompileResult {
+        let saved = std::mem::replace(&mut self.cur_mut().in_loop_head, true);
+        let res = self.bind_for_left(left, val_reg);
+        self.cur_mut().in_loop_head = saved;
+        res
     }
 
     fn bind_for_left(&mut self, left: ForStatementLeft<B>, val_reg: u16) -> CompileResult {
