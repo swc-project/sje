@@ -1418,33 +1418,53 @@ impl Vm {
             .any(|instr| matches!(instr, Instr::Await { .. }))
     }
 
-    /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out` the modules with
-    /// a top-level `await` that the module `key` depends on, in post order. The search stops
-    /// at each such module, and at each module that is evaluating or evaluated without an
-    /// error. A module that failed stays in the search, so that its error propagates.
+    /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out`, in post order,
+    /// the modules that the module `key` depends on and that a defer phase import must
+    /// evaluate first. These are the modules with a top-level `await` that are not
+    /// evaluated without an error, and the modules that are evaluating or that are in a
+    /// cycle that is evaluating. The search stops at each such module and at each module
+    /// whose cycle is evaluated.
     fn gather_async_deps(&self, key: &str, seen: &mut Vec<String>, out: &mut Vec<String>) {
         if seen.iter().any(|k| k == key) {
             return;
         }
         seen.push(key.to_owned());
-        if !matches!(
-            self.module_states.get(key),
-            Some(ModuleEvalState::Instantiated { .. } | ModuleEvalState::Failed(_))
-        ) {
-            return;
-        }
         let Some((deps, has_tla)) = self.module_graph.get(key) else {
             return;
         };
-        if *has_tla {
+        let collect = match self.module_states.get(key) {
+            Some(ModuleEvalState::Instantiated { .. }) => *has_tla,
+            Some(ModuleEvalState::Evaluating { .. }) => true,
+            Some(ModuleEvalState::Evaluated) => !self.is_cycle_evaluated(key),
+            Some(ModuleEvalState::Failed(_)) => *has_tla,
+            Some(ModuleEvalState::Linked { .. }) | None => return,
+        };
+        if collect {
             if !out.iter().any(|k| k == key) {
                 out.push(key.to_owned());
             }
             return;
         }
+        if !matches!(
+            self.module_states.get(key),
+            Some(ModuleEvalState::Instantiated { .. })
+        ) {
+            return;
+        }
         for (dep, _) in deps {
             self.gather_async_deps(dep, seen, out);
         }
+    }
+
+    /// Returns whether the evaluated module `key` is not in a cycle whose first module is
+    /// still evaluating (ECMA-262 IsModuleSCCEvaluated).
+    fn is_cycle_evaluated(&self, key: &str) -> bool {
+        self.cycle_roots.get(key).is_none_or(|root| {
+            !matches!(
+                self.module_states.get(root),
+                Some(ModuleEvalState::Evaluating { .. })
+            )
+        })
     }
 
     /// ECMA-262 ReadyForSyncExecution: returns whether the module `key` and its dependencies
@@ -1458,12 +1478,7 @@ impl Vm {
         match self.module_states.get(key) {
             Some(ModuleEvalState::Evaluating { .. }) => false,
             // A module in a cycle is evaluating until the whole cycle is evaluated.
-            Some(ModuleEvalState::Evaluated) => self.cycle_roots.get(key).is_none_or(|root| {
-                !matches!(
-                    self.module_states.get(root),
-                    Some(ModuleEvalState::Evaluating { .. })
-                )
-            }),
+            Some(ModuleEvalState::Evaluated) => self.is_cycle_evaluated(key),
             Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
                 !*has_tla
                     && deps
