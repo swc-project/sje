@@ -2040,24 +2040,24 @@ mod tests {
         assert_concat_both(&mut heap, non_ascii, "café-", 1_234);
         assert_concat_both(&mut heap, non_ascii, "café-", i32::MIN);
 
+        fn assert_boundary_len(heap: &mut Heap, len: usize) {
+            let text = "p".repeat(len);
+            let sid = heap.alloc_string(text.clone());
+            assert_concat_both(heap, sid, &text, 0);
+            assert_concat_both(heap, sid, &text, 9_999);
+            assert_concat_both(heap, sid, &text, i32::MAX);
+            assert_concat_both(heap, sid, &text, i32::MIN);
+        }
+
         // Boundary lengths around `STRING_ARENA_MAX_LEN - 11` (245) and
         // `STRING_ARENA_MAX_LEN` (256), transitioning between fused arena fast path,
         // slow arena path, and owned `Vec` fallback.
-        for len in [
-            heap::STRING_ARENA_MAX_LEN - 12,
-            heap::STRING_ARENA_MAX_LEN - 11,
-            heap::STRING_ARENA_MAX_LEN - 10,
-            heap::STRING_ARENA_MAX_LEN - 1,
-            heap::STRING_ARENA_MAX_LEN,
-            heap::STRING_ARENA_MAX_LEN + 1,
-        ] {
-            let text = "p".repeat(len);
-            let sid = heap.alloc_string(text.clone());
-            assert_concat_both(&mut heap, sid, &text, 0);
-            assert_concat_both(&mut heap, sid, &text, 9_999);
-            assert_concat_both(&mut heap, sid, &text, i32::MAX);
-            assert_concat_both(&mut heap, sid, &text, i32::MIN);
-        }
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN - 12);
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN - 11);
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN - 10);
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN - 1);
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN);
+        assert_boundary_len(&mut heap, heap::STRING_ARENA_MAX_LEN + 1);
 
         // Sweep across multiple 64 KiB arena chunk boundaries with varying lengths
         // so `cur_rem` crosses `< a_len + 11` and rolls into fresh chunks cleanly.
