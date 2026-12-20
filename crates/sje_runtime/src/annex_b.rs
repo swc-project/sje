@@ -449,10 +449,10 @@ fn object_proto_set_proto(
     if !proto.is_null() && !proto.is_object_like() {
         return Ok(JsValue::UNDEFINED);
     }
-    // Primitives have no [[SetPrototypeOf]] to run. Arrays, functions, and the
-    // other non-ordinary value kinds keep their built-in prototype, as with
+    // Primitives have no [[SetPrototypeOf]] to run. Arrays and the other
+    // non-ordinary value kinds keep their built-in prototype, as with
     // `Object.setPrototypeOf`.
-    if t.as_obj_id().is_none() {
+    if t.as_obj_id().is_none() && !t.is_callable() {
         return Ok(JsValue::UNDEFINED);
     }
     if !h.set_prototype_of_val(inv, t, proto)? {

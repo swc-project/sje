@@ -301,7 +301,8 @@ mod tests {
             is_constructor: true,
             extra_props: None,
             home_object: None,
-            super_ctor: None,
+            proto_override: None,
+            is_derived: false,
             field_init: None,
             module_exports: None,
         });

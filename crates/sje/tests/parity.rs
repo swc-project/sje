@@ -317,6 +317,12 @@ fn executable() {
     );
 
     check(
+        "destructuring_member_target_order",
+        "function f(a, b = 0) { let i = 0, c = a; [a[i++] = (a = {}, i)] = []; ({ x: c[i++] = i } = {}); return c.join(); }\nconsole.log(f([]));",
+        "1,2\n",
+    );
+
+    check(
         "with_shadows_register_local",
         "function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nconsole.log(f(1));",
         "2\n",

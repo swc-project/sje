@@ -192,6 +192,9 @@ pub struct NativeFnEntry {
     /// State of the `length` own property.
     pub length_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
+    /// `[[Prototype]]` of the function when it is not `%Function.prototype%`.
+    /// `Some(JsValue::NULL)` is a null prototype.
+    pub proto_override: Option<JsValue>,
     /// Whether the function has a `[[Construct]]` internal method. Built-in methods
     /// and other non-constructor functions do not.
     pub is_constructor: bool,
@@ -1270,7 +1273,13 @@ pub struct JsClosure {
     pub is_constructor: bool,
     pub extra_props: Option<ObjId>,
     pub home_object: Option<JsValue>,
-    pub super_ctor: Option<JsValue>,
+    /// `[[Prototype]]` of the closure when it is not `%Function.prototype%`.
+    /// `Some(JsValue::NULL)` is a null prototype. For a derived class constructor,
+    /// this is the superclass constructor that `super()` calls.
+    pub proto_override: Option<JsValue>,
+    /// Whether the closure is a derived class constructor (`[[ConstructorKind]]`
+    /// is `derived`).
+    pub is_derived: bool,
     pub field_init: Option<JsValue>,
     pub module_exports: Option<ObjId>,
 }
@@ -3321,6 +3330,7 @@ impl Heap {
             name_slot: FnNameSlot::Builtin,
             length_slot: FnNameSlot::Builtin,
             extra_props: None,
+            proto_override: None,
             is_constructor: false,
         });
         id
@@ -3406,6 +3416,60 @@ impl Heap {
     #[inline(always)]
     pub fn native_fn_mut(&mut self, id: NativeFnId) -> &mut NativeFnEntry {
         &mut self.native_fns[id.index()]
+    }
+
+    /// Returns the `[[Prototype]]` of the closure or native function `func` when it
+    /// is not `%Function.prototype%`. `Some(JsValue::NULL)` is a null prototype.
+    /// Returns `None` for the default prototype and for other values.
+    #[inline(always)]
+    pub fn function_proto_override(&self, func: JsValue) -> Option<JsValue> {
+        if let Some(fid) = func.as_func_id() {
+            return self.get_closure(fid).proto_override;
+        }
+        if let Some(nid) = func.as_native_fn_id() {
+            return self.native_fns[nid.index()].proto_override;
+        }
+        None
+    }
+
+    /// Sets the `[[Prototype]]` of the closure or native function `func` to `proto`,
+    /// which must be an object or null. Does nothing for other values.
+    pub fn set_function_proto(&mut self, func: JsValue, proto: JsValue) {
+        let proto_override =
+            (proto != JsValue::from_obj_id(self.protos.function_proto)).then_some(proto);
+        if let Some(fid) = func.as_func_id() {
+            self.get_closure_mut(fid).proto_override = proto_override;
+        } else if let Some(nid) = func.as_native_fn_id() {
+            self.native_fns[nid.index()].proto_override = proto_override;
+        }
+    }
+
+    /// Returns the `[[Prototype]]` of the object `value` without running Proxy
+    /// traps, or `JsValue::NULL` when it has none or `value` is a primitive.
+    pub fn ordinary_prototype_of(&self, value: JsValue) -> JsValue {
+        if let Some(oid) = value.as_obj_id() {
+            return self
+                .get_object(oid)
+                .prototype
+                .map_or(JsValue::NULL, JsValue::from_obj_id);
+        }
+        if value.is_callable() {
+            return self
+                .function_proto_override(value)
+                .unwrap_or(JsValue::from_obj_id(self.protos.function_proto));
+        }
+        let proto = if value.is_array() {
+            self.protos.array_proto
+        } else if value.is_map() {
+            self.protos.map_proto
+        } else if value.is_set() {
+            self.protos.set_proto
+        } else if value.is_error() {
+            self.protos.error_proto
+        } else {
+            return JsValue::NULL;
+        };
+        JsValue::from_obj_id(proto)
     }
 
     /// Allocates an empty `Map`.
@@ -5515,6 +5579,9 @@ impl Heap {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));
             }
+            if let Some(proto) = nf.proto_override {
+                worklist.push(proto);
+            }
         }
         worklist.push(JsValue::from_obj_id(self.global_obj));
         worklist.push(JsValue::from_obj_id(self.protos.object_proto));
@@ -5814,8 +5881,8 @@ impl Heap {
                         if let Some(home) = cl.home_object {
                             worklist.push(home);
                         }
-                        if let Some(sc) = cl.super_ctor {
-                            worklist.push(sc);
+                        if let Some(proto) = cl.proto_override {
+                            worklist.push(proto);
                         }
                         if let Some(fi) = cl.field_init {
                             worklist.push(fi);

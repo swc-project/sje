@@ -4155,17 +4155,8 @@ pub(crate) fn object_get_prototype_of(
     if target.is_array() {
         return Ok(JsValue::from_obj_id(heap.protos.array_proto));
     }
-    if target.is_callable() {
-        return Ok(JsValue::from_obj_id(heap.protos.function_proto));
-    }
-    if target.is_map() {
-        return Ok(JsValue::from_obj_id(heap.protos.map_proto));
-    }
-    if target.is_set() {
-        return Ok(JsValue::from_obj_id(heap.protos.set_proto));
-    }
-    if target.is_error() {
-        return Ok(JsValue::from_obj_id(heap.protos.error_proto));
+    if target.is_object_like() {
+        return Ok(heap.ordinary_prototype_of(target));
     }
     if target.is_string() {
         return Ok(JsValue::from_obj_id(heap.protos.string_proto));
@@ -4212,6 +4203,11 @@ fn object_set_prototype_of(
             "Cannot set the prototype of this object"
         }));
     }
+    if target.is_callable() && !heap.set_prototype_of_val(invoker, target, proto)? {
+        return Err(JsError::type_error(
+            "Cannot set the prototype of this object",
+        ));
+    }
     Ok(target)
 }
 
@@ -4253,25 +4249,39 @@ fn object_proto_has_own(
 
 fn object_proto_is_prototype_of(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(target_proto) = this_val.as_obj_id() else {
+    let mut cur = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cur.is_object_like() {
         return Ok(JsValue::FALSE);
-    };
-    let mut cur = args
-        .first()
-        .copied()
-        .and_then(JsValue::as_obj_id)
-        .and_then(|o| heap.get_object(o).prototype);
-    while let Some(p) = cur {
-        if p == target_proto {
-            return Ok(JsValue::TRUE);
-        }
-        cur = heap.get_object(p).prototype;
     }
-    Ok(JsValue::FALSE)
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.prototype.isPrototypeOf called on null or undefined",
+        ));
+    }
+    // `ToObject(this)` of a primitive is a new wrapper that no chain contains.
+    if !this_val.is_object_like() {
+        return Ok(JsValue::FALSE);
+    }
+    let root_mark = heap.push_gc_root(cur);
+    let res = (|| -> JsResult<JsValue> {
+        loop {
+            cur = heap.get_prototype_of_val(invoker, cur)?;
+            if cur.is_null() {
+                return Ok(JsValue::FALSE);
+            }
+            if cur == this_val {
+                return Ok(JsValue::TRUE);
+            }
+            // A Proxy trap can return an object that nothing else holds.
+            heap.push_gc_root(cur);
+        }
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res
 }
 
 fn object_proto_property_is_enumerable(

@@ -808,9 +808,10 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 5] = [
+const HIGH_OPCODES: [u8; 9] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
+    192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
 ];
 
@@ -876,17 +877,17 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 => $u16,
-            45 | 96 | 180 => $u32,
+            | 113 | 190 | 192 => $u16,
+            45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 => $u16x3,
+            | 116 | 118 | 193 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 | 117 => $u16x4,
+            66 | 69 | 70 | 117 | 194 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -926,14 +927,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 => $u16,
+            | 113 | 190 | 192 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 200 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 => $payload6,
+            | 111 | 115 | 116 | 118 | 193 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1220,6 +1221,15 @@ const _: () = {
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
             Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
+            Instr::GetSuperBase { dst } => check_u16(&instr, 192, dst),
+            Instr::GetSuperRef { dst, base, key } => check_u16x3(&instr, 193, dst, base, key),
+            Instr::SetSuperRef {
+                base,
+                key,
+                val,
+                strict,
+            } => check_u16x4(&instr, 194, base, key, val, strict),
+            Instr::ThrowReferenceError { msg } => check_u32(&instr, 195, msg),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1803,6 +1813,19 @@ const _: () = {
         Instr::DeleteGlobal { dst: 0, name: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
+        Instr::GetSuperBase { dst: 0 },
+        Instr::GetSuperRef {
+            dst: 0,
+            base: 0,
+            key: 0,
+        },
+        Instr::SetSuperRef {
+            base: 0,
+            key: 0,
+            val: 0,
+            strict: 0,
+        },
+        Instr::ThrowReferenceError { msg: 0 },
         Instr::ToElemKey { obj: 0, key: 0 },
     ];
 
@@ -3523,6 +3546,19 @@ mod tests {
             },
             Instr::GetSuperProp { dst: 1, key: 801 },
             Instr::GetSuperElem { dst: 1, key: 2 },
+            Instr::GetSuperBase { dst: 1 },
+            Instr::GetSuperRef {
+                dst: 1,
+                base: 2,
+                key: 3,
+            },
+            Instr::SetSuperRef {
+                base: 1,
+                key: 2,
+                val: 3,
+                strict: 1,
+            },
+            Instr::ThrowReferenceError { msg: 803 },
             Instr::DefinePrivate {
                 obj: 1,
                 brand: 2,

@@ -1563,7 +1563,8 @@ unsafe extern "C" fn sje_rt_make_closure(
             is_constructor,
             extra_props: None,
             home_object: None,
-            super_ctor: None,
+            proto_override: None,
+            is_derived: false,
             field_init: None,
             module_exports: None,
         });
@@ -1611,7 +1612,7 @@ unsafe fn lookup_native_construct_entry(
     callee_fid: FuncId,
 ) -> Option<(NativeFnEntry, Option<ObjId>)> {
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
-    if cl.super_ctor.is_some() || cl.field_init.is_some() {
+    if cl.is_derived || cl.field_init.is_some() {
         return None;
     }
     let entry = unsafe { lookup_native_entry_from_closure(ctx, cl) }?;
@@ -2609,7 +2610,7 @@ unsafe fn try_construct_pure_ctor_fast(
         let (ctor_idx, mut proto_opt) = {
             let cl = (&*(*ctx).heap).get_closure(fid);
             if cl.is_arrow
-                || cl.super_ctor.is_some()
+                || cl.is_derived
                 || cl.field_init.is_some()
                 || cl.bound_this.is_some()
                 || cl.module_exports.is_some()

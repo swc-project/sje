@@ -386,6 +386,11 @@ mod tests {
             ),
             "boom!"
         );
+
+        let out = run_js(
+            "function f() { class A {} class B {} return [typeof A, typeof B, A === B]; }\nf().join();",
+        );
+        assert_eq!(out, "function,function,false");
     }
 
     #[test]
@@ -777,6 +782,99 @@ mod tests {
             "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
         );
         assert_eq!(out, "2,length|name|prototype");
+    }
+
+    #[test]
+    fn function_object_prototypes() {
+        let out = run_js(
+            "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.prototype.hasOwnProperty.call(B, 'm')].join();",
+        );
+        assert_eq!(out, "true,B,true,false");
+
+        let out = run_js(
+            "class A { static m() { return 'A'; } }\nclass B extends A { static m() { return super.m() + 'B'; } }\nB.m();",
+        );
+        assert_eq!(out, "AB");
+
+        let out = run_js(
+            "class A { static set v(x) { this.got = x; } }\nclass B extends A {}\nB.v = 1; [B.got, Object.prototype.hasOwnProperty.call(B, 'v')].join();",
+        );
+        assert_eq!(out, "1,false");
+
+        let out = run_js(
+            "class B extends Uint8Array {}\n[Object.getPrototypeOf(B) === Uint8Array, B.BYTES_PER_ELEMENT].join();",
+        );
+        assert_eq!(out, "true,1");
+
+        let out = run_js(
+            "class C extends null {}\n[Object.getPrototypeOf(C) === Function.prototype, Object.getPrototypeOf(C.prototype)].join();",
+        );
+        assert_eq!(out, "true,");
+
+        let out = run_js_err_name("class C extends null {}\nnew C();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { constructor() { this.v = 'A'; } }\nclass A2 { constructor() { this.v = 'A2'; } }\nclass B extends A {}\nObject.setPrototypeOf(B, A2); new B().v;",
+        );
+        assert_eq!(out, "A2");
+
+        let out = run_js(
+            "const p = { x: 1 };\nfunction f() {}\nObject.setPrototypeOf(f, p); [Object.getPrototypeOf(f) === p, f.x, 'call' in f, p.isPrototypeOf(f)].join();",
+        );
+        assert_eq!(out, "true,1,false,true");
+
+        let out = run_js(
+            "function f() {}\nf.__proto__ = null; [Object.getPrototypeOf(f), f.call, 'name' in f].join();",
+        );
+        assert_eq!(out, ",,true");
+
+        let out = run_js(
+            "function f() {}\nObject.setPrototypeOf(f, null); f.__proto__ = 1; [Object.getPrototypeOf(f), f.__proto__].join();",
+        );
+        assert_eq!(out, ",1");
+
+        let out = run_js(
+            "Object.setPrototypeOf(Math.min, null);\nMath.min.__proto__ = 1; [Object.getPrototypeOf(Math.min), Math.min.__proto__].join();",
+        );
+        assert_eq!(out, ",1");
+
+        let out = run_js("const p = { x: 2 };\nObject.setPrototypeOf(Math.max, p); Math.max.x;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f() {}\nfunction g() {}\nObject.setPrototypeOf(f, g); [Reflect.setPrototypeOf(g, f), f instanceof Function, Function.prototype.isPrototypeOf(f)].join();",
+        );
+        assert_eq!(out, "false,true,true");
+
+        let out =
+            run_js("function f() {}\nObject.preventExtensions(f); Reflect.setPrototypeOf(f, {});");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const p = {};\nfunction f() {}\nObject.setPrototypeOf(f, p); Object.getPrototypeOf(Function.prototype.bind.call(f)) === p;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class A {}\nclass B extends new Proxy(A, {}) {}\n['call' in B, 'x' in B].join();",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "function f() {}\nObject.setPrototypeOf(f, new Proxy({}, { has(t, k) { return k === 'x'; } })); ['x' in f, 'y' in f].join();",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "class A {}\nclass B extends new Proxy(A, {}) {}\n[B instanceof Function, B instanceof Object].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { getPrototypeOf() { return Array.prototype; } });\np instanceof Array;",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]
@@ -1889,6 +1987,35 @@ mod tests {
             "let out; for (let { a, b } = { a: 1, b: 2 }; ; ) { out = [String(a), String(b)].join(','); break; }\nout;",
         );
         assert_eq!(out, "1,2");
+
+        let out = run_js("let i = 0, a = []; [a[i++] = i] = [];\na[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let i = 0, a = []; ({ x: a[i++] = i } = {});\na[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let i = 0, a = []; [...a[i++]] = [i];\nJSON.stringify(a);");
+        assert_eq!(out, "[[0]]");
+
+        let out = run_js(
+            "let log = []; let it = { [Symbol.iterator]() { return { next() { log.push('next'); return { done: true }; } }; } };\n[(log.push('obj'), {})[(log.push('key'), 'k')] = log.push('init')] = it; log.join();",
+        );
+        assert_eq!(out, "obj,key,next,init");
+
+        let out = run_js(
+            "let log = []; let src = { get k() { log.push('get'); } };\n({ [(log.push('name'), 'k')]: (log.push('obj'), {}).k = log.push('init') } = src); log.join();",
+        );
+        assert_eq!(out, "name,obj,get,init");
+
+        let out = run_js(
+            "function f() { let b = [], c = b; [b[0] = (b = {}, 5)] = []; return c[0]; }\nf();",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "class C { #x; m() { let j = 0; [this.#x = j++] = []; return this.#x + j; } }\nnew C().m();",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]
@@ -2194,6 +2321,113 @@ mod tests {
             "class A { static s() { return super.call === Function.prototype.call; } }\nA.s();",
         );
         assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 5 }, m() { return super[{ toString() { return 'a'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "const o = { __proto__: { x: 1 }, m() { return super[{ toString() { Object.setPrototypeOf(o, { x: 2 }); return 'x'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_with_temp_root_gc(
+            "const o = { __proto__: { x: 1 }, m() { return super[{ toString() { Object.setPrototypeOf(o, { x: 2 }); for (let i = 0; i < 64; i++) [{}, {}]; return 'x'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+    }
+
+    #[test]
+    fn super_property_assignment() {
+        let out = run_js(
+            "const p = { set x(v) { this.y = v * 2; } };\nconst o = { __proto__: p, m() { super.x = 2; super.z = 3; return [this.y, this.z, p.z].join(); } };\no.m();",
+        );
+        assert_eq!(out, "4,3,");
+
+        let out = run_js("class A { static s() { super.k = 1; return A.k; } }\nA.s();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 1 }, m() { super.a += 2; return this.a; } };\no.m();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 1 }, m() { return [super['a']++, ++super.a, this.a].join(); } };\no.m();",
+        );
+        assert_eq!(out, "1,2,2");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 0 }, m() { return [super.a ||= 5, super.b ??= 6, this.a, this.b].join(); } };\no.m();",
+        );
+        assert_eq!(out, "5,6,5,6");
+
+        let out = run_js(
+            "const o = { m() { [super.a, { b: super.b }] = [1, { b: 2 }]; return this.a + this.b; } };\no.m();",
+        );
+        assert_eq!(out, "3");
+
+        let out =
+            run_js("const o = { m() { (() => { super.k = 4; })(); return this.k; } };\no.m();");
+        assert_eq!(out, "4");
+
+        let out = run_js(
+            "const p1 = { p: 1 };\nconst p2 = { p: -1 };\nconst key = { toString() { Object.setPrototypeOf(o, p2); return 'p'; } };\nconst o = { __proto__: p1, m() { return super[key] += 1; } };\no.m();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name(
+            "class C { m() { Object.freeze(C.prototype); super.x = 1; } }\nC.prototype.m();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const o = { m() { Object.freeze(o); super.x = 1; return this.x; } };\nString(o.m());",
+        );
+        assert_eq!(out, "undefined");
+
+        let out = run_js_err_name(
+            "const o = { m() { super.x = 1; } };\nObject.setPrototypeOf(o, null);\no.m();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("const o = { m() { delete super.x; } };\no.m();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "const o = { __proto__: null, m(k) { super[k]++; } };\no.m({ toString() { throw 0; } });",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "const o = { __proto__: null, m(k) { super[k] += 1; } };\no.m({ toString() { throw 0; } });",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let n = 0; const k = { toString() { n++; return 'a'; } };\nconst o = { __proto__: { a: 1 }, m() { super[k]++; super[k] += 2; return [n, this.a].join(); } }; o.m();",
+        );
+        assert_eq!(out, "2,3");
+
+        let out = run_js(
+            "const o = { m() { let i = 0; [super[i++] = i] = []; return this[0]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const o = { m() { let i = 0; ({ x: super[i++] = i } = {}); return this[0]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const p1 = { set s(v) { this.r = v; } };\nconst o = { __proto__: p1, m() { [super.s = (Object.setPrototypeOf(o, {}), 1)] = []; return this.r; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("const o = { m() { ({ ...super.r } = { z: 1 }); return this.r.z; } };\no.m();");
+        assert_eq!(out, "1");
     }
 
     #[test]
@@ -8715,7 +8949,8 @@ mod tests {
                 is_constructor: true,
                 extra_props: None,
                 home_object: None,
-                super_ctor: None,
+                proto_override: None,
+                is_derived: false,
                 field_init: None,
                 module_exports: None,
             });
