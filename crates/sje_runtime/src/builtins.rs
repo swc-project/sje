@@ -3451,7 +3451,7 @@ fn object_assign(
             let keys = heap.object_own_keys_mut(src_oid);
             for k in keys {
                 let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
-                heap.set_prop_key_invoker(invoker, target, PropKey::Str(k), v)?;
+                heap.set_prop_key_or_throw(invoker, target, PropKey::Str(k), v)?;
             }
             let syms = heap.object_own_symbols(src_oid);
             for s in syms {
@@ -3460,7 +3460,7 @@ fn object_assign(
                     .is_some_and(|a| a.enumerable);
                 if is_enum {
                     let v = heap.get_prop_key_invoker(invoker, src, PropKey::Sym(s))?;
-                    heap.set_prop_key_invoker(invoker, target, PropKey::Sym(s), v)?;
+                    heap.set_prop_key_or_throw(invoker, target, PropKey::Sym(s), v)?;
                 }
             }
         }

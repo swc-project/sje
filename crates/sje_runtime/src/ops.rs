@@ -1835,6 +1835,22 @@ impl Heap {
         self.failed_assignment_error(pkey)
     }
 
+    /// ECMA-262 `Set(target, pkey, value, true)`: a property write that throws a `TypeError`
+    /// when `[[Set]]` fails.
+    pub fn set_prop_key_or_throw(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<()> {
+        if self.set_prop_key_invoker(invoker, target, pkey, value)? {
+            Ok(())
+        } else {
+            Err(self.failed_assignment_error(pkey))
+        }
+    }
+
     /// Named property write with monomorphic inline cache and accessor setter invocation.
     #[inline]
     pub fn set_property_ic_invoker(
