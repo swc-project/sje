@@ -873,7 +873,7 @@ impl Heap {
         }
     }
 
-    fn ordinary_set_on_receiver(
+    pub(crate) fn ordinary_set_on_receiver(
         &mut self,
         invoker: &mut dyn JsInvoker,
         receiver: JsValue,

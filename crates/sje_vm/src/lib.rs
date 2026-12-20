@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn function_object_prototypes() {
         let out = run_js(
-            "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.hasOwn(B, 'm')].join();",
+            "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.prototype.hasOwnProperty.call(B, 'm')].join();",
         );
         assert_eq!(out, "true,B,true,false");
 
@@ -797,7 +797,7 @@ mod tests {
         assert_eq!(out, "AB");
 
         let out = run_js(
-            "class A { static set v(x) { this.got = x; } }\nclass B extends A {}\nB.v = 1; [B.got, Object.hasOwn(B, 'v')].join();",
+            "class A { static set v(x) { this.got = x; } }\nclass B extends A {}\nB.v = 1; [B.got, Object.prototype.hasOwnProperty.call(B, 'v')].join();",
         );
         assert_eq!(out, "1,false");
 
@@ -828,6 +828,16 @@ mod tests {
             "function f() {}\nf.__proto__ = null; [Object.getPrototypeOf(f), f.call, 'name' in f].join();",
         );
         assert_eq!(out, ",,true");
+
+        let out = run_js(
+            "function f() {}\nObject.setPrototypeOf(f, null); f.__proto__ = 1; [Object.getPrototypeOf(f), f.__proto__].join();",
+        );
+        assert_eq!(out, ",1");
+
+        let out = run_js(
+            "Object.setPrototypeOf(Math.min, null);\nMath.min.__proto__ = 1; [Object.getPrototypeOf(Math.min), Math.min.__proto__].join();",
+        );
+        assert_eq!(out, ",1");
 
         let out = run_js("const p = { x: 2 };\nObject.setPrototypeOf(Math.max, p); Math.max.x;");
         assert_eq!(out, "2");

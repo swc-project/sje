@@ -2389,8 +2389,12 @@ impl Heap {
             return Ok(None);
         }
         if let Some(proto) = self.function_proto_override(receiver) {
+            // With a null prototype, nothing is inherited. Write an own property
+            // directly, because `extra` inherits from `Object.prototype`.
             if proto.is_null() {
-                return Ok(None);
+                return self
+                    .ordinary_set_on_receiver(invoker, receiver, pkey, value)
+                    .map(Some);
             }
             return self
                 .ordinary_set(invoker, proto, pkey, value, receiver)
