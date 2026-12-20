@@ -7,14 +7,14 @@ use std::{
 
 use sje_compiler::{
     CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
-    FunctionProto, Instr, METHOD_KIND_GET, METHOD_KIND_SET, compile_direct_eval_source,
-    compile_module_source, compile_source,
+    FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_SET,
+    compile_direct_eval_source, compile_module_source, compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsObject, JsResult,
-    MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc,
-    UpvalueId, from_usize_len,
+    GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
+    JsObject, JsResult, MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey,
+    PropKind, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
@@ -2683,7 +2683,9 @@ impl Vm {
                             let key =
                                 unsafe { *prepared.str_ids.get_unchecked(instr.d() as usize) };
                             let val = regs[instr.a() as usize];
-                            heap.set_global_by_id(key, val);
+                            if !heap.try_set_global_binding_fast(key, val) {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
                         }
                         OP_GET_LOCAL_CELL => {
                             debug_assert_eq!(frame_idx + 1, frames.len());
@@ -4103,7 +4105,8 @@ impl Vm {
             Instr::SetGlobal { name, src } => {
                 let key = self.prepared.str_ids[name as usize];
                 let val = self.regs[base + src as usize];
-                heap.set_global_by_id(key, val);
+                let strict = self.prepared.module.functions[proto_id].strict;
+                heap.set_global_binding(self, key, val, strict)?;
                 Ok(None)
             }
             Instr::GetLocalCell { dst, slot } => {
@@ -4438,6 +4441,48 @@ impl Vm {
         }
     }
 
+    /// Reads the global binding named by string `name` of the current module, and caches
+    /// its value when reading it runs no code. Returns `None` when no global binding has
+    /// the name.
+    fn load_global(&mut self, heap: &mut Heap, name: u32) -> JsResult<Option<JsValue>> {
+        let idx = name as usize;
+        let ver = heap.globals_version;
+        let key = self.prepared.str_ids[idx];
+        if let Some(v) = heap.global_binding_cacheable(key) {
+            self.prepared.global_cache[idx] = GlobalCacheEntry {
+                version: ver,
+                value: v,
+            };
+            return Ok(Some(v));
+        }
+        heap.get_global_binding(self, key)
+    }
+
+    /// Runs `Instr::DeclareGlobals` for the declarations in string `decls` of the current
+    /// module.
+    pub fn declare_globals(&mut self, heap: &mut Heap, decls: u32) -> JsResult<()> {
+        let encoded = heap.get_str(self.prepared.str_ids[decls as usize]);
+        let decls = GlobalDeclarations::decode(encoded);
+        let mut intern_all =
+            |names: &[String]| names.iter().map(|n| heap.intern(n)).collect::<Vec<_>>();
+        let functions = intern_all(&decls.functions);
+        let vars = intern_all(&decls.vars);
+        let annex_b_functions = intern_all(&decls.annex_b_functions);
+        let lexical: Vec<_> = decls
+            .lexical
+            .iter()
+            .map(|(n, is_const)| (heap.intern(n), *is_const))
+            .collect();
+        heap.declare_global_bindings(GlobalDeclarationNames {
+            eval: decls.eval,
+            in_function: decls.in_function,
+            lexical: &lexical,
+            functions: &functions,
+            vars: &vars,
+            annex_b_functions: &annex_b_functions,
+        })
+    }
+
     /// Finishes an assignment to the property `key` that `[[Set]]` rejected: strict mode
     /// code throws a `TypeError`, and other code ignores the failure (ECMA-262 PutValue).
     #[cold]
@@ -4460,20 +4505,15 @@ impl Vm {
     ) -> JsResult<()> {
         match instr {
             Instr::GetGlobal { dst, name } => {
-                let idx = name as usize;
-                let ver = heap.globals_version;
-                let key = self.prepared.str_ids[idx];
-                match heap.get_global(key) {
+                let val = self.load_global(heap, name)?;
+                match val {
                     Some(v) => {
-                        self.prepared.global_cache[idx] = GlobalCacheEntry {
-                            version: ver,
-                            value: v,
-                        };
                         self.regs[base + dst as usize] = v;
                         Ok(())
                     }
                     None => {
                         cold_path();
+                        let key = self.prepared.str_ids[name as usize];
                         Err(JsError::reference_error(format!(
                             "{} is not defined",
                             heap.get_str(key)
@@ -4482,20 +4522,8 @@ impl Vm {
                 }
             }
             Instr::GetGlobalOrUndef { dst, name } => {
-                let idx = name as usize;
-                let ver = heap.globals_version;
-                let key = self.prepared.str_ids[idx];
-                let val = match heap.get_global(key) {
-                    Some(v) => {
-                        self.prepared.global_cache[idx] = GlobalCacheEntry {
-                            version: ver,
-                            value: v,
-                        };
-                        v
-                    }
-                    None => JsValue::UNDEFINED,
-                };
-                self.regs[base + dst as usize] = val;
+                let val = self.load_global(heap, name)?;
+                self.regs[base + dst as usize] = val.unwrap_or(JsValue::UNDEFINED);
                 Ok(())
             }
             Instr::GetUpval { dst, idx } => {
@@ -5313,7 +5341,7 @@ impl Vm {
                 } else if has_lexical {
                     Ok(None)
                 } else {
-                    match heap.get_global(key_id) {
+                    match heap.get_global_binding(self, key_id)? {
                         Some(v) => {
                             self.regs[base + dst as usize] = v;
                             Ok(None)
@@ -5396,6 +5424,16 @@ impl Vm {
             Instr::ThrowTypeError { msg } => {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                 Err(JsError::type_error(text))
+            }
+            Instr::DeclareGlobals { decls } => {
+                self.declare_globals(heap, decls)?;
+                Ok(None)
+            }
+            Instr::DeleteGlobal { dst, name } => {
+                let key = self.prepared.str_ids[name as usize];
+                let deleted = heap.delete_global_binding(self, key)?;
+                self.regs[base + dst as usize] = JsValue::from_bool(deleted);
+                Ok(None)
             }
             Instr::ThrowReferenceError { msg } => {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
@@ -6034,6 +6072,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
+        | Instr::DeleteGlobal { name, .. }
         | Instr::GetWithVar { name, .. }
         | Instr::SetWithVar { name, .. } => *name += str_off,
         Instr::GetProp { key, .. }
@@ -6044,6 +6083,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::ThrowTypeError { msg }
         | Instr::ThrowReferenceError { msg }
         | Instr::CheckTdz { name: msg, .. } => *msg += str_off,
+        Instr::DeclareGlobals { decls } => *decls += str_off,
         Instr::DirectEval { ctx, .. } => *ctx += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;
@@ -6109,6 +6149,15 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
+        let entry_proto = self.append_module(module, heap);
+        let global_this = JsValue::from_obj_id(heap.global_obj);
+        self.call_proto(heap, entry_proto, None, global_this, &[], None)
+    }
+
+    fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        heap.check_execution()?;
+        let module = compile_direct_eval_source(source, "<eval>", &DirectEvalContext::default())
+            .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)

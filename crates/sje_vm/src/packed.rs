@@ -1369,6 +1369,8 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::LoadThis { .. }
         | Instr::GetGlobal { .. }
         | Instr::GetGlobalOrUndef { .. }
+        | Instr::DeleteGlobal { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }
@@ -1623,6 +1625,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Move { dst, .. }
         | Instr::GetGlobal { dst, .. }
         | Instr::GetGlobalOrUndef { dst, .. }
+        | Instr::DeleteGlobal { dst, .. }
         | Instr::GetUpval { dst, .. }
         | Instr::GetLocalCell { dst, .. }
         | Instr::LoadNewTarget { dst }
@@ -1854,6 +1857,8 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::LoadThis { .. }
         | Instr::GetGlobal { .. }
         | Instr::GetGlobalOrUndef { .. }
+        | Instr::DeleteGlobal { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }
@@ -2125,6 +2130,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Move { dst, .. }
         | Instr::GetGlobal { dst, .. }
         | Instr::GetGlobalOrUndef { dst, .. }
+        | Instr::DeleteGlobal { dst, .. }
         | Instr::GetUpval { dst, .. }
         | Instr::GetLocalCell { dst, .. }
         | Instr::LoadNewTarget { dst }
@@ -2244,6 +2250,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::Dispose { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }
         | Instr::SetSuperRef { .. }

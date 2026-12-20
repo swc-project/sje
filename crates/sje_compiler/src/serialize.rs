@@ -805,19 +805,21 @@ fn decode_function_tables_and_code_len(
 
 /// Number of dense wire opcodes (`0..OPCODE_COUNT`).
 const OPCODE_COUNT: usize = 122;
-/// First wire opcode of the high range. Opcodes `OPCODE_COUNT..HIGH_OPCODE_BASE` are unassigned.
-const HIGH_OPCODE_BASE: usize = 190;
-/// Number of wire opcodes in the high range, which starts at `HIGH_OPCODE_BASE`.
-const HIGH_OPCODE_COUNT: usize = 6;
+/// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
+/// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
+/// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
+const HIGH_OPCODES: [u8; 9] = [
+    180, 181, // Global declarations and `delete` of global bindings.
+    190, 191, // Temporal dead zone checks.
+    192, 193, 194, 195, // Super property references.
+    200, // Property key conversion before evaluating an assigned value.
+];
 
-/// Wire opcodes above the high range.
-const EXT_OPCODES: [u8; 1] = [200];
-
-/// Returns `true` if `op` is one of [`EXT_OPCODES`].
-const fn is_ext_opcode(op: usize) -> bool {
+/// Whether `op` is in [`HIGH_OPCODES`].
+const fn is_high_opcode(op: usize) -> bool {
     let mut i = 0;
-    while i < EXT_OPCODES.len() {
-        if EXT_OPCODES[i] as usize == op {
+    while i < HIGH_OPCODES.len() {
+        if HIGH_OPCODES[i] as usize == op {
             return true;
         }
         i += 1;
@@ -849,8 +851,8 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121`, `190..=195`, and `200` dispatch into a single jump table pointing directly
-/// at the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+/// entire `0..=121` and [`HIGH_OPCODES`] dispatch into a single dense jump table pointing directly at
+/// the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
         $op:expr,
@@ -876,13 +878,13 @@ macro_rules! dispatch_op_shape {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 190 | 192 => $u16,
-            45 | 96 | 195 => $u32,
+            45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 | 193 => $u16x3,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
             66 | 69 | 70 | 117 | 194 => $u16x4,
@@ -927,11 +929,11 @@ macro_rules! dispatch_le_decode_shape {
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 190 | 192 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 195 | 200 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 193 => $payload6,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
@@ -1018,9 +1020,7 @@ const _: () = {
 
     let mut op = 0usize;
     while op < 256 {
-        let assigned = op < OPCODE_COUNT
-            || (op >= HIGH_OPCODE_BASE && op < HIGH_OPCODE_BASE + HIGH_OPCODE_COUNT)
-            || is_ext_opcode(op);
+        let assigned = op < OPCODE_COUNT || is_high_opcode(op);
         assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
         op += 1;
     }
@@ -1371,6 +1371,8 @@ const _: () = {
             } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
+            Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
             Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
             Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
@@ -1806,7 +1808,9 @@ const _: () = {
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
-    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
+        Instr::DeclareGlobals { decls: 0 },
+        Instr::DeleteGlobal { dst: 0, name: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
         Instr::GetSuperBase { dst: 0 },
@@ -1822,6 +1826,7 @@ const _: () = {
             strict: 0,
         },
         Instr::ThrowReferenceError { msg: 0 },
+        Instr::ToElemKey { obj: 0, key: 0 },
     ];
 
     let mut i = 0;
@@ -1831,17 +1836,10 @@ const _: () = {
         i += 1;
     }
     let mut i = 0;
-    while i < HIGH_OPCODE_COUNT {
-        assert!(tag_of(&HIGH_SAMPLES[i]) as usize == HIGH_OPCODE_BASE + i);
+    while i < HIGH_OPCODES.len() {
+        assert!(i == 0 || HIGH_OPCODES[i - 1] < HIGH_OPCODES[i]);
+        assert!(tag_of(&HIGH_SAMPLES[i]) == HIGH_OPCODES[i]);
         verify_variant(HIGH_SAMPLES[i]);
-        i += 1;
-    }
-
-    const EXT_SAMPLES: [Instr; EXT_OPCODES.len()] = [Instr::ToElemKey { obj: 0, key: 0 }];
-    let mut i = 0;
-    while i < EXT_OPCODES.len() {
-        assert!(tag_of(&EXT_SAMPLES[i]) == EXT_OPCODES[i]);
-        verify_variant(EXT_SAMPLES[i]);
         i += 1;
     }
 };
@@ -3608,6 +3606,8 @@ mod tests {
             Instr::ThrowTypeError { msg: 808 },
             Instr::LoadEmpty { dst: 1 },
             Instr::CheckTdz { src: 2, name: 809 },
+            Instr::DeclareGlobals { decls: 810 },
+            Instr::DeleteGlobal { dst: 1, name: 811 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,

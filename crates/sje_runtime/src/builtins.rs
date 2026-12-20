@@ -17,6 +17,9 @@ use crate::{
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
 #[cold]
 pub fn install_builtins(heap: &mut Heap) {
+    // The global object never uses the shape-mode fast paths, so every change to it goes
+    // through `Heap::get_object_mut`, which invalidates the cached values of global bindings.
+    heap.convert_object_to_dict(heap.global_obj);
     // Global primitive constants
     heap.set_global("undefined", JsValue::UNDEFINED);
     heap.set_global("NaN", JsValue::NAN);
@@ -60,6 +63,22 @@ pub fn install_builtins(heap: &mut Heap) {
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
     crate::wrapper::install_primitive_wrappers(heap);
+    // ECMA-262 19.1: the value properties of the global object are read-only.
+    let global = heap.global_obj;
+    for name in ["undefined", "NaN", "Infinity"] {
+        let key = heap.intern(name);
+        heap.object_define_own_property(
+            global,
+            PropKey::Str(key),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .expect("the global object is extensible");
+    }
     install_array_unscopables(heap);
 }
 
@@ -581,7 +600,7 @@ fn global_eval(
         return Ok(arg);
     };
     let code = heap.get_str(sid).to_owned();
-    invoker.eval_source(heap, &code)
+    invoker.indirect_eval(heap, &code)
 }
 
 fn builtin_function_ctor(

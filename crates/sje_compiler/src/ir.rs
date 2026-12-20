@@ -64,8 +64,9 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`, `190..=195`, and `200`) and the
-/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121`, `180..=181`, `190..=195`, and `200`)
+/// and the `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec`
+/// serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -116,6 +117,22 @@ pub enum Instr {
         name: u32,
         src: u16,
     } = 9,
+    /// ECMA-262 GlobalDeclarationInstantiation (or EvalDeclarationInstantiation for eval
+    /// code whose variable environment is the global environment). `decls` is an index into
+    /// `CompiledModule::strings` holding the declarations of the code, encoded by
+    /// [`GlobalDeclarations::encode`].
+    ///
+    /// Throws a `SyntaxError` or a `TypeError` when a declaration conflicts with an existing
+    /// global binding, and otherwise creates the bindings before the code runs.
+    DeclareGlobals {
+        decls: u32,
+    } = 180,
+    /// `delete name` for an identifier that resolves to the global environment: deletes the
+    /// own property `name` of the global object and writes the result to `dst`.
+    DeleteGlobal {
+        dst: u16,
+        name: u32,
+    } = 181,
     GetUpval {
         dst: u16,
         idx: u16,
@@ -838,6 +855,92 @@ pub struct CompiledModule {
     pub module_record: ModuleRecord,
 }
 
+/// Top-level declarations of a script or of eval code whose variable environment is the
+/// global environment (ECMA-262 GlobalDeclarationInstantiation and
+/// EvalDeclarationInstantiation).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalDeclarations {
+    /// Whether the code is eval code. Its `var` and function bindings are then deletable,
+    /// and it declares no global lexical bindings.
+    pub eval: bool,
+    /// Whether the code is eval code from a direct eval call whose variable environment is a
+    /// function's ([`DirectEvalContext::function_var_env`]).
+    pub in_function: bool,
+    /// Names of the top-level `let`, `const`, and `class` declarations, with `true` for
+    /// `const`. Eval code lists them only when it contains a direct eval call.
+    pub lexical: Vec<(String, bool)>,
+    /// Names of the top-level function declarations.
+    pub functions: Vec<String>,
+    /// Names of the `var` declarations that are not also function names.
+    pub vars: Vec<String>,
+    /// Names of the block-level functions that Annex B.3.2 also binds as `var`, when no
+    /// other declaration has the name.
+    pub annex_b_functions: Vec<String>,
+}
+
+impl GlobalDeclarations {
+    /// Encodes the declarations as a string for `Instr::DeclareGlobals::decls`.
+    pub fn encode(&self) -> String {
+        let mut out = String::from(match (self.eval, self.in_function) {
+            (false, _) => "s",
+            (true, false) => "e",
+            (true, true) => "f",
+        });
+        let mut push = |kind: char, name: &str| {
+            // An identifier never contains a space.
+            out.push(' ');
+            out.push(kind);
+            out.push_str(name);
+        };
+        for (name, is_const) in &self.lexical {
+            push(if *is_const { 'c' } else { 'l' }, name);
+        }
+        for name in &self.functions {
+            push('f', name);
+        }
+        for name in &self.vars {
+            push('v', name);
+        }
+        for name in &self.annex_b_functions {
+            push('b', name);
+        }
+        out
+    }
+
+    /// Decodes declarations encoded by [`Self::encode`].
+    pub fn decode(encoded: &str) -> Self {
+        let mut parts = encoded.split(' ');
+        let flags = parts.next();
+        let mut decls = Self {
+            eval: matches!(flags, Some("e" | "f")),
+            in_function: flags == Some("f"),
+            ..Self::default()
+        };
+        for part in parts {
+            let mut chars = part.chars();
+            let kind = chars.next();
+            let name = chars.as_str().to_owned();
+            match kind {
+                Some('c') => decls.lexical.push((name, true)),
+                Some('l') => decls.lexical.push((name, false)),
+                Some('f') => decls.functions.push(name),
+                Some('v') => decls.vars.push(name),
+                Some('b') => decls.annex_b_functions.push(name),
+                _ => {}
+            }
+        }
+        decls
+    }
+
+    /// Whether the declarations create no binding.
+    pub fn is_empty(&self) -> bool {
+        self.lexical.is_empty()
+            && self.functions.is_empty()
+            && self.vars.is_empty()
+            && self.annex_b_functions.is_empty()
+    }
+}
+
 /// Static context of a direct eval call site (ECMA-262 PerformEval with `direct = true`).
 ///
 /// The compiler records it for each `eval(...)` call, and the runtime applies it when the
@@ -850,6 +953,9 @@ pub struct DirectEvalContext {
     /// Whether the call is in a class field initializer, outside any nested non-arrow function.
     /// The eval code then must not reference `arguments`.
     pub in_class_field_initializer: bool,
+    /// Whether the variable environment of the call is the environment of a function, not
+    /// the global environment.
+    pub function_var_env: bool,
     /// Names bound in the environments between the lexical environment and the variable
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
@@ -859,6 +965,7 @@ pub struct DirectEvalContext {
 impl DirectEvalContext {
     const STRICT: u8 = 1;
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
+    const FUNCTION_VAR_ENV: u8 = 4;
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -868,6 +975,9 @@ impl DirectEvalContext {
         }
         if self.in_class_field_initializer {
             flags |= Self::IN_CLASS_FIELD_INITIALIZER;
+        }
+        if self.function_var_env {
+            flags |= Self::FUNCTION_VAR_ENV;
         }
         let mut out = String::from(char::from(b'0' + flags));
         for name in &self.lexical_names {
@@ -888,6 +998,7 @@ impl DirectEvalContext {
         Self {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
+            function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
             lexical_names: parts.map(str::to_owned).collect(),
         }
     }
