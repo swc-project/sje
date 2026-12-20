@@ -1529,6 +1529,17 @@ mod tests {
     }
 
     #[test]
+    fn regexp_original_builtins_survive_gc() {
+        let mut heap = Heap::new();
+        let k_ctor = heap.well_known.constructor;
+        heap.set_object_prop(heap.protos.regexp_proto, k_ctor, JsValue::UNDEFINED);
+        heap.set_global("RegExp", JsValue::UNDEFINED);
+        heap.collect_garbage(&[]);
+        assert!(!heap.regexp_species_is_pristine());
+        assert!(heap.regexp_pristine_constructor().is_some());
+    }
+
+    #[test]
     fn regexp_cached_non_ascii_execution_and_gc() {
         fn match_index(heap: &mut Heap, val: JsValue) -> usize {
             let aid = val.as_arr_id().unwrap();

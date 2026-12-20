@@ -5497,6 +5497,7 @@ impl Heap {
         ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
+        worklist.extend(self.regexp_pristine.gc_roots());
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));

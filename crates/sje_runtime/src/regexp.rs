@@ -3447,6 +3447,17 @@ pub(crate) struct RegExpPristine {
     accessors_cache: Cell<Option<((u64, u32), PristineAccessors)>>,
 }
 
+impl RegExpPristine {
+    /// Returns the recorded built-ins. The collector treats them as roots,
+    /// because user code can remove every other reference to them, for example
+    /// by overwriting the global `RegExp` and `RegExp.prototype.constructor`.
+    pub(crate) fn gc_roots(&self) -> impl Iterator<Item = JsValue> + '_ {
+        [self.exec.1, self.constructor.1, self.species_getter]
+            .into_iter()
+            .chain(self.flag_getters.iter().map(|&(_, getter)| getter))
+    }
+}
+
 /// Which parts of the `RegExp` built-ins other than data property values are unchanged.
 #[derive(Clone, Copy, Debug, Default)]
 struct PristineAccessors {
