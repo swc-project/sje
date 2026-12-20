@@ -1442,6 +1442,57 @@ mod tests {
         let out = run_js("typeof neverDeclaredBefore;");
         assert_eq!(out, "undefined");
 
+        let out = run_js(
+            "const o = { valueOf() { return 1; } }; [o == 1, 1 != o, o == true, o == null, [1] == 1].join(',');",
+        );
+        assert_eq!(out, "true,false,true,false,true");
+
+        let out = run_js(
+            "let log = ''; const a = { valueOf() { log += 'a'; return 1; } }; const b = { valueOf() { log += 'b'; return 2; } }; [a < b, a > b, a <= b, a >= b, log].join(',');",
+        );
+        assert_eq!(out, "true,false,true,false,abababab");
+
+        let out = run_js(
+            "function f(o) { let n = 0; for (let i = 0; i < o; i++) n++; for (let i = 9; i > o; i--) n++; return n; }\nf({ valueOf() { return 4; } });",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js("try { ({ valueOf() { throw 'boom'; } }) < 1; } catch (e) { e; }");
+        assert_eq!(out, "boom");
+
+        let out = run_js("try { Symbol() < 1; 'no error'; } catch (e) { e instanceof TypeError; }");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "let t = ''; try { ({ valueOf() { t += 'a'; return Symbol(); } }) - ({ valueOf() { t += 'b'; return 1; } }); } catch (e) { t += e instanceof TypeError; } t;",
+        );
+        assert_eq!(out, "atrue");
+
+        let out = run_js(
+            "let t = ''; try { ({ valueOf() { t += 'a'; return Symbol(); } }) + ({ valueOf() { t += 'b'; return 1; } }); } catch (e) { t += e instanceof TypeError; } t;",
+        );
+        assert_eq!(out, "abtrue");
+
+        let out = run_js(
+            "const k = { toString() { return 'x'; } }; const o = { x: 1 }; [o[k], (o[k] = 2, o.x), k in o, delete o[k], 'x' in o].join(',');",
+        );
+        assert_eq!(out, "1,2,true,true,false");
+
+        let out = run_js(
+            "let n = 0; const k = { toString() { n++; return 'x'; } }; const o = { x: 1 }; o[k] += 2; o[k]++; o[k] ??= 0; [n, o.x].join(',');",
+        );
+        assert_eq!(out, "3,4");
+
+        let out = run_js(
+            "let r = 'none'; try { ({})[{ toString() { throw 'key'; } }] += (r = 'rhs'); } catch (e) { r + ':' + e; }",
+        );
+        assert_eq!(out, "none:key");
+
+        let out = run_js(
+            "try { null[{ toString() { throw 'key'; } }] += 1; } catch (e) { e instanceof TypeError; }",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js("{ var x = 1; }\nx;");
         assert_eq!(out, "1");
 
@@ -4234,6 +4285,16 @@ mod tests {
 
         let out = run_js("new Date(0).getTime();");
         assert_eq!(out, "0");
+
+        let out = run_js(
+            "const d = new Date(0); [d + 1 === d.toString() + 1, d - 1, `${d}` === d.toString(), d == d.toString()].join(',');",
+        );
+        assert_eq!(out, "true,-1,true,true");
+
+        let out = run_js(
+            "const d = new Date(0); try { d[Symbol.toPrimitive]('bad'); } catch (e) { e instanceof TypeError; }",
+        );
+        assert_eq!(out, "true");
 
         let out = run_js("Reflect.construct(Date, [0]).getTime();");
         assert_eq!(out, "0");

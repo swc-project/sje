@@ -378,6 +378,7 @@ define_runtime_symbols!(
     sje_rt_set_proto,
     sje_rt_define_accessor,
     sje_rt_to_prop_key,
+    sje_rt_to_elem_key,
     sje_rt_set_function_name,
     sje_rt_make_closure,
     sje_rt_call,
@@ -782,9 +783,43 @@ unsafe extern "C" fn sje_rt_strict_eq(ctx: *mut AotContext, a: u64, b: u64) -> u
     unsafe { (*ctx).heap().strict_eq(v(a), v(b)) as u64 }
 }
 
+/// Evaluates `==` when exactly one operand is an object, which calls
+/// `ToPrimitive`, with both operands rooted. Returns `0` or `1`, or
+/// [`EXCEPTION_SENTINEL`] when the conversion throws.
+#[cold]
+#[inline(never)]
+unsafe fn sje_rt_loose_eq_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64 {
+    unsafe {
+        let head = (*ctx).native_roots_head;
+        let prev = *head;
+        let root = PairNativeRoot {
+            header: NativeRootFrame { prev, len: 2 },
+            values: [va.raw_bits(), vb.raw_bits()],
+        };
+        *head = (&raw const root).cast::<NativeRootFrame>();
+        let _guard = NativeRootGuard { head, prev };
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.loose_eq_invoker(vm, va, vb);
+        (*ctx).refresh_views();
+        match res {
+            Ok(b) => b as u64,
+            Err(e) => {
+                (*ctx).last_error = Some(e);
+                EXCEPTION_SENTINEL
+            }
+        }
+    }
+}
+
+/// Evaluates `a == b`. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().abstract_eq(v(a), v(b)) as u64 }
+    let (va, vb) = (v(a), v(b));
+    if va.is_object_like() != vb.is_object_like() && !va.is_nullish() && !vb.is_nullish() {
+        return unsafe { sje_rt_loose_eq_slow(ctx, va, vb) };
+    }
+    unsafe { (*ctx).heap().abstract_eq(va, vb) as u64 }
 }
 
 macro_rules! relational_helper {
@@ -1427,6 +1462,20 @@ unsafe extern "C" fn sje_rt_to_prop_key(ctx: *mut AotContext, a: u64) -> u64 {
         if val.is_object_like() {
             (*ctx).refresh_views();
         }
+        (*ctx).finish(res)
+    }
+}
+
+/// Converts the object key `key` of the computed member reference `obj[key]`
+/// with `ToPrimitive`. Returns the key, or [`EXCEPTION_SENTINEL`] when the
+/// conversion throws.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_to_elem_key(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_elem_key_invoker(vm, v(obj), v(key));
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }

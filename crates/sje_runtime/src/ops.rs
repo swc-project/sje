@@ -102,7 +102,18 @@ impl Heap {
             }
             return Ok(res);
         }
+        self.ordinary_to_primitive(invoker, val, hint)
+    }
 
+    /// Evaluates ECMAScript `OrdinaryToPrimitive` (ECMA-262 §7.1.1.1) on the
+    /// object `val`. The `default` hint calls the methods in the order of the
+    /// `number` hint.
+    pub(crate) fn ordinary_to_primitive(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<JsValue> {
         let order = match hint {
             PrimitiveHint::String => [self.well_known.to_string, self.well_known.value_of],
             PrimitiveHint::Default | PrimitiveHint::Number => {
@@ -622,6 +633,74 @@ impl Heap {
         false
     }
 
+    /// Evaluates `==` (ECMA-262 IsLooselyEqual), calling `ToPrimitive` with the
+    /// `default` hint when exactly one operand is an object and the other is not
+    /// `null` or `undefined`.
+    pub fn loose_eq_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<bool> {
+        let a_obj = a.is_object_like();
+        if a_obj == b.is_object_like() {
+            return Ok(self.abstract_eq(a, b));
+        }
+        let (obj, other) = if a_obj { (a, b) } else { (b, a) };
+        if other.is_nullish() {
+            return Ok(false);
+        }
+        // `x == true` compares `x` with `ToNumber(true)`.
+        let other = match other.as_bool() {
+            Some(bv) => JsValue::from_i32(bv as i32),
+            None => other,
+        };
+        let (prim, other) =
+            self.coerce_primitive_pair(invoker, obj, other, PrimitiveHint::Default)?;
+        Ok(self.abstract_eq(prim, other))
+    }
+
+    /// Coerces the operand pair of a numeric binary operator (all except `+`)
+    /// with `ToPrimitive` (hint `number`). Like `ToNumeric(lhs)` before
+    /// `ToNumeric(rhs)`, it throws for a Symbol left operand before it converts
+    /// the right operand.
+    #[inline]
+    fn coerce_numeric_pair(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        if a.is_symbol() || (a.is_object_like() && b.is_object_like()) {
+            return self.coerce_numeric_pair_slow(invoker, a, b);
+        }
+        self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn coerce_numeric_pair_slow(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let a = if a.is_object_like() {
+            let mark = self.push_gc_root(b);
+            let res = self.to_primitive(invoker, a, PrimitiveHint::Number);
+            self.truncate_gc_roots(mark);
+            res?
+        } else {
+            a
+        };
+        if a.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)
+    }
+
     /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap
     /// reference in the other operand across each JavaScript invocation.
     #[inline]
@@ -774,7 +853,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.sub_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let diff = self.get_bigint(ba) - self.get_bigint(bb);
@@ -800,7 +879,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.mul_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let prod = self.get_bigint(ba) * self.get_bigint(bb);
@@ -826,7 +905,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.div_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -856,7 +935,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.rem_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -883,7 +962,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let exp = self.get_bigint(bb);
@@ -964,7 +1043,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
                 return Err(JsError::type_error(
@@ -2359,8 +2438,46 @@ impl Heap {
         {
             return Ok(self.typed_array_get_elem(oid, idx as usize));
         }
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.get_element_invoker(invoker, target, key);
+        }
         let pkey = self.to_prop_key(key);
         self.get_prop_key_invoker(invoker, target, pkey)
+    }
+
+    /// Returns the key of the computed member reference `target[key]` with the
+    /// user code of `ToPropertyKey` applied: an object `key` is converted with
+    /// `ToPrimitive` when `target` is not `null` or `undefined`. Other keys are
+    /// returned unchanged, because a property access converts a primitive key
+    /// without running user code.
+    pub fn to_elem_key_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<JsValue> {
+        if !key.is_object_like() || target.is_nullish() {
+            return Ok(key);
+        }
+        self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])
+    }
+
+    /// Converts the object key `key` of a computed member access with
+    /// `ToPrimitive` (the object step of ECMA-262 ToPropertyKey), rooting the
+    /// `roots` values across the user code that the conversion runs.
+    #[cold]
+    #[inline(never)]
+    fn element_key_to_primitive(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        key: JsValue,
+        roots: [JsValue; 2],
+    ) -> JsResult<JsValue> {
+        let mark = self.push_gc_roots(&roots);
+        let res = self.to_primitive(invoker, key, PrimitiveHint::String);
+        self.truncate_gc_roots(mark);
+        res
     }
 
     /// Indexed / computed property read (`target[key]`).
@@ -2410,6 +2527,10 @@ impl Heap {
             self.typed_array_set_elem(invoker, oid, idx as usize, value)?;
             return Ok(true);
         }
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, value])?;
+            return self.set_element_invoker(invoker, target, key, value);
+        }
         let pkey = self.to_prop_key(key);
         self.set_prop_key_invoker(invoker, target, pkey, value)
     }
@@ -2427,6 +2548,10 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
+        if key.is_object_like() && target.is_object_like() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.has_property_invoker(invoker, target, key);
+        }
         if let Some(oid) = target.as_obj_id()
             && self.is_proxy_obj(oid)
         {
@@ -2622,6 +2747,10 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.delete_element_invoker(invoker, target, key);
+        }
         if let Some(oid) = target.as_obj_id()
             && self.is_proxy_obj(oid)
         {
