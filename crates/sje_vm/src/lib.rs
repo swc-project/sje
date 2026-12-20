@@ -3151,6 +3151,29 @@ mod tests {
     }
 
     #[test]
+    fn buffer_view_construction() {
+        let result = run_js_err_name(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8}); new DataView(b, {valueOf() { b.resize(4); return 0 }}, 6)",
+        );
+        assert_eq!(result, "RangeError");
+
+        let result = run_js_err_name(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8}); new Uint16Array(b, {valueOf() { b.resize(4); return 0 }}, 3)",
+        );
+        assert_eq!(result, "RangeError");
+
+        let result = run_js_err_name(
+            "const b = new ArrayBuffer(8); new DataView(b, 0, {valueOf() { b.transfer(); return 1 }})",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "const b = new ArrayBuffer(4, {maxByteLength: 8}); new Uint8Array(b, 0, {valueOf() { b.resize(8); return 8 }}).length",
+        );
+        assert_eq!(result, "8");
+    }
+
+    #[test]
     fn array_buffer_allocation() {
         let out = run_js_err_name("new ArrayBuffer(Number.MAX_SAFE_INTEGER)");
         assert_eq!(out, "RangeError");
