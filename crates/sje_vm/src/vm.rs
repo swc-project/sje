@@ -5271,11 +5271,13 @@ impl Vm {
             } => {
                 let func_val = self.regs[base + func as usize];
                 let new_target = self.regs[base + func as usize + 1];
-                self.eval_super_call_from(heap, func_val, new_target, base, args_start, argc)
-                    .map(|val| {
-                        self.regs[base + dst as usize] = val;
-                        None
-                    })
+                self.eval_super_call_from(
+                    heap, frame_idx, func_val, new_target, base, args_start, argc,
+                )
+                .map(|val| {
+                    self.regs[base + dst as usize] = val;
+                    None
+                })
             }
             Instr::GetSuperProp { dst, key } => {
                 let key_id = self.prepared.str_ids[key as usize];
@@ -6014,9 +6016,11 @@ impl Vm {
     /// whose call has the `new.target` value `new_target` (`Instr::SuperCallFrom`).
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_super_call_from(
         &mut self,
         heap: &mut Heap,
+        frame_idx: usize,
         func: JsValue,
         new_target: JsValue,
         base: usize,
@@ -6026,31 +6030,35 @@ impl Vm {
         let Some(fid) = func.as_func_id() else {
             return Err(JsError::reference_error("super() outside constructor"));
         };
-        let res_val = self.construct_super(heap, fid, new_target, base, args_start, argc)?;
-        // Bind `this` in the running call of the constructor. When that call already
-        // returned, its `this` binding was initialized, or the call threw.
-        let ctor_frame = (0..self.frames.len()).rev().find(|&idx| {
-            self.frames[idx].closure_id() == Some(fid)
-                && self
-                    .frame_rare(idx)
-                    .is_some_and(|r| r.new_target == new_target)
-        });
-        let Some(ctor_frame) = ctor_frame else {
-            return Err(super_called_twice());
+        // The `this` binding of the constructor call: local cell 0 of the constructor, which
+        // its arrow functions capture as upvalue 0 (see `Instr::SuperCallFrom`).
+        let this_cell = match self.frames[frame_idx].closure_id() {
+            Some(cur) if heap.get_closure(cur).is_arrow => {
+                heap.get_closure(cur).upvalues.first().copied()
+            }
+            _ => self
+                .frame_rare(frame_idx)
+                .and_then(|r| r.local_cells.first().copied()),
         };
-        if !self.frames[ctor_frame].this_val.is_empty() {
+        let Some(this_cell) = this_cell else {
+            return Err(JsError::reference_error("super() outside constructor"));
+        };
+        let res_val = self.construct_super(heap, fid, new_target, base, args_start, argc)?;
+        // ECMA-262 BindThisValue: `this` must not be bound yet.
+        if !heap.get_upvalue(this_cell).is_empty() {
             return Err(super_called_twice());
         }
-        self.frames[ctor_frame].this_val = res_val;
-        // The search above found the frame by its rare data. Local cell 0 of the constructor
-        // holds `this` for its arrow functions.
-        let rare_idx = self.frames[ctor_frame].rare_idx;
-        if rare_idx != NONE_U32 {
-            let rare = &mut self.rare_frames[rare_idx as usize];
-            rare.construct_val = res_val;
-            if let Some(&this_cell) = rare.local_cells.first() {
-                heap.set_upvalue(this_cell, res_val);
-            }
+        heap.set_upvalue(this_cell, res_val);
+        // When the constructor call is still running, bind `this` in its frame too, so that
+        // the constructor reads it and returns it. Its local cell 0 identifies the call.
+        let ctor_frame = (0..self.frames.len()).rev().find(|&idx| {
+            self.frame_rare(idx)
+                .is_some_and(|r| r.local_cells.first() == Some(&this_cell))
+        });
+        if let Some(ctor_frame) = ctor_frame {
+            self.frames[ctor_frame].this_val = res_val;
+            let rare_idx = self.frames[ctor_frame].rare_idx;
+            self.rare_frames[rare_idx as usize].construct_val = res_val;
         }
         self.run_field_init(heap, fid, res_val)?;
         Ok(res_val)

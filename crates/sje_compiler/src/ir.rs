@@ -518,8 +518,9 @@ pub enum Instr {
     /// (ECMA-262 SuperCall). `dst` = the new `this` value. The compiler emits it for a
     /// constructor that keeps its `this` value in local cell 0 for its arrow functions.
     ///
-    /// Binds `this` in the frame of that constructor call and in its local cell 0, before
-    /// the field initializers run. Throws a `ReferenceError` when `this` is already bound.
+    /// Binds `this` in local cell 0 of that constructor call, which an arrow function
+    /// captures as its upvalue 0, and in the frame of the call while it is running, before the
+    /// field initializers run. Throws a `ReferenceError` when `this` is already bound.
     /// `argc == u16::MAX` means that `regs[args_start]` is an array of the arguments, as in
     /// `SuperCall`.
     SuperCallFrom {
