@@ -4887,6 +4887,9 @@ mod tests {
 
     #[test]
     fn date_formatting() {
+        let result = run_js("Date.parse(new Date(0).toString())");
+        assert_eq!(result, "0");
+
         let result = run_js("new Date(-62198755200000).toUTCString()");
         assert_eq!(result, "Fri, 01 Jan -0001 00:00:00 GMT");
 
@@ -4894,8 +4897,9 @@ mod tests {
             run_js("/^Thu Jan 01 1970$|^Wed Dec 31 1969$/.test(new Date(0).toDateString())");
         assert_eq!(result, "true");
 
-        let result =
-            run_js("/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4}$/.test(new Date(0).toTimeString())");
+        let result = run_js(
+            "/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4} \\([^)]+\\)$/.test(new Date(0).toTimeString())",
+        );
         assert_eq!(result, "true");
 
         let result = run_js("new Date(NaN).toString()");

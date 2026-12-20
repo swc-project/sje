@@ -344,14 +344,23 @@ fn format_date_part(local: f64) -> Option<String> {
 }
 
 /// `TimeString(tv)` followed by `TimeZoneString(tv)` (ECMA-262 §21.4.4.41.1, §21.4.4.41.3):
-/// `HH:mm:ss GMT±HHmm`.
+/// `HH:mm:ss GMT±HHmm (zone name)`.
 fn format_time_part(ms: f64, local: f64) -> Option<String> {
     let (.., hh, mm, ss, _) = decompose_ms(local)?;
     let offset_min = ((local - ms) / 60_000.0) as i64;
     let sign = if offset_min < 0 { '-' } else { '+' };
     let offset_min = offset_min.unsigned_abs();
+    let zone = TimeZone::system();
+    let info = Timestamp::from_millisecond(ms as i64)
+        .ok()
+        .map(|instant| zone.to_offset_info(instant));
+    let name = match info.as_ref().map(|info| info.abbreviation()) {
+        None | Some("UTC") => "Coordinated Universal Time",
+        Some("KST") => "Korean Standard Time",
+        Some(name) => name,
+    };
     Some(format!(
-        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02}",
+        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02} ({name})",
         offset_min / 60,
         offset_min % 60
     ))
