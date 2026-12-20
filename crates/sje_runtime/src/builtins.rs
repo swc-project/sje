@@ -2856,33 +2856,50 @@ fn object_assign(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if target.is_nullish() {
-        return Err(JsError::type_error(
-            "Cannot convert undefined or null to object",
-        ));
+    let target = heap.to_object(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(target);
+    let res = (|| -> JsResult<()> {
+        for &src in args.iter().skip(1) {
+            if src.is_nullish() {
+                continue;
+            }
+            let from = heap.to_object(src)?;
+            heap.push_temp_root(from);
+            assign_from_source(heap, invoker, target, from)?;
+        }
+        Ok(())
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res.map(|()| target)
+}
+
+/// Copies the enumerable own properties of the object `from` onto `target` for
+/// `Object.assign`. Each property is checked for enumerability right before it is
+/// read, because an earlier getter can change it.
+fn assign_from_source(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    target: JsValue,
+    from: JsValue,
+) -> JsResult<()> {
+    let keys = heap.own_property_keys_val(invoker, from)?;
+    for &key in &keys {
+        heap.push_temp_root(match key {
+            PropKey::Str(s) => JsValue::from_str_id(s),
+            PropKey::Sym(s) => JsValue::from_sym_id(s),
+        });
     }
-    for &src in args.iter().skip(1) {
-        if let Some(src_oid) = src.as_obj_id() {
-            heap.module_namespace_evaluate(invoker, src_oid, None)?;
-            let keys = heap.object_own_keys_mut(src_oid);
-            for k in keys {
-                let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
-                heap.set_prop_key_or_throw(invoker, target, PropKey::Str(k), v)?;
-            }
-            let syms = heap.object_own_symbols(src_oid);
-            for s in syms {
-                let is_enum = heap
-                    .get_own_prop_attrs(src_oid, PropKey::Sym(s))
-                    .is_some_and(|a| a.enumerable);
-                if is_enum {
-                    let v = heap.get_prop_key_invoker(invoker, src, PropKey::Sym(s))?;
-                    heap.set_prop_key_or_throw(invoker, target, PropKey::Sym(s), v)?;
-                }
-            }
+    for key in keys {
+        let enumerable = heap
+            .get_own_prop_attrs_invoker(invoker, from, key)?
+            .is_some_and(|a| a.enumerable);
+        if enumerable {
+            let v = heap.get_prop_key_invoker(invoker, from, key)?;
+            heap.set_prop_key_or_throw(invoker, target, key, v)?;
         }
     }
-    Ok(target)
+    Ok(())
 }
 
 fn object_create(

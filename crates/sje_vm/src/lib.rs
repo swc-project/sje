@@ -8175,6 +8175,18 @@ mod tests {
     #[test]
     fn object_own_property_reflection() {
         let out = run_js(
+            "const o = Object.assign('ab', { x: 1 }); [typeof o, o.valueOf(), o.x].join(',');",
+        );
+        assert_eq!(out, "object,ab,1");
+
+        let out =
+            run_js("JSON.stringify(Object.assign({}, 'ab', null, [7], new Proxy({ y: 2 }, {})));");
+        assert_eq!(out, "{\"0\":7,\"1\":\"b\",\"y\":2}");
+
+        let out = run_js_err_name("Object.assign('a', [1]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
             "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
         );
         assert_eq!(out, "true,false,true");
