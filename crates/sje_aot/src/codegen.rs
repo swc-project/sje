@@ -452,6 +452,9 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::GetSuperBase { .. }
+            | Instr::GetSuperRef { .. }
+            | Instr::SetSuperRef { .. }
             | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
@@ -465,6 +468,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
             | Instr::IterStep { .. }
@@ -484,7 +488,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
     true
 }
 
-/// Returns `true` if the function `proto_id` is an arrow function that reads a `super`
+/// Returns `true` if the function `proto_id` is an arrow function that uses a `super`
 /// property, directly or through a nested arrow function.
 ///
 /// Such an arrow function takes its [[HomeObject]] from the closure that creates it, which
@@ -493,7 +497,9 @@ fn arrow_uses_super_property(module: &CompiledModule, proto_id: u32) -> bool {
     let proto = &module.functions[proto_id as usize];
     proto.is_arrow
         && proto.code.iter().any(|instr| match *instr {
-            Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+            Instr::GetSuperProp { .. }
+            | Instr::GetSuperElem { .. }
+            | Instr::GetSuperBase { .. } => true,
             Instr::MakeClosure { proto_id, .. } => arrow_uses_super_property(module, proto_id),
             _ => false,
         })
@@ -8787,6 +8793,9 @@ fn lower_function(
             | Instr::SuperCall { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
+            | Instr::GetSuperBase { .. }
+            | Instr::GetSuperRef { .. }
+            | Instr::SetSuperRef { .. }
             | Instr::AllocPrivateBrand { .. }
             | Instr::DefinePrivate { .. }
             | Instr::GetPrivate { .. }
@@ -8800,6 +8809,7 @@ fn lower_function(
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
             | Instr::IterStep { .. }
@@ -9431,6 +9441,7 @@ fn instr_falls_through(instr: Instr) -> bool {
             | Instr::Return { .. }
             | Instr::Throw { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
     )
 }
 
