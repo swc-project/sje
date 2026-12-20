@@ -1578,11 +1578,26 @@ fn math_hypot(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mut norm = 0.0_f64;
+    let mut has_infinity = false;
+    let mut has_nan = false;
     for &arg in args {
         let n = heap.to_number_checked(invoker, arg)?;
-        norm = norm.hypot(n);
+        if n.is_infinite() {
+            has_infinity = true;
+        } else if n.is_nan() {
+            has_nan = true;
+        } else {
+            norm = norm.hypot(n);
+        }
     }
-    Ok(JsValue::from_number(norm))
+    // Only an infinite argument takes precedence over NaN. The norm itself can overflow.
+    Ok(JsValue::from_number(if has_infinity {
+        f64::INFINITY
+    } else if has_nan {
+        f64::NAN
+    } else {
+        norm
+    }))
 }
 
 fn math_random(

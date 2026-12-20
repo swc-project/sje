@@ -308,6 +308,12 @@ mod tests {
         let result = run_js("Math.abs(Math.hypot(3e-300, 4e-300) / 1e-300 - 5) < 1e-14");
         assert_eq!(result, "true");
 
+        let result = run_js("Math.hypot(1.3e308, 1.3e308, NaN)");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Math.hypot(-Infinity, NaN)");
+        assert_eq!(result, "Infinity");
+
         let result = run_js("Math.hypot(NaN, Infinity)");
         assert_eq!(result, "Infinity");
 
