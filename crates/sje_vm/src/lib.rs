@@ -6436,6 +6436,24 @@ mod tests {
 
     #[test]
     fn array_prototype_generic_receivers() {
+        let out = run_js("Array.prototype.map.call('ab', (_, i, o) => typeof o).join();");
+        assert_eq!(out, "object,object");
+
+        let out = run_js("Array.prototype.concat.call('x')[0] instanceof String;");
+        assert_eq!(out, "true");
+
+        let out = run_js("Array.prototype.reverse.call(3) instanceof Number;");
+        assert_eq!(out, "true");
+
+        let out = run_js_with_temp_root_gc("Array.prototype.map.call('ab', (x,i,o)=>o)[1][0]");
+        assert_eq!(out, "a");
+
+        let out = run_js("Array.prototype.reduce.call('ab', (a,v,i,o)=>i?a===o:o, null)");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("Array.prototype.reverse.call('ab');");
+        assert_eq!(out, "TypeError");
+
         let out = run_js("Array.prototype.join.call({ length: 2, 0: 'a', 1: 'b' });");
         assert_eq!(out, "a,b");
 
