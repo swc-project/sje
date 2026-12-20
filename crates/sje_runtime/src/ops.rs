@@ -2053,6 +2053,18 @@ impl Heap {
                 }
                 if proto_needs_check
                     && let Some(pid) = first_proto
+                    && self.typed_array_index_in_chain(pid, key)
+                {
+                    return self.ordinary_set(
+                        invoker,
+                        JsValue::from_obj_id(pid),
+                        pkey,
+                        value,
+                        receiver,
+                    );
+                }
+                if proto_needs_check
+                    && let Some(pid) = first_proto
                     && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
                 {
                     match attrs.kind {
@@ -2089,6 +2101,12 @@ impl Heap {
         {
             return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
+        if let PropKey::Str(key) = pkey
+            && let Some(pid) = self.get_object(obj_id).prototype
+            && self.typed_array_index_in_chain(pid, key)
+        {
+            return self.ordinary_set(invoker, JsValue::from_obj_id(obj_id), pkey, value, receiver);
+        }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
@@ -2116,6 +2134,21 @@ impl Heap {
             }
             PropKey::Sym(sym) => self.set_object_symbol_prop(obj_id, sym, value),
         })
+    }
+
+    /// Returns whether the prototype chain that starts at `proto` holds a
+    /// `TypedArray` and `key` is a canonical numeric string. The exotic `[[Set]]` of
+    /// that `TypedArray` then handles a write of `key` that reaches it.
+    fn typed_array_index_in_chain(&self, proto: ObjId, key: StrId) -> bool {
+        let mut cur = Some(proto);
+        while let Some(pid) = cur {
+            let p = self.get_object(pid);
+            if matches!(p.exotic(), Some(crate::exotic::ExoticObject::TypedArray(_))) {
+                return crate::binary::canonical_numeric_index_string(self.get_str(key)).is_some();
+            }
+            cur = p.prototype;
+        }
+        false
     }
 
     /// Unified property write for string or symbol keys with accessor setter support.

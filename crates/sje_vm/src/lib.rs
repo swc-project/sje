@@ -5572,6 +5572,28 @@ mod tests {
         assert_eq!(out, "TypeError");
     }
 
+    #[test]
+    fn typed_array_inherited_set() {
+        let out = run_js(
+            "const t = new Uint8Array([5]); const r = Object.create(t); r[0] = 7; [t[0], r[0], Object.hasOwn(r, '0')].join()",
+        );
+        assert_eq!(out, "5,7,true");
+
+        let out = run_js(
+            "Object.defineProperty(Uint8Array.prototype, 0, { set() { throw 1; }, configurable: true }); const r = Object.create(new Uint8Array(1)); r[0] = 2; r[0]",
+        );
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("const r = Object.create(new Uint8Array(1)); r[5] = 2; Object.hasOwn(r, '5')");
+        assert_eq!(out, "false");
+
+        let out = run_strict_err(
+            "const r = Object.create(new Uint8Array(new ArrayBuffer(1).transferToImmutable())); r[0] = 2",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
     /// Runs `expr` and returns the name of the error it throws, or `none`.
     fn run_error_name(expr: &str) -> String {
         run_js(&format!(
