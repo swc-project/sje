@@ -7266,6 +7266,34 @@ mod tests {
         let out = run_js("class C { x = (() => new.target)(); }\nnew C().x;");
         assert_eq!(out, "undefined");
 
+        let out = run_js(
+            "class A { get x() { return 1; } }\nclass B extends A { constructor() { const f = eval('() => super.x'); super(); this.v = f(); } }\nnew B().v;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "class A {}\nclass B extends A { constructor() { const f = eval('() => this'); super(); this.v = f() === this; } }\nnew B().v;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class A { m() { return 2; } }\nclass B extends A { y = 3; constructor() { eval('super()'); this.v = this.m() + this.y; } }\nnew B().v;",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "class A { m() { return 2; } }\nclass B extends A { constructor() { (() => eval('super()'))(); this.v = this.m(); } }\nnew B().v;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name(
+            "class A {}\nclass B extends A { constructor() { eval('super(); super()'); } }\nnew B();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("class A { constructor() { eval('super()'); } }\nnew A();");
+        assert_eq!(out, "SyntaxError");
+
         let out = run_js_err_name(
             "class A { get x() { return 1; } }\nclass B extends A { constructor() { eval('super.x'); super(); } }\nnew B();",
         );

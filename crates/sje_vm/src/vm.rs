@@ -6463,15 +6463,7 @@ impl Vm {
         };
         // The `this` binding of the constructor call: local cell 0 of the constructor, which
         // its arrow functions capture as upvalue 0 (see `Instr::SuperCallFrom`).
-        let this_cell = match self.frames[frame_idx].closure_id() {
-            Some(cur) if heap.get_closure(cur).is_arrow => {
-                heap.get_closure(cur).upvalues.first().copied()
-            }
-            _ => self
-                .frame_rare(frame_idx)
-                .and_then(|r| r.local_cells.first().copied()),
-        };
-        let Some(this_cell) = this_cell else {
+        let Some(this_cell) = self.this_binding_cell(heap, frame_idx) else {
             return Err(JsError::reference_error("super() outside constructor"));
         };
         let res_val = self.construct_super(heap, fid, new_target, base, args_start, argc)?;
@@ -6559,9 +6551,9 @@ impl Vm {
     }
 
     /// Returns the `this` value of the frame `frame_idx`, which is the uninitialized sentinel
-    /// in a derived constructor before `super()`. For an arrow function created there before
-    /// `super()`, this reads the `this` binding of the constructor from its upvalue 0 (see
-    /// `Instr::SuperCallFrom`).
+    /// in a derived constructor before `super()`. For an arrow function or direct eval code
+    /// that started there before `super()`, this reads the `this` binding of the constructor
+    /// from its upvalue 0 (see `Instr::SuperCallFrom`).
     fn lexical_this(&self, heap: &Heap, frame_idx: usize) -> JsValue {
         let this_val = self.frames[frame_idx].this_val;
         if !this_val.is_empty() {
@@ -6570,11 +6562,25 @@ impl Vm {
         self.frames[frame_idx]
             .closure_id()
             .map(|fid| heap.get_closure(fid))
-            .filter(|cl| cl.is_arrow)
+            .filter(|cl| !cl.is_derived)
             .and_then(|cl| cl.upvalues.first())
             .map(|&uv| heap.get_upvalue(uv))
             .filter(|v| !v.is_empty())
             .unwrap_or(this_val)
+    }
+
+    /// Returns the `this` binding of a derived class constructor that keeps it for its arrow
+    /// functions and direct eval code, seen from the frame `frame_idx`: local cell 0 of the
+    /// constructor, which an arrow function or the eval code has as its upvalue 0.
+    fn this_binding_cell(&self, heap: &Heap, frame_idx: usize) -> Option<UpvalueId> {
+        match self.frames[frame_idx].closure_id() {
+            Some(cur) if !heap.get_closure(cur).is_derived => {
+                heap.get_closure(cur).upvalues.first().copied()
+            }
+            _ => self
+                .frame_rare(frame_idx)
+                .and_then(|r| r.local_cells.first().copied()),
+        }
     }
 
     /// Returns the base of a super property reference in the running function (ECMA-262
@@ -6784,33 +6790,33 @@ impl Vm {
             .and_then(|idx| self.frames[idx].closure_id())
             .and_then(|fid| heap.get_closure(fid).home_object);
         ctx.super_property = home_object.is_some();
-        ctx.uninitialized_this = this_val.is_empty();
         // An arrow function passes the `new.target` of its enclosing function after the
         // private brands.
-        let (brands, new_target) = match extra.split_last() {
-            Some((&nt, brands)) if ctx.new_target_arg => (brands, nt),
-            _ => (
-                extra,
-                match caller {
-                    Some(idx) if ctx.new_target => self.frame_new_target(idx),
-                    _ => JsValue::UNDEFINED,
-                },
-            ),
+        let new_target = match (caller, extra.get(usize::from(ctx.private_brand_count()))) {
+            (_, Some(&nt)) if ctx.new_target_arg => nt,
+            (Some(idx), _) if ctx.new_target => self.frame_new_target(idx),
+            _ => JsValue::UNDEFINED,
         };
+        // In a derived class constructor, the eval code shares the `this` binding of the
+        // constructor (see `Instr::SuperCallFrom`).
+        let this_cell = caller
+            .filter(|_| ctx.derived_ctor_arg)
+            .and_then(|idx| self.this_binding_cell(heap, idx));
         heap.check_execution()?;
         let module = compile_direct_eval_source(&source, "<eval>", &ctx)
             .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
-        if home_object.is_none() && new_target.is_undefined() {
-            return self.call_proto(heap, entry_proto, None, this_val, brands, None);
+        if home_object.is_none() && new_target.is_undefined() && this_cell.is_none() {
+            return self.call_proto(heap, entry_proto, None, this_val, extra, None);
         }
         // The eval code runs as a function with the [[HomeObject]] of the call site, so that
-        // its super properties, and the arrow functions in it, use that home object.
-        let closure = home_object.map(|home| {
+        // its super properties, and the arrow functions in it, use that home object. In a
+        // derived class constructor, its upvalue 0 is the `this` binding of the constructor.
+        let closure = (home_object.is_some() || this_cell.is_some()).then(|| {
             let proto = &self.prepared.module.functions[entry_proto as usize];
             heap.alloc_closure(JsClosure {
                 proto_id: entry_proto,
-                upvalues: SmallVec::new(),
+                upvalues: this_cell.into_iter().collect(),
                 name: self.prepared.str_ids[proto.name_str as usize],
                 name_slot: FnNameSlot::Builtin,
                 length_slot: FnNameSlot::Builtin,
@@ -6824,7 +6830,7 @@ impl Vm {
                 has_prototype: false,
                 generator: sje_runtime::GeneratorKind::None,
                 extra_props: None,
-                home_object: Some(home),
+                home_object,
                 proto_override: None,
                 is_derived: false,
                 field_init: None,
@@ -6836,7 +6842,7 @@ impl Vm {
             entry_proto,
             closure,
             this_val,
-            brands,
+            extra,
             None,
             new_target,
         )

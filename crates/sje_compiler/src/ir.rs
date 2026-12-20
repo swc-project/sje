@@ -1054,11 +1054,12 @@ pub struct DirectEvalContext {
     /// Whether the variable environment of the call is the environment of a function, not
     /// the global environment.
     pub function_var_env: bool,
-    /// Whether the `this` binding of the call site is uninitialized, as in a derived class
-    /// constructor before `super()`. The eval code then throws a `ReferenceError` when it
-    /// reads `this` or a super property. The runtime sets this, and [`Self::encode`] does
-    /// not encode it.
-    pub uninitialized_this: bool,
+    /// Whether the call is in a derived class constructor, or in an arrow function or direct
+    /// eval code nested in one. The `this` binding of the constructor can then still be
+    /// uninitialized, and the eval code can call `super()`. The call site passes the
+    /// constructor function as the last extra argument, and the runtime gives the eval code
+    /// the `this` binding of the constructor as its upvalue 0.
+    pub derived_ctor_arg: bool,
     /// Names bound in the environments between the lexical environment and the variable
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
@@ -1090,6 +1091,7 @@ impl DirectEvalContext {
     const FUNCTION_VAR_ENV: u8 = 4;
     const NEW_TARGET: u8 = 8;
     const NEW_TARGET_ARG: u8 = 16;
+    const DERIVED_CTOR_ARG: u8 = 32;
 
     /// Returns the number of private brands that the call site passes after the arguments of
     /// the call.
@@ -1102,9 +1104,12 @@ impl DirectEvalContext {
     }
 
     /// Returns the number of values that the call site passes after the arguments of the
-    /// call: the private brands, then the `new.target` value if [`Self::new_target_arg`].
+    /// call: the private brands, then the `new.target` value if [`Self::new_target_arg`], then
+    /// the constructor function if [`Self::derived_ctor_arg`].
     pub fn extra_arg_count(&self) -> u16 {
-        self.private_brand_count() + u16::from(self.new_target_arg)
+        self.private_brand_count()
+            + u16::from(self.new_target_arg)
+            + u16::from(self.derived_ctor_arg)
     }
 
     /// Returns [`Self::extra_arg_count`] of the context encoded as `encoded`, without
@@ -1113,7 +1118,9 @@ impl DirectEvalContext {
         let head = encoded.split(' ').next().unwrap_or("");
         let flags = head.bytes().next().map_or(0, |b| b.wrapping_sub(b'0'));
         let brands: u16 = head.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0);
-        brands + u16::from(flags & Self::NEW_TARGET_ARG != 0)
+        brands
+            + u16::from(flags & Self::NEW_TARGET_ARG != 0)
+            + u16::from(flags & Self::DERIVED_CTOR_ARG != 0)
     }
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
@@ -1133,6 +1140,9 @@ impl DirectEvalContext {
         }
         if self.new_target_arg {
             flags |= Self::NEW_TARGET_ARG;
+        }
+        if self.derived_ctor_arg {
+            flags |= Self::DERIVED_CTOR_ARG;
         }
         let mut out = String::from(char::from(b'0' + flags));
         let brands = self.private_brand_count();
@@ -1182,7 +1192,7 @@ impl DirectEvalContext {
             new_target: flags & Self::NEW_TARGET != 0,
             new_target_arg: flags & Self::NEW_TARGET_ARG != 0,
             super_property: false,
-            uninitialized_this: false,
+            derived_ctor_arg: flags & Self::DERIVED_CTOR_ARG != 0,
             function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
             lexical_names,
             private_names,

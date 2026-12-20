@@ -400,6 +400,9 @@ fn compile_with_source_type(
         // `raw_ast`, and the AST is not mutated while it is borrowed.
         let raw_ast = unsafe { parsed.ast.ast() };
         let eval_super_property = eval_ctx.is_some_and(|ctx| ctx.super_property);
+        // Direct eval code in a derived class constructor can call `super()` (ECMA-262
+        // PerformEval step 6.e).
+        let eval_super_call = eval_ctx.is_some_and(|ctx| ctx.derived_ctor_arg);
         // Direct eval code can reference the private names around the call.
         let eval_private_errors: Vec<String> = eval_ctx
             .map(|ctx| {
@@ -416,6 +419,9 @@ fn compile_with_source_type(
                 !(eval_super_property
                     && d.message == SUPER_PROPERTY_NOT_ALLOWED
                     && !in_non_arrow_function(raw_ast, semantic, d.span))
+                    && !(eval_super_call
+                        && d.message == SUPER_CALL_NOT_ALLOWED
+                        && !in_non_arrow_function(raw_ast, semantic, d.span))
                     && !eval_private_errors.iter().any(|m| d.message == m.as_str())
             })
             .map(|d| d.message.to_string())
@@ -433,7 +439,10 @@ fn compile_with_source_type(
                 ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
             ctx.set_eval_context(eval_ctx);
             ctx.eval_new_target = eval_new_target;
-            ctx.eval_uninit_this = eval_ctx.is_some_and(|c| c.uninitialized_this);
+            if let Some(eval_ctx) = eval_ctx {
+                ctx.eval_derived_ctor = eval_ctx.derived_ctor_arg;
+                ctx.eval_arity = eval_ctx.extra_arg_count();
+            }
             if let Some(eval_ctx) = eval_ctx {
                 ctx.eval_private_names = &eval_ctx.private_names;
             }
@@ -457,6 +466,9 @@ const NEW_TARGET_OUTSIDE_FUNCTION: &str =
 
 /// Message of the semantic diagnostic for a super property outside methods.
 const SUPER_PROPERTY_NOT_ALLOWED: &str = "'super' property access is not allowed in this context";
+
+/// Message of the semantic diagnostic for a `super()` call outside derived constructors.
+const SUPER_CALL_NOT_ALLOWED: &str = "'super()' is only valid in a constructor of a derived class";
 
 /// Returns the message of the semantic diagnostic for a reference to the undeclared private
 /// name `#name`.
@@ -1231,10 +1243,10 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
-    /// Whether this is the top level of direct eval code whose call site has an
-    /// uninitialized `this` ([`DirectEvalContext::uninitialized_this`]). Its `this` binding
-    /// stays uninitialized, so its arrow functions check `this` too.
-    eval_uninit_this: bool,
+    /// Whether this is the top level of direct eval code in a derived class constructor
+    /// ([`DirectEvalContext::derived_ctor_arg`]). It reads `this` from the `this` binding of
+    /// the constructor, its upvalue 0.
+    this_from_cell: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1299,7 +1311,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             derived_ctor: false,
             derived_ctor_fn_var: None,
             this_initialized: false,
-            eval_uninit_this: false,
+            this_from_cell: false,
         }
     }
 
@@ -1980,9 +1992,12 @@ struct ModuleCompiler<'a, 's, B> {
     /// Set while a function of [`Self::lexical_new_target_fns`] is being compiled. Its
     /// builder takes it.
     pending_lexical_new_target: bool,
-    /// Whether this is direct eval code whose call site has an uninitialized `this`
-    /// ([`DirectEvalContext::uninitialized_this`]).
-    eval_uninit_this: bool,
+    /// Whether this is direct eval code in a derived class constructor
+    /// ([`DirectEvalContext::derived_ctor_arg`]).
+    eval_derived_ctor: bool,
+    /// The number of extra values that the call site of direct eval code passes
+    /// ([`DirectEvalContext::extra_arg_count`]). The eval code gets them as its arguments.
+    eval_arity: u16,
     /// Whether this is direct eval code whose top level can contain `new.target`
     /// ([`DirectEvalContext::new_target`]).
     eval_new_target: bool,
@@ -2036,7 +2051,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             pending_derived_ctor: None,
             lexical_new_target_fns: FxHashSet::default(),
             pending_lexical_new_target: false,
-            eval_uninit_this: false,
+            eval_derived_ctor: false,
+            eval_arity: 0,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2102,7 +2118,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             pending_derived_ctor: None,
             lexical_new_target_fns: FxHashSet::default(),
             pending_lexical_new_target: false,
-            eval_uninit_this: false,
+            eval_derived_ctor: false,
+            eval_arity: 0,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2479,8 +2496,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|p| p.brand + 1)
             .max()
             .unwrap_or(0);
-        let eval_uninit_this = self.eval_uninit_this;
-        let builder = self.push_builder(main_name, eval_brands, false, false, true);
+        let eval_derived_ctor = self.eval_derived_ctor;
+        let builder = self.push_builder(main_name, self.eval_arity, false, false, true);
         builder.strict |= strict;
         if is_module || eval_top_scope {
             builder.scope_depth = 1;
@@ -2488,10 +2505,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
-        if eval_uninit_this {
-            // The eval code reads the uninitialized `this` of a derived class constructor.
+        if eval_derived_ctor {
+            // The eval code uses the `this` binding of a derived class constructor, which the
+            // runtime gives it as upvalue 0, and the constructor function, its last argument.
             builder.derived_ctor = true;
-            builder.eval_uninit_this = true;
+            builder.this_from_cell = true;
+            builder.derived_ctor_fn_var = Some("<eval_derived_ctor>".to_owned());
+            builder.upvalues.push(UpvalueDesc {
+                is_local: false,
+                index: 0,
+            });
+            builder.upvalue_names.push(Cow::Borrowed("<this>"));
+            let scope_depth = builder.scope_depth;
+            builder.locals.push(LocalBinding {
+                name: Cow::Borrowed("<this>"),
+                storage: VarStorage::Upvalue(0),
+                scope_depth,
+                kind: BindingKind::Mutable,
+            });
+            let fn_reg = self.eval_arity - 1;
+            let storage = self.cur_mut().declare_local_with_const(
+                Cow::Borrowed("<eval_derived_ctor>"),
+                true,
+                true,
+            );
+            self.emit_store_storage(storage, fn_reg);
+            self.declare_lexical_new_target();
         }
         if self.eval_new_target
             && self
@@ -2903,7 +2942,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::LoadThis { dst });
             return;
         };
-        if !self.cur().is_arrow {
+        if !self.cur().is_arrow && !ctor.this_from_cell {
             let checked = !ctor.this_initialized;
             self.cur_mut().emit(Instr::LoadThis { dst });
             if checked {
@@ -2915,12 +2954,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let name = self.intern_str("this");
             self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
         } else {
-            let checked = ctor.eval_uninit_this;
             self.cur_mut().emit(Instr::LoadThis { dst });
-            if checked {
-                let name = self.intern_str("this");
-                self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
-            }
         }
     }
 
@@ -2931,7 +2965,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return;
         };
         if (!self.cur().is_arrow && ctor.this_initialized)
-            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none() && !ctor.eval_uninit_this)
+            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none())
         {
             return;
         }
@@ -8191,7 +8225,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             Some(cf)
                 if has_super
                     && (self.contains_arrow_function(self.unbound_this_span(cf))
-                        || ArrowSuperCallFinder::find(self.ast, cf)) =>
+                        || ArrowSuperCallFinder::find(self.ast, cf, true)) =>
             {
                 let synth_id = self.next_synth_id;
                 self.next_synth_id += 1;
@@ -10930,6 +10964,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // An arrow function has no `new.target` of its own, so it passes the value of its
             // enclosing function after the brands.
             eval_ctx.new_target_arg = self.has_lexical_new_target();
+            // In a derived class constructor, the eval code shares the `this` binding of the
+            // constructor and gets the constructor function for `super()`.
+            let derived_ctor_var = self
+                .enclosing_derived_ctor()
+                .and_then(|b| b.derived_ctor_fn_var.clone());
+            eval_ctx.derived_ctor_arg = derived_ctor_var.is_some();
             let ctx = self.intern_cow(Cow::Owned(eval_ctx.encode()));
             let extra = eval_ctx.extra_arg_count();
             let save = self.cur().next_reg;
@@ -10946,8 +10986,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for (i, brand_var) in brand_vars.iter().enumerate() {
                 self.emit_load_lexical_var(args_start + argc + i as u16, brand_var);
             }
+            let mut next_extra = args_start + argc + brand_vars.len() as u16;
             if eval_ctx.new_target_arg {
-                self.emit_load_lexical_var(args_start + argc + extra - 1, "<new.target>");
+                self.emit_load_lexical_var(next_extra, "<new.target>");
+                next_extra += 1;
+            }
+            if let Some(fn_var) = &derived_ctor_var {
+                self.emit_load_lexical_var(next_extra, fn_var);
             }
             self.cur_mut().emit(Instr::DirectEval {
                 dst,
@@ -11653,19 +11698,22 @@ impl<'a, B: Copy> Visit<'a, B> for LexicalNewTargetFinder<'a, B> {
     }
 }
 
-/// Finds a `super(...)` call in an arrow function of a class constructor, outside nested
-/// non-arrow functions and classes.
+/// Finds a `super(...)` call in an arrow function of a class constructor, or, with
+/// `direct_eval`, a call of `eval` anywhere in it, outside nested non-arrow functions and
+/// classes. Direct eval code in the constructor shares its `this` binding.
 struct ArrowSuperCallFinder<'a, B> {
     ast: &'a Ast<'a, B>,
     arrow_depth: u32,
+    direct_eval: bool,
     found: bool,
 }
 
 impl<'a, B: Copy> ArrowSuperCallFinder<'a, B> {
-    fn find(ast: &'a Ast<'a, B>, ctor: Function<B>) -> bool {
+    fn find(ast: &'a Ast<'a, B>, ctor: Function<B>, direct_eval: bool) -> bool {
         let mut finder = Self {
             ast,
             arrow_depth: 0,
+            direct_eval,
             found: false,
         };
         <Function<B> as VisitWith<'a, Self, B>>::visit_children_with(ctor, &mut finder);
@@ -11694,11 +11742,13 @@ impl<'a, B: Copy> Visit<'a, B> for ArrowSuperCallFinder<'a, B> {
         if self.found {
             return;
         }
-        if self.arrow_depth > 0
-            && matches!(
-                self.ast.expr_data(node.callee(self.ast)),
-                ExprData::Super(_)
-            )
+        let callee = self.ast.expr_data(node.callee(self.ast));
+        let is_eval = matches!(
+            callee,
+            ExprData::IdentifierReference(ident) if self.ast.get_utf8(ident.name(self.ast)) == "eval"
+        );
+        if (self.arrow_depth > 0 && matches!(callee, ExprData::Super(_)))
+            || (self.direct_eval && is_eval)
         {
             self.found = true;
             return;
