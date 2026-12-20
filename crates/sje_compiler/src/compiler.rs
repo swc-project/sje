@@ -1106,6 +1106,22 @@ struct UsingResource {
     start_pc: u32,
 }
 
+/// Local bindings and `with` scopes that are hidden while a `finally` block is compiled for
+/// a jump out of them. Each local binding keeps its index in `locals`.
+struct HiddenScopes<'a> {
+    locals: Vec<(usize, LocalBinding<'a>)>,
+    withs: Vec<WithScope>,
+}
+
+/// The object environment of a `with` statement (ECMA-262 14.11.2).
+struct WithScope {
+    /// Scope depth of the hidden local binding that holds the binding object. A binding
+    /// declared at a smaller depth is outside the `with` statement.
+    depth: u32,
+    /// Name of the hidden local binding. It is not an identifier, so code cannot refer to it.
+    binding: String,
+}
+
 struct UsingScope {
     depth: u32,
     /// Length of `try_exclusions` when the scope was created. The `try` statements
@@ -1166,7 +1182,9 @@ struct FunctionBuilder<'a, B> {
     try_exclusions: Vec<Vec<(u32, u32)>>,
     return_unwind_stack: Vec<ReturnUnwindEntry>,
     using_scopes: Vec<UsingScope>,
-    with_scopes: Vec<u32>,
+    /// Object environments of the `with` statements whose bodies are being compiled in this
+    /// function, outermost first.
+    with_scopes: Vec<WithScope>,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
     /// Whether the formal parameters of this function are being compiled.
@@ -1497,23 +1515,6 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    /// Number of active `with` scopes entered inside the lexical binding of `name`
-    /// (or all active `with` scopes if `name` is not declared in this function).
-    fn inner_with_count(&self, name: &str) -> u16 {
-        if self.with_scopes.is_empty() {
-            return 0;
-        }
-        match self.lookup_local_with_depth(name) {
-            Some((_, local_depth)) => self
-                .with_scopes
-                .iter()
-                .rev()
-                .take_while(|&&wd| wd >= local_depth)
-                .count() as u16,
-            None => self.with_scopes.len() as u16,
-        }
-    }
-
     /// Makes the `Nop` at the start of a non-arrow function body a `CoerceThis` when the
     /// function is not strict and reads `this` (ECMA-262 OrdinaryCallBindThis).
     fn finish_this_binding(&mut self) {
@@ -1541,6 +1542,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_arrow: self.is_arrow,
             is_generator: self.is_generator,
             is_async: self.is_async,
+            is_method: false,
             uses_arguments: self.uses_arguments,
             strict: self.strict,
             num_regs: self.max_regs,
@@ -1564,6 +1566,7 @@ fn placeholder_proto() -> FunctionProto {
         is_arrow: false,
         is_generator: false,
         is_async: false,
+        is_method: false,
         uses_arguments: false,
         strict: false,
         num_regs: 0,
@@ -1901,6 +1904,13 @@ struct ModuleCompiler<'a, 's, B> {
     /// Binding identifier nodes of the lexical declarations whose bindings are created
     /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
     tdz_bindings: FxHashSet<NodeId>,
+    /// Number of `with` statements whose bodies are being compiled, in all functions of
+    /// `fn_stack`. While it is zero, no identifier reference can resolve to an object
+    /// environment.
+    active_withs: u32,
+    /// `with` scopes that contain a function, a class, or a static block, whose code can
+    /// capture the binding object. Computed when the first `with` statement is compiled.
+    with_closure_scopes: Option<FxHashSet<ScopeId>>,
     /// Identifier nodes of the references to a parameter that run before the parameter is
     /// initialized: references in the same parameter or an earlier one, outside nested
     /// functions. Each one throws a `ReferenceError`.
@@ -1949,6 +1959,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            active_withs: 0,
+            with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
             eval_new_target: false,
             eval_private_names: &[],
@@ -2006,6 +2018,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            active_withs: 0,
+            with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
             eval_new_target: false,
             eval_private_names: &[],
@@ -2779,35 +2793,172 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
-    fn emit_load_var(&mut self, dst: u16, name: &'a str) {
-        let with_limit = self.cur().inner_with_count(name);
-        if with_limit > 0 {
-            let name_id = self.intern_str(name);
-            let lexical = self.resolve_variable(name);
-            let has_lexical = lexical.is_some();
-            if let Some(storage) = lexical {
-                match storage {
-                    VarStorage::LocalReg(r) => {
-                        if dst != r {
-                            self.cur_mut().emit(Instr::Move { dst, src: r });
-                        }
-                    }
-                    VarStorage::LocalCell(slot) => {
-                        self.cur_mut().emit(Instr::GetLocalCell { dst, slot });
-                    }
-                    VarStorage::Upvalue(idx) => {
-                        self.cur_mut().emit(Instr::GetUpval { dst, idx });
-                    }
+    /// Returns the `with` scopes, innermost first, whose object environments are between the
+    /// current position and the binding that `name` refers to, as `(function index, index in
+    /// with_scopes)` pairs. A reference to `name` looks up these binding objects first.
+    fn with_object_scopes(&self, name: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if self.active_withs == 0 {
+            return out;
+        }
+        for (fn_idx, fb) in self.fn_stack.iter().enumerate().rev() {
+            // An ordinary function binds `arguments` in its function scope.
+            let binding_depth = fb
+                .lookup_local_with_depth(name)
+                .map(|(_, d)| d)
+                .or_else(|| (name == "arguments" && !fb.is_arrow && !fb.is_top_level).then_some(0));
+            for (with_idx, scope) in fb.with_scopes.iter().enumerate().rev() {
+                if binding_depth.is_some_and(|d| scope.depth <= d) {
+                    break;
                 }
+                out.push((fn_idx, with_idx));
             }
-            self.cur_mut().emit(Instr::GetWithVar {
-                dst,
-                name: name_id,
-                limit: with_limit,
-                has_lexical,
-            });
+            if binding_depth.is_some() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether a `with` object environment can supply the binding of a reference to `name`
+    /// at the current position.
+    fn with_applies(&self, name: &str) -> bool {
+        self.active_withs != 0 && !self.with_object_scopes(name).is_empty()
+    }
+
+    /// Resolves a reference to `name` through the object environments of the enclosing
+    /// `with` statements (ECMA-262 ResolveBinding). When one can supply the binding, returns
+    /// a new register that holds the binding object that has the binding, or `undefined`
+    /// when the reference resolves to a declarative or global binding.
+    fn emit_resolve_with(&mut self, name: &'a str) -> Option<u16> {
+        if !self.with_applies(name) {
+            return None;
+        }
+        let base = self.cur_mut().alloc_reg();
+        self.emit_resolve_with_into(name, base);
+        Some(base)
+    }
+
+    /// Like [`Self::emit_resolve_with`], but writes the binding object or `undefined` to
+    /// `base`. Returns `false` and emits nothing when no `with` object can supply the binding.
+    fn emit_resolve_with_into(&mut self, name: &'a str, base: u16) -> bool {
+        let scopes = self.with_object_scopes(name);
+        if scopes.is_empty() {
+            return false;
+        }
+        let save = self.cur().next_reg;
+        let count = scopes.len() as u16;
+        let objs = self.cur_mut().alloc_regs(count);
+        for (i, (fn_idx, with_idx)) in scopes.into_iter().enumerate() {
+            let binding = self.fn_stack[fn_idx].with_scopes[with_idx].binding.clone();
+            self.emit_load_lexical_var(objs + i as u16, &binding);
+        }
+        let name_id = self.intern_str(name);
+        self.cur_mut().emit(Instr::ResolveWith {
+            dst: base,
+            name: name_id,
+            objs,
+            count,
+        });
+        self.cur_mut().next_reg = save;
+        true
+    }
+
+    /// Evaluates the callee of a call when it is an identifier reference that a `with` object
+    /// can supply: writes the function to `callee_reg` and the this value of the call, the
+    /// binding object or `undefined` (ECMA-262 EvaluateCall step 1.b), to `this_reg`. Returns
+    /// `false` and emits nothing otherwise.
+    fn compile_with_callee(&mut self, callee: Expr<B>, callee_reg: u16, this_reg: u16) -> bool {
+        let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee) else {
+            return false;
+        };
+        let name = self.ast.get_utf8(ident.name(self.ast));
+        if !self.with_applies(name) {
+            return false;
+        }
+        self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
+        self.emit_resolve_with_into(name, this_reg);
+        self.emit_load_resolved_var(this_reg, callee_reg, name);
+        if self.needs_tdz_check(ident.node_id().into_raw()) {
+            self.emit_check_tdz(callee_reg, name);
+        }
+        true
+    }
+
+    /// Emits code that runs `with_obj` when the register `base` from
+    /// [`Self::emit_resolve_with`] holds a binding object, and `lexical` otherwise.
+    fn emit_with_branch(
+        &mut self,
+        base: u16,
+        with_obj: impl FnOnce(&mut Self) -> CompileResult,
+        lexical: impl FnOnce(&mut Self) -> CompileResult,
+    ) -> CompileResult {
+        let to_lexical = self.cur_mut().emit(Instr::JumpIfNullish {
+            val: base,
+            target: 0,
+        });
+        with_obj(self)?;
+        let to_end = self.cur_mut().emit(Instr::Jump { target: 0 });
+        let lexical_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(to_lexical, lexical_pc);
+        lexical(self)?;
+        let end = self.cur().current_pc();
+        self.cur_mut().patch_jump(to_end, end);
+        Ok(())
+    }
+
+    /// Loads the value of the reference to `name` that [`Self::emit_resolve_with`] resolved
+    /// to the base in `base` (ECMA-262 GetValue).
+    fn emit_load_resolved_var(&mut self, base: u16, dst: u16, name: &'a str) {
+        let name_id = self.intern_str(name);
+        let to_lexical = self.cur_mut().emit(Instr::JumpIfNullish {
+            val: base,
+            target: 0,
+        });
+        self.cur_mut().emit(Instr::GetWithBinding {
+            dst,
+            obj: base,
+            name: name_id,
+        });
+        let to_end = self.cur_mut().emit(Instr::Jump { target: 0 });
+        let lexical_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(to_lexical, lexical_pc);
+        self.emit_load_declarative_var(dst, name);
+        let end = self.cur().current_pc();
+        self.cur_mut().patch_jump(to_end, end);
+    }
+
+    /// Stores `src` to the reference to `name` that [`Self::emit_resolve_with`] resolved to
+    /// the base in `base` (ECMA-262 PutValue).
+    fn emit_store_resolved_var(&mut self, base: u16, name: &'a str, src: u16) -> CompileResult {
+        let name_id = self.intern_str(name);
+        self.emit_with_branch(
+            base,
+            |c| {
+                c.cur_mut().emit(Instr::SetWithBinding {
+                    obj: base,
+                    name: name_id,
+                    src,
+                });
+                Ok(())
+            },
+            |c| c.emit_store_var_lexical(name, src),
+        )
+    }
+
+    fn emit_load_var(&mut self, dst: u16, name: &'a str) {
+        let save = self.cur().next_reg;
+        if let Some(base) = self.emit_resolve_with(name) {
+            self.emit_load_resolved_var(base, dst, name);
+            self.cur_mut().next_reg = save;
             return;
         }
+        self.emit_load_declarative_var(dst, name);
+    }
+
+    /// Loads the value of `name` from its declarative or global binding, ignoring the object
+    /// environments of `with` statements.
+    fn emit_load_declarative_var(&mut self, dst: u16, name: &'a str) {
         match self.resolve_variable(name) {
             Some(VarStorage::LocalReg(r)) => {
                 if dst != r {
@@ -2845,28 +2996,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_store_var(&mut self, name: &'a str, src: u16) -> CompileResult {
-        let with_limit = self.cur().inner_with_count(name);
-        if with_limit > 0 {
-            let name_id = self.intern_str(name);
-            let save = self.cur().next_reg;
-            let handled = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::SetWithVar {
-                handled,
-                name: name_id,
-                src,
-                limit: with_limit,
-            });
-            let skip = self.cur_mut().emit(Instr::JumpIfTrue {
-                cond: handled,
-                target: 0,
-            });
+        let save = self.cur().next_reg;
+        if let Some(base) = self.emit_resolve_with(name) {
+            self.emit_store_resolved_var(base, name, src)?;
             self.cur_mut().next_reg = save;
-            self.emit_store_var_lexical(name, src)?;
-            let after = self.cur().current_pc();
-            self.cur_mut().patch_jump(skip, after);
             return Ok(());
         }
         self.emit_store_var_lexical(name, src)
+    }
+
+    /// Evaluates `delete name` for a reference to `name` that resolves to a declarative or
+    /// global binding.
+    fn emit_delete_declarative_var(&mut self, dst: u16, name: &'a str) {
+        if self.resolve_variable(name).is_some()
+            || self.imported_bindings.contains_key(name)
+            || (name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level)
+        {
+            // A declarative binding cannot be deleted.
+            self.cur_mut().emit(Instr::LoadFalse { dst });
+        } else {
+            let name = self.intern_str(name);
+            self.cur_mut().emit(Instr::DeleteGlobal { dst, name });
+        }
     }
 
     /// Returns `true` if resolving `name` from the current scope refers directly
@@ -3882,7 +4033,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !self.needs_tdz_check(node) {
             return;
         }
-        if self.cur().inner_with_count(name) == 0
+        if !self.with_applies(name)
             && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
         {
             self.emit_check_tdz(r, name);
@@ -4268,7 +4419,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             popped.finallies.push(entry);
             let fin_start = self.cur().current_pc();
-            self.compile_block_body(entry.stmts)?;
+            // The `finally` block is lexically outside the scopes that the jump leaves, so
+            // its names must not resolve to their bindings or `with` objects.
+            let hidden = self.hide_scopes_inside(entry.scope_depth);
+            let res = self.compile_block_body(entry.stmts);
+            self.restore_hidden_scopes(hidden);
+            res?;
             let fin_end = self.cur().current_pc();
             let cur = self.cur_mut();
             for ex in &mut cur.try_exclusions[entry.try_depth..] {
@@ -4276,6 +4432,44 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         Ok(())
+    }
+
+    /// Hides the local bindings and the `with` scopes of the current function that are
+    /// deeper than `depth`, so that code compiled next resolves names as code at `depth`.
+    /// [`Self::restore_hidden_scopes`] makes them visible again.
+    fn hide_scopes_inside(&mut self, depth: u32) -> HiddenScopes<'a> {
+        let cur = self.cur_mut();
+        let mut locals = Vec::new();
+        if cur.locals.iter().any(|b| b.scope_depth > depth) {
+            let mut idx = 0;
+            cur.locals.retain(|b| {
+                let hide = b.scope_depth > depth;
+                if hide {
+                    locals.push((idx, b.clone()));
+                }
+                idx += 1;
+                !hide
+            });
+        }
+        let keep = cur
+            .with_scopes
+            .iter()
+            .position(|w| w.depth > depth)
+            .unwrap_or(cur.with_scopes.len());
+        let withs = cur.with_scopes.split_off(keep);
+        self.active_withs -= withs.len() as u32;
+        HiddenScopes { locals, withs }
+    }
+
+    /// Makes the bindings and `with` scopes that [`Self::hide_scopes_inside`] hid visible
+    /// again.
+    fn restore_hidden_scopes(&mut self, hidden: HiddenScopes<'a>) {
+        self.active_withs += hidden.withs.len() as u32;
+        let cur = self.cur_mut();
+        cur.with_scopes.extend(hidden.withs);
+        for (idx, binding) in hidden.locals {
+            cur.locals.insert(idx, binding);
+        }
     }
 
     fn emit_generator_return_exit(&mut self, ret_reg: u16) {
@@ -4610,6 +4804,72 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles a `with` statement (ECMA-262 14.11.2). A hidden local binding holds the
+    /// binding object of its object environment, so closures in the body capture it like any
+    /// other binding, and each reference inside the body looks the binding object up first
+    /// (see [`Self::emit_resolve_with`]).
+    fn compile_with(&mut self, with_stmt: WithStatement<B>) -> CompileResult {
+        let save = self.cur().next_reg;
+        let obj_reg = self.cur_mut().alloc_reg();
+        self.compile_expr_into(with_stmt.object(self.ast), obj_reg)?;
+        self.cur_mut().emit(Instr::EnterWith { obj: obj_reg });
+        if let Some(comp_reg) = self.cur().completion_reg {
+            self.cur_mut().emit(Instr::LoadUndef { dst: comp_reg });
+        }
+        self.enter_scope();
+        let depth = self.cur().scope_depth;
+        let binding = format!("%with{}", self.next_synth_id);
+        self.next_synth_id += 1;
+        let captured = self.with_has_closure(with_stmt);
+        let storage = self.cur_mut().declare_binding(
+            Cow::Owned(binding.clone()),
+            captured,
+            BindingKind::Const,
+        );
+        self.emit_store_storage(storage, obj_reg);
+        self.cur_mut()
+            .with_scopes
+            .push(WithScope { depth, binding });
+        self.active_withs += 1;
+        let res = self.compile_stmt(with_stmt.body(self.ast));
+        self.active_withs -= 1;
+        self.cur_mut().with_scopes.pop();
+        self.leave_scope();
+        self.cur_mut().next_reg = save;
+        res
+    }
+
+    /// Whether the body of `with_stmt` contains a function, a class, or a static block, whose
+    /// code can capture the binding object of the `with` statement.
+    fn with_has_closure(&mut self, with_stmt: WithStatement<B>) -> bool {
+        let SemanticData::Full { semantic, .. } = &self.semantic else {
+            return true;
+        };
+        let semantic = *semantic;
+        let Some(with_scope) = semantic.scope_of(with_stmt.node_id().into_raw()) else {
+            return true;
+        };
+        let scopes = self.with_closure_scopes.get_or_insert_with(|| {
+            let mut scopes = FxHashSet::default();
+            for entry in semantic.iter_scopes() {
+                if matches!(entry.scope.kind, ScopeKind::Block | ScopeKind::With) {
+                    continue;
+                }
+                let mut parent = entry.scope.parent;
+                while let Some(id) = parent {
+                    let scope = semantic.scope(id);
+                    if scope.kind == ScopeKind::With && !scopes.insert(id) {
+                        // The outer `with` scopes of `id` are already in the set.
+                        break;
+                    }
+                    parent = scope.parent;
+                }
+            }
+            scopes
+        });
+        scopes.contains(&with_scope)
+    }
+
     fn compile_stmt(&mut self, stmt: Stmt<B>) -> CompileResult {
         match self.ast.stmt_data(stmt) {
             StmtData::EmptyStatement(_) | StmtData::DebuggerStatement(_) => Ok(()),
@@ -4760,19 +5020,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             StmtData::TryStatement(try_stmt) => self.compile_try(try_stmt),
-            StmtData::WithStatement(with_stmt) => {
-                let save = self.cur().next_reg;
-                let obj_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(with_stmt.object(self.ast), obj_reg)?;
-                self.cur_mut().emit(Instr::PushWith { obj: obj_reg });
-                let depth = self.cur().scope_depth;
-                self.cur_mut().with_scopes.push(depth);
-                let res = self.compile_stmt(with_stmt.body(self.ast));
-                self.cur_mut().with_scopes.pop();
-                self.cur_mut().emit(Instr::PopWith);
-                self.cur_mut().next_reg = save;
-                res
-            }
+            StmtData::WithStatement(with_stmt) => self.compile_with(with_stmt),
             StmtData::ImportDeclaration(imp) => self.compile_import_decl(imp),
             StmtData::ExportNamedDeclaration(exp) => self.compile_export_named(exp),
             StmtData::ExportDefaultDeclaration(exp) => self.compile_export_default(exp),
@@ -4895,6 +5143,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return Err(CompileFailure::Bail);
                 }
                 let binding_fn_name = Some(FnName::Static(Cow::Borrowed(name)));
+                // A `var` initializer inside a `with` statement assigns to the reference that
+                // the name resolves to before the initializer runs.
+                if kind == VariableKind::Var
+                    && let Some(expr) = init
+                {
+                    let save = self.cur().next_reg;
+                    if let Some(base) = self.emit_resolve_with(name) {
+                        let tmp = self.cur_mut().alloc_reg();
+                        self.compile_named_expr_into(expr, tmp, binding_fn_name)?;
+                        self.emit_store_resolved_var(base, name, tmp)?;
+                        self.cur_mut().next_reg = save;
+                        continue;
+                    }
+                }
                 let is_global =
                     is_global_top || (kind == VariableKind::Var && self.script_var_is_global(name));
                 if is_global && !is_using {
@@ -7517,6 +7779,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         {
             let mname = self.method_fn_name(*md);
             let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[mproto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -7568,6 +7831,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mname = self.method_fn_name(md);
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[method_proto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -7592,6 +7856,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mname = self.method_fn_name(md);
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[method_proto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -7987,7 +8252,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             ExprData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
-                if name == "undefined" && self.resolve_variable("undefined").is_none() {
+                if name == "undefined"
+                    && self.resolve_variable("undefined").is_none()
+                    && !self.with_applies(name)
+                {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
                     self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
@@ -8104,19 +8372,33 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         } else if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast));
-                            if self.cur().inner_with_count(name) > 0 {
-                                self.cur_mut().emit(Instr::LoadTrue { dst });
-                            } else if self.resolve_variable(name).is_some()
-                                || self.imported_bindings.contains_key(name)
-                                || (name == "arguments"
-                                    && !self.cur().is_arrow
-                                    && !self.cur().is_top_level)
-                            {
-                                // A declarative binding cannot be deleted.
-                                self.cur_mut().emit(Instr::LoadFalse { dst });
+                            let save = self.cur().next_reg;
+                            if let Some(base) = self.emit_resolve_with(name) {
+                                let key_reg = self.cur_mut().alloc_reg();
+                                self.emit_with_branch(
+                                    base,
+                                    |c| {
+                                        let sid = c.intern_str(name);
+                                        let cid = c.add_const(ConstValue::Str(sid));
+                                        c.cur_mut().emit(Instr::LoadConst {
+                                            dst: key_reg,
+                                            idx: cid,
+                                        });
+                                        c.cur_mut().emit(Instr::DeleteElem {
+                                            dst,
+                                            obj: base,
+                                            key: key_reg,
+                                        });
+                                        Ok(())
+                                    },
+                                    |c| {
+                                        c.emit_delete_declarative_var(dst, name);
+                                        Ok(())
+                                    },
+                                )?;
+                                self.cur_mut().next_reg = save;
                             } else {
-                                let name = self.intern_str(name);
-                                self.cur_mut().emit(Instr::DeleteGlobal { dst, name });
+                                self.emit_delete_declarative_var(dst, name);
                             }
                         } else {
                             self.compile_expr_into(arg, dst)?;
@@ -8126,11 +8408,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     UnaryOperator::Typeof => {
                         // Safe `typeof undeclaredVar` returns "undefined" instead of throwing.
-                        if self.cur().with_scopes.is_empty()
-                            && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
-                        {
+                        if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg) {
                             let name = self.ast.get_utf8(ident.name(self.ast));
                             self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
+                            let save = self.cur().next_reg;
+                            if let Some(base) = self.emit_resolve_with(name) {
+                                let name_id = self.intern_str(name);
+                                self.emit_with_branch(
+                                    base,
+                                    |c| {
+                                        c.cur_mut().emit(Instr::GetWithBinding {
+                                            dst,
+                                            obj: base,
+                                            name: name_id,
+                                        });
+                                        Ok(())
+                                    },
+                                    |c| {
+                                        if c.resolve_variable(name).is_none()
+                                            && !(name == "arguments"
+                                                && !c.cur().is_arrow
+                                                && !c.cur().is_top_level)
+                                        {
+                                            c.cur_mut().emit(Instr::GetGlobalOrUndef {
+                                                dst,
+                                                name: name_id,
+                                            });
+                                        } else {
+                                            c.emit_load_declarative_var(dst, name);
+                                            if c.needs_tdz_check(ident.node_id().into_raw()) {
+                                                c.emit_check_tdz(dst, name);
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
+                                self.cur_mut().next_reg = save;
+                                self.cur_mut().emit(Instr::TypeOf { dst, src: dst });
+                                return Ok(());
+                            }
                             if self.resolve_variable(name).is_none()
                                 && !self.imported_bindings.contains_key(name)
                                 && !(name == "arguments"
@@ -8453,7 +8769,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let name = self.ast.get_utf8(ident.name(self.ast));
             self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
             // A `with` object inside the binding's scope can shadow the local.
-            if self.cur().inner_with_count(name) == 0
+            if !self.with_applies(name)
                 && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
             {
                 if self.needs_tdz_check(ident.node_id().into_raw()) {
@@ -8606,8 +8922,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
-                let no_inner_with = self.cur().inner_with_count(name) == 0;
-                if no_inner_with {
+                if !self.with_applies(name) {
                     if let Some((storage, is_const)) = self.cur().lookup_local_with_const(name) {
                         if is_const {
                             let msg = self.intern_str("Assignment to constant variable.");
@@ -8642,8 +8957,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
 
                 let save = self.cur().next_reg;
+                // Resolve the reference once for both the read and the write.
+                let base = self.emit_resolve_with(name);
                 let cur_val = self.cur_mut().alloc_reg();
-                self.emit_load_var(cur_val, name);
+                match base {
+                    Some(base) => self.emit_load_resolved_var(base, cur_val, name),
+                    None => self.emit_load_var(cur_val, name),
+                }
                 if !prefix {
                     self.emit_postfix_old_value(dst, cur_val, result_used);
                 }
@@ -8652,7 +8972,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     Instr::Dec { reg: cur_val }
                 });
-                self.emit_store_var(name, cur_val)?;
+                match base {
+                    Some(base) => self.emit_store_resolved_var(base, name, cur_val)?,
+                    None => self.emit_store_var(name, cur_val)?,
+                }
                 if prefix {
                     self.cur_mut().emit(Instr::Move { dst, src: cur_val });
                 }
@@ -8801,6 +9124,44 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if op == AssignmentOperator::Assign {
+            // Inside a `with` statement, resolve the reference before evaluating the value.
+            if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+                self.ast.assignment_target_data(left)
+                && let SimpleAssignmentTargetData::IdentifierReference(ident) =
+                    self.ast.simple_assignment_target_data(simple)
+            {
+                let name = self.ast.get_utf8(ident.name(self.ast));
+                let save = self.cur().next_reg;
+                if self.with_applies(name) {
+                    self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
+                }
+                if let Some(base) = self.emit_resolve_with(name) {
+                    self.compile_named_expr_into(right, dst, fn_name)?;
+                    let node = ident.node_id().into_raw();
+                    let name_id = self.intern_str(name);
+                    self.emit_with_branch(
+                        base,
+                        |c| {
+                            c.cur_mut().emit(Instr::SetWithBinding {
+                                obj: base,
+                                name: name_id,
+                                src: dst,
+                            });
+                            Ok(())
+                        },
+                        |c| {
+                            if c.needs_tdz_check(node) {
+                                let tmp = c.cur_mut().alloc_reg();
+                                c.emit_load_declarative_var(tmp, name);
+                                c.emit_check_tdz(tmp, name);
+                            }
+                            c.emit_store_var_lexical(name, dst)
+                        },
+                    )?;
+                    self.cur_mut().next_reg = save;
+                    return Ok(());
+                }
+            }
             self.compile_named_expr_into(right, dst, fn_name)?;
             self.store_assignment_target(left, dst)?;
             return Ok(());
@@ -8820,26 +9181,37 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 let save = self.cur().next_reg;
+                // Resolve the reference once for both the read and the write.
+                let base = self.emit_resolve_with(name);
                 // Use the live register of a local only when the right operand cannot write
                 // it. Otherwise `a += (a = 2)` would add to the new value of `a`.
-                let lhs = if self.cur().inner_with_count(name) == 0
+                let lhs = if base.is_none()
                     && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
                     && !self.expr_may_write_local_reg(right)
                 {
                     r
                 } else {
                     let r = self.cur_mut().alloc_reg();
-                    self.emit_load_var(r, name);
+                    match base {
+                        Some(base) => self.emit_load_resolved_var(base, r, name),
+                        None => self.emit_load_var(r, name),
+                    }
                     r
                 };
                 if let Some(skip) = self.emit_logical_assign_guard(op, dst, lhs) {
                     self.compile_named_expr_into(right, dst, fn_name)?;
-                    self.emit_store_var(name, dst)?;
+                    match base {
+                        Some(base) => self.emit_store_resolved_var(base, name, dst)?,
+                        None => self.emit_store_var(name, dst)?,
+                    }
                     let after = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip, after);
                 } else {
                     self.emit_compound_op(op, dst, lhs, right)?;
-                    self.emit_store_var(name, dst)?;
+                    match base {
+                        Some(base) => self.emit_store_resolved_var(base, name, dst)?,
+                        None => self.emit_store_var(name, dst)?,
+                    }
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -9515,7 +9887,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             key: key_reg,
                         });
                     }
-                } else {
+                } else if !self.compile_with_callee(callee, callee_reg, this_reg) {
                     self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
                     self.compile_chain_step(callee, callee_reg, short_jumps)?;
                 }
@@ -9604,7 +9976,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         if let ExprData::MemberExpression(mem) = self.ast.expr_data(tag_expr) {
             self.compile_member_callee(mem, this_reg, callee_reg)?;
-        } else {
+        } else if !self.compile_with_callee(tag_expr, callee_reg, this_reg) {
             self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
             self.compile_expr_into(tag_expr, callee_reg)?;
         }
@@ -9779,7 +10151,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let callee_reg = self.cur_mut().alloc_reg();
             if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
                 self.compile_member_callee(mem, this_reg, callee_reg)?;
-            } else {
+            } else if !self.compile_with_callee(callee, callee_reg, this_reg) {
                 self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
                 self.compile_expr_into(callee, callee_reg)?;
             }
@@ -9826,7 +10198,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
         {
             let name = self.ast.get_utf8(ident.name(self.ast));
-            if self.resolve_variable(name).is_none() {
+            if self.resolve_variable(name).is_none() && !self.with_applies(name) {
                 let known_proto = match &self.semantic {
                     SemanticData::Fast(_) => self.known_functions.get_by_name(name),
                     SemanticData::Full { semantic, .. } => semantic
@@ -9976,7 +10348,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // General call path
         let save = self.cur().next_reg;
         let callee_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(callee, callee_reg)?;
+        let with_this = if let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
+            && self.with_applies(self.ast.get_utf8(ident.name(self.ast)))
+        {
+            let this_reg = self.cur_mut().alloc_reg();
+            self.compile_with_callee(callee, callee_reg, this_reg);
+            Some(this_reg)
+        } else {
+            self.compile_expr_into(callee, callee_reg)?;
+            None
+        };
         let opt_jump = if call.optional(self.ast) {
             self.cur_mut().emit(Instr::LoadUndef { dst });
             Some(self.cur_mut().emit(Instr::JumpIfNullish {
@@ -9997,12 +10378,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return Err(CompileFailure::Bail);
             }
         }
-        self.cur_mut().emit(Instr::Call {
-            dst,
-            callee: callee_reg,
-            args_start,
-            argc,
-        });
+        if let Some(this_reg) = with_this {
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst,
+                callee: callee_reg,
+                this_reg,
+                args_start,
+                argc,
+            });
+        } else {
+            self.cur_mut().emit(Instr::Call {
+                dst,
+                callee: callee_reg,
+                args_start,
+                argc,
+            });
+        }
         if let Some(jp) = opt_jump {
             let after = self.cur().current_pc();
             self.cur_mut().patch_jump(jp, after);
@@ -10325,6 +10716,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         (None, None) => None,
                     };
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
+                    if p.method(self.ast) || kind != PropertyKind::Init {
+                        self.mark_closure_method(val_reg);
+                    }
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
                     // that uses a `super` property observes its [[HomeObject]].
@@ -10383,6 +10777,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(())
+    }
+
+    /// Marks the function of the closure that the current function last created in `reg`
+    /// as a method, getter, or setter of an object literal.
+    fn mark_closure_method(&mut self, reg: u16) {
+        let proto_id = self.cur().code.iter().rev().find_map(|instr| match *instr {
+            Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
+            _ => None,
+        });
+        if let Some(proto_id) = proto_id {
+            self.functions[proto_id as usize].is_method = true;
+        }
     }
 
     /// Returns `true` if the closure that the current function last created in `reg` uses a

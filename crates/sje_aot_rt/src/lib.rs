@@ -1566,7 +1566,12 @@ unsafe extern "C" fn sje_rt_make_closure(
         let name = vm.prepared().str_ids()[child.name_str as usize];
         let arity = child.length;
         let is_arrow = child.is_arrow;
-        let is_constructor = !is_arrow && !child.is_generator && !child.is_async;
+        let (is_constructor, has_prototype, generator) = JsClosure::kind_fields(
+            is_arrow,
+            child.is_generator,
+            child.is_async,
+            child.is_method,
+        );
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
             proto_id,
@@ -1581,6 +1586,8 @@ unsafe extern "C" fn sje_rt_make_closure(
             bound_this,
             is_arrow,
             is_constructor,
+            has_prototype,
+            generator,
             extra_props: None,
             home_object: None,
             proto_override: None,
@@ -2713,7 +2720,9 @@ unsafe fn sje_rt_construct_miss(
     argc: u32,
 ) -> u64 {
     unsafe {
-        if let Some(fid) = callee_val.as_func_id() {
+        if let Some(fid) = callee_val.as_func_id()
+            && (&*(*ctx).heap).get_closure(fid).is_constructor
+        {
             if let Some(raw) = try_construct_pure_ctor_fast(ctx, fid, args_ptr, argc) {
                 return raw;
             }
