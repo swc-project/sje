@@ -2336,6 +2336,13 @@ mod tests {
         assert_eq!(out, "7,9,true");
         assert!(gcs > 0);
 
+        let (out, gcs) = run_js_gc(
+            "function C(ex) { for (let i = 0; i < 64; i++) { const junk = { i }; } return new Promise(ex); }\nconst p = Promise.resolve(1); p.constructor = { [Symbol.species]: C }; p.finally(() => ({ then(r) { console.log('then'); r(); } }));",
+            8,
+        );
+        assert_eq!(out, "then");
+        assert!(gcs > 0);
+
         let out = run_js(
             "async function* g() { await 0; yield 1; yield 2; }\nconst i = g(); Promise.all([i.next(), i.next()]).then(r => console.log(r[0].value + ',' + r[1].value));",
         );

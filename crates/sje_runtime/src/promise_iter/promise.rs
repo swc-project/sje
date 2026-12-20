@@ -270,7 +270,22 @@ fn capability_executor(
 }
 
 /// ECMA-262 `PromiseResolve(C, x)`.
+///
+/// Keeps `c` and `x` rooted, because the `constructor` getter of `x` and the
+/// constructor `c` run JavaScript before `x` reaches a resolve function.
 pub(crate) fn promise_resolve(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    c: JsValue,
+    x: JsValue,
+) -> JsResult<JsValue> {
+    let mark = heap.push_gc_roots(&[c, x]);
+    let res = promise_resolve_rooted(heap, invoker, c, x);
+    heap.truncate_gc_roots(mark);
+    res
+}
+
+fn promise_resolve_rooted(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     c: JsValue,
