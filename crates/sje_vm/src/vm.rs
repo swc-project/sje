@@ -895,6 +895,16 @@ pub struct Vm {
     module_key_by_ns: HashMap<ObjId, String>,
     /// The deferred namespace object of each module key that has one.
     deferred_namespaces: HashMap<String, ObjId>,
+    /// The module requests of each instantiated module, and whether it has a top-level
+    /// `await`. It stays after the module is evaluated.
+    module_graph: HashMap<String, (Vec<ModuleRequest>, bool)>,
+    /// The keys of the modules that are evaluating, in the order that their evaluation
+    /// started.
+    evaluation_stack: Vec<String>,
+    /// For each evaluated module in a dependency cycle, the module that started the
+    /// evaluation of the cycle (ECMA-262 [[CycleRoot]]). The cycle is complete when that
+    /// module is evaluated.
+    cycle_roots: HashMap<String, String>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: MemoryLoader,
     module_loader: Box<dyn ModuleLoader>,
@@ -931,6 +941,9 @@ impl Vm {
             module_cache: HashMap::new(),
             module_key_by_ns: HashMap::new(),
             deferred_namespaces: HashMap::new(),
+            module_graph: HashMap::new(),
+            evaluation_stack: Vec::new(),
+            cycle_roots: HashMap::new(),
             module_meta: HashMap::new(),
             virtual_modules: MemoryLoader::default(),
             module_loader: Box::new(loader),
@@ -1174,6 +1187,7 @@ impl Vm {
             self.module_cache.remove(key);
             self.module_key_by_ns.remove(ns);
             self.deferred_namespaces.remove(key);
+            self.module_graph.remove(key);
             self.module_states.remove(key);
             self.module_records.remove(key);
         }
@@ -1372,6 +1386,8 @@ impl Vm {
             match init_res {
                 Ok(eval_fn) => {
                     let has_tla = self.has_top_level_await(heap, eval_fn);
+                    self.module_graph
+                        .insert(m.key.clone(), (m.deps.clone(), has_tla));
                     self.module_states.insert(
                         m.key.clone(),
                         ModuleEvalState::Instantiated {
@@ -1403,15 +1419,21 @@ impl Vm {
     }
 
     /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out` the modules with
-    /// a top-level `await` that the module `key` depends on and that are not evaluated or
-    /// evaluating, in post order. The search stops at each such module.
+    /// a top-level `await` that the module `key` depends on, in post order. The search stops
+    /// at each such module, and at each module that is evaluating or evaluated without an
+    /// error. A module that failed stays in the search, so that its error propagates.
     fn gather_async_deps(&self, key: &str, seen: &mut Vec<String>, out: &mut Vec<String>) {
         if seen.iter().any(|k| k == key) {
             return;
         }
         seen.push(key.to_owned());
-        let Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) = self.module_states.get(key)
-        else {
+        if !matches!(
+            self.module_states.get(key),
+            Some(ModuleEvalState::Instantiated { .. } | ModuleEvalState::Failed(_))
+        ) {
+            return;
+        }
+        let Some((deps, has_tla)) = self.module_graph.get(key) else {
             return;
         };
         if *has_tla {
@@ -1435,18 +1457,20 @@ impl Vm {
         seen.push(key.to_owned());
         match self.module_states.get(key) {
             Some(ModuleEvalState::Evaluating { .. }) => false,
+            // A module in a cycle is evaluating until the whole cycle is evaluated.
+            Some(ModuleEvalState::Evaluated) => self.cycle_roots.get(key).is_none_or(|root| {
+                !matches!(
+                    self.module_states.get(root),
+                    Some(ModuleEvalState::Evaluating { .. })
+                )
+            }),
             Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
                 !*has_tla
                     && deps
                         .iter()
                         .all(|(dep, _)| self.ready_for_sync_execution(dep, seen))
             }
-            Some(
-                ModuleEvalState::Linked { .. }
-                | ModuleEvalState::Evaluated
-                | ModuleEvalState::Failed(_),
-            )
-            | None => true,
+            Some(ModuleEvalState::Linked { .. } | ModuleEvalState::Failed(_)) | None => true,
         }
     }
 
@@ -1503,28 +1527,44 @@ impl Vm {
         // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluating { eval_fn });
+        let index = self.evaluation_stack.len();
+        self.evaluation_stack.push(key.to_owned());
+        // The lowest evaluation stack index of a module in the same cycle as `key`.
+        let mut cycle_index = index;
 
-        for dep_key in &deps {
-            if let Err(err) = self.evaluate_module_by_key(heap, dep_key) {
-                self.module_states
-                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-                return Err(err);
+        let res = (|| -> JsResult<()> {
+            for dep_key in &deps {
+                if let Some(pos) = self.evaluation_stack.iter().position(|k| k == dep_key) {
+                    cycle_index = cycle_index.min(pos);
+                    continue;
+                }
+                self.evaluate_module_by_key(heap, dep_key)?;
+                if let Some(root) = self.cycle_roots.get(dep_key)
+                    && let Some(pos) = self.evaluation_stack.iter().position(|k| k == root)
+                {
+                    cycle_index = cycle_index.min(pos);
+                }
             }
-        }
-
-        if let Some(fid) = eval_fn.as_func_id() {
-            let eval_proto = heap.get_closure(fid).proto_id;
-            self.module_stack.push(key.to_owned());
-            let eval_res =
-                self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
-            self.module_stack.pop();
-            if let Err(err) = eval_res {
-                self.module_states
-                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-                return Err(err);
+            if let Some(fid) = eval_fn.as_func_id() {
+                let eval_proto = heap.get_closure(fid).proto_id;
+                self.module_stack.push(key.to_owned());
+                let eval_res =
+                    self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+                self.module_stack.pop();
+                eval_res?;
             }
+            Ok(())
+        })();
+        self.evaluation_stack.truncate(index);
+        if let Err(err) = res {
+            self.module_states
+                .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+            return Err(err);
         }
-
+        if cycle_index < index {
+            self.cycle_roots
+                .insert(key.to_owned(), self.evaluation_stack[cycle_index].clone());
+        }
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluated);
         Ok(())

@@ -7092,6 +7092,24 @@ mod tests {
         assert_eq!(out, "d");
 
         let out = run_esm(
+            "try { await import('./bad.mjs'); } catch {} let r; try { await import.defer('./bad.mjs'); } catch (e) { r = e.message; } export default r;",
+            &[("bad.mjs", "await 0; throw new Error('boom');")],
+        );
+        assert_eq!(out, "boom");
+
+        let out = run_esm(
+            "import './b.mjs'; import defer * as c from './c.mjs'; let r; try { c.x; } catch (e) { r = e.name; } export default [r, String(globalThis.log)].join();",
+            &[
+                ("b.mjs", "import './entry.mjs'; export const b = 1;"),
+                (
+                    "c.mjs",
+                    "import { b } from './b.mjs'; globalThis.log = 'c'; export const x = b;",
+                ),
+            ],
+        );
+        assert_eq!(out, "TypeError,undefined");
+
+        let out = run_esm(
             "import defer * as a from './d.mjs'; import defer * as b from './d.mjs'; import * as c from './d.mjs'; export default [a === b, a === c].join();",
             &[d],
         );
