@@ -11,7 +11,7 @@ use sje_value::JsValue;
 use sje_vm::Vm;
 
 use crate::{
-    codegen::{build_host_isa, compile_to_cranelift},
+    codegen::{build_host_isa, compile_to_cranelift_module},
     dispatch_budget::plan_native_fns,
 };
 
@@ -32,28 +32,29 @@ impl AotEngine {
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol_lookup_fn(Box::new(lookup_runtime_symbol));
         let mut jit = JITModule::new(builder);
-        let fn_ids = compile_to_cranelift(module, &mut jit)?;
+        let compiled = compile_to_cranelift_module(module, &mut jit)?;
         jit.finalize_definitions().map_err(|e| e.to_string())?;
 
-        let compiled_count = fn_ids.iter().filter(|f| f.is_some()).count();
-        let entry_ptr = fn_ids[0].map(|fid| jit.get_finalized_function(fid));
-        let native_fns: Vec<NativeFnEntry> = plan_native_fns(module, &fn_ids)
-            .into_iter()
-            .map(|plan| match plan.direct {
-                Some((fid, stack_bytes)) => NativeFnEntry {
-                    ptr: jit.get_finalized_function(fid),
-                    arity: plan.arity,
-                    has_upvalues: u8::from(plan.has_upvalues),
-                    stack_bytes,
-                },
-                None => NativeFnEntry {
-                    ptr: std::ptr::null(),
-                    arity: plan.arity,
-                    has_upvalues: u8::from(plan.has_upvalues),
-                    stack_bytes: 0,
-                },
-            })
-            .collect();
+        let compiled_count = compiled.has_native.iter().filter(|&&b| b).count();
+        let entry_ptr = compiled.fn_ids[0].map(|fid| jit.get_finalized_function(fid));
+        let native_fns: Vec<NativeFnEntry> =
+            plan_native_fns(module, &compiled.fn_ids, &compiled.has_native)
+                .into_iter()
+                .map(|plan| match plan.direct {
+                    Some((fid, stack_bytes)) => NativeFnEntry {
+                        ptr: jit.get_finalized_function(fid),
+                        arity: plan.arity,
+                        has_upvalues: u8::from(plan.has_upvalues),
+                        stack_bytes,
+                    },
+                    None => NativeFnEntry {
+                        ptr: std::ptr::null(),
+                        arity: plan.arity,
+                        has_upvalues: u8::from(plan.has_upvalues),
+                        stack_bytes: 0,
+                    },
+                })
+                .collect();
 
         Ok(Self {
             _jit: jit,

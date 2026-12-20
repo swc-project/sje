@@ -76,9 +76,10 @@ fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
 /// instructions without polling GC.
 fn compute_dispatch_budget(
     module: &CompiledModule,
-    fn_ids: &[Option<ClFuncId>],
+    has_native: &[bool],
     allow_loops: bool,
 ) -> Vec<Option<u32>> {
+    debug_assert_eq!(module.functions.len(), has_native.len());
     let n = module.functions.len();
     let own_bytes: Vec<u32> = module
         .functions
@@ -91,7 +92,7 @@ fn compute_dispatch_budget(
         .map(count_unpolled_alloc_ops)
         .collect();
     let eligible_self = |idx: usize| -> bool {
-        fn_ids[idx].is_some()
+        has_native[idx]
             && own_bytes[idx] <= MAX_NATIVE_STACK_BYTES
             && own_allocs[idx] <= MAX_HELPER_UNPOLLED_ALLOC_OPS
             && (allow_loops || !has_backward_jump(&module.functions[idx]))
@@ -134,7 +135,7 @@ fn compute_dispatch_budget(
                 };
                 let v = proto_id as usize;
                 if v >= n
-                    || fn_ids[v].is_none()
+                    || !has_native[v]
                     || argc > module.functions[v].arity
                     || !module.functions[v].upvalues.is_empty()
                 {
@@ -215,15 +216,11 @@ fn compute_dispatch_budget(
 
 /// Direct calls spill roots at the call site, so compiled loops can poll
 /// GC on back edges. Recursive and oversized call trees still need the VM.
-pub(crate) fn plan_direct_calls(
+pub(crate) fn plan_direct_call_budgets(
     module: &CompiledModule,
-    fn_ids: &[Option<ClFuncId>],
-) -> Vec<Option<ClFuncId>> {
-    compute_dispatch_budget(module, fn_ids, true)
-        .into_iter()
-        .zip(fn_ids)
-        .map(|(budget, id)| budget.and(*id))
-        .collect()
+    has_native: &[bool],
+) -> Vec<Option<u32>> {
+    compute_dispatch_budget(module, has_native, true)
 }
 
 /// Entry of the native function table of a module, before the code has an
@@ -245,8 +242,9 @@ pub(crate) struct NativeFnPlan {
 pub(crate) fn plan_native_fns(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
+    has_native: &[bool],
 ) -> Vec<NativeFnPlan> {
-    let stack_bytes = compute_dispatch_budget(module, fn_ids, false);
+    let stack_bytes = compute_dispatch_budget(module, has_native, false);
     fn_ids
         .iter()
         .zip(&stack_bytes)
