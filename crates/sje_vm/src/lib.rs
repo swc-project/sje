@@ -357,6 +357,15 @@ mod tests {
         let out = run_js("console.table([42])");
         assert!(out.contains("42"));
 
+        let out = run_js("console.table({get total(){return 42}})");
+        assert_eq!(out, "(index) | Values\ntotal | 42");
+
+        let out = run_js("console.table({get a(){delete this.b; return 1}, b: 2})");
+        assert_eq!(out, "(index) | Values\na | 1");
+
+        let out = run_js_err_name("console.table({get x(){throw new RangeError()}})");
+        assert_eq!(out, "RangeError");
+
         let out = run_js("console.table(new Uint8Array([42, 7]))");
         assert_eq!(out, "(index) | Values\n0 | 42\n1 | 7");
 

@@ -1354,48 +1354,47 @@ fn console_time_end(
 
 fn console_table(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(id) = value.as_arr_id() {
-        console_line(heap, "(index) | Values".to_owned(), false);
+    if value.as_obj_id().is_none() && value.as_arr_id().is_none() {
+        console_line(heap, heap.format_console_value(value, 0), false);
+        return Ok(JsValue::UNDEFINED);
+    }
+
+    let mark = heap.push_gc_root(value);
+    let result = (|| {
+        let keys = object_keys(heap, invoker, JsValue::UNDEFINED, args)?;
+        heap.push_temp_root(keys);
+        let id = keys.as_arr_id().unwrap();
+        let mut rows = Vec::new();
         for i in 0..heap.get_array(id).elements.len() {
-            let element = heap.get_array(id).elements[i];
-            if !element.is_empty() {
-                console_line(
-                    heap,
-                    format!("{i} | {}", heap.format_console_value(element, 0)),
-                    false,
-                );
+            let key = heap.get_array(id).elements[i].as_str_id().unwrap();
+            // A getter may remove or hide a subsequent row.
+            if !heap
+                .get_own_prop_attrs_invoker(invoker, value, PropKey::Str(key))?
+                .is_some_and(|attrs| attrs.enumerable)
+            {
+                continue;
             }
-        }
-    } else if let Some(id) = value.as_obj_id() {
-        console_line(heap, "(index) | Values".to_owned(), false);
-        // Typed array indices are virtual. Read them before the stored properties
-        // without interning a string key for every element.
-        for i in 0..heap.typed_array_len(id) {
-            let element = heap.typed_array_get_elem(id, i);
-            console_line(
-                heap,
-                format!("{i} | {}", heap.format_console_value(element, 0)),
-                false,
-            );
-        }
-        for key in heap.object_own_keys(id) {
-            let element = heap.get_object_prop(id, key);
+            let element = heap.get_property_invoker(invoker, value, key)?;
             let line = format!(
                 "{} | {}",
                 heap.get_str(key),
                 heap.format_console_value(element, 0)
             );
-            console_line(heap, line, false);
+            rows.push(line);
         }
-    } else {
-        console_line(heap, heap.format_console_value(value, 0), false);
-    }
-    Ok(JsValue::UNDEFINED)
+        console_line(heap, "(index) | Values".to_owned(), false);
+        for row in rows {
+            console_line(heap, row, false);
+        }
+        Ok(JsValue::UNDEFINED)
+    })();
+    heap.truncate_gc_roots(mark);
+    result
 }
 
 // --- Math ---
