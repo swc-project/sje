@@ -1588,6 +1588,12 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     /// The abstract `Iterator` constructor, which only subclasses can construct.
     pub iterator_ctor: Option<ObjId>,
+    /// The intrinsic `%Promise%` constructor.
+    pub promise_ctor: Option<ObjId>,
+    /// Native getter installed as the intrinsic `%Promise%[@@species]` accessor.
+    pub promise_species_getter: Option<NativeFnId>,
+    /// The intrinsic `%Promise.prototype.then%` function.
+    pub promise_then_fn: Option<NativeFnId>,
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
@@ -1878,6 +1884,9 @@ impl Heap {
             },
             object_ctor: None,
             iterator_ctor: None,
+            promise_ctor: None,
+            promise_species_getter: None,
+            promise_then_fn: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
             array_ctor: None,
@@ -5418,7 +5427,10 @@ impl Heap {
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
-        for oid in [self.object_ctor, self.iterator_ctor].into_iter().flatten() {
+        for oid in [self.object_ctor, self.iterator_ctor, self.promise_ctor]
+            .into_iter()
+            .flatten()
+        {
             worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.array_ctor {

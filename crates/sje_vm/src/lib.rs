@@ -2058,6 +2058,21 @@ mod tests {
         assert_eq!(out, "AggregateError:e1,e2");
 
         let out = run_js(
+            "let n = 0; function C(ex) { n++; return new Promise(ex); } const p = Promise.resolve(1); p.constructor = { [Symbol.species]: C }; p.then(v => console.log(n + ':' + v));",
+        );
+        assert_eq!(out, "1:1");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } }; function C(ex) { return new Promise(ex); } C.resolve = () => { throw 'x'; }; Promise.all.call(C, it).catch(e => console.log(e + ':' + log.join(',')));",
+        );
+        assert_eq!(out, "x:close");
+
+        let out = run_js(
+            "const log = []; const p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { log.push('ctor'); return Promise; } }); new Promise(r => r(p)); log.push('sync'); Promise.resolve().then(() => console.log(log.join(',')));",
+        );
+        assert_eq!(out, "sync,ctor");
+
+        let out = run_js(
             "async function compute(x) { const a = await Promise.resolve(x + 1); const b = await Promise.resolve(a * 2); return b; }\ncompute(10).then(v => console.log(v));",
         );
         assert_eq!(out, "22");
@@ -4359,8 +4374,8 @@ mod tests {
         let out = run_js("typeof Reflect.construct(function() {}, [], Symbol);");
         assert_eq!(out, "object");
 
-        let out = run_js("Object.getOwnPropertyNames(Promise.withResolvers().resolve).length;");
-        assert_eq!(out, "0");
+        let out = run_js("Object.getOwnPropertyNames(Promise.withResolvers().resolve).join();");
+        assert_eq!(out, "length,name");
     }
 
     #[test]

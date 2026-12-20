@@ -164,6 +164,7 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(set_proto, sym_iter, JsValue::from_native_fn_id(set_values));
     heap.builtin_iter_fns.set_values = Some(set_values);
 
+    // --- Promise & Promise.prototype ---
     promise::install_promise(heap);
 
     // --- queueMicrotask ---
@@ -229,6 +230,8 @@ impl Heap {
             },
         );
 
+        promise::define_anonymous_fn_props(self, res_obj, 1);
+        promise::define_anonymous_fn_props(self, rej_obj, 1);
         (JsValue::from_obj_id(res_obj), JsValue::from_obj_id(rej_obj))
     }
 
@@ -257,54 +260,48 @@ impl Heap {
             return Ok(());
         }
 
-        // Fast path: resolving with another native Promise.
-        if let Some(other_oid) = value.as_obj_id()
-            && matches!(
-                self.get_object(other_oid).exotic(),
-                Some(ExoticObject::Promise(_))
-            )
-        {
-            let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
-            let dummy = self.alloc_promise();
-            self.attach_promise_reaction(
-                other_oid,
-                PromiseReaction::Then {
-                    on_fulfilled: Some(res_fn),
-                    on_rejected: Some(rej_fn),
-                    target_promise: dummy,
-                },
-            );
+        if !value.is_object_like() {
+            self.fulfill_promise_direct(promise_id, value);
             return Ok(());
         }
-
-        // Generic thenable check for non-Promise objects.
-        if value.is_object_like() {
-            let k_then = self.intern("then");
-            let root_mark = self.temp_roots_mark();
-            self.push_temp_root(JsValue::from_obj_id(promise_id));
-            self.push_temp_root(value);
-            let then_res = self.get_property_invoker(invoker, value, k_then);
-            self.truncate_temp_roots(root_mark);
-            match then_res {
-                Ok(then_fn) if self.is_callable_val(then_fn) => {
-                    let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
-                    self.enqueue_microtask(Microtask::Invoke {
-                        callee: then_fn,
-                        this_val: value,
-                        args: vec![res_fn, rej_fn],
-                    });
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let err_val = error_to_js_value(self, e);
-                    self.reject_promise(promise_id, err_val);
-                    return Ok(());
-                }
+        let k_then = self.intern("then");
+        let root_mark = self.temp_roots_mark();
+        self.push_temp_root(JsValue::from_obj_id(promise_id));
+        self.push_temp_root(value);
+        let then_res = self.get_property_invoker(invoker, value, k_then);
+        self.truncate_temp_roots(root_mark);
+        let then_fn = match then_res {
+            Ok(then_fn) => then_fn,
+            Err(e) => {
+                let err_val = error_to_js_value(self, e);
+                self.reject_promise(promise_id, err_val);
+                return Ok(());
             }
+        };
+        if !self.is_callable_val(then_fn) {
+            self.fulfill_promise_direct(promise_id, value);
+            return Ok(());
         }
-
-        self.fulfill_promise_direct(promise_id, value);
+        // `NewPromiseResolveThenableJob`. A native promise with the intrinsic `then` does
+        // not need resolving functions unless its species constructor is a subclass.
+        if let Some(thenable) = value.as_obj_id()
+            && self.is_promise(value)
+            && self
+                .promise_then_fn
+                .is_some_and(|f| then_fn == JsValue::from_native_fn_id(f))
+        {
+            self.enqueue_microtask(Microtask::ResolveThenable {
+                promise_id,
+                thenable,
+            });
+            return Ok(());
+        }
+        let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
+        self.enqueue_microtask(Microtask::Invoke {
+            callee: then_fn,
+            this_val: value,
+            args: vec![res_fn, rej_fn],
+        });
         Ok(())
     }
 
@@ -372,23 +369,17 @@ impl Heap {
         }
     }
 
-    /// Wraps `val` in a resolved Promise (`Promise.resolve(val)` semantics).
+    /// ECMA-262 `PromiseResolve(%Promise%, val)`: returns `val` when it is a native
+    /// promise whose `constructor` is `%Promise%`, or a new promise resolved with `val`.
     pub fn promise_resolve_value(
         &mut self,
         invoker: &mut dyn JsInvoker,
         val: JsValue,
     ) -> JsResult<ObjId> {
-        if let Some(oid) = val.as_obj_id()
-            && matches!(
-                self.get_object(oid).exotic(),
-                Some(ExoticObject::Promise(_))
-            )
-        {
-            return Ok(oid);
-        }
-        let p = self.alloc_promise();
-        self.resolve_promise(invoker, p, val)?;
-        Ok(p)
+        let ctor = JsValue::from_obj_id(self.promise_ctor.expect("Promise is installed"));
+        let p = promise::promise_resolve(self, invoker, ctor, val)?;
+        Ok(p.as_obj_id()
+            .expect("PromiseResolve(%Promise%) returns a promise"))
     }
 
     /// Settles any `Atomics.waitAsync` waiters whose deadline has expired with `"timed-out"`.
@@ -470,6 +461,10 @@ impl Heap {
                     let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
                 }
             }
+            Microtask::ResolveThenable {
+                promise_id,
+                thenable,
+            } => self.run_resolve_thenable_job(invoker, promise_id, thenable),
             Microtask::PromiseReaction {
                 promise_id,
                 reaction,
@@ -516,6 +511,29 @@ impl Heap {
                         }
                         PromiseStatus::Pending => {}
                     },
+                    PromiseReaction::ThenCapability {
+                        on_fulfilled,
+                        on_rejected,
+                        resolve,
+                        reject,
+                    } => {
+                        let (handler, arg, is_reject) = match status {
+                            PromiseStatus::Fulfilled(v) => (on_fulfilled, v, false),
+                            PromiseStatus::Rejected(r) => (on_rejected, r, true),
+                            PromiseStatus::Pending => return Ok(()),
+                        };
+                        let (target, value) = match handler {
+                            Some(h) => match invoker.invoke(self, h, JsValue::UNDEFINED, &[arg]) {
+                                Ok(res) => (resolve, res),
+                                Err(e) => (reject, error_to_js_value(self, e)),
+                            },
+                            None if is_reject => (reject, arg),
+                            None => (resolve, arg),
+                        };
+                        // An abrupt completion of the capability function only reaches
+                        // the host, which ignores it.
+                        let _ = invoker.invoke(self, target, JsValue::UNDEFINED, &[value]);
+                    }
                     PromiseReaction::ResumeAsync {
                         gen_obj,
                         promise_id: target_promise,
@@ -556,6 +574,45 @@ impl Heap {
             }
         }
         Ok(())
+    }
+
+    /// Runs `NewPromiseResolveThenableJob(promise_id, thenable, %Promise.prototype.then%)`
+    /// for a native `thenable` promise.
+    fn run_resolve_thenable_job(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        promise_id: ObjId,
+        thenable: ObjId,
+    ) {
+        let res = (|| {
+            let c = promise::promise_species_constructor(
+                self,
+                invoker,
+                JsValue::from_obj_id(thenable),
+            )?;
+            if promise::is_intrinsic_promise_ctor(self, c) {
+                // The derived promise of `then` and the resolving functions of
+                // `promise_id` are unobservable, so the reaction settles `promise_id`.
+                self.attach_promise_reaction(
+                    thenable,
+                    PromiseReaction::Then {
+                        on_fulfilled: None,
+                        on_rejected: None,
+                        target_promise: promise_id,
+                    },
+                );
+                return Ok(());
+            }
+            let (res_fn, rej_fn) = self.create_promise_resolvers(promise_id);
+            let mark = self.push_gc_roots(&[c, res_fn, rej_fn]);
+            let res = promise::promise_then_with_ctor(self, invoker, thenable, c, res_fn, rej_fn);
+            self.truncate_gc_roots(mark);
+            res.map(drop)
+        })();
+        if let Err(e) = res {
+            let ev = error_to_js_value(self, e);
+            self.reject_promise(promise_id, ev);
+        }
     }
 
     // ========================================================================

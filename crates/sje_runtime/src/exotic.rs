@@ -76,6 +76,14 @@ pub enum PromiseReaction {
         on_rejected: Option<JsValue>,
         target_promise: ObjId,
     },
+    /// `.then(onFulfilled, onRejected)` whose derived promise comes from a
+    /// `PromiseCapability` of a constructor other than the intrinsic `%Promise%`.
+    ThenCapability {
+        on_fulfilled: Option<JsValue>,
+        on_rejected: Option<JsValue>,
+        resolve: JsValue,
+        reject: JsValue,
+    },
     /// Internal `await` continuation resuming an `async` function or `async function*`.
     ResumeAsync { gen_obj: ObjId, promise_id: ObjId },
     /// Awaits the argument of an external `asyncGen.return(val)` call before
@@ -95,6 +103,17 @@ impl PromiseReaction {
                 on_fulfilled.into_iter().for_each(&mut f);
                 on_rejected.into_iter().for_each(&mut f);
                 f(JsValue::from_obj_id(target_promise));
+            }
+            Self::ThenCapability {
+                on_fulfilled,
+                on_rejected,
+                resolve,
+                reject,
+            } => {
+                on_fulfilled.into_iter().for_each(&mut f);
+                on_rejected.into_iter().for_each(&mut f);
+                f(resolve);
+                f(reject);
             }
             Self::ResumeAsync {
                 gen_obj,
@@ -409,6 +428,10 @@ pub enum Microtask {
         this_val: JsValue,
         args: Vec<JsValue>,
     },
+    /// `NewPromiseResolveThenableJob` for a native `thenable` promise whose `then` is the
+    /// intrinsic `%Promise.prototype.then%`. It resolves `promise_id` without allocating
+    /// resolving functions when `thenable` uses the intrinsic `%Promise%` species.
+    ResolveThenable { promise_id: ObjId, thenable: ObjId },
 }
 
 impl Microtask {
@@ -430,6 +453,13 @@ impl Microtask {
                 f(*callee);
                 f(*this_val);
                 args.iter().copied().for_each(f);
+            }
+            Self::ResolveThenable {
+                promise_id,
+                thenable,
+            } => {
+                f(JsValue::from_obj_id(*promise_id));
+                f(JsValue::from_obj_id(*thenable));
             }
         }
     }
