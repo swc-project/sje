@@ -4163,6 +4163,13 @@ impl Heap {
     /// Writes a raw own data slot on `obj_id` bypassing writability/extensibility
     /// checks (used internally by `Object.defineProperty` and object initialization).
     pub fn force_set_own_raw_value(&mut self, obj_id: ObjId, key: PropKey, value: JsValue) {
+        // The parameter of a mapped index of an arguments object holds the value of the
+        // property (ECMA-262 10.4.4).
+        if self.get_object(obj_id).has_exotic()
+            && let Some(cell) = self.mapped_argument_cell(obj_id, key)
+        {
+            self.set_upvalue(cell, value);
+        }
         match key {
             PropKey::Str(s) => {
                 let obj = self.get_object(obj_id);

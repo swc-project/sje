@@ -869,6 +869,14 @@ mod tests {
             run_js("(function (a) { Object.freeze(arguments); a = 2; return arguments[0]; })(1)");
         assert_eq!(result, "1");
 
+        let result = run_js("(function (a) { Reflect.set(arguments, '0', 2); return a; })(1)");
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "(function (a) { Object.defineProperty(arguments, '0', { get() { return 3; } }); return a; })(1)",
+        );
+        assert_eq!(result, "1");
+
         let result = run_js("(function (a) { 'use strict'; a = 2; return arguments[0]; })(1)");
         assert_eq!(result, "1");
 

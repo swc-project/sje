@@ -180,7 +180,7 @@ impl Heap {
         let current = self.get_upvalue(cell);
         self.force_set_own_raw_value(oid, key, current);
         let is_accessor = desc.get.is_some() || desc.set.is_some();
-        if !self.object_define_own_property_invoker(
+        let defined = self.object_define_own_property_invoker(
             invoker,
             oid,
             key,
@@ -190,10 +190,15 @@ impl Heap {
             desc.set,
             desc.enumerable,
             desc.configurable,
-        )? {
-            return Ok(false);
+        );
+        if !matches!(defined, Ok(true)) {
+            // The parameter keeps its value if the property did not change.
+            self.set_upvalue(cell, current);
+            return defined;
         }
         if is_accessor {
+            // The parameter keeps its value, whatever the slot of the accessor holds.
+            self.set_upvalue(cell, current);
             self.unmap_argument(oid, key);
         } else {
             if let Some(value) = desc.value {
