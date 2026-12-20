@@ -881,6 +881,40 @@ mod tests {
             "function F() {}\nF.prototype = function P() {}; function g() {} Object.setPrototypeOf(g, F.prototype); [g instanceof F, (() => {}) instanceof F].join();",
         );
         assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const o = { m() {}, get g() { return 1; }, f: function () {} };\n[o.m.hasOwnProperty('prototype'), Object.getOwnPropertyDescriptor(o, 'g').get.hasOwnProperty('prototype'), o.f.hasOwnProperty('prototype')].join();",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js(
+            "class C { m() {} static s() {} }\n[C.prototype.m.hasOwnProperty('prototype'), C.s.hasOwnProperty('prototype'), C.hasOwnProperty('prototype')].join();",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js_err_name("const o = { m() {} };\nnew o.m();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new (() => {})();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const o = { *g() {}, async a() {} };\n[o.g.hasOwnProperty('prototype'), o.a.hasOwnProperty('prototype')].join();",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "function* g() {}\nconst G = Object.getPrototypeOf((function* () {}).prototype); [Object.getPrototypeOf(g.prototype) === G, g.prototype.hasOwnProperty('constructor'), Object.getPrototypeOf(g()) === g.prototype].join();",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js("function* g() {}\ng.prototype = { tag: 1 }; g().tag;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function* g() {}\nconst G = Object.getPrototypeOf((function* () {}).prototype); g.prototype = 5; Object.getPrototypeOf(g()) === G;",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]
@@ -9436,6 +9470,7 @@ mod tests {
                 is_arrow: false,
                 is_generator: false,
                 is_async: false,
+                is_method: false,
                 uses_arguments: false,
                 strict: false,
                 num_regs,
@@ -9465,6 +9500,7 @@ mod tests {
                 is_arrow: false,
                 is_generator: false,
                 is_async: false,
+                is_method: false,
                 uses_arguments: false,
                 strict: false,
                 num_regs: 3,
@@ -9497,6 +9533,7 @@ mod tests {
                 is_arrow: false,
                 is_generator: false,
                 is_async: false,
+                is_method: false,
                 uses_arguments: false,
                 strict: false,
                 num_regs: 1,
@@ -9537,6 +9574,8 @@ mod tests {
                 bound_this: None,
                 is_arrow: false,
                 is_constructor: true,
+                has_prototype: true,
+                generator: sje_runtime::GeneratorKind::None,
                 extra_props: None,
                 home_object: None,
                 proto_override: None,
@@ -10443,6 +10482,7 @@ mod tests {
                 is_arrow: false,
                 is_generator: false,
                 is_async: false,
+                is_method: false,
                 uses_arguments: false,
                 strict: false,
                 num_regs,
