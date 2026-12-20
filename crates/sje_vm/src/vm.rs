@@ -1978,6 +1978,16 @@ impl Vm {
         let gen_obj = heap.alloc_exotic_object(obj_proto, ExoticObject::Generator(Box::new(state)));
         if is_generator {
             self.run_generator_prologue(heap, gen_obj, proto_id)?;
+            // OrdinaryCreateFromConstructor(F, "%GeneratorPrototype%") runs after the
+            // parameters are bound, so it reads `F.prototype` now. Objects can inherit only
+            // from ordinary objects, so any other value keeps the default prototype.
+            if let Some(fid) = closure_id
+                && heap.get_closure(fid).has_prototype
+                && heap.get_closure(fid).prototype_value.is_none()
+            {
+                let proto = heap.closure_prototype(fid);
+                heap.init_object_prototype(gen_obj, Some(proto));
+            }
         }
         Ok(gen_obj)
     }
@@ -2836,6 +2846,10 @@ impl Vm {
     ) -> JsResult<()> {
         let callee_val = self.regs[base + callee as usize];
         if let Some(fid) = callee_val.as_func_id() {
+            if !heap.get_closure(fid).is_constructor {
+                cold_path();
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
             let (proto_obj_opt, target_proto, bound_this, has_super, field_init, module_exports) = {
                 let cl = heap.get_closure(fid);
                 (
@@ -5119,6 +5133,12 @@ impl Vm {
                     None
                 };
                 let module_exports = self.frame_module_exports(frame_idx);
+                let (is_constructor, has_prototype, generator) = JsClosure::kind_fields(
+                    child.is_arrow,
+                    child.is_generator,
+                    child.is_async,
+                    child.is_method,
+                );
                 let fid = heap.alloc_closure(JsClosure {
                     proto_id: child_id,
                     upvalues,
@@ -5131,7 +5151,9 @@ impl Vm {
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
-                    is_constructor: !child.is_arrow && !child.is_generator && !child.is_async,
+                    is_constructor,
+                    has_prototype,
+                    generator,
                     extra_props: None,
                     home_object,
                     proto_override: None,
@@ -6745,12 +6767,11 @@ impl JsInvoker for Vm {
     ) -> JsResult<JsValue> {
         heap.check_execution()?;
         if let Some(fid) = target.as_func_id() {
-            let (cl_proto, is_arrow, has_super) = {
+            let (cl_proto, is_constructor, has_super) = {
                 let cl = heap.get_closure(fid);
-                (cl.proto_id, cl.is_arrow, cl.is_derived)
+                (cl.proto_id, cl.is_constructor, cl.is_derived)
             };
-            let func_proto = &self.prepared.module.functions[cl_proto as usize];
-            if is_arrow || func_proto.is_generator || func_proto.is_async {
+            if !is_constructor {
                 return Err(JsError::type_error("Target is not a constructor"));
             }
             if has_super {

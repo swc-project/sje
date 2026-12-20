@@ -793,6 +793,10 @@ pub struct FunctionProto {
     pub is_generator: bool,
     /// Whether this function is async (`async function` / `async () =>`).
     pub is_async: bool,
+    /// Whether this function is a method, getter, or setter of a class or an object
+    /// literal. A method is not a constructor, and only a generator method has a
+    /// `prototype` property.
+    pub is_method: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
     /// Whether this function is strict mode code. A failed assignment in strict mode code

@@ -582,13 +582,11 @@ impl Heap {
     }
 
     /// Returns whether `key` names the built-in `prototype` own property of the
-    /// closure `fid`, which is backed by the closure's prototype slot. Arrow functions
-    /// have no `prototype` property, so on them `key` is an ordinary property.
-    ///
-    /// Methods, accessors, and async functions also have no `prototype` property, but
-    /// a closure does not record these kinds, so they still report one.
+    /// closure `fid`, which is backed by the closure's prototype slot. Arrow functions,
+    /// methods, accessors, and async functions have no `prototype` property, so on them
+    /// `key` is an ordinary property.
     pub(crate) fn is_builtin_closure_prototype(&self, fid: FuncId, key: StrId) -> bool {
-        key == self.well_known.prototype && !self.get_closure(fid).is_arrow
+        key == self.well_known.prototype && self.get_closure(fid).has_prototype
     }
 
     /// Returns the state of the `length` or `name` own property `key` of the closure or

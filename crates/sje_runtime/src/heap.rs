@@ -1316,8 +1316,14 @@ pub struct JsClosure {
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
     /// `true` when the closure has a `[[Construct]]` method: it is not an
-    /// arrow, generator, or async function.
+    /// arrow, generator, async function, or method.
     pub is_constructor: bool,
+    /// `true` when the closure has an own `prototype` property: it is a constructor or a
+    /// generator function (ECMA-262 MakeConstructor and the generator `prototype`).
+    pub has_prototype: bool,
+    /// The kind of generator function, which selects the `[[Prototype]]` of the lazily
+    /// created `prototype` object and the default prototype of generator objects.
+    pub generator: GeneratorKind,
     pub extra_props: Option<ObjId>,
     pub home_object: Option<JsValue>,
     /// `[[Prototype]]` of the closure when it is not `%Function.prototype%`.
@@ -1329,6 +1335,37 @@ pub struct JsClosure {
     pub is_derived: bool,
     pub field_init: Option<JsValue>,
     pub module_exports: Option<ObjId>,
+}
+
+/// Whether a closure is a generator function, and of which kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GeneratorKind {
+    /// Not a generator function.
+    #[default]
+    None,
+    /// A `function*` or generator method.
+    Sync,
+    /// An `async function*` or async generator method.
+    Async,
+}
+
+impl JsClosure {
+    /// Returns `(is_constructor, has_prototype, generator)` for a closure of a function
+    /// with the given kind flags.
+    pub fn kind_fields(
+        is_arrow: bool,
+        is_generator: bool,
+        is_async: bool,
+        is_method: bool,
+    ) -> (bool, bool, GeneratorKind) {
+        let generator = match (is_generator, is_async) {
+            (false, _) => GeneratorKind::None,
+            (true, false) => GeneratorKind::Sync,
+            (true, true) => GeneratorKind::Async,
+        };
+        let is_constructor = !is_arrow && !is_generator && !is_async && !is_method;
+        (is_constructor, is_constructor || is_generator, generator)
+    }
 }
 
 /// Hashable key implementing ECMAScript `SameValueZero` for `Map` and `Set`.
@@ -3156,6 +3193,12 @@ impl Heap {
     pub fn bump_proto_set_version(&mut self) {
         let next = self.proto_set_version.wrapping_add(1);
         self.proto_set_version = if next == 0 { 1 } else { next };
+    }
+
+    /// Sets the `[[Prototype]]` of `obj_id`, a new object that user code cannot reach
+    /// yet. No cache depends on its prototype, so no cache is invalidated.
+    pub fn init_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
+        self.get_object_mut(obj_id).prototype = proto;
     }
 
     /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
@@ -5557,13 +5600,24 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
-        let proto = self.alloc_object();
-        // ECMA-262 10.2.5 MakeConstructor: `constructor` is not enumerable.
-        self.define_non_enumerable_prop(
-            proto,
-            self.well_known.constructor,
-            JsValue::from_func_id(func_id),
-        );
+        // The `prototype` of a generator function inherits from %GeneratorPrototype% or
+        // %AsyncGeneratorPrototype% and has no `constructor` property.
+        let proto = match self.get_closure(func_id).generator {
+            GeneratorKind::Sync => self.alloc_object_with_proto(Some(self.protos.generator_proto)),
+            GeneratorKind::Async => {
+                self.alloc_object_with_proto(Some(self.protos.async_generator_proto))
+            }
+            GeneratorKind::None => {
+                let proto = self.alloc_object();
+                // ECMA-262 10.2.5 MakeConstructor: `constructor` is not enumerable.
+                self.define_non_enumerable_prop(
+                    proto,
+                    self.well_known.constructor,
+                    JsValue::from_func_id(func_id),
+                );
+                proto
+            }
+        };
         self.get_closure_mut(func_id).prototype = Some(proto);
         proto
     }

@@ -231,6 +231,7 @@ mod tests {
                 is_arrow: false,
                 is_generator: false,
                 is_async: false,
+                is_method: false,
                 uses_arguments: false,
                 strict: false,
                 num_regs: 4,

@@ -38,6 +38,8 @@ const FUNC_HEADER_BYTES: usize = 21;
 const HAS_REST_BIT: u8 = 1;
 /// Bit of the function header byte 6 that holds `FunctionProto::strict`.
 const HAS_REST_STRICT_BIT: u8 = 2;
+/// Bit of the function header byte 6 that holds `FunctionProto::is_method`.
+const IS_METHOD_BIT: u8 = 4;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -595,7 +597,8 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
         | ((f.arity as u64) << 32)
         | (u64::from(
             if f.has_rest { HAS_REST_BIT } else { 0 }
-                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 }
+                | if f.is_method { IS_METHOD_BIT } else { 0 },
         ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
@@ -759,6 +762,7 @@ unsafe fn write_function_proto(
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
             strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
+            is_method: prefix[6] & IS_METHOD_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -3264,6 +3268,7 @@ mod tests {
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
             assert_eq!(dec.strict, orig.strict);
+            assert_eq!(dec.is_method, orig.is_method);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3284,6 +3289,7 @@ mod tests {
             is_arrow: false,
             is_generator: true,
             is_async: true,
+            is_method: true,
             uses_arguments: true,
             strict: true,
             num_regs: 16,
@@ -4734,6 +4740,7 @@ mod tests {
             is_arrow: true,
             is_generator: false,
             is_async: false,
+            is_method: false,
             uses_arguments: false,
             strict: false,
             num_regs: 4,
@@ -4756,6 +4763,7 @@ mod tests {
             is_arrow: true,
             is_generator: false,
             is_async: true,
+            is_method: false,
             uses_arguments: true,
             strict: false,
             num_regs: 0x7788,
