@@ -115,7 +115,18 @@ impl Heap {
             }
             return Ok(res);
         }
+        self.ordinary_to_primitive(invoker, val, hint)
+    }
 
+    /// Evaluates ECMAScript `OrdinaryToPrimitive` (ECMA-262 §7.1.1.1) on the
+    /// object `val`. The `default` hint calls the methods in the order of the
+    /// `number` hint.
+    pub(crate) fn ordinary_to_primitive(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+        hint: PrimitiveHint,
+    ) -> JsResult<JsValue> {
         let order = match hint {
             PrimitiveHint::String => [self.well_known.to_string, self.well_known.value_of],
             PrimitiveHint::Default | PrimitiveHint::Number => {

@@ -3570,6 +3570,16 @@ mod tests {
         let out = run_js("new Date(0).getTime();");
         assert_eq!(out, "0");
 
+        let out = run_js(
+            "const d = new Date(0); [d + 1 === d.toString() + 1, d - 1, `${d}` === d.toString(), d == d.toString()].join(',');",
+        );
+        assert_eq!(out, "true,-1,true,true");
+
+        let out = run_js(
+            "const d = new Date(0); try { d[Symbol.toPrimitive]('bad'); } catch (e) { e instanceof TypeError; }",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js("Reflect.construct(Date, [0]).getTime();");
         assert_eq!(out, "0");
 
