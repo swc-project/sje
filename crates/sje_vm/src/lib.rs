@@ -4165,6 +4165,11 @@ mod tests {
         let out = run_js("let k = ''; for (const p in new Int8Array(1)) k += p + ';'; k");
         assert_eq!(out, "0;");
 
+        let out = run_typed_array_intrinsic(
+            "[TAP.toString === Array.prototype.toString, new Uint8Array([1, 2]).toString()].join('|')",
+        );
+        assert_eq!(out, "true|1,2");
+
         assert_eq!(run_js("new Uint8Array([1, 2]).toLocaleString()"), "1,2");
 
         assert_eq!(

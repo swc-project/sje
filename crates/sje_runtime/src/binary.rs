@@ -794,7 +794,6 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ("indexOf", 1, ta_index_of),
         ("lastIndexOf", 1, ta_last_index_of),
         ("join", 1, ta_join),
-        ("toString", 0, ta_to_string),
         ("toLocaleString", 0, ta_to_locale_string),
         ("values", 0, ta_values),
         ("keys", 0, ta_keys),
@@ -804,6 +803,17 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     let k_values = heap.intern("values");
     let ta_val_fn = heap.get_object_prop(ta_base, k_values);
     define_hidden_data(heap, ta_base, PropKey::Sym(sym_iter), ta_val_fn, true, true);
+    // ECMA-262 23.2.3.35: `%TypedArray%.prototype.toString` is `Array.prototype.toString`.
+    let k_to_string = heap.intern("toString");
+    let array_to_string = heap.get_object_prop(heap.protos.array_proto, k_to_string);
+    define_hidden_data(
+        heap,
+        ta_base,
+        PropKey::Str(k_to_string),
+        array_to_string,
+        true,
+        true,
+    );
     define_getters(
         heap,
         ta_base,
@@ -3507,15 +3517,6 @@ fn ta_to_locale_string(
         out.push_str(h.get_str(sid));
     }
     Ok(JsValue::from_str_id(h.alloc_string(out)))
-}
-
-fn ta_to_string(
-    h: &mut Heap,
-    inv: &mut dyn JsInvoker,
-    t: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    ta_join(h, inv, t, &[])
 }
 
 fn ta_values(h: &mut Heap, _: &mut dyn JsInvoker, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
