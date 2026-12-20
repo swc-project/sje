@@ -1356,6 +1356,34 @@ mod tests {
     }
 
     #[test]
+    fn hoisted_closure_bindings() {
+        let result = run_js(
+            "const x = 1; function outer() { function inner() { return x } const x = 42; return inner() } outer()",
+        );
+        assert_eq!(result, "42");
+
+        let result = run_js(
+            "function outer() { function inner() { return x } let x = 1; x = 42; return inner() } outer()",
+        );
+        assert_eq!(result, "42");
+
+        let result = run_js_err_name(
+            "const x = 1; function outer() { function inner() { return x } return inner(); let x = 42 } outer()",
+        );
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js_err_name(
+            "function outer() { return inner(); let x; function inner() { return x } } outer()",
+        );
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js(
+            "function outer() { function inner() { return x } let x; return inner() } outer()",
+        );
+        assert_eq!(result, "undefined");
+    }
+
+    #[test]
     fn block_function_declarations() {
         let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
         assert_eq!(out, "function");

@@ -994,6 +994,7 @@ struct LocalBinding<'a> {
     storage: VarStorage,
     scope_depth: u32,
     is_const: bool,
+    check_initialization: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1329,6 +1330,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             VarStorage::LocalReg(reg)
         };
         self.locals.push(LocalBinding {
+            check_initialization: false,
             name,
             storage,
             scope_depth: self.scope_depth,
@@ -1365,6 +1367,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             VarStorage::LocalReg(reg)
         };
         self.locals.push(LocalBinding {
+            check_initialization: false,
             name,
             storage,
             scope_depth: self.scope_depth,
@@ -2536,6 +2539,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    fn needs_initialization_check(&self, name: &str) -> bool {
+        self.fn_stack
+            .iter()
+            .rev()
+            .find_map(|fb| {
+                fb.locals
+                    .iter()
+                    .rev()
+                    .find(|b| b.name == name)
+                    .map(|b| b.check_initialization)
+            })
+            .unwrap_or(false)
+    }
+
     fn emit_load_var(&mut self, dst: u16, name: &'a str) {
         let with_limit = self.cur().inner_with_count(name);
         if with_limit > 0 {
@@ -2563,6 +2580,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 limit: with_limit,
                 has_lexical,
             });
+            if has_lexical && self.needs_initialization_check(name) {
+                self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+            }
             return;
         }
         match self.resolve_variable(name) {
@@ -2573,9 +2593,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             Some(VarStorage::LocalCell(slot)) => {
                 self.cur_mut().emit(Instr::GetLocalCell { dst, slot });
+                if self.needs_initialization_check(name) {
+                    self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+                }
             }
             Some(VarStorage::Upvalue(idx)) => {
                 self.cur_mut().emit(Instr::GetUpval { dst, idx });
+                if self.needs_initialization_check(name) {
+                    self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+                }
             }
             None => {
                 if name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level {
@@ -2641,6 +2667,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
+        if !self.is_fast() && self.needs_initialization_check(name) {
+            let tmp = self.cur_mut().alloc_reg();
+            self.emit_load_lexical_var(tmp, name);
+            self.cur_mut().emit(Instr::CheckInitialized { src: tmp });
+            self.cur_mut().next_reg = tmp;
+        }
         let fn_idx = self.fn_stack.len() - 1;
         if let Some((storage, scope_depth, is_const)) =
             self.fn_stack[fn_idx].lookup_local_full(name)
@@ -3393,7 +3425,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// in the current scope before the scope's code runs, so closures created earlier in the
     /// scope (such as hoisted function declarations) resolve these names to the scope's
     /// bindings. A `using` declaration still registers its resource when it runs.
-    fn predeclare_lexical_stmt(&mut self, stmt: Stmt<B>) {
+    fn predeclare_lexical_stmt(&mut self, stmt: Stmt<B>, captured_only: bool) {
         let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
             return;
         };
@@ -3407,6 +3439,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let mut names = Vec::new();
                 self.collect_var_decl_idents(vd, &mut names);
                 for HoistedVar { name, captured, .. } in names {
+                    if captured_only && !captured {
+                        continue;
+                    }
                     self.cur_mut().declare_local_with_const(
                         Cow::Borrowed(name),
                         captured,
@@ -3418,7 +3453,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if let Some(id) = cls.id(self.ast) {
                     let name = self.ast.get_utf8(id.name(self.ast));
                     let captured = self.is_captured(id.node_id().into_raw());
-                    self.cur_mut().declare_local(Cow::Borrowed(name), captured);
+                    if !captured_only || captured {
+                        self.cur_mut().declare_local(Cow::Borrowed(name), captured);
+                    }
                 }
             }
             _ => {}
@@ -3471,7 +3508,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
         let Some((func, id)) = self.block_function_decl(stmt) else {
-            self.predeclare_lexical_stmt(stmt);
+            self.predeclare_lexical_stmt(stmt, false);
             return Ok(());
         };
         *pending -= 1;
@@ -5799,32 +5836,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     hoisted.push((f, inner_id, storage));
                 }
             }
-            // Compile each function after binding the lexical names declared before it, so its
-            // body resolves them to this function's bindings (see `instantiate_block_stmt`).
-            let mut hoisted = hoisted.into_iter();
-            let mut pending = hoisted.len();
-            for id in stmts.iter() {
-                if pending == 0 {
-                    break;
+            // A hoisted closure can capture a lexical binding declared anywhere
+            // in the body, even when it runs before the declaration.
+            if !hoisted.is_empty() {
+                let first = self.cur().locals.len();
+                for id in stmts.iter() {
+                    let stmt = self.ast.get_node_in_sub_range(id);
+                    self.predeclare_lexical_stmt(stmt, true);
                 }
-                let stmt = self.ast.get_node_in_sub_range(id);
-                if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
-                    && let DeclData::Function(f) = self.ast.decl_data(decl)
-                    && f.id(self.ast).is_some()
-                {
-                    let (f, inner_id, storage) = hoisted.next().expect("hoisted function");
-                    pending -= 1;
-                    self.compile_function_into(f, Some(inner_id), false, None)?;
-                    let tmp = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::MakeClosure {
-                        dst: tmp,
-                        proto_id: inner_id,
-                    });
-                    self.emit_store_storage(storage, tmp);
-                    self.cur_mut().next_reg = tmp;
-                } else {
-                    self.predeclare_lexical_stmt(stmt);
+                for i in first..self.cur().locals.len() {
+                    if let VarStorage::LocalCell(slot) = self.cur().locals[i].storage {
+                        self.cur_mut().locals[i].check_initialization = true;
+                        self.cur_mut().emit(Instr::UninitLexical { slot });
+                    }
                 }
+            }
+            for (f, inner_id, storage) in hoisted {
+                self.compile_function_into(f, Some(inner_id), false, None)?;
+                let tmp = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::MakeClosure {
+                    dst: tmp,
+                    proto_id: inner_id,
+                });
+                self.emit_store_storage(storage, tmp);
+                self.cur_mut().next_reg = tmp;
             }
 
             for id in stmts.iter() {
@@ -6215,6 +6250,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().captured_params.push((param_reg, slot));
                     }
                     self.cur_mut().locals.push(LocalBinding {
+                        check_initialization: false,
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
@@ -6222,6 +6258,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
+                        check_initialization: false,
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
