@@ -4205,6 +4205,10 @@ mod tests {
             run_js("function f() {} Object.getOwnPropertyDescriptor(globalThis, 'f').configurable"),
             "false"
         );
+
+        assert_eq!(run_js("var x; delete x"), "false");
+
+        assert_eq!(run_js("eval('var x = 1'); delete x"), "true");
     }
 
     #[test]

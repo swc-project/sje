@@ -418,6 +418,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
                 return false;
             }
             Instr::GetGlobalOrUndef { .. }
+            | Instr::DeleteGlobal { .. }
             | Instr::ReboxLocalCell { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
@@ -8575,6 +8576,7 @@ fn lower_function(
             Instr::GetLocalCell { .. }
             | Instr::SetLocalCell { .. }
             | Instr::GetGlobalOrUndef { .. }
+            | Instr::DeleteGlobal { .. }
             | Instr::ReboxLocalCell { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }

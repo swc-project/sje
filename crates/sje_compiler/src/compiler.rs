@@ -7132,7 +7132,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 key: key_reg,
                             });
                             self.cur_mut().next_reg = save;
+                        } else if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
+                        {
+                            let name = self.ast.get_utf8(ident.name(self.ast));
+                            if self.cur().inner_with_count(name) > 0 {
+                                self.cur_mut().emit(Instr::LoadTrue { dst });
+                            } else if self.resolve_variable(name).is_some()
+                                || self.imported_bindings.contains_key(name)
+                                || (name == "arguments"
+                                    && !self.cur().is_arrow
+                                    && !self.cur().is_top_level)
+                            {
+                                // A declarative binding cannot be deleted.
+                                self.cur_mut().emit(Instr::LoadFalse { dst });
+                            } else {
+                                let name = self.intern_str(name);
+                                self.cur_mut().emit(Instr::DeleteGlobal { dst, name });
+                            }
                         } else {
+                            self.compile_expr_into(arg, dst)?;
                             self.cur_mut().emit(Instr::LoadTrue { dst });
                         }
                         Ok(())

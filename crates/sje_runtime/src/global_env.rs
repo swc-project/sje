@@ -184,6 +184,31 @@ impl Heap {
         self.set_prop_key_invoker(invoker, global, PropKey::Str(key), value)
     }
 
+    /// Deletes the global binding `key` (ECMA-262 DeleteBinding of the global environment)
+    /// and returns whether the binding no longer exists.
+    pub fn delete_global_binding(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        key: StrId,
+    ) -> JsResult<bool> {
+        if self.function_eval_vars.remove(&key).is_some() {
+            self.bump_globals_version();
+            return Ok(true);
+        }
+        if self.global_lexicals.contains_key(&key) {
+            return Ok(false);
+        }
+        let global = self.global_obj;
+        if !self.has_own_object_prop(global, key) {
+            return Ok(true);
+        }
+        self.delete_element_invoker(
+            invoker,
+            JsValue::from_obj_id(global),
+            JsValue::from_str_id(key),
+        )
+    }
+
     /// ECMA-262 CanDeclareGlobalVar.
     fn can_declare_global_var(&self, key: StrId) -> bool {
         let global = self.global_obj;

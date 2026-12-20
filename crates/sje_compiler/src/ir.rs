@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121` and `180`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `180..=181`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -126,6 +126,12 @@ pub enum Instr {
     DeclareGlobals {
         decls: u32,
     } = 180,
+    /// `delete name` for an identifier that resolves to the global environment: deletes the
+    /// own property `name` of the global object and writes the result to `dst`.
+    DeleteGlobal {
+        dst: u16,
+        name: u32,
+    } = 181,
     GetUpval {
         dst: u16,
         idx: u16,

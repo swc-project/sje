@@ -5308,6 +5308,12 @@ impl Vm {
                 self.declare_globals(heap, decls)?;
                 Ok(None)
             }
+            Instr::DeleteGlobal { dst, name } => {
+                let key = self.prepared.str_ids[name as usize];
+                let deleted = heap.delete_global_binding(self, key)?;
+                self.regs[base + dst as usize] = JsValue::from_bool(deleted);
+                Ok(None)
+            }
             Instr::CallSpread {
                 dst,
                 callee,
@@ -5873,6 +5879,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
+        | Instr::DeleteGlobal { name, .. }
         | Instr::GetWithVar { name, .. }
         | Instr::SetWithVar { name, .. } => *name += str_off,
         Instr::GetProp { key, .. }

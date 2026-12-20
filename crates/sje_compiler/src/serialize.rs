@@ -719,7 +719,7 @@ const OPCODE_COUNT: usize = 122;
 /// First wire opcode of the high range. Opcodes `OPCODE_COUNT..HIGH_OPCODE_BASE` are unassigned.
 const HIGH_OPCODE_BASE: usize = 180;
 /// Number of wire opcodes in the high range, which starts at `HIGH_OPCODE_BASE`.
-const HIGH_OPCODE_COUNT: usize = 1;
+const HIGH_OPCODE_COUNT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -745,7 +745,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` and `180` dispatch into a single dense jump table pointing directly at
+/// entire `0..=121` and `180..=181` dispatch into a single dense jump table pointing directly at
 /// the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -778,7 +778,7 @@ macro_rules! dispatch_op_shape {
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 => $u16x3,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
             66 | 69 | 70 | 117 => $u16x4,
@@ -827,7 +827,7 @@ macro_rules! dispatch_le_decode_shape {
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
@@ -1258,6 +1258,7 @@ const _: () = {
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
+            Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
             Instr::DirectEval { .. } => check_rare(instr, 119),
             Instr::GetIterator { .. } => check_rare(instr, 98),
@@ -1690,7 +1691,10 @@ const _: () = {
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
-    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [Instr::DeclareGlobals { decls: 0 }];
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [
+        Instr::DeclareGlobals { decls: 0 },
+        Instr::DeleteGlobal { dst: 0, name: 0 },
+    ];
 
     let mut i = 0;
     while i < OPCODE_COUNT {
@@ -3451,6 +3455,7 @@ mod tests {
             },
             Instr::ThrowTypeError { msg: 808 },
             Instr::DeclareGlobals { decls: 809 },
+            Instr::DeleteGlobal { dst: 1, name: 810 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
