@@ -857,6 +857,11 @@ mod tests {
         assert_eq!(out, "2,length|name|prototype");
 
         let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f.prototype, 'constructor'); [d.value === f, d.writable, d.enumerable, d.configurable, Object.keys(f.prototype).length].join(',');",
+        );
+        assert_eq!(out, "true,true,false,true,0");
+
+        let out = run_js(
             "function F() {}\nF.prototype = 1; [F.prototype, Object.getOwnPropertyDescriptor(F, 'prototype').value].join(',');",
         );
         assert_eq!(out, "1,1");
@@ -1650,6 +1655,108 @@ mod tests {
 
         let result = run_js_err_name("Symbol() < 2");
         assert_eq!(result, "TypeError");
+    }
+
+    #[test]
+    fn for_in_enumeration() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out = keys(
+            "function F() { this.a = 1; } F.prototype.b = 2; for (const k in new F()) ks.push(k);",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = keys(
+            "const o = Object.create({ a: 1, b: 2 }); Object.defineProperty(o, 'a', { value: 3 }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "b");
+
+        let out =
+            keys("const o = Object.create({ a: 1 }); o.a = 2; for (const k in o) ks.push(k);");
+        assert_eq!(out, "a");
+
+        let out = keys("const o = { b: 1 }; o[1] = 1; o[0] = 1; for (const k in o) ks.push(k);");
+        assert_eq!(out, "0,1,b");
+
+        let out = keys(
+            "const o = Object.create({ [Symbol()]: 1, s: 1 }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "s");
+
+        let out = keys("const a = [1, 2]; a.x = 1; for (const k in a) ks.push(k);");
+        assert_eq!(out, "0,1,x");
+
+        let out = keys(
+            "Array.prototype.x = 1; for (const k in [1]) ks.push(k); delete Array.prototype.x;",
+        );
+        assert_eq!(out, "0,x");
+
+        let out = keys("for (const k in 'ab') ks.push(k);");
+        assert_eq!(out, "0,1");
+
+        let out = keys("function f() {} f.x = 1; for (const k in f) ks.push(k);");
+        assert_eq!(out, "x");
+
+        let out = keys(
+            "const p = new Proxy({ a: 1 }, { ownKeys: () => ['a', 'b'], getOwnPropertyDescriptor: (t, k) => ({ value: 1, enumerable: k === 'b', configurable: true }) }); for (const k in Object.create(p)) ks.push(k);",
+        );
+        assert_eq!(out, "b");
+
+        let out = keys("for (const k in null) ks.push(k); for (const k in 1) ks.push(k);");
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn for_in_deleted_properties() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out =
+            keys("const o = { a: 1, b: 2, c: 3 }; for (const k in o) { delete o.b; ks.push(k); }");
+        assert_eq!(out, "a,c");
+
+        let out = keys(
+            "const o = Object.create({ b: 1 }); o.a = 1; for (const k in o) { delete Object.getPrototypeOf(o).b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const o = Object.create({ a: 1 }); o.a = 2; for (const k in o) { delete o.a; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys("const a = [1, 2, 3]; for (const k in a) { a.length = 1; ks.push(k); }");
+        assert_eq!(out, "0");
+
+        let out = keys("const a = [1, 2]; a.x = 1; for (const k in a) { delete a.x; ks.push(k); }");
+        assert_eq!(out, "0,1");
+
+        let out = keys("const o = { a: 1, b: 2 }; for (const k in o) { o.c = 3; ks.push(k); }");
+        assert_eq!(out, "a,b");
+
+        let out = keys(
+            "const t = { a: 1, b: 2 }; for (const k in new Proxy(t, {})) { delete t.b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const p = new Proxy({ a: 1, b: 2 }, { getOwnPropertyDescriptor(t, k) { ks.push('gopd:' + k); return Reflect.getOwnPropertyDescriptor(t, k); } }); for (const k in p) { ks.push(k); break; }",
+        );
+        assert_eq!(out, "gopd:a,a");
+
+        let out = keys(
+            "const p = new Proxy({}, { ownKeys: () => ['a', 'b'], getOwnPropertyDescriptor: (t, k) => k === 'a' ? undefined : { value: 1, enumerable: false, configurable: true } }); for (const k in p) ks.push(k);",
+        );
+        assert_eq!(out, "");
+
+        let out = keys(
+            "function f() {} Object.setPrototypeOf(f, new Proxy({ a: 1 }, { getOwnPropertyDescriptor: () => ({ value: 1, enumerable: false, configurable: true }) })); for (const k in f) ks.push(k);",
+        );
+        assert_eq!(out, "");
+
+        let out = keys(
+            "const t = { a: 1, b: 2 }; function f() {} Object.setPrototypeOf(f, new Proxy(t, {})); for (const k in f) { delete t.b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
     }
 
     #[test]
@@ -5776,6 +5883,30 @@ mod tests {
             "const m = Map.groupBy([1, 2, 3, 4], x => x % 2); const v1 = m.getOrInsert(9, 'def'); const v2 = m.getOrInsertComputed(10, k => k * 3); [m.get(0).join(','), v1, v2].join('|');",
         );
         assert_eq!(out, "2,4|def|30");
+
+        let out = run_js(
+            "const m = new Map(); const k = m.getOrInsertComputed(-0, k => Object.is(k, -0)); [k, Object.is([...m.keys()][0], -0), m.getOrInsert(-0, 1)].join();",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js(
+            "const w = new WeakMap(); const k = {}; [w.getOrInsert(k, 1), w.getOrInsert(k, 2), w.get(k)].join();",
+        );
+        assert_eq!(out, "1,1,1");
+
+        let out = run_js(
+            "const w = new WeakMap(); const k = {}; [w.getOrInsertComputed(k, () => { w.set(k, 'inner'); return 'outer'; }), w.get(k), w.getOrInsertComputed(k, () => 'unused')].join();",
+        );
+        assert_eq!(out, "outer,outer,outer");
+
+        let out = run_js_err_name("new WeakMap().getOrInsert(1, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new WeakMap().getOrInsertComputed({}, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("WeakMap.prototype.getOrInsert.call(new Map(), {}, 1);");
+        assert_eq!(out, "TypeError");
 
         let out = run_js(
             "const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); [[...a.union(b)].join(','), [...a.intersection(b)].join(','), [...a.difference(b)].join(','), [...a.symmetricDifference(b)].join(','), new Set([1, 2]).isSubsetOf(a), a.isSupersetOf(new Set([2, 3])), a.isDisjointFrom(new Set([5, 6]))].join('|');",

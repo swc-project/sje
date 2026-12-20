@@ -25,7 +25,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId as ClFuncId, Linkage, Module, ModuleReloc};
 use sje_compiler::{CompiledModule, ConstValue, FunctionProto, Instr};
 use sje_runtime::{
-    FastArrayView, FastObjectView, NativeRootFrame, ShapeIc, UpvalueCell, UpvalueId,
+    FOR_IN_DENSE_ARRAY, FastArrayView, FastObjectView, NativeRootFrame, ShapeIc, UpvalueCell,
+    UpvalueId,
 };
 use sje_value::{
     ARRAY_TAG, BIGINT_TAG, CANONICAL_NAN_BITS, ERROR_TAG, FUNCTION_TAG, INT_TAG, JsValue, MAP_TAG,
@@ -137,6 +138,9 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::ToPropKey { .. }
             | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
+            | Instr::ObjectKeys { .. }
+            // The check of a key that a `Proxy` can own runs its traps.
+            | Instr::ForInHas { .. }
             // A global binding can be an accessor property of the global object.
             | Instr::GetGlobal { .. }
             | Instr::SetGlobal { .. }
@@ -1984,7 +1988,8 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::Gt { dst, .. }
         | Instr::Ge { dst, .. }
         | Instr::In { dst, .. }
-        | Instr::InstanceOf { dst, .. } => set(state, dst, KnownVal::OtherPrim),
+        | Instr::InstanceOf { dst, .. }
+        | Instr::ForInHas { state: dst, .. } => set(state, dst, KnownVal::OtherPrim),
         Instr::SetGlobal { .. }
         | Instr::SetUpval { .. }
         | Instr::Jump { .. }
@@ -2120,6 +2125,13 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
             obj: lhs,
             key: rhs,
         } => dst == reg || lhs == reg || rhs == reg,
+
+        Instr::ForInHas {
+            state,
+            obj,
+            key,
+            idx,
+        } => state == reg || obj == reg || key == reg || idx == reg,
 
         Instr::Inc { reg: r } | Instr::Dec { reg: r } => r == reg,
 
@@ -2360,6 +2372,7 @@ enum Helper {
     DefineDataProp,
     DeleteElem,
     ObjectKeys,
+    ForInHas,
     SetProto,
     DefineAccessor,
     ToPropKey,
@@ -2383,7 +2396,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 72;
+const HELPER_COUNT: usize = 73;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2584,6 +2597,11 @@ impl HelperTable {
             ),
             Helper::DeleteElem => ("sje_rt_delete_elem", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::ObjectKeys => ("sje_rt_object_keys", &[ptr_ty, i64t], Some(i64t)),
+            Helper::ForInHas => (
+                "sje_rt_for_in_has",
+                &[ptr_ty, i64t, i64t, i64t, i64t],
+                Some(i64t),
+            ),
             Helper::SetProto => ("sje_rt_set_proto", &[ptr_ty, i64t, i64t], None),
             Helper::ToPropKey => ("sje_rt_to_prop_key", &[ptr_ty, i64t], Some(i64t)),
             Helper::ToElemKey => ("sje_rt_to_elem_key", &[ptr_ty, i64t, i64t], Some(i64t)),
@@ -8482,8 +8500,33 @@ fn lower_function(
             Instr::ObjectKeys { dst, obj } => {
                 let h = refs.helper(b.func, Helper::ObjectKeys)?;
                 let o = b.use_var(vars[obj as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, o]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
+            Instr::ForInHas {
+                state,
+                obj,
+                key,
+                idx,
+            } => {
+                let h = refs.helper(b.func, Helper::ForInHas)?;
+                let s = b.use_var(vars[state as usize]);
+                let o = b.use_var(vars[obj as usize]);
+                let i = b.use_var(vars[idx as usize]);
+                let next = emit_for_in_has_inline(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    ptr_ty,
+                    [s, o, i],
+                    h,
+                    &mut exc_block,
+                    |b| b.use_var(vars[key as usize]),
+                );
+                b.def_var(vars[state as usize], next);
             }
             Instr::SetProto { obj, proto: p_reg } => {
                 let h = refs.helper(b.func, Helper::SetProto)?;
@@ -9554,6 +9597,124 @@ fn next_fall_block(
     } else {
         (b.create_block(), false)
     }
+}
+
+/// Lowers `ForInHas` with inline fast paths for the two integer states that
+/// `sje_rt_for_in_has` stores: the unchanged `Heap::proto_set_version`, and
+/// `FOR_IN_DENSE_ARRAY` with an element still at `idx`. Returns the next state.
+///
+/// The helper runs the traps of a `Proxy` that can own the key, so the slow path
+/// spills GC roots and checks for an exception.
+#[allow(clippy::too_many_arguments)]
+fn emit_for_in_has_inline(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    ctx: Value,
+    ptr_ty: types::Type,
+    [state, obj, idx]: [Value; 3],
+    slow_fn: FuncRef,
+    exc_block: &mut Option<Block>,
+    key: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    let dense_blk = b.create_block();
+    let arr_blk = b.create_block();
+    let elem_blk = b.create_block();
+    let slow_blk = b.create_block();
+    let join_blk = b.create_block();
+    b.append_block_param(join_blk, types::I64);
+    b.set_cold_block(slow_blk);
+
+    // At the first key (`idx` is `0`), `state` has no value yet, and the loop starts
+    // with the state that the `ObjectKeys` helper left in `Heap::for_in_initial_state`.
+    let init_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx,
+        core::mem::offset_of!(AotContext, for_in_initial_state_ptr) as i32,
+    );
+    let init = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), init_ptr, 0);
+    let is_first = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, idx, JsValue::from_i32(0).raw_bits() as i64);
+    let state = b.ins().select(is_first, init, state);
+    let ver_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx,
+        core::mem::offset_of!(AotContext, proto_set_version_ptr) as i32,
+    );
+    let ver = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), ver_ptr, 0);
+    let boxed = b.ins().bor_imm_s(ver, INT_TAG as i64);
+    let same = b.ins().icmp(IntCC::Equal, state, boxed);
+    let fits = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, ver, i64::from(i32::MAX));
+    let current = b.ins().band(same, fits);
+    b.ins()
+        .brif(current, join_blk, &[state.into()], dense_blk, &[]);
+
+    b.switch_to_block(dense_blk);
+    let dense_bits = JsValue::from_i32(FOR_IN_DENSE_ARRAY).raw_bits() as i64;
+    let is_dense = b.ins().icmp_imm_s(IntCC::Equal, state, dense_bits);
+    let arr_idx64 = b.ins().bxor_imm_s(obj, ARRAY_TAG as i64);
+    let arr_hi = b.ins().ushr_imm_s(arr_idx64, 32);
+    let is_arr = b.ins().icmp_imm_s(IntCC::Equal, arr_hi, 0);
+    let is_int = emit_is_i32(b, idx);
+    let dense_arr = b.ins().band(is_dense, is_arr);
+    let dense_arr = b.ins().band(dense_arr, is_int);
+    b.ins().brif(dense_arr, arr_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(arr_blk);
+    let ptr_bytes = ptr_ty.bytes() as i32;
+    let view_shift = core::mem::size_of::<FastArrayView>().trailing_zeros() as i64;
+    let arr_idx = if ptr_ty == types::I64 {
+        arr_idx64
+    } else {
+        b.ins().ireduce(ptr_ty, arr_idx64)
+    };
+    let arr_off = b.ins().ishl_imm_s(arr_idx, view_shift);
+    let arrs_base = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx,
+        core::mem::offset_of!(AotContext, fast_arrays_ptr) as i32,
+    );
+    let view_ptr = b.ins().iadd(arrs_base, arr_off);
+    let data_ptr = b.ins().load(ptr_ty, MachMemFlags::trusted(), view_ptr, 0);
+    let len = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), view_ptr, ptr_bytes);
+    // The low 32 bits of `idx` as an unsigned index: a negative index is out of bounds.
+    let i32v = b.ins().ireduce(types::I32, idx);
+    let index = b.ins().uextend(ptr_ty, i32v);
+    let valid_ptr = b.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
+    let in_bounds = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    let ok = b.ins().band(valid_ptr, in_bounds);
+    b.ins().brif(ok, elem_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(elem_blk);
+    let off = b.ins().ishl_imm_s(index, 3);
+    let addr = b.ins().iadd(data_ptr, off);
+    let elem = b.ins().load(types::I64, MachMemFlags::trusted(), addr, 0);
+    let present = b
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, elem, JsValue::EMPTY.raw_bits() as i64);
+    b.ins()
+        .brif(present, join_blk, &[state.into()], slow_blk, &[]);
+
+    b.switch_to_block(slow_blk);
+    let k = key(b);
+    roots.spill(b);
+    let call = b.ins().call(slow_fn, &[ctx, state, obj, k, idx]);
+    let res = b.inst_results(call)[0];
+    emit_exc_check_or_jump(b, res, exc_block, join_blk, &[res.into()]);
+
+    b.switch_to_block(join_blk);
+    b.block_params(join_blk)[0]
 }
 
 #[inline]

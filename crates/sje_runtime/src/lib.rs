@@ -8,6 +8,7 @@ pub mod builtins_ext;
 pub mod disposable;
 pub mod error;
 pub mod exotic;
+mod for_in;
 pub mod global_env;
 pub mod heap;
 pub mod json;
@@ -34,6 +35,7 @@ pub use exotic::{
     GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
     PromiseState, PromiseStatus,
 };
+pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
