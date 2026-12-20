@@ -13,10 +13,11 @@ use swc_next_ecma_semantic::{
 
 use crate::{
     ir::{
-        CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
-        ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+        CompiledModule, ConstValue, DirectEvalContext, EvalPrivateName, ExceptionHandler,
+        FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr,
+        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
+        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
+        UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -388,6 +389,15 @@ fn compile_with_source_type(
         // `raw_ast`, and the AST is not mutated while it is borrowed.
         let raw_ast = unsafe { parsed.ast.ast() };
         let eval_super_property = eval_ctx.is_some_and(|ctx| ctx.super_property);
+        // Direct eval code can reference the private names around the call.
+        let eval_private_errors: Vec<String> = eval_ctx
+            .map(|ctx| {
+                ctx.private_names
+                    .iter()
+                    .map(|p| undeclared_private_name_message(&p.name))
+                    .collect()
+            })
+            .unwrap_or_default();
         let msgs: Vec<String> = sem_ret
             .diagnostics
             .iter()
@@ -395,6 +405,7 @@ fn compile_with_source_type(
                 !(eval_super_property
                     && d.message == SUPER_PROPERTY_NOT_ALLOWED
                     && !in_non_arrow_function(raw_ast, semantic, d.span))
+                    && !eval_private_errors.iter().any(|m| d.message == m.as_str())
             })
             .map(|d| d.message.to_string())
             .collect();
@@ -409,6 +420,9 @@ fn compile_with_source_type(
         parsed.ast.with(|ast| {
             let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
             ctx.eval_new_target = eval_new_target;
+            if let Some(eval_ctx) = eval_ctx {
+                ctx.eval_private_names = &eval_ctx.private_names;
+            }
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -425,6 +439,12 @@ const NEW_TARGET_OUTSIDE_FUNCTION: &str =
 
 /// Message of the semantic diagnostic for a super property outside methods.
 const SUPER_PROPERTY_NOT_ALLOWED: &str = "'super' property access is not allowed in this context";
+
+/// Returns the message of the semantic diagnostic for a reference to the undeclared private
+/// name `#name`.
+fn undeclared_private_name_message(name: &str) -> String {
+    format!("Private field '#{name}' must be declared in an enclosing class")
+}
 
 /// Returns whether `span` is inside a function that is not an arrow function. In direct eval
 /// code whose call site allows super properties, a super property outside such functions
@@ -1863,6 +1883,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// Whether this is direct eval code whose top level can contain `new.target`
     /// ([`DirectEvalContext::new_target`]).
     eval_new_target: bool,
+    /// Private names that direct eval code can reference
+    /// ([`DirectEvalContext::private_names`]).
+    eval_private_names: &'a [EvalPrivateName],
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1897,6 +1920,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
             eval_new_target: false,
+            eval_private_names: &[],
         }
     }
 
@@ -1945,6 +1969,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
             eval_new_target: false,
+            eval_private_names: &[],
         }
     }
 
@@ -2270,7 +2295,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
         let strict = self.has_use_strict(program.directives(self.ast));
-        let builder = self.push_builder(main_name, 0, false, false, true);
+        // Direct eval code gets the private brands of the classes around the call as its
+        // arguments.
+        let eval_brands = self
+            .eval_private_names
+            .iter()
+            .map(|p| p.brand + 1)
+            .max()
+            .unwrap_or(0);
+        let builder = self.push_builder(main_name, eval_brands, false, false, true);
         builder.strict |= strict;
         if is_module {
             builder.scope_depth = 1;
@@ -2278,6 +2311,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
+        for brand in 0..eval_brands {
+            let brand_var = format!("<eval_priv_brand:{brand}>");
+            let storage =
+                self.cur_mut()
+                    .declare_local_with_const(Cow::Owned(brand_var.clone()), true, true);
+            self.emit_store_storage(storage, brand);
+            let names = self
+                .eval_private_names
+                .iter()
+                .filter(|p| p.brand == brand)
+                .map(|p| (p.name.as_str(), p.slot_id))
+                .collect();
+            self.private_scopes.push((brand_var, names));
+        }
 
         let body_stmts = program.body(self.ast);
 
@@ -9497,24 +9544,41 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
             && self.ast.get_utf8(ident.name(self.ast)) == "eval"
         {
-            let ctx = self.direct_eval_context(ident).encode();
-            let ctx = self.intern_cow(Cow::Owned(ctx));
+            let mut eval_ctx = self.direct_eval_context(ident);
+            // The private brands of the enclosing classes follow the arguments, outermost
+            // class first (see `EvalPrivateName`).
+            let mut brand_vars = Vec::new();
+            for (brand_var, names) in &self.private_scopes {
+                let brand = brand_vars.len() as u16;
+                brand_vars.push(brand_var.clone());
+                for (&name, &slot_id) in names {
+                    eval_ctx.private_names.push(EvalPrivateName {
+                        name: name.to_owned(),
+                        brand,
+                        slot_id,
+                    });
+                }
+            }
+            let ctx = self.intern_cow(Cow::Owned(eval_ctx.encode()));
             let save = self.cur().next_reg;
             let callee_reg = self.cur_mut().alloc_reg();
             self.compile_expr_into(callee, callee_reg)?;
             let argc = args.len() as u16;
-            let args_start = self.cur_mut().alloc_regs(argc);
+            let args_start = self.cur_mut().alloc_regs(argc + brand_vars.len() as u16);
             for (i, id) in args.iter().enumerate() {
                 let arg = self.ast.get_node_in_sub_range(id);
                 if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                     self.compile_expr_into(e, args_start + i as u16)?;
                 }
             }
+            for (i, brand_var) in brand_vars.iter().enumerate() {
+                self.emit_load_lexical_var(args_start + argc + i as u16, brand_var);
+            }
             self.cur_mut().emit(Instr::DirectEval {
                 dst,
                 callee: callee_reg,
                 args_start,
-                argc,
+                argc: argc + brand_vars.len() as u16,
                 ctx,
             });
             self.cur_mut().next_reg = save;
@@ -10749,6 +10813,23 @@ mod tests {
             "({ m() { super.x; } });",
             &DirectEvalContext::default()
         ));
+
+        let private = DirectEvalContext {
+            private_names: vec![EvalPrivateName {
+                name: "m".to_owned(),
+                brand: 0,
+                slot_id: 1,
+            }],
+            ..DirectEvalContext::default()
+        };
+
+        assert!(is_err("this.#m;", &DirectEvalContext::default()));
+
+        assert!(!is_err("this.#m;", &private));
+
+        assert!(!is_err("#m in this;", &private));
+
+        assert!(is_err("this.#n;", &private));
     }
 
     #[test]

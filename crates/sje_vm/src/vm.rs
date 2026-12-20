@@ -4812,6 +4812,9 @@ impl Vm {
                 ctx,
             } => {
                 let callee_val = self.regs[base + callee as usize];
+                // `argc` counts the private brands after the arguments of the call.
+                let brands = self.direct_eval_brand_count(heap, ctx);
+                let argc = argc as usize - brands;
                 if !heap.is_intrinsic_eval(callee_val) {
                     return self
                         .dispatch_call_from_regs(
@@ -4819,7 +4822,7 @@ impl Vm {
                             callee_val,
                             JsValue::UNDEFINED,
                             base + args_start as usize,
-                            argc as usize,
+                            argc,
                             base + dst as usize,
                             None,
                         )
@@ -4830,8 +4833,12 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
+                let brands_start = base + args_start as usize + argc;
+                let brands: SmallVec<[JsValue; 2]> =
+                    SmallVec::from_slice(&self.regs[brands_start..brands_start + brands]);
                 let this_val = self.frames[frame_idx].this_val;
-                let result = self.perform_direct_eval(heap, arg, ctx, this_val, Some(frame_idx))?;
+                let result =
+                    self.perform_direct_eval(heap, arg, ctx, this_val, Some(frame_idx), &brands)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -6066,6 +6073,9 @@ impl Vm {
     /// Calls `callee` with `args` from an `Instr::DirectEval` call site whose static context
     /// is the module string `ctx` and whose `this` value is `this_val`: a direct eval when
     /// `callee` is `%eval%`, and a plain call otherwise.
+    ///
+    /// `args` ends with the private brands that the call site passes to the eval code (see
+    /// [`sje_compiler::EvalPrivateName`]).
     pub fn call_direct_eval(
         &mut self,
         heap: &mut Heap,
@@ -6074,11 +6084,19 @@ impl Vm {
         ctx: u32,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
+        let (args, brands) = args.split_at(args.len() - self.direct_eval_brand_count(heap, ctx));
         if !heap.is_intrinsic_eval(callee) {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx, this_val, None)
+        self.perform_direct_eval(heap, arg, ctx, this_val, None, brands)
+    }
+
+    /// Returns the number of private brands that an `Instr::DirectEval` call site with the
+    /// context string `ctx` passes after the arguments of the call.
+    pub fn direct_eval_brand_count(&self, heap: &Heap, ctx: u32) -> usize {
+        let encoded = heap.get_str(self.prepared.str_ids[ctx as usize]);
+        usize::from(DirectEvalContext::encoded_private_brand_count(encoded))
     }
 
     /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
@@ -6086,7 +6104,8 @@ impl Vm {
     /// `this_val` of the call site.
     ///
     /// When `caller` is the frame of the call site, the eval code also gets its `new.target`
-    /// value and the [[HomeObject]] of its function for super properties.
+    /// value and the [[HomeObject]] of its function for super properties. The eval code gets
+    /// the private brands `brands` of the classes around the call as its arguments.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
@@ -6094,6 +6113,7 @@ impl Vm {
         ctx: u32,
         this_val: JsValue,
         caller: Option<usize>,
+        brands: &[JsValue],
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
@@ -6113,7 +6133,7 @@ impl Vm {
             .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
         if home_object.is_none() && new_target.is_undefined() {
-            return self.call_proto(heap, entry_proto, None, this_val, &[], None);
+            return self.call_proto(heap, entry_proto, None, this_val, brands, None);
         }
         // The eval code runs as a function with the [[HomeObject]] of the call site, so that
         // its super properties, and the arrow functions in it, use that home object.
@@ -6139,7 +6159,15 @@ impl Vm {
                 module_exports: None,
             })
         });
-        self.call_proto_with_new_target(heap, entry_proto, closure, this_val, &[], None, new_target)
+        self.call_proto_with_new_target(
+            heap,
+            entry_proto,
+            closure,
+            this_val,
+            brands,
+            None,
+            new_target,
+        )
     }
 }
 

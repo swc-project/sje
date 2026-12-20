@@ -861,12 +861,48 @@ pub struct DirectEvalContext {
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
     pub lexical_names: Vec<String>,
+    /// Private names in the PrivateEnvironment of the call, outermost class first. The eval
+    /// code can reference them.
+    pub private_names: Vec<EvalPrivateName>,
+}
+
+/// A private name that direct eval code can reference (see
+/// [`DirectEvalContext::private_names`]).
+///
+/// The call site passes the private brand of each enclosing class that declares private
+/// names as an extra argument after the arguments of the call, outermost class first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalPrivateName {
+    /// The name without `#`.
+    pub name: String,
+    /// Index of the private brand of the class that declares the name among the extra
+    /// arguments.
+    pub brand: u16,
+    /// Slot ID of the name within that class (`Instr::GetPrivate::slot_id`).
+    pub slot_id: u32,
 }
 
 impl DirectEvalContext {
     const STRICT: u8 = 1;
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
     const NEW_TARGET: u8 = 4;
+
+    /// Returns the number of private brands that the call site passes after the arguments of
+    /// the call.
+    pub fn private_brand_count(&self) -> u16 {
+        self.private_names
+            .iter()
+            .map(|p| p.brand + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns [`Self::private_brand_count`] of the context encoded as `encoded`, without
+    /// decoding the names.
+    pub fn encoded_private_brand_count(encoded: &str) -> u16 {
+        let head = encoded.split(' ').next().unwrap_or("");
+        head.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -881,10 +917,17 @@ impl DirectEvalContext {
             flags |= Self::NEW_TARGET;
         }
         let mut out = String::from(char::from(b'0' + flags));
+        let brands = self.private_brand_count();
+        if brands > 0 {
+            out.push_str(&brands.to_string());
+        }
         for name in &self.lexical_names {
             // An identifier never contains a space.
             out.push(' ');
             out.push_str(name);
+        }
+        for p in &self.private_names {
+            out.push_str(&format!(" #{}:{}:{}", p.name, p.brand, p.slot_id));
         }
         out
     }
@@ -896,12 +939,32 @@ impl DirectEvalContext {
             .next()
             .and_then(|f| f.bytes().next())
             .map_or(0, |b| b.wrapping_sub(b'0'));
+        let mut lexical_names = Vec::new();
+        let mut private_names = Vec::new();
+        for part in parts {
+            if let Some(private) = part.strip_prefix('#') {
+                let mut fields = private.split(':');
+                let (Some(name), Some(brand), Some(slot_id)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                private_names.push(EvalPrivateName {
+                    name: name.to_owned(),
+                    brand: brand.parse().unwrap_or(0),
+                    slot_id: slot_id.parse().unwrap_or(0),
+                });
+            } else {
+                lexical_names.push(part.to_owned());
+            }
+        }
         Self {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
             new_target: flags & Self::NEW_TARGET != 0,
             super_property: false,
-            lexical_names: parts.map(str::to_owned).collect(),
+            lexical_names,
+            private_names,
         }
     }
 }

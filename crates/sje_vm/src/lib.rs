@@ -5737,6 +5737,38 @@ mod tests {
 
         let out = run_js_err_name("({ m() { eval('(function () { super.x; })'); } }).m();");
         assert_eq!(out, "SyntaxError");
+
+        let out = run_js("class C { #m = 1; get() { return eval('this.#m'); } }\nnew C().get();");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("class C { #m() { return 2; } v = eval('() => this.#m()')(); }\nnew C().v;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "class C { static #s = 3; static get() { return eval(\"eval('#s in C')\"); } }\nC.get();",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var a; class A { #a = 4; m() { a = this; class B { #b = 5; f() { return eval('a.#a + this.#b'); } } return new B().f(); } }\nnew A().m();",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js_err_name(
+            "class C { #m = 1; get() { return eval('this.#m'); } }\nclass D { #m = 1; }\nC.prototype.get.call(new D());",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class C { #m = 1; get() { return eval('this.#n'); } }\nnew C().get();",
+        );
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js(
+            "let n = 0; const e = eval; function setEval(f) { eval = f; }\nclass C { #m = 1; run() { setEval(function () { n = arguments.length; }); eval('a', 'b'); setEval(e); return n; } }\nnew C().run();",
+        );
+        assert_eq!(out, "2");
     }
 
     fn run_esm_with_gc(
