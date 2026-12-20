@@ -1312,7 +1312,7 @@ impl Heap {
                 }
                 return Ok(out);
             }
-            self.ordinary_own_keys(target)
+            self.own_property_keys_val(invoker, target)
         })();
         self.truncate_temp_roots(root_mark);
         res

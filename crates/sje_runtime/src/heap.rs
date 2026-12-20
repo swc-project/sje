@@ -5084,6 +5084,14 @@ impl Heap {
     /// Returns own enumerable string keys of `obj_id` in insertion order.
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
+        if self.is_deferred_module_namespace(obj_id) {
+            // A deferred namespace lists the export `then` as a key, but has no property
+            // for it.
+            return all
+                .into_iter()
+                .filter(|&k| self.is_module_export(obj_id, k))
+                .collect();
+        }
         let Some(attrs) = self.get_object(obj_id).attrs() else {
             return all;
         };

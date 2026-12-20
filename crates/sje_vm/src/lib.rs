@@ -7080,6 +7080,18 @@ mod tests {
         assert_eq!(out, "true,d");
 
         let out = run_esm(
+            "import defer * as ns from './d.mjs'; export default Object.keys(ns).join();",
+            &[d],
+        );
+        assert_eq!(out, "x");
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; Reflect.ownKeys(new Proxy(ns, {})); export default globalThis.log;",
+            &[d],
+        );
+        assert_eq!(out, "d");
+
+        let out = run_esm(
             "import defer * as a from './d.mjs'; import defer * as b from './d.mjs'; import * as c from './d.mjs'; export default [a === b, a === c].join();",
             &[d],
         );
