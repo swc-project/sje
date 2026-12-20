@@ -1318,6 +1318,9 @@ impl Heap {
         res
     }
 
+    /// Returns the own property keys of the non-`Proxy` value `target`, without the
+    /// evaluation of a deferred namespace object. Use [`Heap::own_property_keys_val`] for
+    /// `[[OwnPropertyKeys]]` of a value from JavaScript code.
     pub fn ordinary_own_keys(&mut self, target: JsValue) -> JsResult<Vec<PropKey>> {
         let mut keys = Vec::new();
         if let Some(oid) = target.as_obj_id() {
@@ -1877,7 +1880,10 @@ impl Heap {
             && desc.value.is_none_or(|v| self.same_value(v, current))
     }
 
-    /// Runs `[[OwnPropertyKeys]]` on the object `target`.
+    /// Runs `[[OwnPropertyKeys]]` on the object `target`: the `ownKeys` trap of a
+    /// `Proxy`, and the evaluation of the module of a deferred namespace object. Callers
+    /// that list the keys of a value from JavaScript code use it, so that no caller skips
+    /// these steps.
     pub(crate) fn own_property_keys_val(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -3329,14 +3335,7 @@ fn reflect_own_keys(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "ownKeys")?;
-    let keys = if let Some(oid) = target.as_obj_id()
-        && heap.is_proxy_obj(oid)
-    {
-        heap.proxy_own_keys(invoker, oid)?
-    } else {
-        heap.module_namespace_evaluate_val(invoker, target, None)?;
-        heap.ordinary_own_keys(target)?
-    };
+    let keys = heap.own_property_keys_val(invoker, target)?;
     let vals: Vec<JsValue> = keys
         .into_iter()
         .map(|k| match k {

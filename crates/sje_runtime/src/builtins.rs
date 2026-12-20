@@ -3028,13 +3028,7 @@ fn object_define_properties(
     heap.push_temp_root(props);
     let result = (|| -> JsResult<()> {
         let props_proxy = props.as_obj_id().filter(|&oid| heap.is_proxy_obj(oid));
-        let keys = match props_proxy {
-            Some(oid) => heap.proxy_own_keys(invoker, oid)?,
-            None => {
-                heap.module_namespace_evaluate_val(invoker, props, None)?;
-                heap.ordinary_own_keys(props)?
-            }
-        };
+        let keys = heap.own_property_keys_val(invoker, props)?;
         let mut descriptors = Vec::with_capacity(keys.len());
         for pkey in keys {
             let enumerable = match props_proxy {

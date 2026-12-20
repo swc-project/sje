@@ -134,14 +134,7 @@ fn zip_keyed_with_roots(
     options: JsValue,
 ) -> JsResult<JsValue> {
     let (mode, padding_option) = read_zip_options(heap, invoker, options)?;
-    let all_keys = if let Some(oid) = iterables.as_obj_id()
-        && heap.is_proxy_obj(oid)
-    {
-        heap.proxy_own_keys(invoker, oid)?
-    } else {
-        heap.module_namespace_evaluate_val(invoker, iterables, None)?;
-        heap.ordinary_own_keys(iterables)?
-    };
+    let all_keys = heap.own_property_keys_val(invoker, iterables)?;
     for &key in &all_keys {
         heap.push_gc_root(key_value(key));
     }

@@ -3146,6 +3146,7 @@ fn internalize_json_property(
                 }
                 _ => None,
             };
+            heap.module_namespace_evaluate(invoker, oid, None)?;
             let keys = heap.object_own_keys(oid);
             for &k in &keys {
                 heap.push_gc_root(JsValue::from_str_id(k));

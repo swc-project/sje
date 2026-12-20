@@ -7098,6 +7098,12 @@ mod tests {
         assert_eq!(out, "e");
 
         let out = run_esm(
+            "import defer * as ns from './e.mjs'; Object.create(null, ns); export default globalThis.log;",
+            &[("e.mjs", "globalThis.log = 'e';")],
+        );
+        assert_eq!(out, "e");
+
+        let out = run_esm(
             "import defer * as ns from './d.mjs'; Reflect.ownKeys(new Proxy(ns, {})); export default globalThis.log;",
             &[d],
         );

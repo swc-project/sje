@@ -1495,8 +1495,7 @@ impl Heap {
                     .map(|i| PropKey::Str(self.intern(&i.to_string())))
                     .collect()
             } else {
-                self.module_namespace_evaluate_val(invoker, src_val, None)?;
-                self.ordinary_own_keys(src_val)?
+                self.own_property_keys_val(invoker, src_val)?
             };
             for &key in &keys {
                 self.push_temp_root(match key {
