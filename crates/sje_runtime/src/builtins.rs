@@ -393,7 +393,7 @@ fn install_object(heap: &mut Heap) {
             ("values", 1, object_values),
             ("entries", 1, object_entries),
             ("assign", 2, object_assign),
-            ("create", 1, object_create),
+            ("create", 2, object_create),
             ("fromEntries", 1, object_from_entries),
             ("hasOwn", 2, object_has_own),
             ("defineProperty", 3, object_define_property),

@@ -8211,6 +8211,9 @@ mod tests {
         );
         assert_eq!(out, "true");
 
+        let out = run_js("Object.create.length;");
+        assert_eq!(out, "2");
+
         let out = run_js(
             "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
         );
