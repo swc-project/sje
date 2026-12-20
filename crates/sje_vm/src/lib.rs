@@ -8194,6 +8194,12 @@ mod tests {
         let out = run_js_err_name("Object.getOwnPropertyNames(null);");
         assert_eq!(out, "TypeError");
 
+        let out = run_js("JSON.stringify({ ...new Proxy({ a: 1 }, {}) });");
+        assert_eq!(out, "{\"a\":1}");
+
+        let out = run_js("JSON.stringify({ ...[1, 2] });");
+        assert_eq!(out, "{\"0\":1,\"1\":2}");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );

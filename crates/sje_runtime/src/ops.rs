@@ -1425,8 +1425,9 @@ impl Heap {
         dst_oid: ObjId,
         src_val: JsValue,
     ) -> JsResult<()> {
-        let Some(src_oid) = src_val.as_obj_id() else {
-            return Ok(());
+        let Some(src_oid) = src_val.as_obj_id().filter(|&oid| !self.is_proxy_obj(oid)) else {
+            // Proxies, arrays, functions, and strings take the generic path.
+            return self.copy_data_properties_excluding(invoker, dst_oid, src_val, &[]);
         };
         self.module_namespace_evaluate(invoker, src_oid, None)?;
         let keys = self.object_own_all_keys_mut(src_oid);
@@ -1466,9 +1467,9 @@ impl Heap {
     /// `dst_oid` per ECMA-262 `CopyDataProperties(dst, src, excluded)`, skipping the
     /// keys in `excluded`.
     ///
-    /// This creates the rest object of an object destructuring pattern. Unlike
-    /// [`Heap::copy_data_properties`], it also reads proxies, arrays, functions, and
-    /// strings, and it never reads an excluded property.
+    /// This creates the rest object of an object destructuring pattern, and it never
+    /// reads an excluded property. It also reads proxies, arrays, functions, and
+    /// strings.
     pub fn copy_data_properties_excluding(
         &mut self,
         invoker: &mut dyn JsInvoker,
