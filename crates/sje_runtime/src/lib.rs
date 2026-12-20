@@ -45,7 +45,7 @@ pub use heap::{
     PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
-pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
+pub use module_namespace::{DeferredNamespace, ModuleBinding, ModuleNamespaceState};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
@@ -1542,6 +1542,45 @@ mod tests {
     }
 
     #[test]
+    fn regexp_class_ranges_with_class_escapes() {
+        assert_eq!(regexp_match_end(r"[--\d]+", "", "-0-"), 3);
+
+        assert_eq!(regexp_match_end(r"[%-\d]+", "", "%1-"), 3);
+
+        assert_eq!(regexp_match_end(r"[\d-%]+", "", "1%-"), 3);
+
+        assert!(regexp_rejects(r"[\d-a]", "u"));
+
+        assert!(regexp_rejects(r"[a-\d]", "u"));
+    }
+
+    #[test]
+    fn regexp_unicode_mode_backreferences() {
+        assert!(regexp_rejects(r"\2", "u"));
+
+        assert!(regexp_rejects(r"(a)\2", "v"));
+
+        assert!(regexp_matches(r"^(a)\1$", "u", "aa"));
+
+        assert!(regexp_matches(r"^\1(a)$", "u", "a"));
+
+        assert!(regexp_matches(r"^\2$", "", "\u{2}"));
+    }
+
+    #[test]
+    fn regexp_duplicate_named_groups() {
+        assert!(regexp_rejects(r"(?<x>a)(?<x>b)", ""));
+
+        assert!(regexp_rejects(r"((?<x>a)|(?<x>b))(?<x>c)", ""));
+
+        assert!(regexp_rejects(r"(?<x>(?<x>a)|b)|c", ""));
+
+        assert!(regexp_matches(r"^(?<x>a)|(?<x>b)$", "", "b"));
+
+        assert!(regexp_matches(r"^(?:(?<x>a)|(?<x>b))|(?<x>c)$", "", "c"));
+    }
+
+    #[test]
     fn regexp_original_builtins_survive_gc() {
         let mut heap = Heap::new();
         let k_ctor = heap.well_known.constructor;
@@ -1742,6 +1781,17 @@ mod tests {
         .unwrap();
         assert_eq!(match_index(&mut reuse_heap, r1_gu), 2);
 
+        // The legacy static properties of `RegExp` keep the input of the last
+        // match alive, so match another string before the collection.
+        let re_plain = reuse_heap.alloc_regexp("b", "").unwrap();
+        let other = reuse_heap.alloc_string("b".to_owned());
+        regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_plain),
+            &[JsValue::from_str_id(other)],
+        )
+        .unwrap();
         let k_last = reuse_heap.intern("lastIndex");
         reuse_heap.set_object_prop(re_g, k_last, JsValue::from_i32(0));
         reuse_heap.set_object_prop(re_gu, k_last, JsValue::from_i32(0));

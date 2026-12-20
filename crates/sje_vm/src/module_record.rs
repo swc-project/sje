@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use sje_compiler::{CompiledModule, MODULE_NAME_ALL};
+use sje_compiler::{CompiledModule, MODULE_NAME_ALL, MODULE_NAME_DEFERRED};
 use sje_runtime::JsError;
 
 /// Static import and export entries of one module in the module graph.
@@ -14,12 +14,31 @@ pub(crate) enum ModuleLinkRecord {
     Synthetic(Vec<String>),
 }
 
-/// Import and export entries of a Source Text Module Record. `None` as an import name means
-/// the namespace object of the requested module.
+/// The import name of an import entry or of an indirect export entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ImportName {
+    /// An export of the requested module.
+    Name(String),
+    /// The namespace object of the requested module (`import * as ns`).
+    Namespace,
+    /// The deferred namespace object of the requested module (`import defer * as ns`).
+    DeferredNamespace,
+}
+
+impl ImportName {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Name(name) => Some(name),
+            Self::Namespace | Self::DeferredNamespace => None,
+        }
+    }
+}
+
+/// Import and export entries of a Source Text Module Record.
 pub(crate) struct SourceRecord {
-    imports: Vec<(String, Option<String>)>,
+    imports: Vec<(String, ImportName)>,
     local_exports: Vec<(String, String)>,
-    indirect_exports: Vec<(String, String, Option<String>)>,
+    indirect_exports: Vec<(String, String, ImportName)>,
     star_exports: Vec<String>,
 }
 
@@ -28,7 +47,11 @@ impl SourceRecord {
     pub(crate) fn from_compiled(module: &CompiledModule) -> Self {
         let record = &module.module_record;
         let name = |idx: u32| module.strings[idx as usize].clone();
-        let opt_name = |idx: u32| (idx != MODULE_NAME_ALL).then(|| name(idx));
+        let opt_name = |idx: u32| match idx {
+            MODULE_NAME_ALL => ImportName::Namespace,
+            MODULE_NAME_DEFERRED => ImportName::DeferredNamespace,
+            idx => ImportName::Name(name(idx)),
+        };
         Self {
             imports: record
                 .imports
@@ -84,15 +107,16 @@ enum BindingName<'a> {
     /// The local binding `local`. The module stores its value under the export name
     /// `export`, which does not take part in comparisons.
     Local { local: &'a str, export: &'a str },
-    /// The namespace object of the module.
-    Namespace,
+    /// The namespace object of the module, or its deferred namespace object when
+    /// `deferred` is true.
+    Namespace { deferred: bool },
 }
 
 impl PartialEq for BindingName<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local { local: a, .. }, Self::Local { local: b, .. }) => a == b,
-            (Self::Namespace, Self::Namespace) => true,
+            (Self::Namespace { deferred: a }, Self::Namespace { deferred: b }) => a == b,
             _ => false,
         }
     }
@@ -103,8 +127,9 @@ impl PartialEq for BindingName<'_> {
 pub(crate) enum ExportTarget<'a> {
     /// The binding that the module with key `module` stores under its export name `name`.
     Local { module: &'a str, name: &'a str },
-    /// The namespace object of the module with this key.
-    Namespace(&'a str),
+    /// The namespace object of the module with key `module`, or its deferred namespace
+    /// object when `deferred` is true.
+    Namespace { module: &'a str, deferred: bool },
 }
 
 /// The module records of the module graph, keyed by module key.
@@ -140,11 +165,11 @@ impl ModuleRecords {
             check_resolution(
                 resolution,
                 request,
-                import_name.as_deref().unwrap_or(export_name),
+                import_name.name().unwrap_or(export_name),
             )?;
         }
         for (request, import_name) in &record.imports {
-            let Some(import_name) = import_name else {
+            let Some(import_name) = import_name.name() else {
                 continue;
             };
             let Some(imported) = self.imported_module(key, request) else {
@@ -206,8 +231,15 @@ impl ModuleRecords {
                     return Resolution::local(key, name);
                 };
                 return match import_name {
-                    None => Resolution::Binding(imported, BindingName::Namespace),
-                    Some(import_name) => self.resolve_export(imported, import_name, resolve_set),
+                    ImportName::Namespace => {
+                        Resolution::Binding(imported, BindingName::Namespace { deferred: false })
+                    }
+                    ImportName::DeferredNamespace => {
+                        Resolution::Binding(imported, BindingName::Namespace { deferred: true })
+                    }
+                    ImportName::Name(import_name) => {
+                        self.resolve_export(imported, import_name, resolve_set)
+                    }
                 };
             }
         }
@@ -295,7 +327,9 @@ impl ModuleRecords {
                         module,
                         name: export,
                     },
-                    BindingName::Namespace => ExportTarget::Namespace(module),
+                    BindingName::Namespace { deferred } => {
+                        ExportTarget::Namespace { module, deferred }
+                    }
                 };
                 exports.push((name, target));
             }

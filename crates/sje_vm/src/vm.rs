@@ -678,23 +678,22 @@ fn reg_window(regs_vec: &mut [JsValue], base: usize) -> &mut [JsValue; REG_WINDO
 #[inline(never)]
 fn push_simple_regs_slow(
     regs_vec: &mut Vec<JsValue>,
-    regs_top: &mut usize,
+    regs_top: usize,
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
     init_regs: usize,
-) -> usize {
-    let new_base = *regs_top;
+) -> (usize, usize) {
+    let new_base = regs_top;
     let new_top = new_base + num_regs;
     ensure_regs_len(regs_vec, new_top);
-    *regs_top = new_top;
     if copy_n > 0 {
         regs_vec.copy_within(caller_args_start..caller_args_start + copy_n, new_base);
     }
     if init_regs > copy_n {
         regs_vec[new_base + copy_n..new_base + init_regs].fill(JsValue::UNDEFINED);
     }
-    new_base
+    (new_base, new_top)
 }
 
 #[inline(always)]
@@ -737,14 +736,15 @@ fn push_simple_regs<'a>(
             (new_base, win)
         }
     } else {
-        let base = push_simple_regs_slow(
+        let (base, next_top) = push_simple_regs_slow(
             regs_vec,
-            regs_top,
+            new_base,
             caller_args_start,
             copy_n,
             num_regs,
             init_regs,
         );
+        *regs_top = next_top;
         (base, reg_window(regs_vec, base))
     }
 }
@@ -756,6 +756,8 @@ enum FrameOutcome {
 }
 
 enum InnerExit {
+    Returned(JsValue),
+    Terminated,
     CallKnown {
         dst: u8,
         args_start: u8,
@@ -846,17 +848,40 @@ fn vm_define_own_prop_fast(heap: &mut Heap, obj: JsValue, key: StrId, val: JsVal
     }
 }
 
+/// A static module dependency of a module before linking.
+struct ModuleDepSpec {
+    spec: String,
+    is_json: bool,
+    is_defer: bool,
+}
+
+/// A module request of a module: the key of the requested module, and whether the request is
+/// in the defer phase (`import defer`).
+type ModuleRequest = (String, bool);
+
 struct LinkedModule {
     key: String,
     ns: ObjId,
     init_proto: u32,
-    deps: Vec<String>,
+    deps: Vec<ModuleRequest>,
+    /// Whether the module record says that the module has a top-level `await`.
+    has_tla: bool,
 }
 
 enum ModuleEvalState {
-    Linked { imports: HashMap<String, ObjId> },
-    Instantiated { eval_fn: JsValue, deps: Vec<String> },
-    Evaluating { eval_fn: JsValue },
+    Linked {
+        imports: HashMap<String, ObjId>,
+    },
+    /// A linked module whose environment is initialized. `has_tla` is whether its body
+    /// contains a top-level `await` (ECMA-262 [[HasTLA]]).
+    Instantiated {
+        eval_fn: JsValue,
+        deps: Vec<ModuleRequest>,
+        has_tla: bool,
+    },
+    Evaluating {
+        eval_fn: JsValue,
+    },
     Evaluated,
     Failed(JsError),
 }
@@ -872,6 +897,18 @@ pub struct Vm {
     rare_frames: Vec<FrameRareData>,
     module_cache: HashMap<String, ObjId>,
     module_key_by_ns: HashMap<ObjId, String>,
+    /// The deferred namespace object of each module key that has one.
+    deferred_namespaces: HashMap<String, ObjId>,
+    /// The module requests of each instantiated module, and whether it has a top-level
+    /// `await`. It stays after the module is evaluated.
+    module_graph: HashMap<String, (Vec<ModuleRequest>, bool)>,
+    /// The keys of the modules that are evaluating, in the order that their evaluation
+    /// started.
+    evaluation_stack: Vec<String>,
+    /// For each evaluated module in a dependency cycle, the module that started the
+    /// evaluation of the cycle (ECMA-262 [[CycleRoot]]). The cycle is complete when that
+    /// module is evaluated.
+    cycle_roots: HashMap<String, String>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: MemoryLoader,
     module_loader: Box<dyn ModuleLoader>,
@@ -907,6 +944,10 @@ impl Vm {
             rare_frames: Vec::new(),
             module_cache: HashMap::new(),
             module_key_by_ns: HashMap::new(),
+            deferred_namespaces: HashMap::new(),
+            module_graph: HashMap::new(),
+            evaluation_stack: Vec::new(),
+            cycle_roots: HashMap::new(),
             module_meta: HashMap::new(),
             virtual_modules: MemoryLoader::default(),
             module_loader: Box::new(loader),
@@ -1065,16 +1106,15 @@ impl Vm {
             self.evaluate_module_by_key(heap, &key)?;
             return Ok(ns);
         }
-        let root_deps: Vec<(String, bool)> = self
+        let root_deps: Vec<ModuleDepSpec> = self
             .prepared
             .module
             .module_deps
             .iter()
-            .map(|d| {
-                (
-                    self.prepared.module.strings[d.spec as usize].clone(),
-                    d.is_json,
-                )
+            .map(|d| ModuleDepSpec {
+                spec: self.prepared.module.strings[d.spec as usize].clone(),
+                is_json: d.is_json,
+                is_defer: d.is_defer,
             })
             .collect();
         heap.check_execution()?;
@@ -1100,6 +1140,7 @@ impl Vm {
             ns,
             init_proto: 0,
             deps: dep_keys,
+            has_tla: self.prepared.module.module_record.has_top_level_await,
         });
         if let Err(err) = self.check_module_links(&linked) {
             self.rollback_modules(&newly_cached);
@@ -1144,6 +1185,8 @@ impl Vm {
         for (key, ns) in entries {
             self.module_cache.remove(key);
             self.module_key_by_ns.remove(ns);
+            self.deferred_namespaces.remove(key);
+            self.module_graph.remove(key);
             self.module_states.remove(key);
             self.module_records.remove(key);
         }
@@ -1159,8 +1202,24 @@ impl Vm {
 
     /// Sets the exports of the namespace object of each newly linked module from the
     /// resolved exports of the module graph.
-    fn init_module_namespaces(&self, heap: &mut Heap, newly_cached: &[(String, ObjId)]) {
+    fn init_module_namespaces(&mut self, heap: &mut Heap, newly_cached: &[(String, ObjId)]) {
         for (key, ns) in newly_cached {
+            // Create the deferred namespace objects that the exports name first.
+            let deferred: Vec<String> = self
+                .module_records
+                .namespace_exports(key)
+                .into_iter()
+                .filter_map(|(_, target)| match target {
+                    ExportTarget::Namespace {
+                        module,
+                        deferred: true,
+                    } => Some(module.to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for module in deferred {
+                self.deferred_namespace(heap, &module);
+            }
             let exports = self
                 .module_records
                 .namespace_exports(key)
@@ -1171,9 +1230,14 @@ impl Vm {
                             module: *self.module_cache.get(module)?,
                             name: heap.intern(name),
                         },
-                        ExportTarget::Namespace(module) => {
-                            ModuleBinding::Namespace(*self.module_cache.get(module)?)
-                        }
+                        ExportTarget::Namespace {
+                            module,
+                            deferred: false,
+                        } => ModuleBinding::Namespace(*self.module_cache.get(module)?),
+                        ExportTarget::Namespace {
+                            module,
+                            deferred: true,
+                        } => ModuleBinding::Namespace(*self.deferred_namespaces.get(module)?),
                     };
                     Some((heap.intern(name), binding))
                 })
@@ -1182,23 +1246,37 @@ impl Vm {
         }
     }
 
+    /// Returns the deferred namespace object of the module `key` (ECMA-262 GetModuleNamespace
+    /// with the phase `defer`), and creates it on the first call. Returns `None` when the
+    /// module is not loaded.
+    fn deferred_namespace(&mut self, heap: &mut Heap, key: &str) -> Option<ObjId> {
+        if let Some(&ns) = self.deferred_namespaces.get(key) {
+            return Some(ns);
+        }
+        let eager = *self.module_cache.get(key)?;
+        let ns = heap.alloc_deferred_module_namespace(eager);
+        self.deferred_namespaces.insert(key.to_owned(), ns);
+        Some(ns)
+    }
+
     fn link_module_deps(
         &mut self,
         heap: &mut Heap,
         referrer: &str,
-        deps: &[(String, bool)],
+        deps: &[ModuleDepSpec],
         linked: &mut Vec<LinkedModule>,
         newly_cached: &mut Vec<(String, ObjId)>,
-    ) -> JsResult<Vec<String>> {
+    ) -> JsResult<Vec<ModuleRequest>> {
         let mut dep_keys = Vec::with_capacity(deps.len());
         let mut imports = HashMap::with_capacity(deps.len());
         let mut requests = HashMap::with_capacity(deps.len());
-        for (spec, is_json) in deps {
-            let dep_key = self.resolve_module_key(spec, Some(referrer))?;
-            let ns = self.link_module_recursive(heap, &dep_key, *is_json, linked, newly_cached)?;
-            imports.insert(spec.clone(), ns);
-            requests.insert(spec.clone(), dep_key.clone());
-            dep_keys.push(dep_key);
+        for dep in deps {
+            let dep_key = self.resolve_module_key(&dep.spec, Some(referrer))?;
+            let ns =
+                self.link_module_recursive(heap, &dep_key, dep.is_json, linked, newly_cached)?;
+            imports.insert(dep.spec.clone(), ns);
+            requests.insert(dep.spec.clone(), dep_key.clone());
+            dep_keys.push((dep_key, dep.is_defer));
         }
         self.module_records.set_requests(referrer, requests);
         self.module_states
@@ -1256,15 +1334,20 @@ impl Vm {
                 return Ok(ns);
             }
         };
-        let deps: Vec<(String, bool)> = compiled
+        let deps: Vec<ModuleDepSpec> = compiled
             .module_deps
             .iter()
-            .map(|d| (compiled.strings[d.spec as usize].clone(), d.is_json))
+            .map(|d| ModuleDepSpec {
+                spec: compiled.strings[d.spec as usize].clone(),
+                is_json: d.is_json,
+                is_defer: d.is_defer,
+            })
             .collect();
         self.module_records.insert(
             key,
             ModuleLinkRecord::Source(SourceRecord::from_compiled(&compiled)),
         );
+        let has_tla = compiled.module_record.has_top_level_await;
         let init_proto = self.append_module(compiled, heap);
 
         let dep_keys = self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
@@ -1273,6 +1356,7 @@ impl Vm {
             ns,
             init_proto,
             deps: dep_keys,
+            has_tla,
         });
         Ok(ns)
     }
@@ -1284,18 +1368,33 @@ impl Vm {
         newly_cached: &[(String, ObjId)],
         root_key: &str,
     ) -> JsResult<()> {
-        // Phase 1b: Instantiate every newly linked module before evaluating any body.
+        self.instantiate_modules(heap, linked, newly_cached)?;
+        // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
+        self.evaluate_module_by_key(heap, root_key)
+    }
+
+    /// Phase 1b: Instantiates every newly linked module before evaluating any body.
+    fn instantiate_modules(
+        &mut self,
+        heap: &mut Heap,
+        linked: &[LinkedModule],
+        newly_cached: &[(String, ObjId)],
+    ) -> JsResult<()> {
         for m in linked {
             self.module_stack.push(m.key.clone());
             let init_res = self.call_module_proto(heap, m.init_proto, m.ns);
             self.module_stack.pop();
             match init_res {
                 Ok(eval_fn) => {
+                    let has_tla = m.has_tla || self.has_top_level_await(heap, eval_fn);
+                    self.module_graph
+                        .insert(m.key.clone(), (m.deps.clone(), has_tla));
                     self.module_states.insert(
                         m.key.clone(),
                         ModuleEvalState::Instantiated {
                             eval_fn,
                             deps: m.deps.clone(),
+                            has_tla,
                         },
                     );
                 }
@@ -1305,9 +1404,148 @@ impl Vm {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
-        self.evaluate_module_by_key(heap, root_key)
+    /// Returns whether the module body function `eval_fn` contains a top-level `await`,
+    /// including the asynchronous disposal of an `await using` declaration. A module
+    /// compiled before the module record had the top-level `await` flag needs this scan.
+    fn has_top_level_await(&self, heap: &Heap, eval_fn: JsValue) -> bool {
+        let Some(fid) = eval_fn.as_func_id() else {
+            return false;
+        };
+        let proto_id = heap.get_closure(fid).proto_id as usize;
+        self.prepared.module.functions[proto_id]
+            .code
+            .iter()
+            .any(|instr| {
+                matches!(
+                    instr,
+                    Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
+                )
+            })
+    }
+
+    /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out`, in post order,
+    /// the modules that the module `key` depends on and that a defer phase import must
+    /// evaluate first. These are the modules with a top-level `await` that are not
+    /// evaluated without an error, and the modules that are evaluating or that are in a
+    /// cycle that is evaluating. The search stops at each such module and at each module
+    /// whose cycle is evaluated.
+    fn gather_async_deps(&self, key: &str, seen: &mut Vec<String>, out: &mut Vec<String>) {
+        if seen.iter().any(|k| k == key) {
+            return;
+        }
+        seen.push(key.to_owned());
+        let Some((deps, has_tla)) = self.module_graph.get(key) else {
+            return;
+        };
+        let collect = match self.module_states.get(key) {
+            Some(ModuleEvalState::Instantiated { .. }) => *has_tla,
+            Some(ModuleEvalState::Evaluating { .. }) => true,
+            Some(ModuleEvalState::Evaluated) => !self.is_cycle_evaluated(key),
+            Some(ModuleEvalState::Failed(_)) => *has_tla,
+            Some(ModuleEvalState::Linked { .. }) | None => return,
+        };
+        if collect {
+            if !out.iter().any(|k| k == key) {
+                out.push(key.to_owned());
+            }
+            return;
+        }
+        if !matches!(
+            self.module_states.get(key),
+            Some(ModuleEvalState::Instantiated { .. })
+        ) {
+            return;
+        }
+        for (dep, _) in deps {
+            self.gather_async_deps(dep, seen, out);
+        }
+    }
+
+    /// Returns whether the evaluated module `key` is not in a cycle whose first module is
+    /// still evaluating (ECMA-262 IsModuleSCCEvaluated).
+    fn is_cycle_evaluated(&self, key: &str) -> bool {
+        self.cycle_root_chain(key).iter().all(|root| {
+            !matches!(
+                self.module_states.get(*root),
+                Some(ModuleEvalState::Evaluating { .. })
+            )
+        })
+    }
+
+    /// Returns the cycle roots of the module `key`, then the cycle roots of that root, and
+    /// so on. Overlapping cycles can record a module whose own cycle is not complete as the
+    /// root of another cycle.
+    fn cycle_root_chain(&self, key: &str) -> Vec<&str> {
+        let mut chain: Vec<&str> = Vec::new();
+        let mut cur = key;
+        while let Some(root) = self.cycle_roots.get(cur) {
+            if root == key || chain.contains(&root.as_str()) {
+                break;
+            }
+            chain.push(root);
+            cur = root;
+        }
+        chain
+    }
+
+    /// ECMA-262 ReadyForSyncExecution: returns whether the module `key` and its dependencies
+    /// can be evaluated synchronously. A module that is evaluating, or that has a top-level
+    /// `await` and is not evaluated, cannot.
+    fn ready_for_sync_execution(&self, key: &str, seen: &mut Vec<String>) -> bool {
+        if seen.iter().any(|k| k == key) {
+            return true;
+        }
+        seen.push(key.to_owned());
+        match self.module_states.get(key) {
+            Some(ModuleEvalState::Evaluating { .. }) => false,
+            // A module in a cycle is evaluating until the whole cycle is evaluated.
+            Some(ModuleEvalState::Evaluated) => self.is_cycle_evaluated(key),
+            Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
+                !*has_tla
+                    && deps
+                        .iter()
+                        .all(|(dep, _)| self.ready_for_sync_execution(dep, seen))
+            }
+            Some(ModuleEvalState::Linked { .. } | ModuleEvalState::Failed(_)) | None => true,
+        }
+    }
+
+    /// ECMA-262 EvaluateModuleSync for the module with namespace object `ns`: evaluates the
+    /// module for an access to its deferred namespace object.
+    fn evaluate_module_sync_by_ns(&mut self, heap: &mut Heap, ns: ObjId) -> JsResult<()> {
+        let Some(key) = self.module_key_by_ns.get(&ns).cloned() else {
+            return Ok(());
+        };
+        if !self.ready_for_sync_execution(&key, &mut Vec::new()) {
+            return Err(JsError::type_error(format!(
+                "Cannot evaluate the deferred module '{key}' synchronously, because it or one of its dependencies is evaluating or uses top-level await"
+            )));
+        }
+        self.evaluate_module_by_key(heap, &key)
+    }
+
+    /// Returns the modules that the module requests `deps` make evaluate, in order
+    /// (ECMA-262 InnerModuleEvaluation step 11). A request in the defer phase evaluates
+    /// only the asynchronous dependencies of the requested module.
+    fn evaluation_list(&self, deps: &[ModuleRequest]) -> Vec<String> {
+        let mut list: Vec<String> = Vec::with_capacity(deps.len());
+        for (dep, is_defer) in deps {
+            if *is_defer {
+                let mut gathered = Vec::new();
+                self.gather_async_deps(dep, &mut Vec::new(), &mut gathered);
+                for module in gathered {
+                    if !list.contains(&module) {
+                        list.push(module);
+                    }
+                }
+            } else if !list.contains(dep) {
+                list.push(dep.clone());
+            }
+        }
+        list
     }
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
@@ -1320,44 +1558,93 @@ impl Vm {
             )
             | None => return Ok(()),
             Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
-            Some(ModuleEvalState::Instantiated { eval_fn, deps }) => (*eval_fn, deps.clone()),
+            Some(ModuleEvalState::Instantiated { eval_fn, deps, .. }) => {
+                (*eval_fn, self.evaluation_list(deps))
+            }
         };
 
         // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluating { eval_fn });
+        let index = self.evaluation_stack.len();
+        self.evaluation_stack.push(key.to_owned());
+        // The lowest evaluation stack index of a module in the same cycle as `key`.
+        let mut cycle_index = index;
 
-        for dep_key in &deps {
-            if let Err(err) = self.evaluate_module_by_key(heap, dep_key) {
-                self.module_states
-                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-                return Err(err);
+        let res = (|| -> JsResult<()> {
+            for dep_key in &deps {
+                if let Some(pos) = self.evaluation_stack.iter().position(|k| k == dep_key) {
+                    cycle_index = cycle_index.min(pos);
+                    continue;
+                }
+                self.evaluate_module_by_key(heap, dep_key)?;
+                for root in self.cycle_root_chain(dep_key) {
+                    if let Some(pos) = self.evaluation_stack.iter().position(|k| k == root) {
+                        cycle_index = cycle_index.min(pos);
+                    }
+                }
             }
-        }
-
-        if let Some(fid) = eval_fn.as_func_id() {
-            let eval_proto = heap.get_closure(fid).proto_id;
-            self.module_stack.push(key.to_owned());
-            let eval_res =
-                self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
-            self.module_stack.pop();
-            if let Err(err) = eval_res {
-                self.module_states
-                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-                return Err(err);
+            if let Some(fid) = eval_fn.as_func_id() {
+                let eval_proto = heap.get_closure(fid).proto_id;
+                self.module_stack.push(key.to_owned());
+                let eval_res =
+                    self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+                self.module_stack.pop();
+                eval_res?;
             }
+            Ok(())
+        })();
+        self.evaluation_stack.truncate(index);
+        if let Err(err) = res {
+            self.module_states
+                .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+            return Err(err);
         }
-
+        if cycle_index < index {
+            self.cycle_roots
+                .insert(key.to_owned(), self.evaluation_stack[cycle_index].clone());
+        }
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluated);
         Ok(())
     }
 
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
+        let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
+        self.evaluate_module_by_key(heap, &key)?;
+        Ok(ns)
+    }
+
+    /// Loads the module that `spec` names for `import.defer()` (ECMA-262 ContinueDynamicImport
+    /// with the phase `defer`). Evaluates only the asynchronous dependencies of the module, and
+    /// returns its deferred namespace object.
+    fn load_module_deferred(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        is_json: bool,
+    ) -> JsResult<ObjId> {
+        let (key, _) = self.load_and_link_module(heap, spec, is_json)?;
+        let mut gathered = Vec::new();
+        self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
+        for module in gathered {
+            self.evaluate_module_by_key(heap, &module)?;
+        }
+        self.deferred_namespace(heap, &key)
+            .ok_or_else(|| JsError::error(format!("Unlinked module '{spec}'")))
+    }
+
+    /// Loads, links, and instantiates the module that `spec` names and its dependencies, and
+    /// returns its key and namespace object. Does not evaluate any module.
+    fn load_and_link_module(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        is_json: bool,
+    ) -> JsResult<(String, ObjId)> {
         let key = self.resolve_module_key(spec, self.current_module_key())?;
         if let Some(&ns) = self.module_cache.get(&key) {
-            self.evaluate_module_by_key(heap, &key)?;
-            return Ok(ns);
+            return Ok((key, ns));
         }
         let mut newly_cached = Vec::new();
         let mut linked = Vec::new();
@@ -1374,10 +1661,8 @@ impl Vm {
             return Err(err);
         }
         self.init_module_namespaces(heap, &newly_cached);
-        if !linked.is_empty() {
-            self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        }
-        Ok(ns)
+        self.instantiate_modules(heap, &linked, &newly_cached)?;
+        Ok((key, ns))
     }
 
     /// Loads the module that `spec` names for a source phase import, and returns the error of
@@ -2673,6 +2958,31 @@ impl Vm {
         }
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        if heap.has_execution_limits() {
+            cold_path();
+            self.run_inner_limited(heap, min_depth)
+        } else {
+            self.run_inner_unlimited(heap, min_depth)
+        }
+    }
+
+    #[inline(never)]
+    fn run_inner_unlimited(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        self.run_inner::<false>(heap, min_depth)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_inner_limited(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        self.run_inner::<true>(heap, min_depth)
+    }
+
+    #[inline(always)]
+    fn run_inner<const HAS_LIMITS: bool>(
+        &mut self,
+        heap: &mut Heap,
+        min_depth: usize,
+    ) -> JsResult<FrameOutcome> {
         'frame: loop {
             self.sync_gc_epoch(heap);
             let mut frame_idx = self.frames.len() - 1;
@@ -2681,12 +2991,12 @@ impl Vm {
                 (f.proto_id as usize, f.base as usize, f.pc as usize)
             };
 
+            let mut regs_top = self.regs_top;
             let exit = {
                 let prepared = &self.prepared;
                 let frames = &mut self.frames;
                 let rare_frames = &mut self.rare_frames;
                 let regs_vec = &mut self.regs;
-                let regs_top = &mut self.regs_top;
                 let code_slice = prepared.packed_code[proto_id].as_slice();
                 assert!(pc < code_slice.len());
                 let mut code_ptr = code_slice.as_ptr();
@@ -2694,7 +3004,10 @@ impl Vm {
                 let mut regs: &mut [JsValue; REG_WINDOW] = reg_window(regs_vec, base);
 
                 loop {
-                    heap.before_instruction()?;
+                    if HAS_LIMITS && heap.before_instruction().is_err() {
+                        cold_path();
+                        break InnerExit::Terminated;
+                    }
                     debug_assert!(pc < prepared.packed_code[proto_id].len());
                     // SAFETY: `pc < packed_code[proto_id].len()` holds on entry
                     // (asserted above), across packed jumps (`target < code.len()`),
@@ -3364,7 +3677,10 @@ impl Vm {
                         OP_ARRAY_PUSH => {
                             if let Some(aid) = regs[instr.a() as usize].as_arr_id() {
                                 let v = regs[instr.b() as usize];
-                                heap.charge_array_growth(1)?;
+                                if HAS_LIMITS && heap.charge_array_growth(1).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 heap.get_array_mut(aid).elements.push(v);
                                 heap.sync_array_view(aid);
                             }
@@ -3462,8 +3778,25 @@ impl Vm {
                                 if i < arr.elements.len() {
                                     arr.elements[i] = v;
                                 } else if arr.length_writable {
-                                    heap.resize_array_elements(aid, i + 1)?;
-                                    heap.get_array_mut(aid).elements[i] = v;
+                                    if i >= sje_runtime::heap::MAX_DENSE_ARRAY_LENGTH {
+                                        cold_path();
+                                        break InnerExit::Slow((pc - 1) as u32);
+                                    }
+                                    if HAS_LIMITS {
+                                        if heap.resize_array_elements(aid, i + 1).is_err() {
+                                            cold_path();
+                                            break InnerExit::Terminated;
+                                        }
+                                        heap.get_array_mut(aid).elements[i] = v;
+                                    } else {
+                                        if i == arr.elements.len() {
+                                            arr.elements.push(v);
+                                        } else {
+                                            arr.elements.resize(i + 1, JsValue::EMPTY);
+                                            arr.elements[i] = v;
+                                        }
+                                        heap.sync_array_view(aid);
+                                    }
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
                                 }
@@ -3490,10 +3823,13 @@ impl Vm {
                                 let d = instr.d();
                                 let num_regs = (d & 0xffff) as usize;
                                 let init_regs = (d >> 16) as usize;
-                                heap.before_push_frame(frames.len())?;
+                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
-                                    regs_top,
+                                    &mut regs_top,
                                     caller_args_start,
                                     copy_n,
                                     num_regs,
@@ -3532,10 +3868,13 @@ impl Vm {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
-                                heap.before_push_frame(frames.len())?;
+                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
-                                    regs_top,
+                                    &mut regs_top,
                                     caller_args_start,
                                     copy_n,
                                     meta.num_regs as usize,
@@ -3594,10 +3933,13 @@ impl Vm {
                                     let caller_args_start = base + instr.c() as usize;
                                     let ret_dst = (base + instr.a() as usize) as u32;
                                     let copy_n = (instr.d() as usize).min(meta.arity as usize);
-                                    heap.before_push_frame(frames.len())?;
+                                    if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                        cold_path();
+                                        break InnerExit::Terminated;
+                                    }
                                     let (new_base, new_regs) = push_simple_regs(
                                         regs_vec,
-                                        regs_top,
+                                        &mut regs_top,
                                         caller_args_start,
                                         copy_n,
                                         meta.num_regs as usize,
@@ -3681,7 +4023,7 @@ impl Vm {
                             };
                             // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
                             unsafe { frames.set_len(frame_idx) };
-                            *regs_top = finished_base as usize;
+                            regs_top = finished_base as usize;
                             if (finished_rare_idx & finished_construct_obj) != NONE_U32 {
                                 cold_path();
                                 if finished_rare_idx != NONE_U32 {
@@ -3718,7 +4060,7 @@ impl Vm {
                                 }
                             }
                             if frame_idx <= min_depth {
-                                return Ok(FrameOutcome::Returned(ret_val));
+                                break InnerExit::Returned(ret_val);
                             }
                             if finished_ret_dst != NONE_U32 {
                                 debug_assert!((finished_ret_dst as usize) < regs_vec.len());
@@ -3908,8 +4250,16 @@ impl Vm {
                     }
                 }
             };
+            self.regs_top = regs_top;
 
             match exit {
+                InnerExit::Returned(ret_val) => return Ok(FrameOutcome::Returned(ret_val)),
+                InnerExit::Terminated => {
+                    cold_path();
+                    debug_assert!(HAS_LIMITS);
+                    heap.check_execution()?;
+                    unreachable!("terminated inner exit without termination reason");
+                }
                 InnerExit::DerivedReturnTypeError => {
                     cold_path();
                     let err = JsError::type_error(
@@ -5688,7 +6038,12 @@ impl Vm {
                     None
                 })
             }
-            Instr::ImportModule { dst, spec, .. } => {
+            Instr::ImportModule {
+                dst,
+                spec,
+                is_defer,
+                ..
+            } => {
                 // Use the namespace selected during linking, even if the host
                 // or filesystem would resolve the same name differently now.
                 let spec = &self.prepared.module.strings[spec as usize];
@@ -5698,13 +6053,22 @@ impl Vm {
                 else {
                     return Err(JsError::error("Static import outside module linking"));
                 };
-                let ns = imports
+                let ns = *imports
                     .get(spec)
                     .ok_or_else(|| JsError::error(format!("Unlinked import '{spec}'")))?;
-                self.regs[base + dst as usize] = JsValue::from_obj_id(*ns);
+                let ns = if is_defer {
+                    let key = self.module_key_by_ns.get(&ns).cloned();
+                    key.and_then(|key| self.deferred_namespace(heap, &key))
+                        .unwrap_or(ns)
+                } else {
+                    ns
+                };
+                self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
                 Ok(None)
             }
-            Instr::DynamicImport { dst, spec, opts } => {
+            Instr::DynamicImport { dst, spec, opts }
+            | Instr::DynamicImportDefer { dst, spec, opts } => {
+                let is_defer = matches!(instr, Instr::DynamicImportDefer { .. });
                 let spec_val = self.regs[base + spec as usize];
                 let is_json = if opts != u16::MAX {
                     let opts_val = self.regs[base + opts as usize];
@@ -5731,8 +6095,15 @@ impl Vm {
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                let load = |vm: &mut Self, heap: &mut Heap, spec: &str| {
+                    if is_defer {
+                        vm.load_module_deferred(heap, spec, is_json)
+                    } else {
+                        vm.load_module(heap, spec, is_json)
+                    }
+                };
                 match spec_res {
-                    Ok(spec_str) => match self.load_module(heap, &spec_str, is_json) {
+                    Ok(spec_str) => match load(self, heap, &spec_str) {
                         Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
                         Err(e) => {
                             let ev = error_to_js_value(heap, e);
@@ -5950,6 +6321,7 @@ impl Vm {
             self.regs_top
                 + self.frames.len() * 4
                 + self.module_cache.len()
+                + self.deferred_namespaces.len()
                 + self.module_meta.len()
                 + self.module_states.len(),
         );
@@ -5971,6 +6343,9 @@ impl Vm {
             }
         }
         for &oid in self.module_cache.values() {
+            roots.push(JsValue::from_obj_id(oid));
+        }
+        for &oid in self.deferred_namespaces.values() {
             roots.push(JsValue::from_obj_id(oid));
         }
         for &oid in self.module_meta.values() {
@@ -6390,6 +6765,10 @@ impl JsInvoker for Vm {
         let entry_proto = self.append_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
+    }
+
+    fn evaluate_module_sync(&mut self, heap: &mut Heap, ns: ObjId) -> JsResult<()> {
+        self.evaluate_module_sync_by_ns(heap, ns)
     }
 
     fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
@@ -6817,6 +7196,9 @@ impl JsInvoker for Vm {
             if let Some(pid) = proto_res?.as_obj_id() {
                 heap.set_object_prototype(inst_oid, Some(pid));
             }
+            // `RegExpAlloc` enables the legacy features only when `new.target`
+            // is `%RegExp%`.
+            heap.disable_regexp_legacy_features(inst_oid);
         }
         Ok(inst)
     }

@@ -15,9 +15,9 @@ use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
         FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
-        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
-        UpvalueDesc,
+        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
+        MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
+        ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -96,7 +96,7 @@ pub fn compile_direct_eval_source(
     if ctx.strict {
         // The parser has no option for strict scripts, so add a directive. It goes on an
         // existing line to keep line numbers, after a hashbang comment that must stay first.
-        // Directives do not change the completion value of the script.
+        // The compiler skips this directive when it finds the completion value of the script.
         const DIRECTIVE: &str = "'use strict';";
         let strict_source = if source.starts_with("#!") {
             match source.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -1873,6 +1873,10 @@ struct ModuleCompiler<'a, 's, B> {
     fast_arrow_arguments: bool,
     /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
     is_eval: bool,
+    /// Whether the first directive of the source is the `'use strict'` directive that
+    /// [`compile_direct_eval_source`] adds for strict eval code. That directive is not
+    /// part of the eval code, so it does not give the completion value of the script.
+    added_strict_directive: bool,
     /// Whether this compilation unit is eval code that keeps its `var` and function bindings
     /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
     /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
@@ -1943,6 +1947,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             arguments_fn_scopes: None,
             fast_arrow_arguments: false,
             is_eval: false,
+            added_strict_directive: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
             eval_top_scope: false,
@@ -2003,6 +2008,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             arguments_fn_scopes: None,
             fast_arrow_arguments: false,
             is_eval: false,
+            added_strict_directive: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
             eval_top_scope: false,
@@ -2346,6 +2352,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// or of an indirect eval call when it is the default context.
     fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
         self.is_eval = eval_ctx.is_some();
+        self.added_strict_directive = eval_ctx.is_some_and(|ctx| ctx.strict);
         self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
     }
 
@@ -2386,6 +2393,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
+        if !is_module {
+            self.compile_directive_completion(program.directives(self.ast), comp_reg);
+        }
 
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
@@ -2620,6 +2630,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
+            self.module_record.has_top_level_await |= body_proto.code.iter().any(|instr| {
+                matches!(
+                    instr,
+                    Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
+                )
+            });
             self.functions[eval_proto_id as usize] = body_proto;
 
             let eval_reg = self.cur_mut().alloc_reg();
@@ -3448,6 +3464,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let request = self.intern_cow(spec);
             // A source phase import binds the module source, not an export.
             let is_source_phase = imp.phase(self.ast) == Some(ImportPhase::Source);
+            // A defer phase import binds the deferred namespace object of the module.
+            let namespace_name = if imp.phase(self.ast) == Some(ImportPhase::Defer) {
+                MODULE_NAME_DEFERRED
+            } else {
+                MODULE_NAME_ALL
+            };
             for id in imp.specifiers(self.ast).iter() {
                 let sp = self.ast.get_node_in_sub_range(id);
                 let (local, import_name) = match self.ast.import_declaration_specifier_data(sp) {
@@ -3462,7 +3484,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     ImportDeclarationSpecifierData::ImportNamespaceSpecifier(ins) => {
                         let local = self.ast.get_utf8(ins.local(self.ast).name(self.ast));
-                        (local, MODULE_NAME_ALL)
+                        (local, namespace_name)
                     }
                 };
                 if is_source_phase {
@@ -3609,10 +3631,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .get_wtf8(imp.source(self.ast).value(self.ast))
             .to_string_lossy();
         let is_json = self.has_json_import_attr(imp.attributes(self.ast));
+        let is_defer = imp.phase(self.ast) == Some(ImportPhase::Defer);
         let spec_id = self.intern_cow(spec_str);
         self.module_deps.push(ModuleDep {
             spec: spec_id,
             is_json,
+            is_defer,
         });
         let save = self.cur().next_reg;
         let ns_reg = self.cur_mut().alloc_reg();
@@ -3620,6 +3644,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst: ns_reg,
             spec: spec_id,
             is_json,
+            is_defer,
         });
 
         let specs = imp.specifiers(self.ast);
@@ -3674,7 +3699,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
             let spec = self.intern_cow(spec_str);
-            self.module_deps.push(ModuleDep { spec, is_json });
+            self.module_deps.push(ModuleDep {
+                spec,
+                is_json,
+                is_defer: false,
+            });
         }
         Ok(())
     }
@@ -3725,7 +3754,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
         let spec = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep { spec, is_json });
+        self.module_deps.push(ModuleDep {
+            spec,
+            is_json,
+            is_defer: false,
+        });
         Ok(())
     }
 
@@ -3734,6 +3767,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+        if is_async && self.is_module && self.cur().is_top_level {
+            // An `await using` declaration in the module body is a top-level `await`, also
+            // when the module scope emits no disposal for it.
+            self.module_record.has_top_level_await = true;
+        }
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
         let cur = self.cur_mut();
@@ -4537,7 +4575,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The `finally` block is lexically outside the scopes that the jump leaves, so
             // its names must not resolve to their bindings or `with` objects.
             let hidden = self.hide_scopes_inside(entry.scope_depth);
-            let res = self.compile_block_body(entry.stmts);
+            let res = self.compile_finally_body(entry.stmts);
             self.restore_hidden_scopes(hidden);
             res?;
             let fin_end = self.cur().current_pc();
@@ -5003,6 +5041,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             StmtData::Declaration(decl) => self.compile_decl(decl),
             StmtData::IfStatement(if_stmt) => {
+                self.reset_completion();
                 let save = self.cur().next_reg;
                 let cond_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(if_stmt.test(self.ast), cond_reg)?;
@@ -5847,6 +5886,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_while(&mut self, w: WhileStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5885,6 +5925,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         dw: DoWhileStatement<B>,
         label: Option<&'a str>,
     ) -> CompileResult {
+        self.reset_completion();
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5917,6 +5958,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for(&mut self, f: ForStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         self.enter_scope();
         let mut rebox_cells: Vec<u16> = Vec::new();
         if let Some(init) = f.init(self.ast) {
@@ -5998,6 +6040,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for_of(&mut self, fof: ForOfStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let is_await = fof.r#await(self.ast);
         let outer_scope_depth = self.cur().scope_depth;
         self.enter_scope();
@@ -6202,6 +6245,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for_in(&mut self, fin: ForInStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         self.enter_scope();
         let obj_reg = self.cur_mut().alloc_reg();
         let keys_reg = self.cur_mut().alloc_reg();
@@ -6364,6 +6408,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_switch(&mut self, sw: SwitchStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let save = self.cur().next_reg;
         let disc_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(sw.discriminant(self.ast), disc_reg)?;
@@ -6457,6 +6502,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_try(&mut self, try_stmt: TryStatement<B>) -> CompileResult {
+        self.reset_completion();
         let handler = try_stmt.handler(self.ast);
         let finalizer = try_stmt.finalizer(self.ast);
         let fin_stmts: Option<SubRange<Stmt<B>>> = finalizer.map(|fin| fin.body(self.ast));
@@ -6504,6 +6550,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 &catch_exclusions,
             );
 
+            // The completion value of the `try` block is discarded when the `catch` block runs.
+            self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
                 self.bind_pattern(param, catch_reg, false, true)?;
@@ -6527,7 +6575,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             };
 
             // Normal completion path: execute finally, then jump past exception-rethrow finally.
-            self.compile_block_body(stmts)?;
+            self.compile_finally_body(stmts)?;
             let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
 
             // Abrupt exception path: catch any uncaught throw from try/catch, run finally, then rethrow.
@@ -6540,6 +6588,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exc_reg,
                 &exclusions,
             );
+            // On this path the `try` statement completes with the exception, or with the
+            // abrupt completion of the `finally` block, whose value starts as `undefined`.
+            self.reset_completion();
             self.compile_block_body(stmts)?;
             self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
@@ -7007,6 +7058,55 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             scopes
         });
         scopes.get(&scope).copied()
+    }
+
+    /// Stores the value of the last directive of a script in `comp_reg`. A directive is an
+    /// expression statement, so it gives the completion value of the script unless a later
+    /// statement gives one.
+    fn compile_directive_completion(&mut self, directives: SubRange<Directive<B>>, comp_reg: u16) {
+        let skip = usize::from(self.added_strict_directive);
+        let Some(id) = directives.iter().skip(skip).last() else {
+            return;
+        };
+        let directive = self.ast.get_node_in_sub_range(id);
+        let literal = directive.expression(self.ast);
+        let text = self.ast.get_wtf8(literal.value(self.ast)).to_string_lossy();
+        let str_id = self.intern_cow(text);
+        let idx = self.add_const(ConstValue::Str(str_id));
+        self.cur_mut().emit(Instr::LoadConst { dst: comp_reg, idx });
+    }
+
+    /// Sets the completion value to `undefined` before a statement whose completion value is
+    /// `undefined` when its body gives no value (ECMA-262 UpdateEmpty(_, undefined)): `if`,
+    /// loop, `switch`, and `try` statements. Only code with an observable completion value
+    /// (scripts and eval code) has a completion register.
+    fn reset_completion(&mut self) {
+        if let Some(comp_reg) = self.cur().completion_reg {
+            self.cur_mut().emit(Instr::LoadUndef { dst: comp_reg });
+        }
+    }
+
+    /// Compiles the statements of a `finally` block. The completion value of the block is
+    /// discarded when the block completes normally (ECMA-262 TryStatement evaluation), so
+    /// the completion value from before the block is restored after it.
+    fn compile_finally_body(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        let Some(comp_reg) = self.cur().completion_reg else {
+            return self.compile_block_body(stmts);
+        };
+        let save = self.cur().next_reg;
+        let saved = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::Move {
+            dst: saved,
+            src: comp_reg,
+        });
+        self.cur_mut().emit(Instr::LoadUndef { dst: comp_reg });
+        self.compile_block_body(stmts)?;
+        self.cur_mut().emit(Instr::Move {
+            dst: comp_reg,
+            src: saved,
+        });
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     /// Returns whether `directives` contain a Use Strict Directive.
@@ -8901,10 +9001,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst: opts });
                 }
-                let instr = if ie.phase(self.ast) == Some(ImportPhase::Source) {
-                    Instr::DynamicImportSource { dst, spec, opts }
-                } else {
-                    Instr::DynamicImport { dst, spec, opts }
+                let instr = match ie.phase(self.ast) {
+                    Some(ImportPhase::Source) => Instr::DynamicImportSource { dst, spec, opts },
+                    Some(ImportPhase::Defer) => Instr::DynamicImportDefer { dst, spec, opts },
+                    None => Instr::DynamicImport { dst, spec, opts },
                 };
                 self.cur_mut().emit(instr);
                 self.cur_mut().next_reg = save;

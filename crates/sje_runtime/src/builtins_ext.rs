@@ -3179,6 +3179,7 @@ fn internalize_json_property(
                 }
                 _ => None,
             };
+            heap.module_namespace_evaluate(invoker, oid, None)?;
             let keys = heap.object_own_keys(oid);
             for &k in &keys {
                 heap.push_gc_root(JsValue::from_str_id(k));
@@ -3428,6 +3429,7 @@ fn serialize_json_prop(
             let keys: Vec<String> = match replacer {
                 JsonReplacer::AllowList(list) => list.clone(),
                 _ => {
+                    heap.module_namespace_evaluate(invoker, oid, None)?;
                     let ks = if heap.is_proxy_obj(oid) {
                         heap.proxy_own_keys(invoker, oid)?
                             .into_iter()

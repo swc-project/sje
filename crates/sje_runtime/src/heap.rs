@@ -62,6 +62,14 @@ pub trait JsInvoker {
         self.eval_source(heap, source)
     }
 
+    /// Evaluates the module whose namespace object is `ns` synchronously, for an access to a
+    /// deferred namespace object of the module (ECMA-262 EvaluateModuleSync).
+    fn evaluate_module_sync(&mut self, _heap: &mut Heap, _ns: ObjId) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "deferred module evaluation requires an active VM",
+        ))
+    }
+
     fn resume_generator(
         &mut self,
         _heap: &mut Heap,
@@ -1776,6 +1784,9 @@ pub struct Heap {
 
     /// Next unique runtime brand ID for private class fields.
     pub next_private_brand: u32,
+    /// Whether the heap holds a deferred module namespace object. Property lookups skip
+    /// the search for one on prototype chains while it is false.
+    pub(crate) has_deferred_namespaces: bool,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
     /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
@@ -2074,6 +2085,7 @@ impl Heap {
             proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
+            has_deferred_namespaces: false,
             microtasks: VecDeque::new(),
             atomic_waiters: Vec::new(),
             captured_output: None,
@@ -4346,6 +4358,14 @@ impl Heap {
                 }
                 return Ok(());
             }
+            if self.is_module_namespace(oid) {
+                // `[[DefineOwnProperty]]` of a namespace object rejects a configurable
+                // property for every key.
+                self.module_namespace_evaluate(invoker, oid, Some(key))?;
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define property on a module namespace object",
+                ));
+            }
             if matches!(
                 self.get_object(oid).exotic(),
                 Some(crate::exotic::ExoticObject::TypedArray(_))
@@ -5162,6 +5182,14 @@ impl Heap {
     /// Returns own enumerable string keys of `obj_id` in insertion order.
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
+        if self.is_deferred_module_namespace(obj_id) {
+            // A deferred namespace lists the export `then` as a key, but has no property
+            // for it.
+            return all
+                .into_iter()
+                .filter(|&k| self.is_module_export(obj_id, k))
+                .collect();
+        }
         let Some(attrs) = self.get_object(obj_id).attrs() else {
             return all;
         };
