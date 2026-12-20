@@ -400,7 +400,8 @@ fn compile_with_source_type(
             check_direct_eval_early_errors(raw_ast, semantic, eval_ctx)?;
         }
         parsed.ast.with(|ast| {
-            let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
+            let mut ctx =
+                ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
             ctx.set_eval_context(eval_ctx);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
@@ -1880,8 +1881,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         raw_ast: &'s Ast<'a>,
         semantic: &'s Semantic<'a>,
         is_module: bool,
+        is_eval: bool,
     ) -> Self {
-        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
+        // The top-level lexical declarations of a module or of eval code are local bindings.
+        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module || is_eval);
         let fn_scope_count = semantic
             .iter_scopes()
             .filter(|entry| entry.scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Function)
@@ -9867,8 +9870,9 @@ fn runs_before(
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol
 /// referenced across a function boundary so non-captured locals stay in flat
 /// registers, and reports whether the program contains any hoisting `var`
-/// declaration.
-fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols, bool) {
+/// declaration. Unless `local_top_level` is set, the top-level function, class,
+/// `let`, and `const` declarations of a script bind globals and are skipped.
+fn analyze_symbols(semantic: &Semantic<'_>, local_top_level: bool) -> (CapturedSymbols, bool) {
     let mut captured = CapturedSymbols::new();
     let mut has_any_var = false;
     let mut scope_cache = ScopeFnCache::new();
@@ -9884,7 +9888,7 @@ fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols
             continue;
         }
         let decl_scope = semantic.scope_of_symbol(sym_id);
-        if !is_module
+        if !local_top_level
             && decl_scope == ScopeId::ROOT
             && ((flags.contains(SymbolFlags::FUNCTION)
                 && !flags.contains(SymbolFlags::FUNCTION_SCOPED_VAR))
@@ -10255,7 +10259,7 @@ mod tests {
                 // SAFETY: Only handles from this AST are read, and it is not mutated.
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
-                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false);
+                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false, false);
                     ctx.compile_program(ast.root_program())
                         .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())

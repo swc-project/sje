@@ -5531,6 +5531,8 @@ mod tests {
             "1"
         );
 
+        assert_eq!(run_js("eval('const x = 1; (() => x)()')"), "1");
+
         assert_eq!(
             run_js("(0, eval)('\"use strict\"; var x = 1'); typeof x"),
             "undefined"
