@@ -26,6 +26,7 @@ pub use crate::exotic::IteratorRecord;
 
 mod chunking;
 mod concat;
+mod includes;
 mod zip;
 
 /// Creates an `{ value, done }` IteratorResult object.
@@ -1980,6 +1981,7 @@ fn install_iterator_builtins(heap: &mut Heap) {
         ("join", 1, join::iter_helper_join),
         ("forEach", 1, iter_helper_for_each),
         ("some", 1, iter_helper_some),
+        ("includes", 1, includes::iter_helper_includes),
         ("every", 1, iter_helper_every),
         ("find", 1, iter_helper_find),
         ("chunks", 1, chunking::iter_helper_chunks),

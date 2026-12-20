@@ -711,6 +711,46 @@ mod tests {
     }
 
     #[test]
+    fn postfix_update_expressions() {
+        assert_eq!(
+            run_js("var x = '1'; var y = x++; typeof y + y + x;"),
+            "number12"
+        );
+
+        assert_eq!(
+            run_js("let n = null; const m = n--; typeof m + m + n;"),
+            "number0-1"
+        );
+
+        assert_eq!(
+            run_js("let t = true; const u = t++; typeof u + u + t;"),
+            "number12"
+        );
+
+        assert_eq!(
+            run_js(
+                "let calls = 0; let o = { valueOf() { calls++; return 2; } }; const r = o--; r + ':' + o + ':' + calls;"
+            ),
+            "2:1:1"
+        );
+
+        assert_eq!(
+            run_js("let b = 1n; const r = b++; typeof r + r + b;"),
+            "bigint12"
+        );
+
+        assert_eq!(
+            run_js("const o = { p: '5' }; const r = o.p--; typeof r + r + o.p;"),
+            "number54"
+        );
+
+        assert_eq!(
+            run_js("let i = 0; const a = []; a[i++] = 'v'; i + a[0];"),
+            "1v"
+        );
+    }
+
+    #[test]
     fn define_property_on_any_object() {
         let out =
             run_js("let a = [1]; Object.defineProperty(a, '0', { get() { return 2; } }); a[0];");
@@ -1082,6 +1122,26 @@ mod tests {
             "const fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
         );
         assert_eq!(out, "0,1,2");
+
+        let out = run_js(
+            "const fns = []; for (let i of [0, 1, 2]) { fns.push(() => i); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1,2");
+
+        let out = run_js(
+            "const fns = []; for (const k in { a: 1, b: 2 }) { fns.push(() => k); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "const fns = []; for (var i = 0; i < 3; i++) { let x = i; fns.push(() => x); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1,2");
+
+        let out = run_js(
+            "const fns = []; let i = 0; while (i < 2) { const x = i++; function g() { return x; } fns.push(g); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1");
 
         let out = run_js("function f(x) { const get = () => x; 99; var x; return get(); }\nf(1);");
         assert_eq!(out, "1");
@@ -1773,6 +1833,38 @@ mod tests {
             "let closed = 0; const src = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; const it = Iterator.concat(src); it.next(); it.return(); it.return(); closed",
         );
         assert_eq!(out, "1");
+    }
+
+    /// Runs `expr` with `src` bound to an endless iterator of `1` and `closed` to the
+    /// number of calls to its `return` method.
+    fn run_closing_iter(expr: &str) -> String {
+        run_js(&format!(
+            "let closed = 0; const src = {{ next() {{ return {{ value: 1, done: false }}; }}, return() {{ closed++; return {{}}; }} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn iterator_includes() {
+        let out = run_js("Iterator.from([1, NaN, -0]).includes(NaN)");
+        assert_eq!(out, "true");
+
+        let out = run_js("[1].values().includes(2)");
+        assert_eq!(out, "false");
+
+        let out = run_js("[1, 2, 1].values().includes(1, 1)");
+        assert_eq!(out, "true");
+
+        let out = run_js("[1, 2].values().includes(1, Infinity)");
+        assert_eq!(out, "false");
+
+        let out = run_js_err_name("[1].values().includes(1, '1')");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("[1].values().includes(1, -1)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_closing_iter("[Iterator.prototype.includes.call(src, 1), closed].join()");
+        assert_eq!(out, "true,1");
     }
 
     #[test]
@@ -2900,6 +2992,63 @@ mod tests {
             "const C = function() {}.bind(null); Object.defineProperty(C, 'prototype', { get() { throw 1; } }); Reflect.construct(ArrayBuffer, [2, { maxByteLength: 1 }], C)",
         );
         assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn binary_data_prototype_accessors() {
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength'); [d.get.name, d.set, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(out, "get byteLength,,false,true");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(2, { maxByteLength: 4 }); [Object.hasOwn(b, 'byteLength'), b.byteLength, b.maxByteLength, b.resizable, b.detached].join()",
+        );
+        assert_eq!(out, "false,2,4,true,false");
+
+        let out = run_js_err("ArrayBuffer.prototype.byteLength");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(new SharedArrayBuffer(1))",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const b = new SharedArrayBuffer(2, { maxByteLength: 4 }); [b.byteLength, b.maxByteLength, b.growable, 'detached' in b].join()",
+        );
+        assert_eq!(out, "2,4,true,false");
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable').get.call(new ArrayBuffer(1))",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(0); r.push(dv.byteLength, dv.byteOffset); r.join()",
+        );
+        assert_eq!(out, "true,3,1,0,0");
+
+        let out = run_js_err("DataView.prototype.byteOffset");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "Object.defineProperty(ArrayBuffer.prototype, 'byteLength', { get() { return 7; } }); new ArrayBuffer(1).byteLength",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "[ArrayBuffer, SharedArrayBuffer].map(C => C[Symbol.species] === C && Object.getOwnPropertyDescriptor(C, Symbol.species).get.name).join()",
+        );
+        assert_eq!(out, "get [Symbol.species],get [Symbol.species]");
+
+        let out = run_js(
+            "[ArrayBuffer.prototype, SharedArrayBuffer.prototype, DataView.prototype, Atomics].map(o => { const d = Object.getOwnPropertyDescriptor(o, Symbol.toStringTag); return [d.value, d.writable, d.configurable].join(':'); }).join()",
+        );
+        assert_eq!(
+            out,
+            "ArrayBuffer:false:true,SharedArrayBuffer:false:true,DataView:false:true,Atomics:false:true"
+        );
     }
 
     #[test]
@@ -5853,6 +6002,108 @@ mod tests {
 
         let out =
             run_js_err_name("'use strict'; let a = []; Object.preventExtensions(a); a.push(1);");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn integrity_levels() {
+        let out = run_js(
+            "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
+        );
+        assert_eq!(out, "true,true,false,false");
+
+        let out = run_js(
+            "const f = function (a) {}; Object.preventExtensions(f); f.x = 1; Object.defineProperty(f, 'length', { value: 5 }); [Object.isExtensible(f), f.x, f.length, f.name].join()",
+        );
+        assert_eq!(out, "false,,5,f");
+
+        let out = run_js(
+            "const f = function () {}; const p = f.prototype; Object.freeze(f); f.prototype = {}; f.name = 'g'; [Object.isFrozen(f), f.prototype === p, f.name, Object.getOwnPropertyDescriptor(f, 'length').configurable].join()",
+        );
+        assert_eq!(out, "true,true,f,false");
+
+        let out = run_js(
+            "class C { static m() {} } Object.seal(C); [Object.isSealed(C), Object.isFrozen(C), delete C.m, Reflect.set(C, 'm', 1), C.m].join()",
+        );
+        assert_eq!(out, "true,false,false,true,1");
+
+        let out = run_js(
+            "const a = [1, 2]; Object.seal(a); a.x = 1; a[0] = 5; [Object.isSealed(a), Object.isFrozen(a), delete a[1], a[0], a.x, Reflect.getOwnPropertyDescriptor(a, '0').configurable].join()",
+        );
+        assert_eq!(out, "true,false,false,5,,false");
+
+        let out = run_js(
+            "const a = Array.prototype.map.call({ length: 2, 0: 'a' }, (x) => x); Object.seal(a); [Object.isSealed(a), 1 in a, Reflect.ownKeys(a).join(' ')].join()",
+        );
+        assert_eq!(out, "true,false,0 length");
+
+        let out = run_js(
+            "const a = Object.freeze([1]); [Object.seal(a) === a, Object.isFrozen(a), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,1");
+
+        let out = run_js(
+            "const p = new Proxy(Object.freeze([1]), {}); [Object.freeze(p) === p, Object.seal(p) === p, Object.isFrozen(p)].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.defineProperty(a, '0', { get() { return 3; } }); const p = new Proxy(Object.freeze(a), {}); [Object.freeze(p) === p, Object.isFrozen(p), a[0]].join()",
+        );
+        assert_eq!(out, "true,true,3");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 1, writable: false }), Reflect.defineProperty(a, 'x', { value: 2, configurable: false }), Reflect.defineProperty(a, '0', {})].join()",
+        );
+        assert_eq!(out, "true,true,true");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; Object.freeze(a); [Reflect.defineProperty(a, '0', { value: 5 }), Reflect.defineProperty(a, '0', { writable: true }), Reflect.defineProperty(a, '0', { enumerable: false }), Reflect.defineProperty(a, 'x', { value: 5 }), Reflect.defineProperty(a, '1', { value: 1 }), Reflect.defineProperty(a, 'y', { value: 1 }), a[0], a.x, a.length].join()",
+        );
+        assert_eq!(out, "false,false,false,false,false,false,1,2,1");
+
+        let out = run_js(
+            "const m = new Map(); m.a = 1; Object.seal(m); [Object.isExtensible(m), Object.isSealed(m), Object.isFrozen(m), delete m.a, Reflect.set(m, 'b', 1)].join()",
+        );
+        assert_eq!(out, "false,true,false,false,false");
+
+        let out = run_js(
+            "let e; try { null.x; } catch (err) { e = err; } Object.freeze(e); [Object.isFrozen(e), Reflect.set(e, 'message', 'x'), Reflect.ownKeys(e).length > 0].join()",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; Object.preventExtensions(ns); export default [Object.isExtensible(ns), Reflect.defineProperty(ns, 'extra', { value: 1 }), 'extra' in ns].join();",
+            &[("m.mjs", "export const a = 1;")],
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js_err_name("Object.freeze(new Uint8Array(1));");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const ta = new Uint8Array(1); Object.preventExtensions(ta); [Object.isExtensible(ta), Object.isSealed(ta), Object.isFrozen(Object.freeze(new Uint8Array(0)))].join()",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js(
+            "const ta = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 })); [Reflect.preventExtensions(ta), Object.isExtensible(ta)].join()",
+        );
+        assert_eq!(out, "false,true");
+
+        let out = run_js(
+            "const p = new Proxy(function () {}, {}); Object.freeze(p); [Object.isFrozen(p), Object.isExtensible(p)].join()",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js_err_name(
+            "Object.isExtensible(new Proxy({}, { isExtensible() { return false; } }));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "Reflect.preventExtensions(new Proxy({}, { preventExtensions() { return true; } }));",
+        );
         assert_eq!(out, "TypeError");
     }
 

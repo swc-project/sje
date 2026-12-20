@@ -173,6 +173,23 @@ impl Heap {
         Ok(f64::NAN)
     }
 
+    /// Evaluates ECMAScript `ToNumeric`: returns a BigInt unchanged and converts any
+    /// other value to a Number.
+    pub fn to_numeric(&mut self, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<JsValue> {
+        if val.is_number() || val.is_bigint() {
+            return Ok(val);
+        }
+        let prim = if val.is_object_like() {
+            self.to_primitive(invoker, val, PrimitiveHint::Number)?
+        } else {
+            val
+        };
+        if prim.is_bigint() {
+            return Ok(prim);
+        }
+        Ok(JsValue::from_number(self.to_number_checked(invoker, prim)?))
+    }
+
     /// Converts a `JsValue` into a `PropKey` (`Sym` for symbols, interned `Str` otherwise).
     #[inline]
     pub fn to_prop_key(&mut self, val: JsValue) -> PropKey {
@@ -1201,11 +1218,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && matches!(
                     self.get_object(obj_id).exotic(),
-                    Some(
-                        crate::exotic::ExoticObject::ArrayBuffer(_)
-                            | crate::exotic::ExoticObject::DataView(_)
-                            | crate::exotic::ExoticObject::TypedArray(_)
-                    )
+                    Some(crate::exotic::ExoticObject::TypedArray(_))
                 )
             {
                 let ks = self.get_str(key).to_owned();

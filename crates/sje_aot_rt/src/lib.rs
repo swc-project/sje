@@ -341,6 +341,7 @@ define_runtime_symbols!(
     sje_rt_inc,
     sje_rt_dec,
     sje_rt_to_number,
+    sje_rt_to_numeric,
     sje_rt_to_string,
     sje_rt_to_boolean,
     sje_rt_typeof,
@@ -720,6 +721,20 @@ unsafe extern "C" fn sje_rt_to_number(ctx: *mut AotContext, a: u64) -> u64 {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         let res = heap.to_number_checked(vm, val).map(JsValue::from_number);
+        if val.is_object_like() {
+            (*ctx).refresh_views();
+        }
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_to_numeric(ctx: *mut AotContext, a: u64) -> u64 {
+    unsafe {
+        let val = v(a);
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_numeric(vm, val);
         if val.is_object_like() {
             (*ctx).refresh_views();
         }
