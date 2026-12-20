@@ -5510,13 +5510,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
-                                && self.cold.as_deref().is_some_and(|c| {
-                                    !c.tdz_bindings.is_empty()
-                                        && c.tdz_bindings.contains(&ident.node_id().into_raw())
-                                })
+                                && (reuse_var
+                                    || self.cold.as_deref().is_some_and(|c| {
+                                        c.tdz_bindings.contains(&ident.node_id().into_raw())
+                                    }))
                             {
-                                // `r` holds the uninitialized sentinel, which the initializer
-                                // can read, so compile it into a temporary register.
+                                // The initializer can observe the previous value of a hoisted
+                                // variable or the TDZ sentinel until evaluation completes.
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
