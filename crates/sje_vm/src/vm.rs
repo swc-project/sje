@@ -6133,6 +6133,11 @@ impl Vm {
 }
 
 impl JsInvoker for Vm {
+    fn closure_is_strict(&self, heap: &Heap, fid: FuncId) -> Option<bool> {
+        let proto_id = heap.get_closure(fid).proto_id as usize;
+        Some(self.prepared.module.functions[proto_id].strict)
+    }
+
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
         heap.check_execution()?;
         let module =

@@ -757,6 +757,72 @@ mod tests {
 
         let result = run_js("typeof Math.abs.toString()");
         assert_eq!(result, "string");
+
+        let result =
+            run_js("class C { #f() {} static g() { return new C().#f.toString(); } }\nC.g()");
+        assert_eq!(result, "function () { [native code] }");
+
+        let result = run_js("({ get a() {} }).__lookupGetter__('a').toString()");
+        assert_eq!(result, "function get a() { [native code] }");
+    }
+
+    #[test]
+    fn function_apply_argument_lists() {
+        let result = run_js("Math.max.apply(null, { length: 2, 0: 3, 1: 7 })");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function () { return (function (a, b) { return a + b; }).apply(null, arguments); })(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("(function () { return arguments.length; }).apply(null, { length: -1 })");
+        assert_eq!(result, "0");
+
+        let result = run_js("(function (a) { return a; }).apply(null, null)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js_err_name("(function () {}).apply(null, 1)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.apply.call({}, null, [])");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
+    fn function_constructor_arguments() {
+        let result = run_js(
+            "let i = 0; const p = { toString() { return 'a' + ++i; } };\nFunction(p, p, 'return a1 + a2;')(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js_err_name("Function({ toString() { throw new RangeError(); } }, '')");
+        assert_eq!(result, "RangeError");
+    }
+
+    #[test]
+    fn function_restricted_properties() {
+        let result = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');\n[d.get === d.set, d.get === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').get, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(result, "true,true,false,true");
+
+        let result =
+            run_js("function f() {}\n[f.caller, f.arguments, f.hasOwnProperty('caller')].join()");
+        assert_eq!(result, ",,false");
+
+        let result = run_js_err_name("(function () { 'use strict'; }).caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(() => {}).arguments = 1");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(function () {}).bind().caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.caller");
+        assert_eq!(result, "TypeError");
     }
 
     #[test]
@@ -3810,6 +3876,59 @@ mod tests {
 
         let result = run_js("new Date('2020-01-01T12:34:59.1Z').toISOString()");
         assert_eq!(result, "2020-01-01T12:34:59.100Z");
+
+        let result = run_js("const d = new Date(1e12); Date.parse(d.toString()) === 1e12");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('Sun, 09 Sep 2001 01:46:40 GMT')");
+        assert_eq!(result, "1000000000000");
+
+        let result = run_js("Date.parse('-000000-03-31T00:45Z')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_formatting() {
+        let result = run_js("new Date(-62198755200000).toUTCString()");
+        assert_eq!(result, "Fri, 01 Jan -0001 00:00:00 GMT");
+
+        let result =
+            run_js("/^Thu Jan 01 1970$|^Wed Dec 31 1969$/.test(new Date(0).toDateString())");
+        assert_eq!(result, "true");
+
+        let result =
+            run_js("/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4}$/.test(new Date(0).toTimeString())");
+        assert_eq!(result, "true");
+
+        let result = run_js("new Date(NaN).toString()");
+        assert_eq!(result, "Invalid Date");
+    }
+
+    #[test]
+    fn date_conversions() {
+        let result = run_js(
+            "Date.prototype.toJSON.call({ valueOf() { return 1; }, toISOString() { return 'iso'; } })",
+        );
+        assert_eq!(result, "iso");
+
+        let result = run_js("new Date(0).toTemporalInstant().epochMilliseconds");
+        assert_eq!(result, "0");
+    }
+
+    #[test]
+    fn date_setters() {
+        let result = run_js(
+            "const log = []; const arg = (n) => ({ valueOf() { log.push(n); return 0; } });\nconst r = new Date(NaN).setHours(arg('h'), arg('m'), arg('s'), arg('ms'));\n[r, log.join()].join('|')",
+        );
+        assert_eq!(result, "NaN|h,m,s,ms");
+
+        let result = run_js(
+            "const d = new Date(0); d.setUTCMinutes(5, 6); [d.getUTCMinutes(), d.getUTCSeconds()].join()",
+        );
+        assert_eq!(result, "5,6");
+
+        let result = run_js("const d = new Date(NaN); d.setUTCFullYear(2000); d.getUTCMonth()");
+        assert_eq!(result, "0");
     }
 
     #[test]
@@ -5714,6 +5833,30 @@ mod tests {
             "class E extends TypeError {}\nconst e = new E('x'); [Object.getPrototypeOf(e) === E.prototype, e instanceof TypeError, e.name].join();",
         );
         assert_eq!(out, "true,true,TypeError");
+    }
+
+    #[test]
+    fn error_stack_accessor() {
+        let out = run_js(
+            "const e = new RangeError('m'); [typeof e.stack, e.hasOwnProperty('stack')].join();",
+        );
+        assert_eq!(out, "string,false");
+
+        let out = run_js("Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get.call({});");
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "const e = new Error(); e.stack = 's'; [e.stack, Object.keys(e).join()].join();",
+        );
+        assert_eq!(out, "s,stack");
+
+        let out = run_error_name("Error.prototype.stack = 's';");
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set.call(new Error(), 1);",
+        );
+        assert_eq!(out, "TypeError");
     }
 
     #[test]

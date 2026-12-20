@@ -169,8 +169,18 @@ pub(crate) fn make_date_ms(
     time_clip(day_ms)
 }
 
-/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the formats
+/// of `Date.prototype.toString` and `Date.prototype.toUTCString`.
 fn parse_date_string(s: &str) -> f64 {
+    let iso = parse_iso_date_string(s);
+    if !iso.is_nan() {
+        return iso;
+    }
+    parse_display_date_string(s).unwrap_or(f64::NAN)
+}
+
+/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+fn parse_iso_date_string(s: &str) -> f64 {
     let s = s.trim();
     if s.is_empty() {
         return f64::NAN;
@@ -196,6 +206,10 @@ fn parse_date_string(s: &str) -> f64 {
     let Ok(year_abs) = dparts[0].parse::<i64>() else {
         return f64::NAN;
     };
+    if sign < 0 && year_abs == 0 {
+        // `-000000` is not a valid expanded year.
+        return f64::NAN;
+    }
     let year = sign * year_abs;
     let month: i64 = if dparts.len() >= 2 {
         match dparts[1].parse::<i64>() {
@@ -306,18 +320,163 @@ fn format_iso(ms: f64) -> JsResult<String> {
     ))
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Formats a year as `DateString` and `toUTCString` do: a `-` sign for
+/// negative years and at least four digits.
+fn format_display_year(y: i64) -> String {
+    let sign = if y < 0 { "-" } else { "" };
+    format!("{sign}{:04}", y.unsigned_abs())
+}
+
+/// `DateString(tv)` (ECMA-262 §21.4.4.41.2) of a local time value: `Www Mmm DD YYYY`.
+fn format_date_part(local: f64) -> Option<String> {
+    let (y, m, d, wd, ..) = decompose_ms(local)?;
+    Some(format!(
+        "{} {} {d:02} {}",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
+    ))
+}
+
+/// `TimeString(tv)` followed by `TimeZoneString(tv)` (ECMA-262 §21.4.4.41.1, §21.4.4.41.3):
+/// `HH:mm:ss GMT±HHmm`.
+fn format_time_part(ms: f64, local: f64) -> Option<String> {
+    let (.., hh, mm, ss, _) = decompose_ms(local)?;
+    let offset_min = ((local - ms) / 60_000.0) as i64;
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let offset_min = offset_min.unsigned_abs();
+    Some(format!(
+        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02}",
+        offset_min / 60,
+        offset_min % 60
+    ))
+}
+
+/// Which parts of a time value `format_display_string` includes.
+#[derive(Clone, Copy)]
+enum DisplayParts {
+    DateAndTime,
+    Date,
+    Time,
+}
+
+/// `ToDateString(tv)` (ECMA-262 §21.4.4.41.4) and the date or time part of it.
+fn format_display_string(ms: f64, parts: DisplayParts) -> String {
+    let local = local_time(ms);
+    let formatted = match parts {
+        DisplayParts::DateAndTime => format_date_part(local)
+            .zip(format_time_part(ms, local))
+            .map(|(date, time)| format!("{date} {time}")),
+        DisplayParts::Date => format_date_part(local),
+        DisplayParts::Time => format_time_part(ms, local),
+    };
+    formatted.unwrap_or_else(|| "Invalid Date".to_owned())
+}
+
 fn format_utc_string(ms: f64) -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let Some((y, m, d, wd, hh, mm, ss, _)) = decompose_ms(ms) else {
         return "Invalid Date".to_owned();
     };
     format!(
-        "{}, {d:02} {} {y:04} {hh:02}:{mm:02}:{ss:02} GMT",
-        DAYS[wd as usize], MONTHS[m as usize]
+        "{}, {d:02} {} {} {hh:02}:{mm:02}:{ss:02} GMT",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
     )
+}
+
+/// Parses the strings that `Date.prototype.toString` (`Www Mmm DD YYYY HH:mm:ss GMT±HHmm`
+/// with an optional ` (zone name)`), `toDateString`, and `toUTCString`
+/// (`Www, DD Mmm YYYY HH:mm:ss GMT`) produce.
+fn parse_display_date_string(s: &str) -> Option<f64> {
+    let s = s.trim();
+    // Drop the optional time zone name.
+    let s = match s.find(" (") {
+        Some(idx) if s.ends_with(')') => &s[..idx],
+        _ => s,
+    };
+    let mut tokens = s.split_ascii_whitespace();
+    let weekday = tokens.next()?;
+    let (weekday, utc_form) = match weekday.strip_suffix(',') {
+        Some(name) => (name, true),
+        None => (weekday, false),
+    };
+    if !WEEKDAY_NAMES.contains(&weekday) {
+        return None;
+    }
+    let parse_month = |name: &str| MONTH_NAMES.iter().position(|&m| m == name);
+    let parse_day = |day: &str| {
+        (day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| day.parse::<u32>().ok())
+            .flatten()
+            .filter(|day| (1..=31).contains(day))
+    };
+    let (month, day) = if utc_form {
+        let day = parse_day(tokens.next()?)?;
+        (parse_month(tokens.next()?)?, day)
+    } else {
+        let month = parse_month(tokens.next()?)?;
+        (month, parse_day(tokens.next()?)?)
+    };
+    let year = tokens.next()?;
+    let digits = year.strip_prefix('-').unwrap_or(year);
+    if !(4..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let (mut hour, mut min, mut sec) = (0, 0, 0);
+    let mut offset_ms = None;
+    if let Some(time) = tokens.next() {
+        let mut fields = time.split(':').map(|field| {
+            (field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| field.parse::<u32>().ok())
+                .flatten()
+        });
+        hour = fields.next()??;
+        min = fields.next()??;
+        sec = fields.next()??;
+        if fields.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let zone = tokens.next()?;
+        let offset = zone.strip_prefix("GMT")?;
+        offset_ms = Some(if offset.is_empty() {
+            0.0
+        } else {
+            let (sign, digits) = match offset.as_bytes()[0] {
+                b'+' => (1.0, &offset[1..]),
+                b'-' => (-1.0, &offset[1..]),
+                _ => return None,
+            };
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hours: f64 = digits[..2].parse().ok()?;
+            let minutes: f64 = digits[2..].parse().ok()?;
+            sign * (hours * 60.0 + minutes) * 60_000.0
+        });
+    }
+    if tokens.next().is_some() || (utc_form && offset_ms != Some(0.0)) {
+        return None;
+    }
+    let date = make_date_ms(
+        year as f64,
+        month as f64,
+        f64::from(day),
+        f64::from(hour),
+        f64::from(min),
+        f64::from(sec),
+        0.0,
+    );
+    Some(match offset_ms {
+        Some(offset_ms) => time_clip(date - offset_ms),
+        None => utc_from_local(date),
+    })
 }
 
 fn install_full_date(heap: &mut Heap) {
@@ -359,8 +518,14 @@ fn install_full_date(heap: &mut Heap) {
         ("setMilliseconds", 1, date_set_ms::<true>),
         ("toISOString", 0, date_to_iso_string),
         ("toUTCString", 0, date_to_utc_string),
-        ("toString", 0, date_to_utc_string),
+        ("toString", 0, date_to_string),
+        ("toDateString", 0, date_to_date_string),
+        ("toTimeString", 0, date_to_time_string),
+        ("toLocaleString", 0, date_to_string),
+        ("toLocaleDateString", 0, date_to_date_string),
+        ("toLocaleTimeString", 0, date_to_time_string),
         ("toJSON", 1, date_to_json),
+        ("toTemporalInstant", 0, date_to_temporal_instant),
     ];
     heap.install_methods(proto, methods);
     let sym_tag = heap.well_known_symbols.to_string_tag;
@@ -438,7 +603,7 @@ fn date_call(
     _: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = format_utc_string(now_epoch_ms());
+    let s = format_display_string(now_epoch_ms(), DisplayParts::DateAndTime);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -664,6 +829,12 @@ fn date_get_ms<const LOCAL: bool>(
         decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.7 as f64),
     ))
 }
+/// The shared steps of the `Date.prototype.set*` methods other than `setTime`.
+///
+/// `field` is the first calendar field that the method sets: 0 year, 1 month,
+/// 2 date, 3 hours, 4 minutes, 5 seconds, and 6 milliseconds. The method reads
+/// the time value first, then converts each present argument with `ToNumber`
+/// in order, even when the time value is NaN.
 fn set_date_field<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -671,62 +842,34 @@ fn set_date_field<const LOCAL: bool>(
     a: &[JsValue],
     field: u8,
 ) -> JsResult<JsValue> {
+    const ARG_COUNTS: [usize; 7] = [3, 2, 1, 4, 3, 2, 1];
     let (oid, cur) = require_date(h, t)?;
-    let cur = if LOCAL { local_time(cur) } else { cur };
-    let (mut y, mut mo, mut d, _, mut hh, mut mm, mut ss, mut ms) = match decompose_ms(cur) {
-        Some(c) => (
-            c.0 as f64, c.1 as f64, c.2 as f64, c.3, c.4 as f64, c.5 as f64, c.6 as f64, c.7 as f64,
-        ),
-        None if field == 0 => (1970.0, 0.0, 1.0, 4, 0.0, 0.0, 0.0, 0.0),
-        None => return Ok(JsValue::NAN),
-    };
-    let n0 = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
-    match field {
-        0 => {
-            y = n0;
-            if a.len() >= 2 {
-                mo = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                d = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        1 => {
-            mo = n0;
-            if a.len() >= 2 {
-                d = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        2 => d = n0,
-        3 => {
-            hh = n0;
-            if a.len() >= 2 {
-                mm = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ss = h.to_number_checked(inv, a[2])?;
-            }
-            if a.len() >= 4 {
-                ms = h.to_number_checked(inv, a[3])?;
-            }
-        }
-        4 => {
-            mm = n0;
-            if a.len() >= 2 {
-                ss = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ms = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        5 => {
-            ss = n0;
-            if a.len() >= 2 {
-                ms = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        _ => ms = n0,
+    let field = usize::from(field);
+    let arg_count = a.len().clamp(1, ARG_COUNTS[field]);
+    let mut values = [0.0; 4];
+    for (i, value) in values.iter_mut().enumerate().take(arg_count) {
+        *value = h.to_number_checked(inv, a.get(i).copied().unwrap_or(JsValue::UNDEFINED))?;
     }
+    let cur = if !cur.is_nan() {
+        if LOCAL { local_time(cur) } else { cur }
+    } else if field == 0 {
+        // `setFullYear` and `setUTCFullYear` start from +0 for an invalid date.
+        0.0
+    } else {
+        return Ok(JsValue::NAN);
+    };
+    let (y, mo, d, _, hh, mm, ss, ms) = decompose_ms(cur).expect("finite time value");
+    let mut fields = [
+        y as f64,
+        f64::from(mo),
+        f64::from(d),
+        f64::from(hh),
+        f64::from(mm),
+        f64::from(ss),
+        f64::from(ms),
+    ];
+    fields[field..field + arg_count].copy_from_slice(&values[..arg_count]);
+    let [y, mo, d, hh, mm, ss, ms] = fields;
     let next = make_date_ms(y, mo, d, hh, mm, ss, ms);
     let next = if LOCAL { utc_from_local(next) } else { next };
     if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {
@@ -810,17 +953,80 @@ fn date_to_utc_string(
     let s = format_utc_string(ms);
     Ok(JsValue::from_str_id(h.alloc_string(s)))
 }
+fn date_to_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::DateAndTime);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_date_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Date);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_time_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Time);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+/// `Date.prototype.toJSON(key)` (ECMA-262 §21.4.4.37). It is generic: it calls
+/// `toISOString` of any object whose time value primitive is finite.
 fn date_to_json(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    let o = h.to_object(t)?;
+    let root_mark = h.temp_roots_mark();
+    h.push_temp_root(o);
+    let result = (|| {
+        let tv = h.to_primitive(inv, o, PrimitiveHint::Number)?;
+        if let Some(n) = tv.as_number()
+            && !n.is_finite()
+        {
+            return Ok(JsValue::NULL);
+        }
+        let key = h.intern("toISOString");
+        let func = h.get_property_invoker(inv, o, key)?;
+        if !h.is_callable_val(func) {
+            return Err(JsError::type_error("toISOString is not a function"));
+        }
+        inv.invoke(h, func, o, &[])
+    })();
+    h.truncate_temp_roots(root_mark);
+    result
+}
+/// `Date.prototype.toTemporalInstant()`: a `Temporal.Instant` at the time value.
+fn date_to_temporal_instant(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
-    if !ms.is_finite() {
-        return Ok(JsValue::NULL);
+    if ms.is_nan() {
+        return Err(JsError::range_error("Invalid time value"));
     }
-    date_to_iso_string(h, inv, t, &[])
+    let ns = i128::from(ms as i64) * 1_000_000;
+    Ok(crate::temporal::alloc(
+        h,
+        crate::temporal::Temporal::Instant(ns),
+    ))
 }
 
 // ============================================================================
@@ -2051,6 +2257,65 @@ fn error_proto_to_string(
     res
 }
 
+/// `get Error.prototype.stack`: an empty string for an object with an
+/// `[[ErrorData]]` internal slot, because the engine does not capture stack
+/// frames, and `undefined` for other objects.
+fn error_proto_get_stack(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack getter called on non-object",
+        ));
+    }
+    let has_error_data = this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid));
+    Ok(if has_error_data {
+        JsValue::from_str_id(heap.well_known.empty)
+    } else {
+        JsValue::UNDEFINED
+    })
+}
+
+/// `set Error.prototype.stack`: defines or sets an own `stack` property on the
+/// receiver (`SetterThatIgnoresPrototypeProperties`).
+fn error_proto_set_stack(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack setter called on non-object",
+        ));
+    }
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !value.is_string() {
+        return Err(JsError::type_error("Error stack must be a string"));
+    }
+    if this_val == JsValue::from_obj_id(heap.protos.error_proto) {
+        return Err(JsError::type_error(
+            "Cannot assign to stack of Error.prototype",
+        ));
+    }
+    let key = PropKey::Str(heap.well_known.stack);
+    let desc = heap.get_own_property_descriptor_val(invoker, this_val, key)?;
+    if desc.is_undefined() {
+        heap.create_data_property(invoker, this_val, key, value)?;
+    } else if !heap.set_prop_key_invoker(invoker, this_val, key, value)? {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'stack'",
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
 /// Defines a data property with explicit attributes on a built-in object during setup.
 fn define_builtin_prop(
     heap: &mut Heap,
@@ -2137,6 +2402,20 @@ fn install_error_constructors(heap: &mut Heap) {
     let to_string = install_method(heap, err_proto, "toString", 0, error_proto_to_string);
     let to_string = JsValue::from_native_fn_id(to_string);
     define_builtin_prop(heap, err_proto, "toString", to_string, true, false);
+    let get_stack = heap.register_native_fn("get stack", 0, error_proto_get_stack);
+    let set_stack = heap.register_native_fn("set stack", 1, error_proto_set_stack);
+    let k_stack = PropKey::Str(heap.well_known.stack);
+    heap.object_define_own_property(
+        err_proto,
+        k_stack,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(get_stack)),
+        Some(JsValue::from_native_fn_id(set_stack)),
+        Some(false),
+        Some(true),
+    )
+    .expect("Error.prototype accepts new properties");
     let is_error = install_method(heap, error, "isError", 1, error_is_error);
     let is_error = JsValue::from_native_fn_id(is_error);
     define_builtin_prop(heap, error, "isError", is_error, true, false);
@@ -2417,6 +2696,24 @@ fn install_extended_function_and_json(heap: &mut Heap) {
     let k_tostr = heap.intern("toString");
     heap.function_methods.insert(k_bind, f_bind);
     heap.function_methods.insert(k_tostr, f_tostr);
+    // `caller` and `arguments` (ECMA-262 §10.2.4 AddRestrictedFunctionProperties) share
+    // one getter and setter function.
+    let restricted = heap.register_native_fn("", 0, function_restricted_property);
+    let restricted = JsValue::from_native_fn_id(restricted);
+    for name in ["caller", "arguments"] {
+        let key = PropKey::Str(heap.intern(name));
+        heap.object_define_own_property(
+            fproto,
+            key,
+            None,
+            None,
+            Some(restricted),
+            Some(restricted),
+            Some(false),
+            Some(true),
+        )
+        .expect("Function.prototype accepts new properties");
+    }
 
     let k_json = heap.intern("JSON");
     if let Some(json_oid) = heap.get_global(k_json).and_then(JsValue::as_obj_id) {
@@ -2425,6 +2722,27 @@ fn install_extended_function_and_json(heap: &mut Heap) {
         install_method(heap, json_oid, "rawJSON", 1, json_raw_json);
         install_method(heap, json_oid, "isRawJSON", 1, json_is_raw_json);
     }
+}
+
+/// The getter and setter of `Function.prototype.caller` and
+/// `Function.prototype.arguments`. They throw a TypeError like `%ThrowTypeError%`,
+/// except for a non-arrow sloppy mode function: SJE does not track callers, so the
+/// getter returns `null` and the setter does nothing for such a function.
+fn function_restricted_property(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(fid) = this_val.as_func_id()
+        && !heap.get_closure(fid).is_arrow
+        && invoker.closure_is_strict(heap, fid) != Some(true)
+    {
+        return Ok(JsValue::NULL);
+    }
+    Err(JsError::type_error(
+        "'caller' and 'arguments' are restricted function properties and cannot be accessed in this context",
+    ))
 }
 
 fn function_bind(
@@ -2547,8 +2865,25 @@ fn function_to_string(
     } else {
         String::new()
     };
+    let name = native_function_name(&name);
     let s = format!("function {name}() {{ [native code] }}");
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// Returns the part of the function name `name` that the `NativeFunction` syntax
+/// (ECMA-262 §20.2.3.5) can hold: an optional `get` or `set` prefix and a
+/// property name. A name that is not a property name, such as the private name
+/// `#f`, is omitted.
+fn native_function_name(name: &str) -> &str {
+    let rest = name
+        .strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name);
+    let is_property_name = (rest.starts_with('[') && rest.ends_with(']'))
+        || rest
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if is_property_name { name } else { "" }
 }
 
 // --- Full JSON (reviver, replacer, toJSON, space, rawJSON/isRawJSON) ---

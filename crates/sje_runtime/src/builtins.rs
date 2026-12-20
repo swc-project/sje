@@ -615,12 +615,14 @@ fn builtin_function_ctor(
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
+        // ToString runs in argument order and can call user code.
         let mut p = Vec::with_capacity(args.len() - 1);
         for &a in &args[..args.len() - 1] {
-            p.push(heap.value_to_string(a));
+            let sid = heap.to_string_checked(invoker, a)?;
+            p.push(heap.get_str(sid).to_owned());
         }
-        let b = heap.value_to_string(*args.last().unwrap());
-        (p.join(","), b)
+        let sid = heap.to_string_checked(invoker, *args.last().unwrap())?;
+        (p.join(","), heap.get_str(sid).to_owned())
     };
     let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     invoker.eval_source(heap, &src)
@@ -4291,10 +4293,19 @@ fn function_apply(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    if !heap.is_callable_val(this_val) {
+        return Err(JsError::type_error(
+            "Function.prototype.apply was called on a value that is not a function",
+        ));
+    }
     let recv = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let call_args = match args.get(1).copied().and_then(JsValue::as_arr_id) {
-        Some(aid) => heap.array_read_all(invoker, aid)?,
-        None => Vec::new(),
+    let arg_array = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let call_args = if let Some(aid) = arg_array.as_arr_id() {
+        heap.array_read_all(invoker, aid)?
+    } else if arg_array.is_nullish() {
+        Vec::new()
+    } else {
+        crate::proxy_reflect::extract_array_like(heap, invoker, arg_array)?
     };
     let root_len = heap.temp_roots.len();
     heap.temp_roots.extend_from_slice(&call_args);
