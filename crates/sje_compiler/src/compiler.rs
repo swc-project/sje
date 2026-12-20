@@ -1492,6 +1492,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_arrow: self.is_arrow,
             is_generator: self.is_generator,
             is_async: self.is_async,
+            is_method: false,
             uses_arguments: self.uses_arguments,
             strict: self.strict,
             num_regs: self.max_regs,
@@ -1515,6 +1516,7 @@ fn placeholder_proto() -> FunctionProto {
         is_arrow: false,
         is_generator: false,
         is_async: false,
+        is_method: false,
         uses_arguments: false,
         strict: false,
         num_regs: 0,
@@ -7695,6 +7697,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         {
             let mname = self.method_fn_name(*md);
             let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[mproto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -7746,6 +7749,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mname = self.method_fn_name(md);
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[method_proto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -7770,6 +7774,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mname = self.method_fn_name(md);
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            self.functions[method_proto as usize].is_method = true;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -10611,6 +10616,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         (None, None) => None,
                     };
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
+                    if p.method(self.ast) || kind != PropertyKind::Init {
+                        self.mark_closure_method(val_reg);
+                    }
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
                     // that uses a `super` property observes its [[HomeObject]].
@@ -10669,6 +10677,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(())
+    }
+
+    /// Marks the function of the closure that the current function last created in `reg`
+    /// as a method, getter, or setter of an object literal.
+    fn mark_closure_method(&mut self, reg: u16) {
+        let proto_id = self.cur().code.iter().rev().find_map(|instr| match *instr {
+            Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
+            _ => None,
+        });
+        if let Some(proto_id) = proto_id {
+            self.functions[proto_id as usize].is_method = true;
+        }
     }
 
     /// Returns `true` if the closure that the current function last created in `reg` uses a

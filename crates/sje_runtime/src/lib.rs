@@ -38,10 +38,10 @@ pub use exotic::{
 pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
-    BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
-    JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
-    NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs, PropKey,
-    PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, GeneratorKind, Heap, JsArray,
+    JsClosure, JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots,
+    NativeFn, NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs,
+    PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
@@ -306,6 +306,8 @@ mod tests {
             bound_this: None,
             is_arrow: false,
             is_constructor: true,
+            has_prototype: true,
+            generator: GeneratorKind::None,
             extra_props: None,
             home_object: None,
             proto_override: None,
