@@ -2381,6 +2381,14 @@ impl Heap {
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
+        if !is_ascii && let Some(units) = self.unpaired_units(sa_id) {
+            let joined = units
+                .iter()
+                .copied()
+                .chain(n.to_string().encode_utf16())
+                .collect();
+            return self.alloc_unpaired_string(joined);
+        }
         let a_ptr = sa.as_bytes().as_ptr();
         if a_len <= STRING_ARENA_MAX_LEN - 11 && a_len + 11 <= self.string_arena.cur_rem {
             let dst = self.string_arena.cur_ptr;
@@ -2494,6 +2502,14 @@ impl Heap {
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
+        if !is_ascii && let Some(units) = self.unpaired_units(sb_id) {
+            let joined = n
+                .to_string()
+                .encode_utf16()
+                .chain(units.iter().copied())
+                .collect();
+            return self.alloc_unpaired_string(joined);
+        }
         let b_ptr = sb.as_bytes().as_ptr();
         if b_len <= STRING_ARENA_MAX_LEN - 11 && b_len + 11 <= self.string_arena.cur_rem {
             let dst = self.string_arena.cur_ptr;

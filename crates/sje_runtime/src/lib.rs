@@ -2010,6 +2010,23 @@ mod tests {
     }
 
     #[test]
+    fn string_concat_i32_unpaired() {
+        let mut heap = Heap::new();
+        let high = heap.alloc_utf16(&[0xd83d]);
+        let right = heap.alloc_concat_str_i32(high, -1);
+        assert_eq!(heap.string_units(right), [0xd83d, 45, 49]);
+
+        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1);
+        assert!(heap.strings_eq(right, right_fast));
+
+        let left = heap.alloc_concat_i32_str(-1, high);
+        assert_eq!(heap.string_units(left), [45, 49, 0xd83d]);
+
+        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high);
+        assert!(heap.strings_eq(left, left_fast));
+    }
+
+    #[test]
     fn string_concat_i32_arena_boundaries() {
         fn assert_concat_both(heap: &mut Heap, s_id: StrId, expected_str: &str, n: i32) {
             let expected_ascii = expected_str.is_ascii();
