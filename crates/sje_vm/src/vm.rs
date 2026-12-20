@@ -7146,6 +7146,9 @@ impl JsInvoker for Vm {
             if let Some(pid) = proto_res?.as_obj_id() {
                 heap.set_object_prototype(inst_oid, Some(pid));
             }
+            // `RegExpAlloc` enables the legacy features only when `new.target`
+            // is `%RegExp%`.
+            heap.disable_regexp_legacy_features(inst_oid);
         }
         Ok(inst)
     }

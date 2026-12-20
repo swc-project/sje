@@ -3597,6 +3597,8 @@ pub(crate) fn object_proto_to_string(
         "[object Symbol]"
     } else if heap.is_callable_val(this_val) {
         "[object Function]"
+    } else if heap.as_regexp(this_val).is_some() {
+        "[object RegExp]"
     } else if this_val.is_map() {
         "[object Map]"
     } else if this_val.is_set() {

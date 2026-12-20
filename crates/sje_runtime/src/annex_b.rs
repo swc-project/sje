@@ -5,7 +5,9 @@
 //! - `Date.prototype.getYear` / `setYear` / `toGMTString` (the same function object as `toUTCString`)
 //! - `Object.prototype.__proto__`, `__defineGetter__`, `__defineSetter__`,
 //!   `__lookupGetter__`, `__lookupSetter__`
-//! - `RegExp.prototype.compile`
+//! - `RegExp.prototype.compile` and the legacy static properties of `RegExp`
+//!   (`RegExp.$1`-`$9`, `input`, `lastMatch`, `lastParen`, `leftContext`,
+//!   `rightContext`, and their aliases) from the RegExp Legacy Features proposal
 //!
 //! Prototype methods are non-enumerable, as the specification requires.
 
@@ -18,7 +20,7 @@ use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
     heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
-    regexp::CompiledRegExp,
+    regexp::{CompiledRegExp, LegacyStatic},
 };
 
 /// Installs the Annex B.2 built-ins onto `heap`.
@@ -617,12 +619,144 @@ fn lookup_legacy_accessor(
 }
 
 // ============================================================================
-// B.2.5 RegExp.prototype.compile
+// B.2.5 RegExp.prototype.compile and the RegExp legacy static properties
 // ============================================================================
 
 fn install_regexp_methods(heap: &mut Heap) {
     let proto = heap.protos.regexp_proto;
     define_hidden_method(heap, proto, "compile", 2, regexp_compile);
+
+    let Some(ctor) = heap
+        .regexp_pristine_constructor()
+        .and_then(|v| v.as_obj_id())
+    else {
+        return;
+    };
+    for name in ["input", "$_"] {
+        define_regexp_static(heap, ctor, name, regexp_get_input, Some(regexp_set_input));
+    }
+    let getters: &[(&str, &str, NativeFn)] = &[
+        ("lastMatch", "$&", regexp_get_last_match),
+        ("lastParen", "$+", regexp_get_last_paren),
+        ("leftContext", "$`", regexp_get_left_context),
+        ("rightContext", "$'", regexp_get_right_context),
+    ];
+    for &(name, alias, getter) in getters {
+        define_regexp_static(heap, ctor, name, getter, None);
+        define_regexp_static(heap, ctor, alias, getter, None);
+    }
+    let parens: [NativeFn; 9] = [
+        regexp_get_paren::<1>,
+        regexp_get_paren::<2>,
+        regexp_get_paren::<3>,
+        regexp_get_paren::<4>,
+        regexp_get_paren::<5>,
+        regexp_get_paren::<6>,
+        regexp_get_paren::<7>,
+        regexp_get_paren::<8>,
+        regexp_get_paren::<9>,
+    ];
+    for (i, getter) in parens.into_iter().enumerate() {
+        define_regexp_static(heap, ctor, &format!("${}", i + 1), getter, None);
+    }
+}
+
+/// Defines the non-enumerable, configurable accessor property `RegExp[name]`.
+fn define_regexp_static(
+    heap: &mut Heap,
+    ctor: ObjId,
+    name: &str,
+    getter: NativeFn,
+    setter: Option<NativeFn>,
+) {
+    let get_id = heap.register_native_fn(&format!("get {name}"), 0, getter);
+    let set = setter.map_or(JsValue::UNDEFINED, |setter| {
+        JsValue::from_native_fn_id(heap.register_native_fn(&format!("set {name}"), 1, setter))
+    });
+    let key = PropKey::Str(heap.intern(name));
+    heap.object_define_own_property(
+        ctor,
+        key,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(get_id)),
+        Some(set),
+        Some(false),
+        Some(true),
+    )
+    .expect("RegExp accepts new properties");
+}
+
+/// `get RegExp.input` and `get RegExp.$_`.
+fn regexp_get_input(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_input(t)
+}
+
+/// `set RegExp.input` and `set RegExp.$_`.
+fn regexp_set_input(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    t: JsValue,
+    a: &[JsValue],
+) -> JsResult<JsValue> {
+    let val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    h.set_regexp_legacy_input(inv, t, val)?;
+    Ok(JsValue::UNDEFINED)
+}
+
+/// `get RegExp.lastMatch` and `get RegExp.$&`.
+fn regexp_get_last_match(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_match_part(t, LegacyStatic::LastMatch)
+}
+
+/// `get RegExp.lastParen` and `get RegExp.$+`.
+fn regexp_get_last_paren(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_match_part(t, LegacyStatic::LastParen)
+}
+
+/// `get RegExp.leftContext` and ``get RegExp.$` ``.
+fn regexp_get_left_context(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_match_part(t, LegacyStatic::LeftContext)
+}
+
+/// `get RegExp.rightContext` and `get RegExp.$'`.
+fn regexp_get_right_context(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_match_part(t, LegacyStatic::RightContext)
+}
+
+/// `get RegExp.$1` to `get RegExp.$9`.
+fn regexp_get_paren<const N: usize>(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    h.regexp_legacy_match_part(t, LegacyStatic::Paren(N))
 }
 
 /// `RegExp.prototype.compile(pattern, flags)` (B.2.5.1).
@@ -632,11 +766,16 @@ fn regexp_compile(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (Some(oid), Some(_)) = (t.as_obj_id(), h.as_regexp(t)) else {
+    let (Some(oid), Some(legacy_features)) = (t.as_obj_id(), h.regexp_legacy_features(t)) else {
         return Err(JsError::type_error(
             "RegExp.prototype.compile called on incompatible receiver",
         ));
     };
+    if !legacy_features {
+        return Err(JsError::type_error(
+            "RegExp.prototype.compile called on a RegExp subclass instance",
+        ));
+    }
     let pattern = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let flags = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let compiled = if let Some(source) = h.as_regexp(pattern) {
