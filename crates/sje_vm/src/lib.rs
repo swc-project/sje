@@ -6576,6 +6576,24 @@ mod tests {
     }
 
     #[test]
+    fn json_reviver_and_proxies() {
+        let out = run_js(
+            "JSON.stringify(JSON.parse('[1, 2]', function (k, v) { if (k === '0') Object.defineProperty(this, '1', { configurable: false }); return v === 2 ? 22 : v; }));",
+        );
+        assert_eq!(out, "[1,2]");
+
+        let out = run_js_err_name(
+            "JSON.parse('[0, [1]]', function (k, v) { if (k === '0') this[1] = new Proxy([], { get(t, p) { if (p === 'length') throw new SyntaxError(); return t[p]; } }); return v; });",
+        );
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js(
+            "JSON.stringify(JSON.parse('{\"a\": 1, \"b\": 2}', function (k, v) { return k === 'a' ? undefined : v; }));",
+        );
+        assert_eq!(out, "{\"b\":2}");
+    }
+
+    #[test]
     fn json_unicode_escapes() {
         let result = run_js("JSON.parse('\"\\\\uD83D\\\\uDE00\"') === '😀'");
         assert_eq!(result, "true");

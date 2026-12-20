@@ -3138,59 +3138,56 @@ fn internalize_json_property(
     let val = heap.get_property_invoker(invoker, holder, name)?;
     let root_mark = heap.push_gc_root(val);
     let result = (|| -> JsResult<JsValue> {
-        if let Some(aid) = val.as_arr_id() {
+        if val.is_object_like() && crate::array_proto::is_array(heap, val)? {
             let child_nodes = match snapshot {
-                Some(JsonParseNode::Array(orig_aid, children)) if *orig_aid == aid => {
+                Some(JsonParseNode::Array(orig_aid, children))
+                    if val.as_arr_id() == Some(*orig_aid) =>
+                {
                     Some(children.as_slice())
                 }
                 _ => None,
             };
-            let len = heap.get_array(aid).elements.len();
+            let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
             for i in 0..len {
                 let k = heap.intern(&i.to_string());
                 let elem_mark = heap.push_gc_root(JsValue::from_str_id(k));
-                let step = (|| -> JsResult<()> {
-                    let child_snap = child_nodes.and_then(|c| c.get(i));
-                    let new_el = internalize_json_property(
-                        heap, invoker, text, val, k, reviver, child_snap,
-                    )?;
-                    heap.push_gc_root(new_el);
-                    if new_el.is_undefined() {
-                        heap.delete_element(val, JsValue::from_i32(i as i32));
-                    } else {
-                        heap.set_element_invoker(
-                            invoker,
-                            val,
-                            JsValue::from_i32(i as i32),
-                            new_el,
-                        )?;
-                    }
-                    Ok(())
-                })();
+                let child_snap =
+                    child_nodes.and_then(|c| usize::try_from(i).ok().and_then(|i| c.get(i)));
+                let step =
+                    internalize_json_element(heap, invoker, text, val, k, reviver, child_snap);
                 heap.truncate_gc_roots(elem_mark);
                 step?;
             }
-        } else if let Some(oid) = val.as_obj_id() {
+        } else if val.is_object_like() {
             let child_nodes = match snapshot {
-                Some(JsonParseNode::Object(orig_oid, children)) if *orig_oid == oid => {
+                Some(JsonParseNode::Object(orig_oid, children))
+                    if val.as_obj_id() == Some(*orig_oid) =>
+                {
                     Some(children)
                 }
                 _ => None,
             };
-            heap.module_namespace_evaluate(invoker, oid, None)?;
-            let keys = heap.object_own_keys(oid);
-            for &k in &keys {
-                heap.push_gc_root(JsValue::from_str_id(k));
-            }
-            for k in keys {
-                let child_snap = child_nodes.and_then(|c| c.get(&k));
-                let new_el =
-                    internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
-                if new_el.is_undefined() {
-                    heap.delete_object_prop(oid, k);
-                } else {
-                    heap.set_object_prop(oid, k, new_el);
+            // EnumerableOwnProperties(val, key)
+            let keys = heap.own_property_keys_val(invoker, val)?;
+            let mut names = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let PropKey::Str(k) = key {
+                    heap.push_gc_root(JsValue::from_str_id(k));
+                    names.push(k);
                 }
+            }
+            let mut enumerable = Vec::with_capacity(names.len());
+            for k in names {
+                if heap
+                    .get_own_prop_attrs_invoker(invoker, val, PropKey::Str(k))?
+                    .is_some_and(|a| a.enumerable)
+                {
+                    enumerable.push(k);
+                }
+            }
+            for k in enumerable {
+                let child_snap = child_nodes.and_then(|c| c.get(&k));
+                internalize_json_element(heap, invoker, text, val, k, reviver, child_snap)?;
             }
         }
         let ctx = heap.alloc_object();
@@ -3210,6 +3207,37 @@ fn internalize_json_property(
     })();
     heap.truncate_gc_roots(root_mark);
     result
+}
+
+/// Revives the property `key` of the object `val` and stores the result, as the
+/// loop bodies of ECMA-262 InternalizeJSONProperty do: `undefined` deletes the
+/// property, and any other value is defined with `CreateDataProperty`. A failed
+/// delete or define is ignored, but an abrupt completion propagates.
+fn internalize_json_element(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    text: &str,
+    val: JsValue,
+    key: sje_value::StrId,
+    reviver: JsValue,
+    snapshot: Option<&JsonParseNode>,
+) -> JsResult<()> {
+    let new_el = internalize_json_property(heap, invoker, text, val, key, reviver, snapshot)?;
+    let root_mark = heap.push_gc_root(new_el);
+    let res = if new_el.is_undefined() {
+        heap.delete_element_invoker(invoker, val, JsValue::from_str_id(key))
+    } else {
+        let desc = crate::proxy_reflect::PropertyDescriptor {
+            value: Some(new_el),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Default::default()
+        };
+        heap.define_own_property_with_descriptor(invoker, val, PropKey::Str(key), desc)
+    };
+    heap.truncate_gc_roots(root_mark);
+    res.map(drop)
 }
 
 enum JsonReplacer {
