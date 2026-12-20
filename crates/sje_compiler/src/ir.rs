@@ -886,6 +886,10 @@ pub struct ModuleRecord {
     pub indirect_exports: Vec<ModuleIndirectExport>,
     /// Specifier string indices of `export * from "m"`.
     pub star_exports: Vec<u32>,
+    /// Whether the module body contains a top-level `await`, including `for await` and the
+    /// asynchronous disposal of `await using` (ECMA-262 [[HasTLA]]). The compiler records
+    /// it before optimization, which can remove an unreachable `await`.
+    pub has_top_level_await: bool,
 }
 
 impl ModuleRecord {
@@ -895,6 +899,7 @@ impl ModuleRecord {
             && self.local_exports.is_empty()
             && self.indirect_exports.is_empty()
             && self.star_exports.is_empty()
+            && !self.has_top_level_await
     }
 }
 

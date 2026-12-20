@@ -2570,6 +2570,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
+            self.module_record.has_top_level_await |= body_proto.code.iter().any(|instr| {
+                matches!(
+                    instr,
+                    Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
+                )
+            });
             self.functions[eval_proto_id as usize] = body_proto;
 
             let eval_reg = self.cur_mut().alloc_reg();
@@ -3554,6 +3560,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+        if is_async && self.is_module && self.cur().is_top_level {
+            // An `await using` declaration in the module body is a top-level `await`, also
+            // when the module scope emits no disposal for it.
+            self.module_record.has_top_level_await = true;
+        }
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
         let cur = self.cur_mut();

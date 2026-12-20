@@ -185,8 +185,15 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
         len,
         mul(record.star_exports.len(), MODULE_STAR_EXPORT_BYTES),
     );
+    len = add(len, MODULE_RECORD_FLAGS_BYTES);
     len
 }
+
+/// Size of the optional flag word after the module record tables. It is present only when a
+/// flag is set, so the encoding of a module without flags is unchanged.
+const MODULE_RECORD_FLAGS_BYTES: usize = 4;
+/// Module record flag: the module has a top-level `await`.
+const MODULE_RECORD_TLA_BIT: u32 = 1;
 
 /// Flag bit of a module dependency and of `ImportModule`: the import has
 /// `with { type: "json" }`.
@@ -223,6 +230,9 @@ fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
     w.write_u32(record.star_exports.len() as u32);
     for &request in &record.star_exports {
         w.write_u32(request);
+    }
+    if record.has_top_level_await {
+        w.write_u32(MODULE_RECORD_TLA_BIT);
     }
 }
 
@@ -584,11 +594,17 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
             import_name: word(b, 8),
         })?;
     let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
+    let flags = if cur.rest.is_empty() {
+        0
+    } else {
+        cur.read_u32()?
+    };
     Ok(ModuleRecord {
         imports,
         local_exports,
         indirect_exports,
         star_exports,
+        has_top_level_await: flags & MODULE_RECORD_TLA_BIT != 0,
     })
 }
 
@@ -5372,7 +5388,15 @@ mod tests {
                 import_name: 6,
             }],
             star_exports: vec![0x1234_5678],
+            has_top_level_await: false,
         };
+        assert_module_roundtrip(&with_record);
+
+        let mut with_tla_only = with_deps_only.clone();
+        with_tla_only.module_record.has_top_level_await = true;
+        assert_module_roundtrip(&with_tla_only);
+
+        with_record.module_record.has_top_level_await = true;
         assert_module_roundtrip(&with_record);
     }
 

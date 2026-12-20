@@ -860,6 +860,8 @@ struct LinkedModule {
     ns: ObjId,
     init_proto: u32,
     deps: Vec<ModuleRequest>,
+    /// Whether the module record says that the module has a top-level `await`.
+    has_tla: bool,
 }
 
 enum ModuleEvalState {
@@ -1134,6 +1136,7 @@ impl Vm {
             ns,
             init_proto: 0,
             deps: dep_keys,
+            has_tla: self.prepared.module.module_record.has_top_level_await,
         });
         if let Err(err) = self.check_module_links(&linked) {
             self.rollback_modules(&newly_cached);
@@ -1340,6 +1343,7 @@ impl Vm {
             key,
             ModuleLinkRecord::Source(SourceRecord::from_compiled(&compiled)),
         );
+        let has_tla = compiled.module_record.has_top_level_await;
         let init_proto = self.append_module(compiled, heap);
 
         let dep_keys = self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
@@ -1348,6 +1352,7 @@ impl Vm {
             ns,
             init_proto,
             deps: dep_keys,
+            has_tla,
         });
         Ok(ns)
     }
@@ -1377,7 +1382,7 @@ impl Vm {
             self.module_stack.pop();
             match init_res {
                 Ok(eval_fn) => {
-                    let has_tla = self.has_top_level_await(heap, eval_fn);
+                    let has_tla = m.has_tla || self.has_top_level_await(heap, eval_fn);
                     self.module_graph
                         .insert(m.key.clone(), (m.deps.clone(), has_tla));
                     self.module_states.insert(
@@ -1399,7 +1404,8 @@ impl Vm {
     }
 
     /// Returns whether the module body function `eval_fn` contains a top-level `await`,
-    /// including the asynchronous disposal of an `await using` declaration.
+    /// including the asynchronous disposal of an `await using` declaration. A module
+    /// compiled before the module record had the top-level `await` flag needs this scan.
     fn has_top_level_await(&self, heap: &Heap, eval_fn: JsValue) -> bool {
         let Some(fid) = eval_fn.as_func_id() else {
             return false;

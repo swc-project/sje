@@ -180,6 +180,16 @@ mod tests {
 
         let entries = module_record_entries("let a = 1;");
         assert!(entries.is_empty());
+
+        let tla = |src| {
+            compile_module_source(src, "m.mjs")
+                .unwrap()
+                .module_record
+                .has_top_level_await
+        };
+        assert!(tla("throw 1; await 0;"));
+        assert!(tla("await using r = null;"));
+        assert!(!tla("async function f() { await 0; }"));
     }
 
     #[test]

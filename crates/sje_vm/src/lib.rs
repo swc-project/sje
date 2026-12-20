@@ -7289,6 +7289,21 @@ mod tests {
         assert_eq!(out, "u");
 
         let out = run_esm(
+            "let r; try { await import.defer('./t2.mjs'); } catch (e) { r = e.message; } export default r;",
+            &[("t2.mjs", "throw new Error('unavailable'); await 0;")],
+        );
+        assert_eq!(out, "unavailable");
+
+        let out = run_esm(
+            "import defer * as ns from './u2.mjs'; export default String(globalThis.log);",
+            &[(
+                "u2.mjs",
+                "await using r = { [Symbol.asyncDispose]() {} }; globalThis.log = 'u';",
+            )],
+        );
+        assert_eq!(out, "u");
+
+        let out = run_esm(
             "import defer * as ns from './d.mjs'; new Proxy(ns, { get() { return 1; } }).x; export default globalThis.log;",
             &[d],
         );
