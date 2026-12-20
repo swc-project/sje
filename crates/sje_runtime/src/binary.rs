@@ -2151,9 +2151,14 @@ fn try_collect_iterable(
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(iter);
     let res = (|| -> JsResult<Vec<JsValue>> {
+        // `GetIteratorFromMethod` reads `next` once.
+        let record = heap.get_iterator_direct(invoker, iter)?;
+        if let Some(next) = record.next_method {
+            heap.temp_roots.push(next);
+        }
         let mut out = Vec::new();
         loop {
-            let (val, done) = heap.iterator_step(invoker, iter)?;
+            let (val, done) = heap.iterator_record_step(invoker, record)?;
             if done {
                 break;
             }

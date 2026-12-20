@@ -4656,6 +4656,16 @@ mod tests {
             "const b = new ArrayBuffer(4, {maxByteLength: 8}); new Uint8Array(b, 0, {valueOf() { b.resize(8); return 8 }}).length",
         );
         assert_eq!(result, "8");
+
+        let result = run_js(
+            "let reads = 0; const it = { [Symbol.iterator]() { return { get next() { reads++; let i = 0; return () => ({ done: i++ > 1, value: i }); } }; } }; [new Uint8Array(it).join(), reads].join('|')",
+        );
+        assert_eq!(result, "1,2|1");
+
+        let result = run_js(
+            "let reads = 0; const it = { [Symbol.iterator]() { return { get next() { reads++; let i = 0; return () => ({ done: i++ > 1, value: i }); } }; } }; [Uint8Array.from(it).join(), reads].join('|')",
+        );
+        assert_eq!(result, "1,2|1");
     }
 
     #[test]
