@@ -12,6 +12,7 @@ version = "0.0.0"
 [dependencies]
 rustc-hash             = { workspace = true }
 sje_value              = { workspace = true }
+smallvec               = { workspace = true }
 swc_next_allocator     = { workspace = true }
 swc_next_ecma_ast      = { workspace = true }
 swc_next_ecma_parser   = { workspace = true }

@@ -365,6 +365,27 @@ mod tests {
     }
 
     #[test]
+    fn register_lifetimes() {
+        let out = run_js("function f(x) { const k = 5; const y = x + k; return y + k; } f(1)");
+        assert_eq!(out, "11");
+
+        let out =
+            run_js("function f(x) { const k = 7; const y = x - k; return [y, k].join(); } f(10)");
+        assert_eq!(out, "3,7");
+
+        let out = run_js(
+            "function f(x) { const k = 5; if (x < k) return k; return k + 100; } [f(1), f(9)].join()",
+        );
+        assert_eq!(out, "5,105");
+
+        let out = run_js("function f(a, b) { return a < b && 'then'; } f(2, 1)");
+        assert_eq!(out, "false");
+
+        let out = run_js("function f(a, b) { return a <= b && 'then'; } f(2, 1)");
+        assert_eq!(out, "false");
+    }
+
+    #[test]
     fn closures_classes_and_exceptions() {
         assert_eq!(
             run_js(

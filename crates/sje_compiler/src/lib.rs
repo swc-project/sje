@@ -2,6 +2,7 @@
 
 pub mod compiler;
 pub mod ir;
+pub mod liveness;
 pub mod optimizer;
 pub mod serialize;
 
