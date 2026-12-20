@@ -11,7 +11,8 @@ pub use compiler::{
 pub use ir::{
     CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
     FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-    METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
+    METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
+    ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 
@@ -83,10 +84,93 @@ mod tests {
         let esm_decoded = decode_module(&esm_bytes).unwrap();
         assert_eq!(esm_decoded.strings, esm.strings);
         assert_eq!(esm_decoded.module_deps, esm.module_deps);
+        assert_eq!(esm_decoded.module_record, esm.module_record);
         assert_eq!(esm_decoded.functions.len(), esm.functions.len());
         for (a, b) in esm_decoded.functions.iter().zip(esm.functions.iter()) {
             assert_eq!(a.code, b.code);
         }
+    }
+
+    /// Returns the module record of `src` as `(kind, export or import name, request or local
+    /// name, import name)` strings, where `*` is a namespace or all exports.
+    fn module_record_entries(src: &str) -> Vec<String> {
+        let module = compile_module_source(src, "m.mjs").unwrap();
+        let name = |idx: u32| match idx {
+            MODULE_NAME_ALL => "*",
+            idx => module.strings[idx as usize].as_str(),
+        };
+        let record = &module.module_record;
+        let mut out = Vec::new();
+        for e in &record.imports {
+            out.push(format!(
+                "import {} from {}",
+                name(e.import_name),
+                name(e.request)
+            ));
+        }
+        for e in &record.local_exports {
+            out.push(format!(
+                "local {} as {}",
+                name(e.local_name),
+                name(e.export_name)
+            ));
+        }
+        for e in &record.indirect_exports {
+            out.push(format!(
+                "indirect {} from {} as {}",
+                name(e.import_name),
+                name(e.request),
+                name(e.export_name)
+            ));
+        }
+        for &r in &record.star_exports {
+            out.push(format!("star {}", name(r)));
+        }
+        out
+    }
+
+    #[test]
+    fn module_records() {
+        let entries =
+            module_record_entries("import d, { a as b } from 'x'; import * as ns from 'y';");
+        assert_eq!(
+            entries,
+            [
+                "import default from x",
+                "import a from x",
+                "import * from y"
+            ]
+        );
+
+        let entries = module_record_entries("export let [p, q] = []; export function f() {}");
+        assert_eq!(entries, ["local p as p", "local q as q", "local f as f"]);
+
+        let entries = module_record_entries("export default 1;");
+        assert_eq!(entries, ["local *default* as default"]);
+
+        let entries = module_record_entries("export default class C {}");
+        assert_eq!(entries, ["local C as default"]);
+
+        let entries = module_record_entries("let v; export { v as 'w' };");
+        assert_eq!(entries, ["local v as w"]);
+
+        let entries = module_record_entries("export { b as c }; import { a as b } from 'x';");
+        assert_eq!(entries, ["import a from x", "indirect a from x as c"]);
+
+        let entries = module_record_entries("import * as ns from 'x'; export { ns };");
+        assert_eq!(entries, ["import * from x", "indirect * from x as ns"]);
+
+        let entries = module_record_entries("export { a as b } from 'x';");
+        assert_eq!(entries, ["indirect a from x as b"]);
+
+        let entries = module_record_entries("export * as ns from 'x';");
+        assert_eq!(entries, ["indirect * from x as ns"]);
+
+        let entries = module_record_entries("export * from 'x';");
+        assert_eq!(entries, ["star x"]);
+
+        let entries = module_record_entries("let a = 1;");
+        assert!(entries.is_empty());
     }
 
     #[test]
@@ -151,6 +235,7 @@ mod tests {
         }
 
         let mut no_jump_mod = CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![make_proto(
@@ -203,6 +288,7 @@ mod tests {
             catch_reg: 3,
         };
         let mut large_mod = CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![make_proto(large_code, vec![handler])],

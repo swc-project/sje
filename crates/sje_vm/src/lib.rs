@@ -21,6 +21,7 @@
 //! ```
 
 mod loader;
+mod module_record;
 mod packed;
 mod vm;
 
@@ -4611,6 +4612,79 @@ mod tests {
         ));
     }
 
+    fn run_linked(src: &str, modules: &[(&str, &str)]) -> JsResult<String> {
+        let mut loader = MemoryLoader::default();
+        for &(key, source) in modules {
+            loader.insert(key, ModuleSource::Source(source.into()));
+        }
+        run_loaded(src, loader)
+    }
+
+    fn is_syntax_error(result: JsResult<String>) -> bool {
+        matches!(
+            result,
+            Err(JsError::Runtime {
+                kind: "SyntaxError",
+                ..
+            })
+        )
+    }
+
+    #[test]
+    fn module_link_errors() {
+        let dep = ("dep", "globalThis.ran = true; export const a = 1;");
+        let result = run_linked("import { b } from 'dep';", &[dep]);
+        assert!(is_syntax_error(result));
+
+        let result = run_linked("export { b } from 'dep';", &[dep]);
+        assert!(is_syntax_error(result));
+
+        let result = run_linked("import d from 'dep';", &[dep]);
+        assert!(is_syntax_error(result));
+
+        let result = run_linked(
+            "import { a } from 'star';",
+            &[dep, ("star", "export * from 'dep';")],
+        );
+        assert_eq!(result.unwrap(), "undefined");
+
+        let result = run_linked(
+            "import { default as d } from 'star';",
+            &[
+                ("star", "export * from 'json';"),
+                ("json", "export default 1;"),
+            ],
+        );
+        assert!(is_syntax_error(result));
+
+        let result = run_linked(
+            "export { x } from 'cycle';",
+            &[("cycle", "export { x } from 'app/main.js';")],
+        );
+        assert!(is_syntax_error(result));
+
+        let modules = [
+            ("star", "export * from 'a'; export * from 'b';"),
+            ("a", "export const x = 1;"),
+            ("b", "export const x = 2;"),
+        ];
+        let result = run_linked("import { x } from 'star';", &modules);
+        assert!(is_syntax_error(result));
+
+        let modules = [
+            ("star", "export * from 'a'; export * from 'b';"),
+            ("a", "export { x } from 'c';"),
+            ("b", "export * from 'c';"),
+            ("c", "export const x = 3;"),
+        ];
+        let result = run_linked("import { x } from 'star'; export default x;", &modules);
+        assert_eq!(result.unwrap(), "3");
+
+        let src = "export default await import('bad').catch(e => e.name + ',' + globalThis.ran);";
+        let result = run_linked(src, &[dep, ("bad", "import { b } from 'dep';")]);
+        assert_eq!(result.unwrap(), "SyntaxError,undefined");
+    }
+
     fn run_esm_star_barrel(count: usize, entry_src: &str) -> String {
         let mut owned: Vec<(String, String)> = (0..count)
             .map(|i| (format!("m{i}.mjs"), format!("export const v{i} = {i};")))
@@ -6886,6 +6960,7 @@ mod tests {
                 code: vec![Instr::LoadUndef { dst: 0 }, Instr::Return { val: 0 }],
             };
             let module = CompiledModule {
+                module_record: Default::default(),
                 strings: vec![String::from("f")],
                 constants: Vec::new(),
                 functions: vec![entry_proto, closure_proto],
@@ -7704,6 +7779,7 @@ mod tests {
                     None => sje_compiler::ConstValue::Bool(arg == JsValue::TRUE),
                 };
                 let module = CompiledModule {
+                    module_record: Default::default(),
                     strings: vec![String::from("f")],
                     constants: vec![c],
                     functions: vec![entry, poison, callee],
