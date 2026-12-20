@@ -1380,6 +1380,7 @@ impl JsClosure {
 pub enum CollectionKey {
     Raw(u64),
     Str(String),
+    Unpaired(Rc<[u16]>),
     BigInt(BigInt),
 }
 
@@ -4199,6 +4200,9 @@ impl Heap {
     /// Converts a `JsValue` into a `SameValueZero` collection key for `Map`/`Set`.
     pub fn to_collection_key(&self, val: JsValue) -> CollectionKey {
         if let Some(sid) = val.as_str_id() {
+            if let Some(units) = self.unpaired_strings.get(&sid) {
+                return CollectionKey::Unpaired(units.clone());
+            }
             return CollectionKey::Str(self.get_str(sid).to_owned());
         }
         if let Some(bid) = val.as_bigint_id() {

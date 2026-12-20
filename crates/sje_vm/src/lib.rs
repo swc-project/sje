@@ -4198,6 +4198,12 @@ mod tests {
 
     #[test]
     fn map_and_set_constructors() {
+        let out = run_js(r"new Map([['\ud83d',1],['\ude00',2]]).get('😀'.charAt(0))");
+        assert_eq!(out, "1");
+
+        let out = run_js(r"new Set([...'😀'.match(/./g), '\ud83d', '�']).size");
+        assert_eq!(out, "3");
+
         let out = run_js_err_name("Map();");
         assert_eq!(out, "TypeError");
 
