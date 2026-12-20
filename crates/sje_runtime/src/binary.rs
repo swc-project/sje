@@ -761,6 +761,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     );
     define_to_string_tag(heap, dv_proto, "DataView");
     let dv_ctor = heap.alloc_object();
+    heap.data_view_ctor = Some(dv_ctor);
     let dv_slots = new_only_ctor_slots(heap, "DataView", 1, dv_ctor_fn);
     heap.init_builtin_function(dv_ctor, dv_slots, Some(dv_proto));
     heap.set_global("DataView", JsValue::from_obj_id(dv_ctor));
@@ -1599,53 +1600,94 @@ fn dv_ctor_fn(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let buf_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(buf_oid) = buf_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "First argument to DataView constructor must be an ArrayBuffer",
-        ));
-    };
-    if !matches!(
-        heap.get_object(buf_oid).exotic(),
-        Some(ExoticObject::ArrayBuffer(_))
-    ) {
-        return Err(JsError::type_error("DataView requires an ArrayBuffer"));
-    }
-    let byte_offset = parse_byte_len(
-        heap,
-        invoker,
-        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
-    )?;
-    let buf_len = view_buffer(heap, buf_oid)?.data.len();
-    if byte_offset > buf_len {
-        return Err(JsError::range_error(
-            "Start offset is outside the bounds of the buffer",
-        ));
-    }
-    let byte_length = match args.get(2).copied() {
-        Some(v) if !v.is_undefined() => {
-            let len = parse_byte_len(heap, invoker, v)?;
-            if len > buf_len - byte_offset {
-                return Err(JsError::range_error("Invalid DataView length"));
-            }
-            // ToIndex can shrink or detach the buffer after the first bounds check.
-            if byte_offset + len > view_buffer(heap, buf_oid)?.data.len() {
-                return Err(JsError::range_error("Invalid DataView length"));
-            }
-            Some(len)
+    heap.construct_data_view(invoker, args, None)
+}
+
+impl Heap {
+    /// ECMA-262 25.3.2.1 `DataView ( buffer [ , byteOffset [ , byteLength ] ] )`.
+    /// The prototype comes from `new_target` when it differs from `DataView`.
+    /// Reading `new_target.prototype` can detach or resize the buffer, so the
+    /// buffer is checked again afterwards.
+    pub fn construct_data_view(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        args: &[JsValue],
+        new_target: Option<JsValue>,
+    ) -> JsResult<JsValue> {
+        let buf_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let Some(buf_oid) = buf_val.as_obj_id().filter(|&oid| {
+            matches!(
+                self.get_object(oid).exotic(),
+                Some(ExoticObject::ArrayBuffer(_))
+            )
+        }) else {
+            return Err(JsError::type_error(
+                "First argument to DataView constructor must be an ArrayBuffer",
+            ));
+        };
+        let byte_offset = parse_byte_len(
+            self,
+            invoker,
+            args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+        )?;
+        let buf_len = self.check_data_view_range(buf_oid, byte_offset, None)?;
+        let byte_length = match args.get(2).copied() {
+            Some(v) if !v.is_undefined() => Some(parse_byte_len(self, invoker, v)?),
+            _ => None,
+        };
+        // The requested range is checked against the length from before the
+        // `byteLength` conversion; the current buffer is checked below.
+        if byte_length.is_some_and(|len| byte_offset.saturating_add(len) > buf_len) {
+            return Err(JsError::range_error("Invalid DataView length"));
         }
-        _ => None,
-    };
-    let proto = heap.protos.data_view_proto;
-    let oid = heap.alloc_exotic_object(
-        Some(proto),
-        ExoticObject::DataView(Box::new(DataViewState {
-            buffer: buf_oid,
-            byte_offset,
-            byte_length,
-        })),
-    );
-    Ok(JsValue::from_obj_id(oid))
+        let mut proto = self.protos.data_view_proto;
+        if let Some(target) = new_target {
+            let root_mark = self.push_gc_root(buf_val);
+            let proto_res = self.get_property_invoker(invoker, target, self.well_known.prototype);
+            self.truncate_gc_roots(root_mark);
+            if let Some(pid) = proto_res?.as_obj_id() {
+                proto = pid;
+            }
+        }
+        self.check_data_view_range(buf_oid, byte_offset, byte_length)?;
+        let oid = self.alloc_exotic_object(
+            Some(proto),
+            ExoticObject::DataView(Box::new(DataViewState {
+                buffer: buf_oid,
+                byte_offset,
+                byte_length,
+            })),
+        );
+        Ok(JsValue::from_obj_id(oid))
+    }
+
+    /// Throws unless the buffer is attached and holds `byte_length` bytes (or,
+    /// when `None`, any number of bytes) from `byte_offset`. Returns the byte
+    /// length of the buffer.
+    fn check_data_view_range(
+        &self,
+        buf_oid: ObjId,
+        byte_offset: usize,
+        byte_length: Option<usize>,
+    ) -> JsResult<usize> {
+        let Some(ExoticObject::ArrayBuffer(ab)) = self.get_object(buf_oid).exotic() else {
+            unreachable!("DataView buffer is an ArrayBuffer");
+        };
+        if ab.detached {
+            return Err(JsError::type_error(
+                "Cannot create DataView on detached ArrayBuffer",
+            ));
+        }
+        if byte_offset > ab.data.len() {
+            return Err(JsError::range_error(
+                "Start offset is outside the bounds of the buffer",
+            ));
+        }
+        if byte_length.is_some_and(|len| byte_offset.saturating_add(len) > ab.data.len()) {
+            return Err(JsError::range_error("Invalid DataView length"));
+        }
+        Ok(ab.data.len())
+    }
 }
 
 fn require_data_view(heap: &Heap, this_val: JsValue) -> JsResult<ObjId> {

@@ -4369,6 +4369,34 @@ mod tests {
     }
 
     #[test]
+    fn data_view_constructor_order() {
+        let out = run_error_name(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); new DataView(b, 0, { valueOf() { b.resize(8); return 8; } })",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "let n = 0; const b = new ArrayBuffer(4); b.transfer(); try { new DataView(b, { valueOf() { n++; return 0; } }); } catch (e) { [e.name, n].join(); }",
+        );
+        assert_eq!(out, "TypeError,1");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8); const nt = function () {}.bind(); Object.defineProperty(nt, 'prototype', { get() { b.transfer(); return DataView.prototype; } }); Reflect.construct(DataView, [b, 0], nt)",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(4, { maxByteLength: 4 }); const nt = function () {}.bind(); Object.defineProperty(nt, 'prototype', { get() { b.resize(2); return DataView.prototype; } }); Reflect.construct(DataView, [b, 1, 2], nt)",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "function F() {} F.prototype = Object.create(DataView.prototype); const d = Reflect.construct(DataView, [new ArrayBuffer(4), 1], F); [Object.getPrototypeOf(d) === F.prototype, d.byteLength].join()",
+        );
+        assert_eq!(out, "true,3");
+    }
+
+    #[test]
     fn atomics_argument_validation() {
         let poison = "{ valueOf() { throw new Error('coerced'); } }";
         assert_eq!(
