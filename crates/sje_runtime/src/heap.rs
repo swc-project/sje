@@ -4034,6 +4034,19 @@ impl Heap {
             return None;
         }
         let obj = self.get_object(obj_id);
+        if let PropKey::Str(s) = key
+            && matches!(obj.exotic(), Some(ExoticObject::TypedArray(_)))
+            && crate::binary::canonical_numeric_index_string(self.get_str(s)).is_some()
+        {
+            // An element of a TypedArray is a data property. It is non-writable and
+            // non-configurable when the buffer is immutable.
+            let mutable = !self.typed_array_is_immutable(obj_id);
+            return Some(PropAttrs {
+                kind: PropKind::Data { writable: mutable },
+                enumerable: true,
+                configurable: mutable,
+            });
+        }
         let mut attrs = obj
             .attrs()
             .and_then(|m| m.get(&key).copied())

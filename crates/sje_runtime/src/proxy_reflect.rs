@@ -296,10 +296,13 @@ impl Heap {
         }
         match attrs.kind {
             PropKind::Data { writable: false } => {
-                let target_val = self
-                    .string_wrapper_index_value(oid, key)
-                    .or_else(|| self.get_own_raw_value(oid, key))
-                    .unwrap_or(JsValue::UNDEFINED);
+                let target_val = match self.typed_array_own_index(oid, key) {
+                    Some(idx) => self.typed_array_get_elem(oid, idx),
+                    None => self
+                        .string_wrapper_index_value(oid, key)
+                        .or_else(|| self.get_own_raw_value(oid, key))
+                        .unwrap_or(JsValue::UNDEFINED),
+                };
                 if !self.same_value(trap_result, target_val) {
                     return Err(JsError::type_error(
                         "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",

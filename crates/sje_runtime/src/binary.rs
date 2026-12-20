@@ -433,6 +433,22 @@ impl Heap {
         }
     }
 
+    /// Returns the element index when `key` names an own element of the `TypedArray`
+    /// `oid`, that is, a canonical numeric string that is a valid integer index.
+    pub fn typed_array_own_index(&self, oid: ObjId, key: PropKey) -> Option<usize> {
+        let PropKey::Str(s) = key else {
+            return None;
+        };
+        if !matches!(
+            self.get_object(oid).exotic(),
+            Some(ExoticObject::TypedArray(_))
+        ) {
+            return None;
+        }
+        let num = canonical_numeric_index_string(self.get_str(s))?;
+        valid_integer_index(num, self.typed_array_len_checked(oid)?)
+    }
+
     /// Indexed element write on a `TypedArray` per its `[[Set]]` with the array as
     /// the receiver.
     ///

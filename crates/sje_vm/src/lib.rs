@@ -5557,6 +5557,31 @@ mod tests {
         );
 
         assert_eq!(
+            run_immutable_u8("Object.isFrozen(Object.preventExtensions(u))"),
+            "true"
+        );
+
+        let out = run_immutable_u8(
+            "try { new Proxy(u, { get() { return 7; } })[0]; } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_immutable_u8("new Proxy(u, { get() { return 1; } })[0]"),
+            "1"
+        );
+
+        let out = run_immutable_u8(
+            "try { Reflect.set(new Proxy(u, { set() { return true; } }), 0, 5); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_immutable_u8(
+            "try { Reflect.deleteProperty(new Proxy(u, { deleteProperty() { return true; } }), 0); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
             run_immutable_u8("try { u.fill(0); } catch (e) { e.name; }"),
             "TypeError"
         );
