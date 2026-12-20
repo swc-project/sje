@@ -3707,8 +3707,31 @@ mod tests {
         let result = run_js("new Date('2020-01-01T12:34:59.1Z').toISOString()");
         assert_eq!(result, "2020-01-01T12:34:59.100Z");
 
+        let result = run_js("const d = new Date(1e12); Date.parse(d.toString()) === 1e12");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('Sun, 09 Sep 2001 01:46:40 GMT')");
+        assert_eq!(result, "1000000000000");
+
         let result = run_js("Date.parse('-000000-03-31T00:45Z')");
         assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_formatting() {
+        let result = run_js("new Date(-62198755200000).toUTCString()");
+        assert_eq!(result, "Fri, 01 Jan -0001 00:00:00 GMT");
+
+        let result =
+            run_js("/^Thu Jan 01 1970$|^Wed Dec 31 1969$/.test(new Date(0).toDateString())");
+        assert_eq!(result, "true");
+
+        let result =
+            run_js("/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4}$/.test(new Date(0).toTimeString())");
+        assert_eq!(result, "true");
+
+        let result = run_js("new Date(NaN).toString()");
+        assert_eq!(result, "Invalid Date");
     }
 
     #[test]

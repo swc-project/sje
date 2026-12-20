@@ -169,8 +169,18 @@ pub(crate) fn make_date_ms(
     time_clip(day_ms)
 }
 
-/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the formats
+/// of `Date.prototype.toString` and `Date.prototype.toUTCString`.
 fn parse_date_string(s: &str) -> f64 {
+    let iso = parse_iso_date_string(s);
+    if !iso.is_nan() {
+        return iso;
+    }
+    parse_display_date_string(s).unwrap_or(f64::NAN)
+}
+
+/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+fn parse_iso_date_string(s: &str) -> f64 {
     let s = s.trim();
     if s.is_empty() {
         return f64::NAN;
@@ -310,18 +320,163 @@ fn format_iso(ms: f64) -> JsResult<String> {
     ))
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Formats a year as `DateString` and `toUTCString` do: a `-` sign for
+/// negative years and at least four digits.
+fn format_display_year(y: i64) -> String {
+    let sign = if y < 0 { "-" } else { "" };
+    format!("{sign}{:04}", y.unsigned_abs())
+}
+
+/// `DateString(tv)` (ECMA-262 §21.4.4.41.2) of a local time value: `Www Mmm DD YYYY`.
+fn format_date_part(local: f64) -> Option<String> {
+    let (y, m, d, wd, ..) = decompose_ms(local)?;
+    Some(format!(
+        "{} {} {d:02} {}",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
+    ))
+}
+
+/// `TimeString(tv)` followed by `TimeZoneString(tv)` (ECMA-262 §21.4.4.41.1, §21.4.4.41.3):
+/// `HH:mm:ss GMT±HHmm`.
+fn format_time_part(ms: f64, local: f64) -> Option<String> {
+    let (.., hh, mm, ss, _) = decompose_ms(local)?;
+    let offset_min = ((local - ms) / 60_000.0) as i64;
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let offset_min = offset_min.unsigned_abs();
+    Some(format!(
+        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02}",
+        offset_min / 60,
+        offset_min % 60
+    ))
+}
+
+/// Which parts of a time value `format_display_string` includes.
+#[derive(Clone, Copy)]
+enum DisplayParts {
+    DateAndTime,
+    Date,
+    Time,
+}
+
+/// `ToDateString(tv)` (ECMA-262 §21.4.4.41.4) and the date or time part of it.
+fn format_display_string(ms: f64, parts: DisplayParts) -> String {
+    let local = local_time(ms);
+    let formatted = match parts {
+        DisplayParts::DateAndTime => format_date_part(local)
+            .zip(format_time_part(ms, local))
+            .map(|(date, time)| format!("{date} {time}")),
+        DisplayParts::Date => format_date_part(local),
+        DisplayParts::Time => format_time_part(ms, local),
+    };
+    formatted.unwrap_or_else(|| "Invalid Date".to_owned())
+}
+
 fn format_utc_string(ms: f64) -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let Some((y, m, d, wd, hh, mm, ss, _)) = decompose_ms(ms) else {
         return "Invalid Date".to_owned();
     };
     format!(
-        "{}, {d:02} {} {y:04} {hh:02}:{mm:02}:{ss:02} GMT",
-        DAYS[wd as usize], MONTHS[m as usize]
+        "{}, {d:02} {} {} {hh:02}:{mm:02}:{ss:02} GMT",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
     )
+}
+
+/// Parses the strings that `Date.prototype.toString` (`Www Mmm DD YYYY HH:mm:ss GMT±HHmm`
+/// with an optional ` (zone name)`), `toDateString`, and `toUTCString`
+/// (`Www, DD Mmm YYYY HH:mm:ss GMT`) produce.
+fn parse_display_date_string(s: &str) -> Option<f64> {
+    let s = s.trim();
+    // Drop the optional time zone name.
+    let s = match s.find(" (") {
+        Some(idx) if s.ends_with(')') => &s[..idx],
+        _ => s,
+    };
+    let mut tokens = s.split_ascii_whitespace();
+    let weekday = tokens.next()?;
+    let (weekday, utc_form) = match weekday.strip_suffix(',') {
+        Some(name) => (name, true),
+        None => (weekday, false),
+    };
+    if !WEEKDAY_NAMES.contains(&weekday) {
+        return None;
+    }
+    let parse_month = |name: &str| MONTH_NAMES.iter().position(|&m| m == name);
+    let parse_day = |day: &str| {
+        (day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| day.parse::<u32>().ok())
+            .flatten()
+            .filter(|day| (1..=31).contains(day))
+    };
+    let (month, day) = if utc_form {
+        let day = parse_day(tokens.next()?)?;
+        (parse_month(tokens.next()?)?, day)
+    } else {
+        let month = parse_month(tokens.next()?)?;
+        (month, parse_day(tokens.next()?)?)
+    };
+    let year = tokens.next()?;
+    let digits = year.strip_prefix('-').unwrap_or(year);
+    if !(4..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let (mut hour, mut min, mut sec) = (0, 0, 0);
+    let mut offset_ms = None;
+    if let Some(time) = tokens.next() {
+        let mut fields = time.split(':').map(|field| {
+            (field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| field.parse::<u32>().ok())
+                .flatten()
+        });
+        hour = fields.next()??;
+        min = fields.next()??;
+        sec = fields.next()??;
+        if fields.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let zone = tokens.next()?;
+        let offset = zone.strip_prefix("GMT")?;
+        offset_ms = Some(if offset.is_empty() {
+            0.0
+        } else {
+            let (sign, digits) = match offset.as_bytes()[0] {
+                b'+' => (1.0, &offset[1..]),
+                b'-' => (-1.0, &offset[1..]),
+                _ => return None,
+            };
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hours: f64 = digits[..2].parse().ok()?;
+            let minutes: f64 = digits[2..].parse().ok()?;
+            sign * (hours * 60.0 + minutes) * 60_000.0
+        });
+    }
+    if tokens.next().is_some() || (utc_form && offset_ms != Some(0.0)) {
+        return None;
+    }
+    let date = make_date_ms(
+        year as f64,
+        month as f64,
+        f64::from(day),
+        f64::from(hour),
+        f64::from(min),
+        f64::from(sec),
+        0.0,
+    );
+    Some(match offset_ms {
+        Some(offset_ms) => time_clip(date - offset_ms),
+        None => utc_from_local(date),
+    })
 }
 
 fn install_full_date(heap: &mut Heap) {
@@ -363,7 +518,12 @@ fn install_full_date(heap: &mut Heap) {
         ("setMilliseconds", 1, date_set_ms::<true>),
         ("toISOString", 0, date_to_iso_string),
         ("toUTCString", 0, date_to_utc_string),
-        ("toString", 0, date_to_utc_string),
+        ("toString", 0, date_to_string),
+        ("toDateString", 0, date_to_date_string),
+        ("toTimeString", 0, date_to_time_string),
+        ("toLocaleString", 0, date_to_string),
+        ("toLocaleDateString", 0, date_to_date_string),
+        ("toLocaleTimeString", 0, date_to_time_string),
         ("toJSON", 1, date_to_json),
         ("toTemporalInstant", 0, date_to_temporal_instant),
     ];
@@ -443,7 +603,7 @@ fn date_call(
     _: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = format_utc_string(now_epoch_ms());
+    let s = format_display_string(now_epoch_ms(), DisplayParts::DateAndTime);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -791,6 +951,36 @@ fn date_to_utc_string(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     let s = format_utc_string(ms);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::DateAndTime);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_date_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Date);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_time_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Time);
     Ok(JsValue::from_str_id(h.alloc_string(s)))
 }
 /// `Date.prototype.toJSON(key)` (ECMA-262 §21.4.4.37). It is generic: it calls
