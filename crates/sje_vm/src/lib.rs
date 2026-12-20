@@ -1282,6 +1282,80 @@ mod tests {
     }
 
     #[test]
+    fn default_parameter_values() {
+        let out = run_js("function f(a, b = 23) { return b; }\nf(1);");
+        assert_eq!(out, "23");
+
+        let out = run_js("function f(a, b = 23) { return () => b; }\nf(1)() + f(1, 2)();");
+        assert_eq!(out, "25");
+
+        let out = run_js("function f(a = 1, b = () => a) { a = 5; return b(); }\nf();");
+        assert_eq!(out, "5");
+
+        let out = run_js("const f = (a, b = a) => { return b; };\nf(3);");
+        assert_eq!(out, "3");
+
+        let out = run_js("const o = { m(a, b = 6) { return b; } };\no.m(1);");
+        assert_eq!(out, "6");
+
+        let out = run_js("class C { constructor(a, b = 7) { this.b = b; } }\nnew C(1).b;");
+        assert_eq!(out, "7");
+
+        let out = run_js("function* g(a, b = 9) { yield () => b; }\ng(1).next().value();");
+        assert_eq!(out, "9");
+
+        let out = run_js("let v; (async function (a, b = 8) { v = b; })(1);\nv;");
+        assert_eq!(out, "8");
+
+        let out = run_js("function f(a, b = 0) { return a + a++; }\nf(1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(a) { return a * (a += 2); }\nf(1);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f() { let a = 1; return a + (a = 5); }\nf();");
+        assert_eq!(out, "6");
+
+        let out = run_js("function f(a, b = 0) { return a += (a = 2); }\nf(1);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f() { let a = 1; a *= (a = 5); return a; }\nf();");
+        assert_eq!(out, "5");
+
+        let out = run_js("function f(a, b = 0) { return a.concat(a = [2]).join(); }\nf([1]);");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function f(a, b = 0) { return a[(a = [9], 0)]; }\nf([1]);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { let a = [1]; return a[(a = [9], 0)]; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; a[(a = {}, \"k\")] = 5; return o.k; }\nf({});",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; [a[(a = {}, \"k\")]] = [9]; return o.k; }\nf({});",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js(
+            "function f(a, b = 0) { var o = a; for (a[(a = {}, \"k\")] of [9]); return o.k; }\nf({});",
+        );
+        assert_eq!(out, "9");
+
+        let out =
+            run_js("function f(a, b = 0) { if (a) { with ({ a: 2 }) { return a + 0; } } }\nf(1);");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function f() { var a = 1; with ({ a: [2] }) { return a.join(); } }\nf();");
+        assert_eq!(out, "2");
+    }
+
+    #[test]
     fn block_function_declarations() {
         let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
         assert_eq!(out, "function");
