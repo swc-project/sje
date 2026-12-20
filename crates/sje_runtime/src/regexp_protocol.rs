@@ -652,7 +652,8 @@ pub(crate) fn step_iterator(
         _ => match_all_step(heap, inv, matcher, s, global, full_unicode),
     };
     heap.truncate_gc_roots(mark);
-    let finished = !matches!(step, Ok((_, false)));
+    // An exception does not set `[[Done]]`: a later call runs `exec` again.
+    let finished = matches!(step, Ok((_, true)));
     if finished
         && let Some(ExoticObject::RegExpStringIterator(state)) =
             heap.get_object_mut(oid).exotic_mut()

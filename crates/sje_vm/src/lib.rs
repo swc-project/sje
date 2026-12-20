@@ -3038,6 +3038,13 @@ mod tests {
             ),
             "1"
         );
+
+        assert_eq!(
+            run_js(
+                "const it = 'a'.matchAll(/a/g); const exec = RegExp.prototype.exec; RegExp.prototype.exec = () => { throw new Error('x'); }; try { it.next(); } catch (e) {}\nRegExp.prototype.exec = exec; const r = it.next(); [r.value[0], r.done].join()"
+            ),
+            "a,false"
+        );
     }
 
     #[test]
