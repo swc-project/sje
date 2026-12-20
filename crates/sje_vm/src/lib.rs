@@ -1744,6 +1744,27 @@ mod tests {
         let out =
             run_js("function f() { var a = 1; with ({ a: [2] }) { return a.join(); } }\nf();");
         assert_eq!(out, "2");
+
+        let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f(x = y, y) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var x = 0; class C { m(x = x) {} }\nC.prototype.m()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f({ a = typeof y }, y) {}\nf({})");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f(x = (y = 1), y) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("var x = 0; function f(x = x) { return x; }\nf(3);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f(a, b = a + 1, c = () => b) { return c(); }\nf(1);");
+        assert_eq!(out, "2");
     }
 
     #[test]
