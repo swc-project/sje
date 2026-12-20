@@ -14,10 +14,9 @@ use swc_next_ecma_semantic::{
 use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
-        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
-        UpvalueDesc,
+        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
+        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
+        ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -1000,8 +999,6 @@ struct HoistedVar<'a> {
     /// The binding identifier node.
     node: NodeId,
     captured: bool,
-    /// Whether the name is the Annex B.3.2 var binding of a block-level function.
-    annex_b: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1775,6 +1772,103 @@ impl<'a> ConstGlobals<'a> {
     }
 }
 
+/// Top-level (or exported) hoisted function declaration:
+/// `(ast_node, reserved_proto_id, binding_name, inferred_default_export_name)`.
+type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
+
+/// Single-allocation encoder for `Instr::DeclareGlobals::decls`.
+///
+/// Tracks seen names inline for up to [`SMALL_LINEAR_THRESHOLD`] entries before spilling
+/// deduplication to a hash set, accumulates the exact encoded byte length, and writes the
+/// wire representation of [`crate::ir::GlobalDeclarations::encode`] in one allocation.
+struct GlobalDeclEncoder<'a> {
+    names: [&'a str; SMALL_LINEAR_THRESHOLD],
+    kinds: [u8; SMALL_LINEAR_THRESHOLD],
+    len: usize,
+    encoded_len: usize,
+    overflow: Vec<(u8, &'a str)>,
+    overflow_seen: Option<Box<FxHashSet<&'a str>>>,
+}
+
+impl<'a> GlobalDeclEncoder<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            names: [""; SMALL_LINEAR_THRESHOLD],
+            kinds: [0; SMALL_LINEAR_THRESHOLD],
+            len: 0,
+            encoded_len: 0,
+            overflow: Vec::new(),
+            overflow_seen: None,
+        }
+    }
+
+    /// Records `name` if not yet seen; emits it with tag `kind` when `kind != 0`.
+    #[inline]
+    fn insert(&mut self, kind: u8, name: &'a str) {
+        if let Some(seen) = self.overflow_seen.as_deref_mut() {
+            if seen.insert(name) && kind != 0 {
+                self.overflow.push((kind, name));
+                self.encoded_len += 2 + name.len();
+            }
+            return;
+        }
+        if self.names[..self.len].contains(&name) {
+            return;
+        }
+        if self.len < SMALL_LINEAR_THRESHOLD {
+            self.names[self.len] = name;
+            self.kinds[self.len] = kind;
+            self.len += 1;
+            if kind != 0 {
+                self.encoded_len += 2 + name.len();
+            }
+        } else {
+            self.spill(kind, name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, kind: u8, name: &'a str) {
+        let mut seen = FxHashSet::with_capacity_and_hasher(self.len + 1, Default::default());
+        for &n in &self.names[..self.len] {
+            seen.insert(n);
+        }
+        seen.insert(name);
+        self.overflow_seen = Some(Box::new(seen));
+        if kind != 0 {
+            self.overflow.push((kind, name));
+            self.encoded_len += 2 + name.len();
+        }
+    }
+
+    #[inline]
+    fn finish(self, header: char) -> Option<String> {
+        if self.encoded_len == 0 {
+            return None;
+        }
+        let mut out = String::with_capacity(1 + self.encoded_len);
+        out.push(header);
+        for i in 0..self.len {
+            let kind = self.kinds[i];
+            if kind != 0 {
+                // An identifier never contains a space.
+                out.push(' ');
+                out.push(kind as char);
+                out.push_str(self.names[i]);
+            }
+        }
+        for (kind, name) in self.overflow {
+            out.push(' ');
+            out.push(kind as char);
+            out.push_str(name);
+        }
+        debug_assert_eq!(out.len(), 1 + self.encoded_len);
+        Some(out)
+    }
+}
+
 enum SemanticData<'a, 's> {
     Fast(FastState<'a>),
     Full {
@@ -2343,7 +2437,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
         // The last field is the inferred name of an anonymous `export default function`.
-        type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
         let mut hoisted_fns: Vec<HoistedFn<'a, B>> =
             Vec::with_capacity(self.fn_scope_count.min(body_stmts.len()).min(16));
         for id in body_stmts.iter() {
@@ -2453,13 +2546,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // GlobalDeclarationInstantiation (or EvalDeclarationInstantiation): check the
         // declarations against the existing global bindings and create their bindings,
         // including the `var` binding of each eligible block-level function (Annex B.3.2.2).
-        if !self.is_module && !self.local_var_env {
-            let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
-            let decls = self.global_declarations(body_stmts, &fn_names);
-            if !decls.is_empty() {
-                let decls = self.intern_cow(Cow::Owned(decls.encode()));
-                self.cur_mut().emit(Instr::DeclareGlobals { decls });
-            }
+        if !self.is_module
+            && !self.local_var_env
+            && let Some(encoded) = self.encode_global_declarations(body_stmts, &hoisted_fns)?
+        {
+            let decls = self.intern_cow(Cow::Owned(encoded));
+            self.cur_mut().emit(Instr::DeclareGlobals { decls });
         }
         if self.local_var_env {
             // EvalDeclarationInstantiation with a variable environment of the eval code.
@@ -3769,7 +3861,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             name: self.ast.get_utf8(id.name(self.ast)),
             node: id.node_id().into_raw(),
             captured: self.is_captured(id.node_id().into_raw()),
-            annex_b: false,
         };
         self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
     }
@@ -6703,22 +6794,61 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         })
     }
 
-    /// Collects the top-level declarations of a script or eval code `stmts` whose top-level
-    /// function declarations are named `fn_names`.
-    fn global_declarations(
+    /// Encodes the top-level declarations of a script or eval code `stmts` directly into the
+    /// wire format of [`crate::ir::GlobalDeclarations::encode`] in a single allocation, or
+    /// returns `None` when no binding is declared.
+    fn encode_global_declarations(
         &self,
         stmts: SubRange<Stmt<B>>,
-        fn_names: &[&'a str],
-    ) -> GlobalDeclarations {
-        let mut decls = GlobalDeclarations {
-            eval: self.is_eval,
-            in_function: self.eval_in_function,
-            ..GlobalDeclarations::default()
+        hoisted_fns: &[HoistedFn<'a, B>],
+    ) -> CompileResult<Option<String>> {
+        let header = match (self.is_eval, self.eval_in_function) {
+            (false, _) => 's',
+            (true, false) => 'e',
+            (true, true) => 'f',
         };
+        let mut enc = GlobalDeclEncoder::new();
+
+        if self.is_fast() {
+            // Fast path forbids `var`, `using`, `class`, destructuring patterns, and
+            // block-level functions (`compile_var_decl` / `compile_decl` bail on them),
+            // and bailed earlier on eval code with top-level lexical declarations.
+            for id in stmts.iter() {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                    continue;
+                };
+                match self.ast.decl_data(decl) {
+                    DeclData::VariableDeclaration(vd) => {
+                        let kind = match vd.kind(self.ast) {
+                            VariableKind::Let => b'l',
+                            VariableKind::Const => b'c',
+                            _ => return Err(CompileFailure::Bail),
+                        };
+                        for decl_id in vd.declarators(self.ast).iter() {
+                            let d = self.ast.get_node_in_sub_range(decl_id);
+                            let BindingPatternData::BindingIdentifier(ident) =
+                                self.ast.binding_pattern_data(d.id(self.ast))
+                            else {
+                                return Err(CompileFailure::Bail);
+                            };
+                            let name = self.ast.get_utf8(ident.name(self.ast));
+                            enc.insert(kind, name);
+                        }
+                    }
+                    DeclData::Class(_) => return Err(CompileFailure::Bail),
+                    _ => {}
+                }
+            }
+            for &(_, _, name, _) in hoisted_fns {
+                enc.insert(b'f', name);
+            }
+            return Ok(enc.finish(header));
+        }
+
         // The lexical declarations of eval code are in its own lexical environment, unless the
         // eval code contains a direct eval call.
         let lexical_is_global = !self.is_eval || self.eval_has_nested_eval;
-        let mut seen: FxHashSet<&'a str> = FxHashSet::default();
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
@@ -6726,44 +6856,188 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             };
             match self.ast.decl_data(decl) {
                 DeclData::VariableDeclaration(vd) if vd.kind(self.ast) != VariableKind::Var => {
-                    let is_const = vd.kind(self.ast) != VariableKind::Let;
-                    let mut names = Vec::new();
-                    self.collect_var_decl_idents(vd, &mut names);
-                    for var in names {
-                        if seen.insert(var.name) && lexical_is_global {
-                            decls.lexical.push((var.name.to_owned(), is_const));
-                        }
-                    }
+                    let kind = if !lexical_is_global {
+                        0
+                    } else if vd.kind(self.ast) != VariableKind::Let {
+                        b'c'
+                    } else {
+                        b'l'
+                    };
+                    self.for_each_var_decl_name(vd, &mut |name| enc.insert(kind, name));
                 }
                 DeclData::Class(cls) => {
                     if let Some(id) = cls.id(self.ast) {
                         let name = self.ast.get_utf8(id.name(self.ast));
-                        if seen.insert(name) && lexical_is_global {
-                            decls.lexical.push((name.to_owned(), false));
-                        }
+                        let kind = if lexical_is_global { b'l' } else { 0 };
+                        enc.insert(kind, name);
                     }
                 }
                 _ => {}
             }
         }
-        for &name in fn_names {
-            if seen.insert(name) {
-                decls.functions.push(name.to_owned());
+        for &(_, _, name, _) in hoisted_fns {
+            enc.insert(b'f', name);
+        }
+        if self.has_any_var {
+            let mut annex_b = Vec::new();
+            self.collect_hoisted_global_var_names(stmts, &mut enc, &mut annex_b);
+            for name in annex_b {
+                enc.insert(b'b', name);
             }
         }
-        let mut hoisted_vars = Vec::new();
-        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
-        for var in &hoisted_vars {
-            if !var.annex_b && seen.insert(var.name) {
-                decls.vars.push(var.name.to_owned());
-            }
+        Ok(enc.finish(header))
+    }
+
+    fn collect_hoisted_global_var_names(
+        &self,
+        stmts: SubRange<Stmt<B>>,
+        enc: &mut GlobalDeclEncoder<'a>,
+        annex_b: &mut Vec<&'a str>,
+    ) {
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            self.collect_hoisted_global_var_names_stmt(stmt, enc, annex_b);
         }
-        for var in &hoisted_vars {
-            if var.annex_b && seen.insert(var.name) {
-                decls.annex_b_functions.push(var.name.to_owned());
+    }
+
+    fn collect_hoisted_global_var_names_stmt(
+        &self,
+        stmt: Stmt<B>,
+        enc: &mut GlobalDeclEncoder<'a>,
+        annex_b: &mut Vec<&'a str>,
+    ) {
+        match self.ast.stmt_data(stmt) {
+            StmtData::Declaration(decl) => match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) if vd.kind(self.ast) == VariableKind::Var => {
+                    self.for_each_var_decl_name(vd, &mut |name| enc.insert(b'v', name));
+                }
+                DeclData::Function(f) => {
+                    if let Some(id) = f.id(self.ast)
+                        && self.annex_b_companion(id).is_some()
+                    {
+                        annex_b.push(self.ast.get_utf8(id.name(self.ast)));
+                    }
+                }
+                _ => {}
+            },
+            StmtData::BlockStatement(b) => {
+                self.collect_hoisted_global_var_names(b.body(self.ast), enc, annex_b);
             }
+            StmtData::IfStatement(ifs) => {
+                self.collect_hoisted_global_var_names_stmt(ifs.consequent(self.ast), enc, annex_b);
+                if let Some(alt) = ifs.alternate(self.ast) {
+                    self.collect_hoisted_global_var_names_stmt(alt, enc, annex_b);
+                }
+            }
+            StmtData::WhileStatement(w) => {
+                self.collect_hoisted_global_var_names_stmt(w.body(self.ast), enc, annex_b);
+            }
+            StmtData::DoWhileStatement(dw) => {
+                self.collect_hoisted_global_var_names_stmt(dw.body(self.ast), enc, annex_b);
+            }
+            StmtData::ForStatement(f) => {
+                if let Some(init) = f.init(self.ast)
+                    && let ForStatementInitData::VariableDeclaration(vd) =
+                        self.ast.for_statement_init_data(init)
+                    && vd.kind(self.ast) == VariableKind::Var
+                {
+                    self.for_each_var_decl_name(vd, &mut |name| enc.insert(b'v', name));
+                }
+                self.collect_hoisted_global_var_names_stmt(f.body(self.ast), enc, annex_b);
+            }
+            StmtData::ForInStatement(f) => {
+                self.for_each_for_left_var_name(f.left(self.ast), &mut |name| {
+                    enc.insert(b'v', name);
+                });
+                self.collect_hoisted_global_var_names_stmt(f.body(self.ast), enc, annex_b);
+            }
+            StmtData::ForOfStatement(f) => {
+                self.for_each_for_left_var_name(f.left(self.ast), &mut |name| {
+                    enc.insert(b'v', name);
+                });
+                self.collect_hoisted_global_var_names_stmt(f.body(self.ast), enc, annex_b);
+            }
+            StmtData::SwitchStatement(sw) => {
+                for id in sw.cases(self.ast).iter() {
+                    let case = self.ast.get_node_in_sub_range(id);
+                    self.collect_hoisted_global_var_names(case.consequent(self.ast), enc, annex_b);
+                }
+            }
+            StmtData::LabeledStatement(l) => {
+                self.collect_hoisted_global_var_names_stmt(l.body(self.ast), enc, annex_b);
+            }
+            StmtData::WithStatement(w) => {
+                self.collect_hoisted_global_var_names_stmt(w.body(self.ast), enc, annex_b);
+            }
+            StmtData::TryStatement(t) => {
+                self.collect_hoisted_global_var_names(
+                    t.block(self.ast).body(self.ast),
+                    enc,
+                    annex_b,
+                );
+                if let Some(h) = t.handler(self.ast) {
+                    self.collect_hoisted_global_var_names(
+                        h.body(self.ast).body(self.ast),
+                        enc,
+                        annex_b,
+                    );
+                }
+                if let Some(fin) = t.finalizer(self.ast) {
+                    self.collect_hoisted_global_var_names(fin.body(self.ast), enc, annex_b);
+                }
+            }
+            _ => {}
         }
-        decls
+    }
+
+    fn for_each_var_decl_name(&self, vd: VariableDeclaration<B>, f: &mut impl FnMut(&'a str)) {
+        for id in vd.declarators(self.ast).iter() {
+            let d = self.ast.get_node_in_sub_range(id);
+            self.for_each_pat_name(d.id(self.ast), f);
+        }
+    }
+
+    fn for_each_for_left_var_name(&self, left: ForStatementLeft<B>, f: &mut impl FnMut(&'a str)) {
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(left)
+            && vd.kind(self.ast) == VariableKind::Var
+        {
+            self.for_each_var_decl_name(vd, f);
+        }
+    }
+
+    fn for_each_pat_name(&self, pat: BindingPattern<B>, f: &mut impl FnMut(&'a str)) {
+        match self.ast.binding_pattern_data(pat) {
+            BindingPatternData::BindingIdentifier(ident) => {
+                f(self.ast.get_utf8(ident.name(self.ast)));
+            }
+            BindingPatternData::AssignmentPattern(ap) => {
+                self.for_each_pat_name(ap.left(self.ast), f);
+            }
+            BindingPatternData::BindingRestElement(re) => {
+                self.for_each_pat_name(re.argument(self.ast), f);
+            }
+            BindingPatternData::ArrayPattern(ap) => {
+                for id in ap.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id) {
+                        self.for_each_pat_name(el, f);
+                    }
+                }
+                if let Some(rest) = ap.rest(self.ast) {
+                    self.for_each_pat_name(rest.argument(self.ast), f);
+                }
+            }
+            BindingPatternData::ObjectPattern(op) => {
+                for id in op.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    self.for_each_pat_name(prop.value(self.ast), f);
+                }
+                if let Some(rest) = op.rest(self.ast) {
+                    self.for_each_pat_name(rest.argument(self.ast), f);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
@@ -6789,7 +7063,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             name: self.ast.get_utf8(id.name(self.ast)),
                             node: id.node_id().into_raw(),
                             captured: self.is_symbol_captured(companion),
-                            annex_b: true,
                         });
                     }
                 }
@@ -6880,7 +7153,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     name: self.ast.get_utf8(ident.name(self.ast)),
                     node: ident.node_id().into_raw(),
                     captured: self.is_captured(ident.node_id().into_raw()),
-                    annex_b: false,
                 });
             }
             BindingPatternData::AssignmentPattern(ap) => {
@@ -11580,5 +11852,69 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn global_declarations_encoding() {
+        fn script_decls(source: &str) -> Option<String> {
+            let module = compile_source(source, "decls.js").unwrap();
+            module.functions[0]
+                .code
+                .iter()
+                .find_map(|instr| match *instr {
+                    Instr::DeclareGlobals { decls } => Some(module.strings[decls as usize].clone()),
+                    _ => None,
+                })
+        }
+        fn eval_decls(source: &str, in_function: bool) -> Option<String> {
+            let ctx = DirectEvalContext {
+                function_var_env: in_function,
+                ..DirectEvalContext::default()
+            };
+            let module = compile_direct_eval_source(source, "eval.js", &ctx).unwrap();
+            module.functions[0]
+                .code
+                .iter()
+                .find_map(|instr| match *instr {
+                    Instr::DeclareGlobals { decls } => Some(module.strings[decls as usize].clone()),
+                    _ => None,
+                })
+        }
+
+        let none = script_decls("1 + 2;");
+        assert_eq!(none, None);
+
+        let fast = script_decls("let a = 1;\nconst b = 2;\nfunction f() {}");
+        assert_eq!(fast.as_deref(), Some("s la cb ff"));
+
+        let full = script_decls(
+            "var v = 1;\n{ function b() {}\nfunction v() {} }\nlet a = 1;\nconst c = 2;\nclass K {}\nfunction f() {}\nvar f = 3;",
+        );
+        assert_eq!(full.as_deref(), Some("s la cc lK ff vv bb"));
+        let decoded = crate::ir::GlobalDeclarations::decode(full.as_deref().unwrap());
+        assert_eq!(decoded.encode(), full.unwrap());
+
+        let eval_no_nested = eval_decls("let x = 1;\nfunction f() {}\nvar v = 2;", false);
+        assert_eq!(eval_no_nested.as_deref(), Some("e ff vv"));
+
+        let eval_nested = eval_decls("let x = 1;\neval('x');\nvar v = 2;", true);
+        assert_eq!(eval_nested.as_deref(), Some("f lx vv"));
+
+        let eval_fast_fn = eval_decls("function f() {}", true);
+        assert_eq!(eval_fast_fn.as_deref(), Some("f ff"));
+
+        let spill_fast = script_decls(
+            "let a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16;\nfunction f() {}",
+        );
+        assert_eq!(
+            spill_fast.as_deref(),
+            Some("s la0 la1 la2 la3 la4 la5 la6 la7 la8 la9 la10 la11 la12 la13 la14 la15 la16 ff")
+        );
+
+        let spill_eval_hidden = eval_decls(
+            "let a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16;\nvar v = 1;",
+            false,
+        );
+        assert_eq!(spill_eval_hidden.as_deref(), Some("e vv"));
     }
 }

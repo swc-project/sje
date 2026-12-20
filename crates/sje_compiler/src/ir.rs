@@ -919,10 +919,28 @@ pub struct GlobalDeclarations {
 impl GlobalDeclarations {
     /// Encodes the declarations as a string for `Instr::DeclareGlobals::decls`.
     pub fn encode(&self) -> String {
-        let mut out = String::from(match (self.eval, self.in_function) {
-            (false, _) => "s",
-            (true, false) => "e",
-            (true, true) => "f",
+        let cap = 1
+            + self
+                .lexical
+                .iter()
+                .map(|(name, _)| 2 + name.len())
+                .sum::<usize>()
+            + self
+                .functions
+                .iter()
+                .map(|name| 2 + name.len())
+                .sum::<usize>()
+            + self.vars.iter().map(|name| 2 + name.len()).sum::<usize>()
+            + self
+                .annex_b_functions
+                .iter()
+                .map(|name| 2 + name.len())
+                .sum::<usize>();
+        let mut out = String::with_capacity(cap);
+        out.push(match (self.eval, self.in_function) {
+            (false, _) => 's',
+            (true, false) => 'e',
+            (true, true) => 'f',
         });
         let mut push = |kind: char, name: &str| {
             // An identifier never contains a space.
@@ -942,6 +960,7 @@ impl GlobalDeclarations {
         for name in &self.annex_b_functions {
             push('b', name);
         }
+        debug_assert_eq!(out.len(), cap);
         out
     }
 
