@@ -811,7 +811,7 @@ const HIGH_OPCODE_BASE: usize = 190;
 const HIGH_OPCODE_COUNT: usize = 6;
 
 /// Wire opcodes above the high range.
-const EXT_OPCODES: [u8; 1] = [200];
+const EXT_OPCODES: [u8; 2] = [200, 230];
 
 /// Returns `true` if `op` is one of [`EXT_OPCODES`].
 const fn is_ext_opcode(op: usize) -> bool {
@@ -885,7 +885,7 @@ macro_rules! dispatch_op_shape {
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 | 117 | 194 => $u16x4,
+            66 | 69 | 70 | 117 | 194 | 230 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -932,7 +932,7 @@ macro_rules! dispatch_le_decode_shape {
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 193 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 | 230 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1281,6 +1281,12 @@ const _: () = {
             Instr::SetElem { obj, key, val } => check_u16x3(&instr, 61, obj, key, val),
             Instr::DeleteElem { dst, obj, key } => check_u16x3(&instr, 62, dst, obj, key),
             Instr::ObjectKeys { dst, obj } => check_u16x2(&instr, 63, dst, obj),
+            Instr::ForInHas {
+                state,
+                obj,
+                key,
+                idx,
+            } => check_u16x4(&instr, 230, state, obj, key, idx),
             Instr::SetProto { obj, proto } => check_u16x2(&instr, 64, obj, proto),
             Instr::MakeClosure { dst, proto_id } => check_u16_u32(&instr, 65, dst, proto_id),
             Instr::Call {
@@ -1837,7 +1843,15 @@ const _: () = {
         i += 1;
     }
 
-    const EXT_SAMPLES: [Instr; EXT_OPCODES.len()] = [Instr::ToElemKey { obj: 0, key: 0 }];
+    const EXT_SAMPLES: [Instr; EXT_OPCODES.len()] = [
+        Instr::ToElemKey { obj: 0, key: 0 },
+        Instr::ForInHas {
+            state: 0,
+            obj: 0,
+            key: 0,
+            idx: 0,
+        },
+    ];
     let mut i = 0;
     while i < EXT_OPCODES.len() {
         assert!(tag_of(&EXT_SAMPLES[i]) == EXT_OPCODES[i]);
@@ -3480,6 +3494,12 @@ mod tests {
                 key: 3,
             },
             Instr::ObjectKeys { dst: 1, obj: 2 },
+            Instr::ForInHas {
+                state: 1,
+                obj: 2,
+                key: 3,
+                idx: 4,
+            },
             Instr::SetProto { obj: 1, proto: 2 },
             Instr::MakeClosure {
                 dst: 1,
@@ -4226,6 +4246,15 @@ mod tests {
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
         let instr = Instr::ObjectKeys { dst: 1, obj: 2 };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ForInHas {
+            state: 1,
+            obj: 2,
+            key: 3,
+            idx: 4,
+        };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 

@@ -11,6 +11,10 @@ use crate::{
     proxy_reflect::parse_canonical_array_index,
 };
 
+/// The `for-in` loop state of [`Heap::for_in_has`] for an array whose keys are its
+/// indices.
+pub const FOR_IN_DENSE_ARRAY: i32 = -1;
+
 impl Heap {
     /// Returns an array of the keys that a `for-in` statement over `target` visits.
     ///
@@ -28,6 +32,116 @@ impl Heap {
             None => self.for_in_keys_slow(invoker, target)?,
         };
         Ok(self.alloc_array(keys))
+    }
+
+    /// Checks `key`, the key at index `idx` of the array from [`Heap::for_in_keys`],
+    /// before a `for-in` statement over `target` visits it, and returns the next value
+    /// of the loop's `state` register. The value is falsy when the loop must skip `key`
+    /// because its property was deleted after the keys were collected.
+    ///
+    /// `state` is `undefined` at the first key, and the first call chooses how later
+    /// calls check their key:
+    ///
+    /// - Deleting a property of an object bumps [`Heap::proto_set_version`]. When
+    ///   `target` is not an array or an exotic object, `state` is that version as an
+    ///   integer, and while the version stays the same, no key needs a check.
+    /// - When `target` is an array without holes or other own properties, the key at
+    ///   each index `idx` below its length is `idx`. `state` is
+    ///   [`FOR_IN_DENSE_ARRAY`], and such a key needs only a check of the element.
+    /// - Otherwise `state` is a boolean, and each key is checked.
+    ///
+    /// The check runs no JavaScript code: it keeps `key` when it reaches a `Proxy` on
+    /// the prototype chain.
+    pub fn for_in_has(
+        &mut self,
+        state: JsValue,
+        target: JsValue,
+        key: JsValue,
+        idx: JsValue,
+    ) -> JsValue {
+        if state.is_undefined() {
+            if let Some(aid) = target.as_arr_id() {
+                let arr = self.get_array(aid);
+                if arr.extra_props.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
+                    return JsValue::from_i32(FOR_IN_DENSE_ARRAY);
+                }
+                return JsValue::TRUE;
+            }
+            let ordinary = target
+                .as_obj_id()
+                .is_none_or(|oid| !self.get_object(oid).has_exotic());
+            // The version is never `0`, so an integer state is truthy.
+            return match i32::try_from(self.proto_set_version) {
+                Ok(version) if ordinary => JsValue::from_i32(version),
+                _ => JsValue::TRUE,
+            };
+        }
+        if self.for_in_state_is_current(state, target, idx) {
+            return state;
+        }
+        let has = self.for_in_has_key(target, key);
+        if has && state.as_i32() == Some(FOR_IN_DENSE_ARRAY) {
+            return state;
+        }
+        JsValue::from_bool(has)
+    }
+
+    /// Returns `true` if the `for-in` loop `state` from [`Heap::for_in_has`] shows
+    /// that the key at index `idx` needs no check.
+    #[inline(always)]
+    pub fn for_in_state_is_current(&self, state: JsValue, target: JsValue, idx: JsValue) -> bool {
+        match state.as_i32() {
+            Some(FOR_IN_DENSE_ARRAY) => target.as_arr_id().is_some_and(|aid| {
+                idx.as_i32()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| self.get_array(aid).elements.get(i))
+                    .is_some_and(|v| !v.is_empty())
+            }),
+            Some(version) => u64::try_from(version) == Ok(self.proto_set_version),
+            None => false,
+        }
+    }
+
+    /// Returns `false` if `target` no longer has the property `key`.
+    fn for_in_has_key(&mut self, target: JsValue, key: JsValue) -> bool {
+        let Some(sid) = key.as_str_id() else {
+            return true;
+        };
+        if let Some(oid) = target.as_obj_id() {
+            let key = self.to_property_key(key);
+            let mut cur = Some(oid);
+            while let Some(oid) = cur {
+                let obj = self.get_object(oid);
+                if let Some(exotic) = obj.exotic()
+                    && !matches!(
+                        exotic,
+                        ExoticObject::PrimitiveWrapper(_) | ExoticObject::TypedArray(_)
+                    )
+                {
+                    // Other exotic objects can have keys that are not in their shape.
+                    return true;
+                }
+                if self.has_own_object_prop(oid, key) {
+                    return true;
+                }
+                cur = self.get_object(oid).prototype;
+            }
+            return false;
+        }
+        if let Some(aid) = target.as_arr_id()
+            && let Some(i) = parse_canonical_array_index(self.get_str(sid))
+            && self
+                .get_array(aid)
+                .elements
+                .get(i)
+                .is_some_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        if !target.is_object_like() {
+            return true;
+        }
+        self.has_property(target, key).unwrap_or(true)
     }
 
     /// Returns the `for-in` keys of a plain object or array `target` when no object

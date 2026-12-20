@@ -1575,6 +1575,34 @@ mod tests {
     }
 
     #[test]
+    fn for_in_deleted_properties() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out =
+            keys("const o = { a: 1, b: 2, c: 3 }; for (const k in o) { delete o.b; ks.push(k); }");
+        assert_eq!(out, "a,c");
+
+        let out = keys(
+            "const o = Object.create({ b: 1 }); o.a = 1; for (const k in o) { delete Object.getPrototypeOf(o).b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const o = Object.create({ a: 1 }); o.a = 2; for (const k in o) { delete o.a; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys("const a = [1, 2, 3]; for (const k in a) { a.length = 1; ks.push(k); }");
+        assert_eq!(out, "0");
+
+        let out = keys("const a = [1, 2]; a.x = 1; for (const k in a) { delete a.x; ks.push(k); }");
+        assert_eq!(out, "0,1");
+
+        let out = keys("const o = { a: 1, b: 2 }; for (const k in o) { o.c = 3; ks.push(k); }");
+        assert_eq!(out, "a,b");
+    }
+
+    #[test]
     fn control_flow_scoping_and_operators() {
         let out = run_js(
             "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",

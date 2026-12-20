@@ -427,6 +427,17 @@ pub enum Instr {
         dst: u16,
         obj: u16,
     } = 63,
+    /// Sets `state` to a falsy value when the `for-in` statement over `obj` must skip
+    /// `key`, the key at index `idx` of the array from [`Instr::ObjectKeys`], because
+    /// its property was deleted before the loop reached it, and to a truthy value
+    /// otherwise. `state` must be `undefined` before the first `ForInHas` of a loop;
+    /// the loop keeps no other value in it.
+    ForInHas {
+        state: u16,
+        obj: u16,
+        key: u16,
+        idx: u16,
+    } = 230,
     /// Sets the `[[Prototype]]` of the ordinary object `obj` to `proto` when `proto` is an
     /// object or `null`. Does nothing for other values.
     SetProto {

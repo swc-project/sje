@@ -203,6 +203,7 @@ pub unsafe fn execute_native(
     let alloc_since_gc_ptr = unsafe { &raw const (*heap_ptr).alloc_since_gc };
     let gc_threshold_ptr = unsafe { &raw const (*heap_ptr).gc_threshold };
     let globals_version_ptr = unsafe { &raw const (*heap_ptr).globals_version };
+    let proto_set_version_ptr = unsafe { &raw const (*heap_ptr).proto_set_version };
     let upvalues_ptr = unsafe { (*heap_ptr).upvalues.as_mut_ptr() as *mut u64 };
 
     let mut ctx = AotContext {
@@ -223,6 +224,7 @@ pub unsafe fn execute_native(
         native_stack_bytes: 0,
         global_cache_ptr,
         globals_version_ptr,
+        proto_set_version_ptr,
         pure_ctor_mru: PureCtorMruCache::EMPTY,
         vm_ics_ptrs: vm_ics_ptrs_vec.as_ptr(),
         mru_call: NativeCalleeMru::EMPTY,

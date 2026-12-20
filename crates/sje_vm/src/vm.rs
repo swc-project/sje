@@ -25,11 +25,11 @@ use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
     OP_CALL_PUSH_1, OP_CALL_SELF, OP_CHECK_TDZ, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC,
-    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
-    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
-    OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
-    OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK,
-    OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
+    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_FOR_IN_HAS, OP_GE, OP_GE_JUMP_FALSE_BACK,
+    OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL,
+    OP_GET_PROP, OP_GET_UPVAL, OP_GT, OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD,
+    OP_GT_JUMP_FALSE_BACK, OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK,
+    OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
     OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK,
     OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE,
     OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_EMPTY, OP_LOAD_FALSE,
@@ -2662,6 +2662,16 @@ impl Vm {
                                 break InnerExit::Orig((pc - 1) as u32);
                             }
                         }
+                        OP_FOR_IN_HAS => {
+                            let state = regs[instr.a() as usize];
+                            let target = regs[instr.b() as usize];
+                            let idx = regs[instr.d() as usize];
+                            if !heap.for_in_state_is_current(state, target, idx) {
+                                // The check runs no JavaScript code and cannot throw.
+                                let key = regs[instr.c() as usize];
+                                regs[instr.a() as usize] = heap.for_in_has(state, target, key, idx);
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -4986,6 +4996,19 @@ impl Vm {
                     self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
                     None
                 })
+            }
+            Instr::ForInHas {
+                state,
+                obj,
+                key,
+                idx,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                let i = self.regs[base + idx as usize];
+                let reg = &mut self.regs[base + state as usize];
+                *reg = heap.for_in_has(*reg, target, k, i);
+                Ok(None)
             }
             Instr::SetProto { obj, proto } => {
                 let proto = self.regs[base + proto as usize];

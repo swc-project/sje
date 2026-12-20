@@ -31,6 +31,7 @@ pub use exotic::{
     GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
     ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
 };
+pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
     JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,

@@ -254,6 +254,9 @@ pub struct AotContext {
     pub native_stack_bytes: u32,
     pub global_cache_ptr: *const GlobalCacheEntry,
     pub globals_version_ptr: *const u64,
+    /// Pointer to `Heap::proto_set_version`, which the inline fast path of
+    /// `ForInHas` reads.
+    pub proto_set_version_ptr: *const u64,
     pub pure_ctor_mru: PureCtorMruCache,
     /// Base pointers to each compiled function's fixed-size [`VmIc`] table.
     /// Stable across `Vm::append_module` for all compiled `proto_id < native_fns_len`.
@@ -375,6 +378,7 @@ define_runtime_symbols!(
     sje_rt_define_data_prop,
     sje_rt_delete_elem,
     sje_rt_object_keys,
+    sje_rt_for_in_has,
     sje_rt_set_proto,
     sje_rt_define_accessor,
     sje_rt_to_prop_key,
@@ -1399,6 +1403,20 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
         let res = heap.for_in_keys(vm, v(obj)).map(JsValue::from_arr_id);
         (*ctx).refresh_views();
         (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_for_in_has(
+    ctx: *mut AotContext,
+    state: u64,
+    obj: u64,
+    key: u64,
+    idx: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        heap.for_in_has(v(state), v(obj), v(key), v(idx)).raw_bits()
     }
 }
 

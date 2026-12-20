@@ -304,6 +304,18 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, key);
             InstrDef::Reg(key)
         }
+        Instr::ForInHas {
+            state,
+            obj,
+            key,
+            idx,
+        } => {
+            slice_insert(uses, state);
+            slice_insert(uses, obj);
+            slice_insert(uses, key);
+            slice_insert(uses, idx);
+            InstrDef::Reg(state)
+        }
         Instr::DefineAccessor { obj, key, func, .. }
         | Instr::DefineMethod { obj, key, func, .. } => {
             slice_insert(uses, obj);
@@ -426,7 +438,8 @@ fn transfer_non_heap(instr: Instr, def: InstrDef, constants: &[ConstValue], know
         | Instr::Gt { dst, .. }
         | Instr::Ge { dst, .. }
         | Instr::In { dst, .. }
-        | Instr::InstanceOf { dst, .. } => slice_set(known, dst, true),
+        | Instr::InstanceOf { dst, .. }
+        | Instr::ForInHas { state: dst, .. } => slice_set(known, dst, true),
         // A numeric operator yields a Number or a BigInt. With a non-heap
         // operand it yields a Number, or throws for a BigInt operand.
         Instr::Sub { dst, lhs, rhs }

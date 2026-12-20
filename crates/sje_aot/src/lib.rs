@@ -1167,6 +1167,18 @@ mod tests {
         assert_eq!(vm, "a,b|0,1|0,1");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both_all_native(
+            "function f(o) { const ks = []; for (const k in o) { delete o.b; ks.push(k); } return ks.join(); }\nf({ a: 1, b: 2, c: 3 });",
+        );
+        assert_eq!(vm, "a,c");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function f(a) { const ks = []; for (const k in a) { a.length = 1; ks.push(k); } return ks.join(); }\nf([1, 2, 3]);",
+        );
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
         let err = run_native_aot(
             "function f(o) { for (const k in o); }\nf(new Proxy({}, { ownKeys() { throw 42; } }));",
         )
