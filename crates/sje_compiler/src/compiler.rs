@@ -1002,6 +1002,7 @@ struct LocalBinding<'a> {
     storage: VarStorage,
     scope_depth: u32,
     kind: BindingKind,
+    check_initialization: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1351,6 +1352,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             VarStorage::LocalReg(reg)
         };
         self.locals.push(LocalBinding {
+            check_initialization: false,
             name,
             storage,
             scope_depth: self.scope_depth,
@@ -1387,6 +1389,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             VarStorage::LocalReg(reg)
         };
         self.locals.push(LocalBinding {
+            check_initialization: false,
             name,
             storage,
             scope_depth: self.scope_depth,
@@ -2564,6 +2567,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    fn needs_initialization_check(&self, name: &str) -> bool {
+        self.fn_stack
+            .iter()
+            .rev()
+            .find_map(|fb| {
+                fb.locals
+                    .iter()
+                    .rev()
+                    .find(|b| b.name == name)
+                    .map(|b| b.check_initialization)
+            })
+            .unwrap_or(false)
+    }
+
     fn emit_load_var(&mut self, dst: u16, name: &'a str) {
         let with_limit = self.cur().inner_with_count(name);
         if with_limit > 0 {
@@ -2591,6 +2608,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 limit: with_limit,
                 has_lexical,
             });
+            if has_lexical && self.needs_initialization_check(name) {
+                self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+            }
             return;
         }
         match self.resolve_variable(name) {
@@ -2601,9 +2621,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             Some(VarStorage::LocalCell(slot)) => {
                 self.cur_mut().emit(Instr::GetLocalCell { dst, slot });
+                if self.needs_initialization_check(name) {
+                    self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+                }
             }
             Some(VarStorage::Upvalue(idx)) => {
                 self.cur_mut().emit(Instr::GetUpval { dst, idx });
+                if self.needs_initialization_check(name) {
+                    self.cur_mut().emit(Instr::CheckInitialized { src: dst });
+                }
             }
             None => {
                 if name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level {
@@ -2669,6 +2695,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
+        if !self.is_fast() && self.needs_initialization_check(name) {
+            let tmp = self.cur_mut().alloc_reg();
+            self.emit_load_lexical_var(tmp, name);
+            self.cur_mut().emit(Instr::CheckInitialized { src: tmp });
+            self.cur_mut().next_reg = tmp;
+        }
         let fn_idx = self.fn_stack.len() - 1;
         if let Some((storage, scope_depth, kind)) = self.fn_stack[fn_idx].lookup_local_full(name) {
             if kind != BindingKind::Mutable {
@@ -6244,6 +6276,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().captured_params.push((param_reg, slot));
                     }
                     self.cur_mut().locals.push(LocalBinding {
+                        check_initialization: false,
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
@@ -6251,6 +6284,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
+                        check_initialization: false,
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
@@ -6366,8 +6400,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.enter_scope();
         }
         let inner_binding = inner_name.map(|name| {
-            self.cur_mut()
-                .declare_local_with_const(Cow::Borrowed(name), true, true)
+            let index = self.cur().locals.len();
+            let binding = self
+                .cur_mut()
+                .declare_local_with_const(Cow::Borrowed(name), true, true);
+            // The class name is in scope but uninitialized in heritage and
+            // computed keys, including closures created by those expressions.
+            if has_super || has_computed_keys {
+                let VarStorage::LocalCell(slot) = binding else {
+                    unreachable!()
+                };
+                self.cur_mut().locals[index].check_initialization = true;
+                self.cur_mut().emit(Instr::UninitLexical { slot });
+            }
+            (index, binding)
         });
 
         let save = self.cur().next_reg;
@@ -6483,6 +6529,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 _ => {}
             }
+        }
+
+        // Methods and initializers run after the constructor is available.
+        if let Some((index, _)) = inner_binding {
+            self.cur_mut().locals[index].check_initialization = false;
         }
 
         // Partition class elements
@@ -6627,7 +6678,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
-        if let Some(binding) = inner_binding {
+        if let Some((_, binding)) = inner_binding {
             self.emit_store_storage(binding, dst);
         }
         if name.is_none()

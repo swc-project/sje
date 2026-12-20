@@ -1352,6 +1352,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetGlobalOrUndef { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
+        | Instr::UninitLexical { .. }
         | Instr::ReboxLocalCell { .. }
         | Instr::LoadNewTarget { .. }
         | Instr::LoadArguments { .. }
@@ -1372,6 +1373,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         Instr::Move { src, .. }
         | Instr::SetGlobal { src, .. }
         | Instr::SetUpval { src, .. }
+        | Instr::CheckInitialized { src }
         | Instr::SetLocalCell { src, .. }
         | Instr::AddIntImm { lhs: src, .. }
         | Instr::SubIntImm { lhs: src, .. }
@@ -1815,6 +1817,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetGlobalOrUndef { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
+        | Instr::UninitLexical { .. }
         | Instr::ReboxLocalCell { .. }
         | Instr::LoadNewTarget { .. }
         | Instr::LoadArguments { .. }
@@ -1835,6 +1838,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         Instr::Move { src, .. }
         | Instr::SetGlobal { src, .. }
         | Instr::SetUpval { src, .. }
+        | Instr::CheckInitialized { src }
         | Instr::SetLocalCell { src, .. }
         | Instr::AddIntImm { lhs: src, .. }
         | Instr::SubIntImm { lhs: src, .. }
@@ -2152,6 +2156,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         Instr::SetGlobal { .. }
         | Instr::SetUpval { .. }
         | Instr::SetLocalCell { .. }
+        | Instr::CheckInitialized { .. }
+        | Instr::UninitLexical { .. }
         | Instr::ReboxLocalCell { .. }
         | Instr::Jump { .. }
         | Instr::JumpIfFalse { .. }

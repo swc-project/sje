@@ -132,6 +132,14 @@ pub enum Instr {
         slot: u16,
         src: u16,
     } = 13,
+    /// Mark a captured lexical binding as uninitialized before creating closures.
+    UninitLexical {
+        slot: u16,
+    } = 122,
+    /// Throw ReferenceError for a read in the temporal dead zone.
+    CheckInitialized {
+        src: u16,
+    } = 123,
     ReboxLocalCell {
         slot: u16,
     } = 77,

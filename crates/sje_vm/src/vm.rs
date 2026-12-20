@@ -4798,6 +4798,19 @@ impl Vm {
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
+            Instr::UninitLexical { slot } => {
+                let uid = self.ensure_top_frame_rare(frame_idx).local_cells[slot as usize];
+                heap.set_upvalue(uid, JsValue::EMPTY);
+                Ok(None)
+            }
+            Instr::CheckInitialized { src } => {
+                if self.regs[base + src as usize].is_empty() {
+                    return Err(JsError::reference_error(
+                        "Cannot access lexical binding before initialization",
+                    ));
+                }
+                Ok(None)
+            }
             Instr::ReboxLocalCell { slot } => {
                 let cells = &mut self.ensure_top_frame_rare(frame_idx).local_cells;
                 let old_uid = cells[slot as usize];

@@ -382,6 +382,18 @@ mod tests {
             run_js("const C = class Inner { static self() { return Inner } }; C.self() === C");
         assert_eq!(result, "true");
 
+        let result = run_js_err("(class C extends C {})");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js_err("let C = 1; (class C { [C]() {} })");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js_err("(class C extends (() => C)() {})");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js("let f; let C = class X { [(f = () => X, 1)]() {} }; f() === C");
+        assert_eq!(result, "true");
+
         let result = run_js("const C = class Inner { static value = Inner }; C.value === C");
         assert_eq!(result, "true");
 

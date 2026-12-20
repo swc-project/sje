@@ -795,7 +795,7 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 122;
+const OPCODE_COUNT: usize = 124;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -821,7 +821,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=123` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -847,7 +847,7 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 122 | 123 => $u16,
             45 | 96 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
@@ -897,7 +897,7 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 122 | 123 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
@@ -1193,6 +1193,8 @@ const _: () = {
             Instr::Inc { reg } => check_u16(&instr, 30, reg),
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
+            Instr::UninitLexical { slot } => check_u16(&instr, 122, slot),
+            Instr::CheckInitialized { src } => check_u16(&instr, 123, src),
             Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
@@ -1766,6 +1768,8 @@ const _: () = {
         },
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
+        Instr::UninitLexical { slot: 0 },
+        Instr::CheckInitialized { src: 0 },
     ];
 
     let mut i = 0;
@@ -3209,6 +3213,8 @@ mod tests {
             Instr::GetGlobal { dst: 11, name: 12 },
             Instr::SetGlobal { name: 13, src: 14 },
             Instr::GetUpval { dst: 15, idx: 16 },
+            Instr::UninitLexical { slot: 1 },
+            Instr::CheckInitialized { src: 2 },
             Instr::SetUpval { idx: 17, src: 18 },
             Instr::GetLocalCell { dst: 19, slot: 20 },
             Instr::SetLocalCell { slot: 21, src: 22 },
@@ -5233,17 +5239,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[122]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[124]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(124)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[250]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[123, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[125, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(125)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));
@@ -6279,9 +6285,9 @@ mod tests {
         let mut empty_cur = Reader { rest: &[] };
         assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
 
-        assert_unknown_opcode_boundaries(122);
+        assert_unknown_opcode_boundaries(124);
 
-        assert_unknown_opcode_boundaries(123);
+        assert_unknown_opcode_boundaries(125);
 
         assert_unknown_opcode_boundaries(200);
 
