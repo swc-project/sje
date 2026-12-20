@@ -8196,6 +8196,27 @@ mod tests {
     }
 
     #[test]
+    fn string_search_positions() {
+        let result = run_js("'😀x'.indexOf('x')");
+        assert_eq!(result, "2");
+
+        let result = run_js("'😀x'.indexOf('x', 2)");
+        assert_eq!(result, "2");
+
+        let result = run_js("'😀x'.indexOf('', 20)");
+        assert_eq!(result, "3");
+
+        let result = run_js("'😀x😀'.lastIndexOf('😀', 2)");
+        assert_eq!(result, "0");
+
+        let result = run_js("'😀x😀'.lastIndexOf('😀')");
+        assert_eq!(result, "3");
+
+        let result = run_js("'abcabc'.lastIndexOf('bc', 1)");
+        assert_eq!(result, "1");
+    }
+
+    #[test]
     fn string_builtins_fast_paths_and_edge_cases() {
         let out = run_js(
             "const a = []; a.push('x', a, null, undefined, { toString() { return 'obj'; } }); a.join('-');",
