@@ -2663,7 +2663,11 @@ impl Vm {
                             }
                         }
                         OP_FOR_IN_HAS => {
-                            let state = regs[instr.a() as usize];
+                            let mut state = regs[instr.a() as usize];
+                            if state.is_undefined() {
+                                state = heap.for_in_initial_state;
+                                regs[instr.a() as usize] = state;
+                            }
                             let target = regs[instr.b() as usize];
                             let idx = regs[instr.d() as usize];
                             if !heap.for_in_state_is_current(state, target, idx) {
@@ -5023,7 +5027,7 @@ impl Vm {
             }
             Instr::ObjectKeys { dst, obj } => {
                 let target = self.regs[base + obj as usize];
-                heap.for_in_keys(self, target).map(|aid| {
+                heap.for_in_keys(self, target).map(|(aid, _)| {
                     self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
                     None
                 })

@@ -9596,6 +9596,21 @@ fn emit_for_in_has_inline(
     b.append_block_param(join_blk, types::I64);
     b.set_cold_block(slow_blk);
 
+    // At the first key, `state` is `undefined` and the loop starts with the state
+    // that the `ObjectKeys` helper left in `Heap::for_in_initial_state`.
+    let init_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx,
+        core::mem::offset_of!(AotContext, for_in_initial_state_ptr) as i32,
+    );
+    let init = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), init_ptr, 0);
+    let is_first = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, state, JsValue::UNDEFINED.raw_bits() as i64);
+    let state = b.ins().select(is_first, init, state);
     let ver_ptr = b.ins().load(
         ptr_ty,
         MachMemFlags::trusted(),

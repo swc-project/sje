@@ -257,6 +257,9 @@ pub struct AotContext {
     /// Pointer to `Heap::proto_set_version`, which the inline fast path of
     /// `ForInHas` reads.
     pub proto_set_version_ptr: *const u64,
+    /// Pointer to `Heap::for_in_initial_state`, which `ForInHas` reads at the first
+    /// key of a loop.
+    pub for_in_initial_state_ptr: *const u64,
     pub pure_ctor_mru: PureCtorMruCache,
     /// Base pointers to each compiled function's fixed-size [`VmIc`] table.
     /// Stable across `Vm::append_module` for all compiled `proto_id < native_fns_len`.
@@ -1438,9 +1441,17 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap.for_in_keys(vm, v(obj)).map(JsValue::from_arr_id);
-        (*ctx).refresh_views();
-        (*ctx).finish(res)
+        match heap.for_in_keys(vm, v(obj)) {
+            Ok((aid, false)) => {
+                // Only the array allocation can move the array views.
+                (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
+                JsValue::from_arr_id(aid).raw_bits()
+            }
+            res => {
+                (*ctx).refresh_views();
+                (*ctx).finish(res.map(|(aid, _)| JsValue::from_arr_id(aid)))
+            }
+        }
     }
 }
 

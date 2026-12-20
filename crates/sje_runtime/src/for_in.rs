@@ -28,12 +28,52 @@ impl Heap {
     /// traps. Each of its keys shadows the same key on later objects, and
     /// [`Heap::for_in_has_proxy`] checks the descriptor of the key when the loop
     /// reaches it.
-    pub fn for_in_keys(&mut self, invoker: &mut dyn JsInvoker, target: JsValue) -> JsResult<ArrId> {
-        let keys = match self.for_in_own_keys_fast(target) {
-            Some(keys) => keys,
-            None => self.for_in_keys_slow(invoker, target)?,
+    ///
+    /// It also sets [`Heap::for_in_initial_state`] for [`Heap::for_in_has`]. The
+    /// returned flag tells whether the traps of a `Proxy` ran, which can run any
+    /// JavaScript code.
+    pub fn for_in_keys(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+    ) -> JsResult<(ArrId, bool)> {
+        let (keys, proxy) = match self.for_in_own_keys_fast(target) {
+            Some(keys) => (keys, false),
+            None => {
+                let keys = self.for_in_keys_slow(invoker, target)?;
+                let proxy = target
+                    .as_obj_id()
+                    .is_some_and(|oid| self.for_in_chain_has_proxy(oid));
+                (keys, proxy)
+            }
         };
-        Ok(self.alloc_array(keys))
+        self.for_in_initial_state = self.for_in_initial_state_of(target, proxy);
+        Ok((self.alloc_array(keys), proxy))
+    }
+
+    /// Returns the first `state` of a `for-in` loop over `target`, as described in
+    /// [`Heap::for_in_has`]. `proxy` tells whether the prototype chain of `target` has
+    /// a `Proxy`.
+    fn for_in_initial_state_of(&self, target: JsValue, proxy: bool) -> JsValue {
+        if let Some(aid) = target.as_arr_id() {
+            let arr = self.get_array(aid);
+            if arr.extra_props.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
+                return JsValue::from_i32(FOR_IN_DENSE_ARRAY);
+            }
+            return JsValue::TRUE;
+        }
+        if proxy
+            || target
+                .as_obj_id()
+                .is_some_and(|oid| self.get_object(oid).has_exotic())
+        {
+            return JsValue::TRUE;
+        }
+        // The version is never `0`, so an integer state is truthy.
+        match i32::try_from(self.proto_set_version) {
+            Ok(version) => JsValue::from_i32(version),
+            Err(_) => JsValue::TRUE,
+        }
     }
 
     /// Checks `key`, the key at index `idx` of the array from [`Heap::for_in_keys`],
@@ -41,8 +81,8 @@ impl Heap {
     /// of the loop's `state` register. The value is falsy when the loop must skip `key`
     /// because its property was deleted after the keys were collected.
     ///
-    /// `state` is `undefined` at the first key, and the first call chooses how later
-    /// calls check their key:
+    /// `state` is `undefined` at the first key. Then the check uses
+    /// [`Heap::for_in_initial_state`], which [`Heap::for_in_keys`] chose for the loop:
     ///
     /// - Deleting a property of an object bumps [`Heap::proto_set_version`]. When
     ///   `target` is not an array or an exotic object, `state` is that version as an
@@ -61,28 +101,11 @@ impl Heap {
         key: JsValue,
         idx: JsValue,
     ) -> Option<JsValue> {
-        if state.is_undefined() {
-            if let Some(aid) = target.as_arr_id() {
-                let arr = self.get_array(aid);
-                if arr.extra_props.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
-                    return Some(JsValue::from_i32(FOR_IN_DENSE_ARRAY));
-                }
-                return Some(JsValue::TRUE);
-            }
-            if let Some(oid) = target.as_obj_id() {
-                if self.for_in_chain_has_proxy(oid) {
-                    return None;
-                }
-                if self.get_object(oid).has_exotic() {
-                    return Some(JsValue::TRUE);
-                }
-            }
-            // The version is never `0`, so an integer state is truthy.
-            return Some(match i32::try_from(self.proto_set_version) {
-                Ok(version) => JsValue::from_i32(version),
-                Err(_) => JsValue::TRUE,
-            });
-        }
+        let state = if state.is_undefined() {
+            self.for_in_initial_state
+        } else {
+            state
+        };
         if self.for_in_state_is_current(state, target, idx) {
             return Some(state);
         }
@@ -233,6 +256,14 @@ impl Heap {
         let arr = self.get_array(aid);
         let len = arr.elements.len();
         let extra = arr.extra_props;
+        if extra.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
+            // The common dense array: its keys are `"0"..len`.
+            return Some(
+                (0..len)
+                    .map(|i| JsValue::from_str_id(self.alloc_string(i.to_string())))
+                    .collect(),
+            );
+        }
         // Index properties in `extra` (accessors, holes, or changed attributes)
         // override the elements.
         let overrides = extra.is_some_and(|extra| {
