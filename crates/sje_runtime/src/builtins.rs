@@ -3533,38 +3533,23 @@ fn object_from_entries(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    let iterable = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if iterable.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.fromEntries requires an iterable argument",
+        ));
+    }
     let obj_id = heap.alloc_object();
     let obj_val = JsValue::from_obj_id(obj_id);
-    let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) else {
-        return Ok(obj_val);
-    };
-    let root_mark = heap.temp_roots_mark();
-    heap.push_temp_root(obj_val);
-    heap.push_temp_root(JsValue::from_arr_id(aid));
-    let res = (|| -> JsResult<()> {
-        let pairs = heap.get_array(aid).elements.clone();
-        for pair in pairs {
-            let Some(pid) = pair.as_arr_id() else {
-                continue;
-            };
-            let pair_mark = heap.temp_roots_mark();
-            heap.push_temp_root(pair);
-            // A hole in an entry reads through the prototype chain.
-            let entry = (|| -> JsResult<()> {
-                let k = heap.array_read_index(invoker, pid, 0)?;
-                heap.push_temp_root(k);
-                let v = heap.array_read_index(invoker, pid, 1)?;
-                heap.push_temp_root(v);
-                let pkey = heap.to_prop_key(k);
-                heap.force_set_own_raw_value(obj_id, pkey, v);
-                Ok(())
-            })();
-            heap.truncate_temp_roots(pair_mark);
-            entry?;
-        }
+    let root_mark = heap.push_gc_root(obj_val);
+    // Each entry is read when the iterator yields it, so getters on an entry
+    // see the entries as they are at that point.
+    let res = heap.add_entries_from_iterable(invoker, iterable, &mut |heap, invoker, k, v| {
+        let pkey = heap.to_prop_key_invoker(invoker, k)?;
+        heap.force_set_own_raw_value(obj_id, pkey, v);
         Ok(())
-    })();
-    heap.truncate_temp_roots(root_mark);
+    });
+    heap.truncate_gc_roots(root_mark);
     res.map(|()| obj_val)
 }
 

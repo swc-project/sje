@@ -6526,6 +6526,17 @@ mod tests {
             "Array.prototype[1] = 'p';\nconst o = Object.fromEntries([['x', , 2]]);\ndelete Array.prototype[1];\no.x;",
         );
         assert_eq!(out, "p");
+
+        let out = run_js("JSON.stringify(Object.fromEntries(new Map([['a', 1]])));");
+        assert_eq!(out, "{\"a\":1}");
+
+        let out = run_js_err_name("Object.fromEntries(undefined);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_with_temp_root_gc(
+            "const input = [['a', 1], ['b', 2], ['c', 3]];\nObject.defineProperty(input[0], '1', { get() { input.length = 1; for (let i = 0; i < 64; i++) { const junk = {}; } return 1; } });\nObject.keys(Object.fromEntries(input)).join(',');",
+        );
+        assert_eq!(out, "a");
     }
 
     #[test]
