@@ -2002,13 +2002,29 @@ mod tests {
         fn assert_concat_both(heap: &mut Heap, s_id: StrId, expected_str: &str, n: i32) {
             let expected_ascii = expected_str.is_ascii();
 
+            let before = heap.alloc_since_gc;
             let right = heap.alloc_concat_str_i32(s_id, n);
+            let right_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(right), format!("{expected_str}{n}"));
             assert_eq!(heap.get_string(right).is_ascii(), expected_ascii);
 
+            let before_nl = heap.alloc_since_gc;
+            let right_nl = heap.alloc_concat_str_i32_no_limits(s_id, n);
+            assert_eq!(heap.alloc_since_gc - before_nl, right_delta);
+            assert_eq!(heap.get_str(right_nl), format!("{expected_str}{n}"));
+            assert_eq!(heap.get_string(right_nl).is_ascii(), expected_ascii);
+
+            let before = heap.alloc_since_gc;
             let left = heap.alloc_concat_i32_str(n, s_id);
+            let left_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(left), format!("{n}{expected_str}"));
             assert_eq!(heap.get_string(left).is_ascii(), expected_ascii);
+
+            let before_nl = heap.alloc_since_gc;
+            let left_nl = heap.alloc_concat_i32_str_no_limits(n, s_id);
+            assert_eq!(heap.alloc_since_gc - before_nl, left_delta);
+            assert_eq!(heap.get_str(left_nl), format!("{n}{expected_str}"));
+            assert_eq!(heap.get_string(left_nl).is_ascii(), expected_ascii);
         }
 
         // Fresh heap starts with `cur_rem == 0`, so the first concat hits the slow

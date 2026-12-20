@@ -2324,6 +2324,7 @@ fn emit_fused_new_object(
 #[repr(u8)]
 enum Helper {
     Add,
+    AddStr,
     Sub,
     Mul,
     Div,
@@ -2398,7 +2399,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 73;
+const HELPER_COUNT: usize = 74;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2515,6 +2516,7 @@ impl HelperTable {
 
         let (name, params, ret): (&str, &[types::Type], Option<types::Type>) = match helper {
             Helper::Add => ("sje_rt_add", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::AddStr => ("sje_rt_add_str", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Sub => ("sje_rt_sub", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Mul => ("sje_rt_mul", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Div => ("sje_rt_div", &[ptr_ty, i64t, i64t], Some(i64t)),
@@ -7315,18 +7317,27 @@ fn lower_function(
                 emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::Add { dst, lhs, rhs } => {
-                let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let lk = known.get(lhs);
                 let rk = known.get(rhs);
                 let res = if cold_site {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     emit_cold_binop(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
                 } else if lk.is_string() || rk.is_string() {
                     if lk.is_non_object_prim() && rk.is_non_object_prim() {
+                        let h = refs.helper(
+                            b.func,
+                            if lk.is_string() {
+                                Helper::AddStr
+                            } else {
+                                Helper::Add
+                            },
+                        )?;
                         let call = b.ins().call(h, &[ctx_val, a, c]);
                         b.inst_results(call)[0]
                     } else {
+                        let h = refs.helper(b.func, Helper::Add)?;
                         if !lk.is_non_object_prim() && !rk.is_non_object_prim() {
                             roots.spill_if_object(&mut b, &[a, c]);
                         } else if !lk.is_non_object_prim() {
@@ -7340,6 +7351,7 @@ fn lower_function(
                         r
                     }
                 } else if uses_floats {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     emit_float_arith_binop(
                         &mut b,
                         &roots,
@@ -7353,6 +7365,7 @@ fn lower_function(
                         &mut exc_block,
                     )
                 } else {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     emit_int_arith_binop(
                         &mut b,
                         &roots,
@@ -7369,21 +7382,23 @@ fn lower_function(
                 b.def_var(vars[dst as usize], res);
             }
             Instr::AddIntImm { dst, lhs, imm } => {
-                let h = refs.helper(b.func, Helper::Add)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let lk = known.get(lhs);
                 let res = if cold_site {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
                     emit_cold_binop(&mut b, &roots, ctx_val, a, boxed_imm, h, &mut exc_block)
                 } else if lk.is_string() {
+                    let h = refs.helper(b.func, Helper::AddStr)?;
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
                     let call = b.ins().call(h, &[ctx_val, a, boxed_imm]);
                     b.inst_results(call)[0]
                 } else if uses_floats {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     emit_float_arith_imm(
                         &mut b,
                         &roots,
@@ -7396,6 +7411,7 @@ fn lower_function(
                         &mut exc_block,
                     )
                 } else {
+                    let h = refs.helper(b.func, Helper::Add)?;
                     emit_int_arith_imm(
                         &mut b,
                         &roots,

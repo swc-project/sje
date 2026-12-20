@@ -7,8 +7,8 @@ use sje_value::JsValue;
 use sje_vm::{Vm, VmIc};
 
 use crate::{
-    AotContext, EXCEPTION_SENTINEL, NativeCalleeMru, NativeFnEntry, PureCtorMruCache,
-    RUNTIME_SYMBOLS,
+    AotContext, EXCEPTION_SENTINEL, NativeCalleeMru, NativeFnEntry, ObjectLitShapeMru,
+    PureCtorMruCache, RUNTIME_SYMBOLS,
 };
 
 /// Name of the [`LinkedModule`] data symbol that a native object file defines.
@@ -232,6 +232,7 @@ pub unsafe fn execute_native(
         vm_ics_ptrs: vm_ics_ptrs_vec.as_ptr(),
         mru_call: NativeCalleeMru::EMPTY,
         mru_method: NativeCalleeMru::EMPTY,
+        obj_lit_mru: ObjectLitShapeMru::EMPTY,
     };
 
     // SAFETY: The caller guarantees that `entry` is the native entry function

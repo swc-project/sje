@@ -341,6 +341,17 @@ mod object_tests {
         assert!(!has_symbol(&lit5, "sje_rt_new_object_lit_4"));
         assert!(has_symbol(&lit5, "sje_rt_new_object"));
         assert!(has_symbol(&lit5, "sje_rt_define_own_prop"));
+
+        let str_add = emit(
+            "function tag(n) { let out = ''; for (let i = 0; i < n; i++) out = ('item-' + i) + 1; return out; }\ntag(4);",
+        );
+        assert!(has_symbol(&str_add, "sje_rt_add_str"));
+        assert!(!has_symbol(&str_add, "sje_rt_add"));
+
+        let obj_add =
+            emit("function f(x) { return 'v=' + x; }\nf({ toString() { return 'ok'; } });");
+        assert!(has_symbol(&obj_add, "sje_rt_add"));
+        assert!(!has_symbol(&obj_add, "sje_rt_add_str"));
     }
 }
 
@@ -4054,6 +4065,18 @@ mod tests {
             "function f(i) { const o = { a: {}, b: { x: i, y: i + 1 }, c: [i, i + 2] }; return JSON.stringify(o); }\nf(5);",
         );
         assert_eq!(vm, "{\"a\":{},\"b\":{\"x\":5,\"y\":6},\"c\":[5,7]}");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { const out = []; for (let i = 0; i < 4; i++) { const a = { k: i }; const b = { k: i, m: i + 1 }; const c = { k: i, m: i + 1, n: i + 2 }; const d = { k: i, m: i + 1, n: i + 2, p: i + 3 }; if (i === 1) eval('const extra = { z0: 0, z1: 1 };'); out.push(Object.keys(a).length + ',' + Object.keys(b).length + ',' + Object.keys(c).length + ',' + Object.keys(d).length + ':' + d.p); } return out.join('|'); }\nf();",
+        );
+        assert_eq!(vm, "1,2,3,4:3|1,2,3,4:4|1,2,3,4:5|1,2,3,4:6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let p = 'x'; for (let i = 0; i < 9; i++) p = p + p; return ['a' + 42, 'a' + -7, 'a' + 'b', 'a' + 1.5, 'a' + true, 'a' + null, 'a' + undefined, (p + 99).length].join('|'); }\nf();",
+        );
+        assert_eq!(vm, "a42|a-7|ab|a1.5|atrue|anull|aundefined|514");
         assert_eq!(vm, aot);
 
         let (is_err, output) = run_aot_native_err(

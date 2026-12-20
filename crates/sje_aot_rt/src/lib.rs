@@ -218,6 +218,31 @@ impl NativeCalleeMru {
     }
 }
 
+/// 1-entry MRU cache mapping `(len, k01, k23)` string-table indices to a
+/// resolved hidden-class `shape_id` for `sje_rt_new_object_lit_1..4`.
+///
+/// Sound for the lifetime of an [`AotContext`]: `Vm::prepared().str_ids()` is
+/// strictly append-only (interned `StrId`s at existing indices never change)
+/// and `Heap::shapes` is a monotonic arena of immutable shapes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectLitShapeMru {
+    pub(crate) k01: u64,
+    pub(crate) k23: u64,
+    pub(crate) shape_id: u32,
+    /// Number of keys (`1..=4`), or `0` when empty.
+    pub(crate) len: u8,
+}
+
+impl ObjectLitShapeMru {
+    pub(crate) const EMPTY: Self = Self {
+        k01: 0,
+        k23: 0,
+        shape_id: 0,
+        len: 0,
+    };
+}
+
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
@@ -268,6 +293,8 @@ pub struct AotContext {
     pub(crate) mru_call: NativeCalleeMru,
     /// 1-entry MRU native-callee cache for `sje_rt_call_method_1` and `sje_rt_call_method`.
     pub(crate) mru_method: NativeCalleeMru,
+    /// 1-entry MRU hidden-class shape cache for `sje_rt_new_object_lit_1..4`.
+    pub(crate) obj_lit_mru: ObjectLitShapeMru,
 }
 
 impl AotContext {
@@ -331,6 +358,7 @@ macro_rules! define_runtime_symbols {
 
 define_runtime_symbols!(
     sje_rt_add,
+    sje_rt_add_str,
     sje_rt_sub,
     sje_rt_mul,
     sje_rt_div,
@@ -465,8 +493,28 @@ unsafe extern "C" fn sje_rt_add(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
         return va.add_numbers(vb).raw_bits();
     }
     unsafe {
-        if let Some(res) = (*ctx).heap().add_str_fast(va, vb) {
+        if let Some(res) = (*ctx).heap().add_str_fast_no_limits(va, vb) {
             return res.raw_bits();
+        }
+        sje_rt_add_slow(ctx, va, vb)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_add_str(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+    let va = v(a);
+    let vb = v(b);
+    unsafe {
+        if let Some(sa_id) = va.as_str_id() {
+            let heap = (*ctx).heap();
+            if let Some(n) = vb.as_i32() {
+                return JsValue::from_str_id(heap.alloc_concat_str_i32_no_limits(sa_id, n))
+                    .raw_bits();
+            }
+            if let Some(sb_id) = vb.as_str_id() {
+                return JsValue::from_str_id(heap.concat_str_str_no_limits(sa_id, sb_id))
+                    .raw_bits();
+            }
         }
         sje_rt_add_slow(ctx, va, vb)
     }
@@ -991,14 +1039,61 @@ unsafe extern "C" fn sje_rt_new_object(ctx: *mut AotContext, cap: u32) -> u64 {
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn resolve_object_lit_shape_slow<const N: usize>(
+    ctx: *mut AotContext,
+    k01: u64,
+    k23: u64,
+) -> u32 {
+    unsafe {
+        let str_ids = (*ctx).str_ids_ptr;
+        let mut keys = [StrId(0); N];
+        keys[0] = StrId(*str_ids.add((k01 as u32) as usize));
+        if N >= 2 {
+            keys[1] = StrId(*str_ids.add((k01 >> 32) as usize));
+        }
+        if N >= 3 {
+            keys[2] = StrId(*str_ids.add((k23 as u32) as usize));
+        }
+        if N >= 4 {
+            keys[3] = StrId(*str_ids.add((k23 >> 32) as usize));
+        }
+        let shape_id = (*ctx).heap().shapes.resolve_literal_shape(keys);
+        (*ctx).obj_lit_mru = ObjectLitShapeMru {
+            k01,
+            k23,
+            shape_id,
+            len: N as u8,
+        };
+        shape_id
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_new_object_lit_1(ctx: *mut AotContext, k0: u32, v0: u64) -> u64 {
     unsafe {
-        let str_ids = (*ctx).str_ids_ptr;
-        let s0 = StrId(*str_ids.add(k0 as usize));
+        let k01 = k0 as u64;
+        let mru = (*ctx).obj_lit_mru;
+        let shape_id = if mru.len == 1 && mru.k01 == k01 {
+            mru.shape_id
+        } else {
+            resolve_object_lit_shape_slow::<1>(ctx, k01, 0)
+        };
         let heap = (*ctx).heap();
-        let id = heap.alloc_object_inline_lit([s0], [v(v0)]);
-        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        debug_assert_eq!(
+            heap.shapes.get(shape_id).keys.as_slice(),
+            &[StrId(*(*ctx).str_ids_ptr.add(k0 as usize))]
+        );
+        let (id, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+            Some(heap.protos.object_proto),
+            shape_id,
+            [v(v0)],
+        );
+        if grew {
+            (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        }
+        debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
         JsValue::from_obj_id(id).raw_bits()
     }
 }
@@ -1011,12 +1106,29 @@ unsafe extern "C" fn sje_rt_new_object_lit_2(
     v1: u64,
 ) -> u64 {
     unsafe {
-        let str_ids = (*ctx).str_ids_ptr;
-        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
-        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
+        let mru = (*ctx).obj_lit_mru;
+        let shape_id = if mru.len == 2 && mru.k01 == k01 {
+            mru.shape_id
+        } else {
+            resolve_object_lit_shape_slow::<2>(ctx, k01, 0)
+        };
         let heap = (*ctx).heap();
-        let id = heap.alloc_object_inline_lit([s0, s1], [v(v0), v(v1)]);
-        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        debug_assert_eq!(
+            heap.shapes.get(shape_id).keys.as_slice(),
+            &[
+                StrId(*(*ctx).str_ids_ptr.add((k01 as u32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add((k01 >> 32) as usize)),
+            ]
+        );
+        let (id, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+            Some(heap.protos.object_proto),
+            shape_id,
+            [v(v0), v(v1)],
+        );
+        if grew {
+            (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        }
+        debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
         JsValue::from_obj_id(id).raw_bits()
     }
 }
@@ -1031,13 +1143,31 @@ unsafe extern "C" fn sje_rt_new_object_lit_3(
     v2: u64,
 ) -> u64 {
     unsafe {
-        let str_ids = (*ctx).str_ids_ptr;
-        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
-        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
-        let s2 = StrId(*str_ids.add(k2 as usize));
+        let k23 = k2 as u64;
+        let mru = (*ctx).obj_lit_mru;
+        let shape_id = if mru.len == 3 && mru.k01 == k01 && mru.k23 == k23 {
+            mru.shape_id
+        } else {
+            resolve_object_lit_shape_slow::<3>(ctx, k01, k23)
+        };
         let heap = (*ctx).heap();
-        let id = heap.alloc_object_inline_lit([s0, s1, s2], [v(v0), v(v1), v(v2)]);
-        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        debug_assert_eq!(
+            heap.shapes.get(shape_id).keys.as_slice(),
+            &[
+                StrId(*(*ctx).str_ids_ptr.add((k01 as u32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add((k01 >> 32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add(k2 as usize)),
+            ]
+        );
+        let (id, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+            Some(heap.protos.object_proto),
+            shape_id,
+            [v(v0), v(v1), v(v2)],
+        );
+        if grew {
+            (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        }
+        debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
         JsValue::from_obj_id(id).raw_bits()
     }
 }
@@ -1053,14 +1183,31 @@ unsafe extern "C" fn sje_rt_new_object_lit_4(
     v3: u64,
 ) -> u64 {
     unsafe {
-        let str_ids = (*ctx).str_ids_ptr;
-        let s0 = StrId(*str_ids.add((k01 as u32) as usize));
-        let s1 = StrId(*str_ids.add((k01 >> 32) as usize));
-        let s2 = StrId(*str_ids.add((k23 as u32) as usize));
-        let s3 = StrId(*str_ids.add((k23 >> 32) as usize));
+        let mru = (*ctx).obj_lit_mru;
+        let shape_id = if mru.len == 4 && mru.k01 == k01 && mru.k23 == k23 {
+            mru.shape_id
+        } else {
+            resolve_object_lit_shape_slow::<4>(ctx, k01, k23)
+        };
         let heap = (*ctx).heap();
-        let id = heap.alloc_object_inline_lit([s0, s1, s2, s3], [v(v0), v(v1), v(v2), v(v3)]);
-        (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        debug_assert_eq!(
+            heap.shapes.get(shape_id).keys.as_slice(),
+            &[
+                StrId(*(*ctx).str_ids_ptr.add((k01 as u32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add((k01 >> 32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add((k23 as u32) as usize)),
+                StrId(*(*ctx).str_ids_ptr.add((k23 >> 32) as usize)),
+            ]
+        );
+        let (id, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+            Some(heap.protos.object_proto),
+            shape_id,
+            [v(v0), v(v1), v(v2), v(v3)],
+        );
+        if grew {
+            (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+        }
+        debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
         JsValue::from_obj_id(id).raw_bits()
     }
 }
@@ -2328,7 +2475,7 @@ unsafe fn sje_rt_call_method_slow(
 unsafe extern "C" fn sje_rt_array_push_one(ctx: *mut AotContext, obj: u64, val: u64) -> u64 {
     unsafe {
         if let Some(aid) = v(obj).as_arr_id()
-            && let Some(len) = (*ctx).heap().array_push_one_fast(aid, v(val))
+            && let Some(len) = (*ctx).heap().array_push_one_fast_no_limits(aid, v(val))
         {
             let boxed = box_usize(len);
             debug_assert_ne!(boxed, ARRAY_PUSH_MISS_SENTINEL);
@@ -2468,7 +2615,7 @@ unsafe extern "C" fn sje_rt_call_method_1(
             let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
             let heap = (*ctx).heap();
             if key == heap.well_known.push
-                && let Some(len) = heap.array_push_one_fast(aid, v(arg0))
+                && let Some(len) = heap.array_push_one_fast_no_limits(aid, v(arg0))
             {
                 return box_usize(len);
             }
@@ -2568,7 +2715,7 @@ unsafe extern "C" fn sje_rt_call_method(
             let key = StrId(*(*ctx).str_ids_ptr.add(key_idx as usize));
             let heap = (*ctx).heap();
             if key == heap.well_known.push
-                && let Some(len) = heap.array_push_one_fast(aid, v(*args_ptr))
+                && let Some(len) = heap.array_push_one_fast_no_limits(aid, v(*args_ptr))
             {
                 return box_usize(len);
             }
@@ -2772,21 +2919,24 @@ unsafe extern "C" fn sje_rt_construct_1(ctx: *mut AotContext, callee: u64, a0: u
         if let Some(fid) = callee_val.as_func_id() {
             let mru = (*ctx).pure_ctor_mru;
             let heap = (*ctx).heap();
+            debug_assert!(!heap.has_execution_limits());
             if mru.fid == fid.0
                 && mru.all_identity_args
                 && mru.field_count == 1
-                && !heap.has_execution_limits()
                 && heap.alloc_since_gc < heap.gc_threshold
                 && mru.gc_epoch == heap.gc_collections
                 && mru.proto_set_version == heap.proto_set_version
                 && heap.get_closure(fid).prototype == Some(mru.expected_proto)
             {
-                let inst = heap.alloc_object_with_shape_inline(
+                let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
                     Some(mru.expected_proto),
                     mru.final_shape_id,
-                    &[v(a0)],
+                    [v(a0)],
                 );
-                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                if grew {
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                }
+                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
                 return JsValue::from_obj_id(inst).raw_bits();
             }
         }
@@ -2812,21 +2962,24 @@ unsafe extern "C" fn sje_rt_construct_2(
         if let Some(fid) = callee_val.as_func_id() {
             let mru = (*ctx).pure_ctor_mru;
             let heap = (*ctx).heap();
+            debug_assert!(!heap.has_execution_limits());
             if mru.fid == fid.0
                 && mru.all_identity_args
                 && mru.field_count == 2
-                && !heap.has_execution_limits()
                 && heap.alloc_since_gc < heap.gc_threshold
                 && mru.gc_epoch == heap.gc_collections
                 && mru.proto_set_version == heap.proto_set_version
                 && heap.get_closure(fid).prototype == Some(mru.expected_proto)
             {
-                let inst = heap.alloc_object_with_shape_inline(
+                let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
                     Some(mru.expected_proto),
                     mru.final_shape_id,
-                    &[v(a0), v(a1)],
+                    [v(a0), v(a1)],
                 );
-                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                if grew {
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                }
+                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
                 return JsValue::from_obj_id(inst).raw_bits();
             }
         }
@@ -2847,23 +3000,26 @@ unsafe extern "C" fn sje_rt_construct(
             let mru = (*ctx).pure_ctor_mru;
             let count = mru.field_count as usize;
             let heap = (*ctx).heap();
+            debug_assert!(!heap.has_execution_limits());
             if mru.fid == fid.0
                 && mru.all_identity_args
                 && count > 0
                 && (argc as usize) >= count
-                && !heap.has_execution_limits()
                 && heap.alloc_since_gc < heap.gc_threshold
                 && mru.gc_epoch == heap.gc_collections
                 && mru.proto_set_version == heap.proto_set_version
                 && heap.get_closure(fid).prototype == Some(mru.expected_proto)
             {
                 let args = args_slice(args_ptr, mru.field_count as u32);
-                let inst = heap.alloc_object_with_shape_inline(
+                let (inst, grew) = heap.alloc_object_with_shape_inline_no_limits(
                     Some(mru.expected_proto),
                     mru.final_shape_id,
                     args,
                 );
-                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                if grew {
+                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
+                }
+                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
                 return JsValue::from_obj_id(inst).raw_bits();
             }
         }

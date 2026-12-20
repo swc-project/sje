@@ -747,7 +747,11 @@ impl Heap {
     }
 
     #[inline]
-    fn concat_str_str(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
+    fn concat_str_str_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        sa_id: StrId,
+        sb_id: StrId,
+    ) -> StrId {
         let sa = self.get_string(sa_id);
         let sb = self.get_string(sb_id);
         let a_len = sa.len();
@@ -763,34 +767,53 @@ impl Heap {
         let b_ptr = sb.as_bytes().as_ptr();
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
         // remain valid while allocating the destination string.
-        unsafe { self.alloc_concat_two_raw(a_ptr, a_len, b_ptr, b_len, is_ascii) }
+        unsafe {
+            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(a_ptr, a_len, b_ptr, b_len, is_ascii)
+        }
     }
 
+    /// No-limits AOT fast path for concatenating two strings.
     #[inline]
-    fn concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
-        self.alloc_concat_str_i32(sa_id, n)
+    pub fn concat_str_str_no_limits(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
+        self.concat_str_str_inner::<false>(sa_id, sb_id)
     }
 
-    #[inline]
-    fn concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
-        self.alloc_concat_i32_str(n, sb_id)
+    #[inline(always)]
+    fn add_str_fast_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        a: JsValue,
+        b: JsValue,
+    ) -> Option<JsValue> {
+        if let Some(sa_id) = a.as_str_id() {
+            if let Some(n) = b.as_i32() {
+                return Some(JsValue::from_str_id(
+                    self.alloc_concat_str_i32_inner::<CHECK_LIMITS>(sa_id, n),
+                ));
+            }
+            if let Some(sb_id) = b.as_str_id() {
+                return Some(JsValue::from_str_id(
+                    self.concat_str_str_inner::<CHECK_LIMITS>(sa_id, sb_id),
+                ));
+            }
+        } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
+            return Some(JsValue::from_str_id(
+                self.alloc_concat_i32_str_inner::<CHECK_LIMITS>(n, sb_id),
+            ));
+        }
+        None
     }
 
     /// Fast path for JavaScript `+` on `(StrId, i32)`, `(StrId, StrId)`, and
     /// `(i32, StrId)` operands without invoking `ToPrimitive` or throwing.
     #[inline(always)]
     pub fn add_str_fast(&mut self, a: JsValue, b: JsValue) -> Option<JsValue> {
-        if let Some(sa_id) = a.as_str_id() {
-            if let Some(n) = b.as_i32() {
-                return Some(JsValue::from_str_id(self.concat_str_i32(sa_id, n)));
-            }
-            if let Some(sb_id) = b.as_str_id() {
-                return Some(JsValue::from_str_id(self.concat_str_str(sa_id, sb_id)));
-            }
-        } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
-            return Some(JsValue::from_str_id(self.concat_i32_str(n, sb_id)));
-        }
-        None
+        self.add_str_fast_inner::<true>(a, b)
+    }
+
+    /// No-limits AOT fast path for [`Self::add_str_fast`].
+    #[inline(always)]
+    pub fn add_str_fast_no_limits(&mut self, a: JsValue, b: JsValue) -> Option<JsValue> {
+        self.add_str_fast_inner::<false>(a, b)
     }
 
     /// Evaluates JavaScript `+` with `BigInt` and `ToPrimitive` support.

@@ -2259,7 +2259,7 @@ impl Heap {
     ///   growth (e.g. stack buffers or existing `JsString` backing buffers).
     /// - `is_ascii` must accurately reflect whether all concatenated bytes are `< 0x80`.
     #[inline]
-    pub(crate) unsafe fn alloc_concat_two_raw(
+    pub(crate) unsafe fn alloc_concat_two_raw_inner<const CHECK_LIMITS: bool>(
         &mut self,
         a_ptr: *const u8,
         a_len: usize,
@@ -2279,10 +2279,24 @@ impl Heap {
                 copy_short_nonoverlapping(a_ptr, dst.as_ptr(), a_len);
                 copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(a_len), b_len);
             }
-            return self.alloc_arena_string_raw(JsString::from_arena(
+            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
+        unsafe { self.alloc_concat_two_raw_large(a_ptr, a_len, b_ptr, b_len, total, is_ascii) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_concat_two_raw_large(
+        &mut self,
+        a_ptr: *const u8,
+        a_len: usize,
+        b_ptr: *const u8,
+        b_len: usize,
+        total: usize,
+        is_ascii: bool,
+    ) -> StrId {
         let mut out = Vec::<u8>::with_capacity(total);
         // SAFETY: `out` has capacity >= `total`, and `a` + `b` are valid UTF-8.
         unsafe {
@@ -2298,7 +2312,22 @@ impl Heap {
     /// Allocates a new string by concatenating `sa_id` with base-10 `n` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub(crate) fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+    pub fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+        self.alloc_concat_str_i32_inner::<true>(sa_id, n)
+    }
+
+    /// No-limits AOT fast path for concatenating `sa_id` with base-10 `n`.
+    #[inline]
+    pub fn alloc_concat_str_i32_no_limits(&mut self, sa_id: StrId, n: i32) -> StrId {
+        self.alloc_concat_str_i32_inner::<false>(sa_id, n)
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_concat_str_i32_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        sa_id: StrId,
+        n: i32,
+    ) -> StrId {
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
@@ -2324,18 +2353,18 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw(JsString::from_arena(
+            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
                 dst_nn, total, chunk_id, is_ascii, false,
             ));
         }
         // SAFETY: `a_ptr..a_ptr.add(a_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
-        unsafe { self.alloc_concat_str_i32_slow(a_ptr, a_len, is_ascii, n) }
+        unsafe { self.alloc_concat_str_i32_slow::<CHECK_LIMITS>(a_ptr, a_len, is_ascii, n) }
     }
 
     #[cold]
     #[inline(never)]
-    unsafe fn alloc_concat_str_i32_slow(
+    unsafe fn alloc_concat_str_i32_slow<const CHECK_LIMITS: bool>(
         &mut self,
         a_ptr: *const u8,
         a_len: usize,
@@ -2357,10 +2386,27 @@ impl Heap {
                 );
                 sje_value::write_i32_exact_unchecked(n, num_out);
             }
-            return self.alloc_arena_string_raw(JsString::from_arena(
+            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
+        if !CHECK_LIMITS {
+            debug_assert!(self.execution.is_none());
+        }
+        self.alloc_concat_str_i32_large(a_ptr, a_len, n, num_len, total, is_ascii)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_concat_str_i32_large(
+        &mut self,
+        a_ptr: *const u8,
+        a_len: usize,
+        n: i32,
+        num_len: usize,
+        total: usize,
+        is_ascii: bool,
+    ) -> StrId {
         let mut out = Vec::<u8>::with_capacity(total);
         // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
         // and both parts are valid UTF-8.
@@ -2379,7 +2425,22 @@ impl Heap {
     /// Allocates a new string by concatenating base-10 `n` with `sb_id` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub(crate) fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+    pub fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+        self.alloc_concat_i32_str_inner::<true>(n, sb_id)
+    }
+
+    /// No-limits AOT fast path for concatenating base-10 `n` with `sb_id`.
+    #[inline]
+    pub fn alloc_concat_i32_str_no_limits(&mut self, n: i32, sb_id: StrId) -> StrId {
+        self.alloc_concat_i32_str_inner::<false>(n, sb_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_concat_i32_str_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        n: i32,
+        sb_id: StrId,
+    ) -> StrId {
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
@@ -2405,18 +2466,18 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw(JsString::from_arena(
+            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
                 dst_nn, total, chunk_id, is_ascii, false,
             ));
         }
         // SAFETY: `b_ptr..b_ptr.add(b_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
-        unsafe { self.alloc_concat_i32_str_slow(n, b_ptr, b_len, is_ascii) }
+        unsafe { self.alloc_concat_i32_str_slow::<CHECK_LIMITS>(n, b_ptr, b_len, is_ascii) }
     }
 
     #[cold]
     #[inline(never)]
-    unsafe fn alloc_concat_i32_str_slow(
+    unsafe fn alloc_concat_i32_str_slow<const CHECK_LIMITS: bool>(
         &mut self,
         n: i32,
         b_ptr: *const u8,
@@ -2438,10 +2499,27 @@ impl Heap {
                 sje_value::write_i32_exact_unchecked(n, num_out);
                 copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(num_len), b_len);
             }
-            return self.alloc_arena_string_raw(JsString::from_arena(
+            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
+        if !CHECK_LIMITS {
+            debug_assert!(self.execution.is_none());
+        }
+        self.alloc_concat_i32_str_large(n, num_len, b_ptr, b_len, total, is_ascii)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_concat_i32_str_large(
+        &mut self,
+        n: i32,
+        num_len: usize,
+        b_ptr: *const u8,
+        b_len: usize,
+        total: usize,
+        is_ascii: bool,
+    ) -> StrId {
         let mut out = Vec::<u8>::with_capacity(total);
         // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
         // and both parts are valid UTF-8.
@@ -2865,8 +2943,20 @@ impl Heap {
     /// Registers an arena-backed `JsString` (whose length is always `< GC_BYTES_PER_UNIT`).
     #[inline]
     fn alloc_arena_string_raw(&mut self, js_str: JsString) -> StrId {
+        self.alloc_arena_string_raw_inner::<true>(js_str)
+    }
+
+    #[inline(always)]
+    fn alloc_arena_string_raw_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        js_str: JsString,
+    ) -> StrId {
         debug_assert!(js_str.len() < GC_BYTES_PER_UNIT);
-        self.charge_heap(size_of::<JsString>().saturating_add(js_str.len()));
+        if CHECK_LIMITS {
+            self.charge_heap(size_of::<JsString>().saturating_add(js_str.len()));
+        } else {
+            debug_assert!(self.execution.is_none());
+        }
         self.alloc_since_gc = self.alloc_since_gc.saturating_add(1);
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
@@ -3029,19 +3119,36 @@ impl Heap {
         }
     }
 
-    /// Allocates a new fast-shape object with `prototype`, pre-resolved
-    /// `shape_id`, and `values` (`<= 4` slots) written directly into its inline
-    /// slot block.
     #[inline(always)]
-    pub fn alloc_object_with_shape_inline(
+    fn push_object_fast(&mut self, obj: JsObject, view: FastObjectView) -> (ObjId, bool) {
+        if let Some(slot) = self.free_objects.pop() {
+            self.objects[slot as usize] = Some(obj);
+            self.fast_objects[slot as usize] = view;
+            (ObjId(slot), false)
+        } else {
+            let grew = self.fast_objects.len() == self.fast_objects.capacity();
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(obj));
+            self.fast_objects.push(view);
+            (id, grew)
+        }
+    }
+
+    #[inline(always)]
+    fn alloc_object_with_shape_inline_inner<const CHECK_LIMITS: bool>(
         &mut self,
         prototype: Option<ObjId>,
         shape_id: u32,
         values: &[JsValue],
-    ) -> ObjId {
+    ) -> (ObjId, bool) {
         debug_assert!(values.len() <= INLINE_SLOT_CAP);
         debug_assert_eq!(self.shapes.get(shape_id).keys.len(), values.len());
-        self.charge_alloc::<JsObject>(0);
+        if CHECK_LIMITS {
+            self.charge_alloc::<JsObject>(0);
+        } else {
+            debug_assert!(self.execution.is_none());
+            self.alloc_since_gc = self.alloc_since_gc.saturating_add(1);
+        }
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
         // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
@@ -3060,16 +3167,69 @@ impl Heap {
             shape_id,
             flags: 0,
         };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
+        self.push_object_fast(obj, view)
+    }
+
+    /// Allocates a new fast-shape object with `prototype`, pre-resolved
+    /// `shape_id`, and `values` (`<= 4` slots) written directly into its inline
+    /// slot block.
+    #[inline(always)]
+    pub fn alloc_object_with_shape_inline(
+        &mut self,
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        values: &[JsValue],
+    ) -> ObjId {
+        self.alloc_object_with_shape_inline_inner::<true>(prototype, shape_id, values)
+            .0
+    }
+
+    /// No-limits AOT fast path for [`Self::alloc_object_with_shape_inline`].
+    ///
+    /// Returns `(obj_id, fast_objects_grew)` so native helpers only refresh
+    /// `AotContext::fast_objects_ptr` when `fast_objects` grew.
+    #[inline(always)]
+    pub fn alloc_object_with_shape_inline_no_limits(
+        &mut self,
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        values: &[JsValue],
+    ) -> (ObjId, bool) {
+        self.alloc_object_with_shape_inline_inner::<false>(prototype, shape_id, values)
+    }
+
+    /// No-limits AOT fast path allocating a fast-shape object with `prototype`,
+    /// pre-resolved `shape_id`, and `N` (`1 <= N <= 4`) inline slot values.
+    ///
+    /// Returns `(obj_id, fast_objects_grew)` so native helpers only refresh
+    /// `AotContext::fast_objects_ptr` when `fast_objects` grew.
+    #[inline(always)]
+    pub fn alloc_object_with_shape_inline_fixed_no_limits<const N: usize>(
+        &mut self,
+        prototype: Option<ObjId>,
+        shape_id: u32,
+        values: [JsValue; N],
+    ) -> (ObjId, bool) {
+        debug_assert!(self.execution.is_none());
+        debug_assert!((1..=INLINE_SLOT_CAP).contains(&N));
+        debug_assert_eq!(self.shapes.get(shape_id).keys.len(), N);
+        self.alloc_since_gc = self.alloc_since_gc.saturating_add(1);
+        let (block_id, slots_ptr) = self.slot_pool.alloc_block();
+        // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
+        // `JsValue` slots and `N <= INLINE_SLOT_CAP`.
+        unsafe {
+            for (i, &val) in values.iter().enumerate() {
+                slots_ptr.add(i).write(val);
+            }
         }
+        let obj =
+            JsObject::new_inline_with_shape(prototype, block_id, slots_ptr, shape_id, N as u8);
+        let view = FastObjectView {
+            slots: slots_ptr.cast::<u64>(),
+            shape_id,
+            flags: 0,
+        };
+        self.push_object_fast(obj, view)
     }
 
     /// Allocates a new plain fast-shape object with `N` (`1 <= N <= 4`)
@@ -3106,16 +3266,7 @@ impl Heap {
             shape_id,
             flags: 0,
         };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
-        }
+        self.push_object_fast(obj, view).0
     }
 
     /// Returns `true` when defining own data properties `keys` on a fresh
@@ -3443,12 +3594,12 @@ impl Heap {
         };
     }
 
-    /// Fast path for `Array.prototype.push(val)` on a non-frozen dense array.
-    ///
-    /// Returns the new array length if pushed, or `None` when the array is
-    /// frozen so the caller can fall through to the standard `TypeError` path.
     #[inline(always)]
-    pub fn array_push_one_fast(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
+    fn array_push_one_fast_inner<const CHECK_LIMITS: bool>(
+        &mut self,
+        id: ArrId,
+        val: JsValue,
+    ) -> Option<usize> {
         let idx = id.index();
         let arr = self.arrays[idx].as_mut().expect("valid ArrId");
         if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {
@@ -3460,8 +3611,27 @@ impl Heap {
             data: arr.elements.as_mut_ptr() as *mut u64,
             len,
         };
-        self.charge_heap(size_of::<JsValue>());
+        if CHECK_LIMITS {
+            self.charge_heap(size_of::<JsValue>());
+        } else {
+            debug_assert!(self.execution.is_none());
+        }
         Some(len)
+    }
+
+    /// Fast path for `Array.prototype.push(val)` on a non-frozen dense array.
+    ///
+    /// Returns the new array length if pushed, or `None` when the array is
+    /// frozen so the caller can fall through to the standard `TypeError` path.
+    #[inline(always)]
+    pub fn array_push_one_fast(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
+        self.array_push_one_fast_inner::<true>(id, val)
+    }
+
+    /// No-limits AOT fast path for [`Self::array_push_one_fast`].
+    #[inline(always)]
+    pub fn array_push_one_fast_no_limits(&mut self, id: ArrId, val: JsValue) -> Option<usize> {
+        self.array_push_one_fast_inner::<false>(id, val)
     }
 
     #[inline(always)]
