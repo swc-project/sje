@@ -1400,7 +1400,6 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetTemplateObject { .. }
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
-        | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }
@@ -1437,8 +1436,8 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
         | Instr::GetSuperElem { key: src, .. }
-        | Instr::PushWith { obj: src }
-        | Instr::SetWithVar { src, .. }
+        | Instr::EnterWith { obj: src }
+        | Instr::GetWithBinding { obj: src, .. }
         | Instr::Dispose { reg: src, .. }
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
@@ -1491,6 +1490,9 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
+        }
+        | Instr::SetWithBinding {
+            obj: lhs, src: rhs, ..
         }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
@@ -1592,9 +1594,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::DynamicImportDefer { spec, opts, .. } => {
             reg == spec || (opts != u16::MAX && reg == opts)
         }
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => has_lexical && reg == dst,
+        Instr::ResolveWith { objs, count, .. } => reg_in_range(reg, objs, count),
         Instr::NewArray { start, count, .. } => reg_in_range(reg, start, count),
         Instr::CallKnown {
             args_start, argc, ..
@@ -1730,13 +1730,10 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::DynamicImportSource { dst, .. }
         | Instr::DynamicImportDefer { dst, .. }
         | Instr::LoadImportMeta { dst } => reg == dst,
-        Instr::SetWithVar { handled, .. } => reg == handled,
+        Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => reg == dst,
         Instr::IterStep {
             dst_val, dst_done, ..
         } => reg == dst_val || reg == dst_done,
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => !has_lexical && reg == dst,
         _ => false,
     }
 }
@@ -1906,7 +1903,6 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetTemplateObject { .. }
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
-        | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }
@@ -1943,8 +1939,8 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
         | Instr::GetSuperElem { key: src, .. }
-        | Instr::PushWith { obj: src }
-        | Instr::SetWithVar { src, .. }
+        | Instr::EnterWith { obj: src }
+        | Instr::GetWithBinding { obj: src, .. }
         | Instr::Dispose { reg: src, .. }
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
@@ -1997,6 +1993,9 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
+        }
+        | Instr::SetWithBinding {
+            obj: lhs, src: rhs, ..
         }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
@@ -2107,15 +2106,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             }
             Some(m)
         }
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => {
-            if has_lexical {
-                reg_bit(dst, num_regs)
-            } else {
-                Some(0)
-            }
-        }
+        Instr::ResolveWith { objs, count, .. } => range_bits(objs, count, num_regs),
         Instr::NewArray { start, count, .. } => range_bits(start, count, num_regs),
         Instr::CallKnown {
             args_start, argc, ..
@@ -2258,19 +2249,12 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
 
         Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),
-        Instr::SetWithVar { handled, .. } => reg_bit(handled, num_regs),
+        Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => {
+            reg_bit(dst, num_regs)
+        }
         Instr::IterStep {
             dst_val, dst_done, ..
         } => Some(reg_bit(dst_val, num_regs)? | reg_bit(dst_done, num_regs)?),
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => {
-            if has_lexical {
-                Some(0)
-            } else {
-                reg_bit(dst, num_regs)
-            }
-        }
 
         Instr::SetGlobal { .. }
         | Instr::SetUpval { .. }
@@ -2303,8 +2287,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::DefineMethod { .. }
         | Instr::DefinePrivate { .. }
         | Instr::SetPrivate { .. }
-        | Instr::PushWith { .. }
-        | Instr::PopWith
+        | Instr::EnterWith { .. }
+        | Instr::SetWithBinding { .. }
         | Instr::CoerceThis
         | Instr::Dispose { .. }
         | Instr::DeclareGlobals { .. }

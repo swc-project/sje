@@ -2791,6 +2791,24 @@ fn install_extended_function_and_json(heap: &mut Heap) {
     let k_tostr = heap.intern("toString");
     heap.function_methods.insert(k_bind, f_bind);
     heap.function_methods.insert(k_tostr, f_tostr);
+    // The property is not configurable, so a second installation keeps the first one.
+    if heap.function_has_instance.is_none() {
+        let has_instance =
+            heap.register_native_fn("[Symbol.hasInstance]", 1, function_has_instance);
+        let sym_has_instance = heap.well_known_symbols.has_instance;
+        heap.object_define_own_property(
+            fproto,
+            PropKey::Sym(sym_has_instance),
+            Some(JsValue::from_native_fn_id(has_instance)),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("Function.prototype[@@hasInstance] can be defined");
+        heap.function_has_instance = Some(has_instance);
+    }
     // `caller` and `arguments` (ECMA-262 §10.2.4 AddRestrictedFunctionProperties) share
     // one getter and setter function.
     let restricted = heap.register_native_fn("", 0, function_restricted_property);
@@ -2837,6 +2855,19 @@ fn function_restricted_property(
     }
     Err(JsError::type_error(
         "'caller' and 'arguments' are restricted function properties and cannot be accessed in this context",
+    ))
+}
+
+/// `Function.prototype[@@hasInstance](V)` (ECMA-262 §20.2.3.6).
+fn function_has_instance(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(
+        heap.ordinary_has_instance(invoker, value, this_val)?,
     ))
 }
 
