@@ -4,7 +4,9 @@ use cranelift_module::FuncId as ClFuncId;
 use sje_aot_rt::{MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
 use sje_compiler::{CompiledModule, FunctionProto, Instr};
 
-use crate::codegen::{estimate_native_frame_bytes, has_backward_jump};
+use crate::codegen::{
+    MAX_I32_DEPTH, estimate_native_frame_bytes, has_backward_jump, is_pure_int_body,
+};
 
 #[derive(Clone, Copy)]
 enum DispatchState {
@@ -154,6 +156,13 @@ fn compute_dispatch_budget(
                 {
                     continue;
                 }
+                // The unboxed integer twin checks its remaining depth and
+                // cannot call anything except itself. Charge its whole stack
+                // here, including the wrapper, and keep helper dispatch off.
+                if direct && v == u && is_pure_int_body(proto_id, &module.functions[u]) {
+                    cur_max_bytes = own_bytes[u].saturating_mul(MAX_I32_DEPTH);
+                    break;
+                }
                 match state[v] {
                     DispatchState::Visiting | DispatchState::Done(None) => {
                         cur_unsafe = true;
@@ -220,7 +229,7 @@ fn compute_dispatch_budget(
 }
 
 /// Direct calls spill roots at the call site, so compiled loops can poll
-/// GC on back edges. Recursive and oversized call trees still need the VM.
+/// GC on back edges. Unbounded recursion and oversized call trees still need the VM.
 pub(crate) fn plan_direct_call_budgets(
     module: &CompiledModule,
     has_native: &[bool],
