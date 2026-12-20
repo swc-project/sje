@@ -9971,10 +9971,24 @@ mod tests {
                 return_handlers: Vec::new(),
                 code,
             };
-            lower_function(&func, 0, false, num_regs, 1, &[], 0, StrId(0), StrId(1))
-                .into_iter()
-                .map(|i| i.op())
-                .collect()
+            let mut obj_lits = Vec::new();
+            let mut resolve_shape = |_: &[StrId]| None;
+            lower_function(
+                &func,
+                0,
+                false,
+                num_regs,
+                1,
+                &[],
+                0,
+                StrId(0),
+                StrId(1),
+                &mut obj_lits,
+                &mut resolve_shape,
+            )
+            .into_iter()
+            .map(|i| i.op())
+            .collect()
         };
 
         let run_empty_upval_fused = || -> (Vec<u8>, JsValue, JsValue) {
@@ -10488,7 +10502,7 @@ mod tests {
 
     #[test]
     fn define_own_prop_inline_and_fallbacks() {
-        let has_define_own_prop = |src: &str| -> (String, bool) {
+        let check_op = |src: &str, op: u8| -> (String, bool) {
             let module = compile_source(src, "define_own_prop.js").unwrap();
             let mut heap = Heap::new();
             let mut vm = Vm::new(module, &mut heap);
@@ -10497,16 +10511,24 @@ mod tests {
                 .packed_code
                 .iter()
                 .flatten()
-                .any(|instr| instr.op() == crate::packed::OP_DEFINE_OWN_PROP);
+                .any(|instr| instr.op() == op);
             let val = vm.run(&mut heap).unwrap();
             (heap.value_to_string(val), lowered)
         };
 
-        let (out, lowered) = has_define_own_prop(
+        let (out, fused) = check_op(
             "const o = { id: 1, name: 'a', score: 9 };\n[o.id, o.name, o.score].join(',');",
+            crate::packed::OP_NEW_OBJECT_LIT,
+        );
+        assert!(fused);
+        assert_eq!(out, "1,a,9");
+
+        let (out, lowered) = check_op(
+            "const o = { a: 1, b: 2, c: 3, d: 4, e: 5 };\n[o.a, o.e].join(',');",
+            crate::packed::OP_DEFINE_OWN_PROP,
         );
         assert!(lowered);
-        assert_eq!(out, "1,a,9");
+        assert_eq!(out, "1,5");
 
         let out = run_js(
             "const o = { a: 1, b: 2, a: 3 };\n[o.a, o.b, Object.keys(o).join('-')].join(',');",
@@ -10558,6 +10580,110 @@ mod tests {
             4,
         );
         assert_eq!(out, "64,k0,k63,66");
+        assert!(gcs > 0);
+    }
+
+    #[test]
+    fn fused_object_literal_inline_and_semantics() {
+        let check_fused = |src: &str| -> (String, bool) {
+            let module = compile_source(src, "fused_obj_lit.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let fused = vm
+                .prepared
+                .packed_code
+                .iter()
+                .flatten()
+                .any(|instr| instr.op() == crate::packed::OP_NEW_OBJECT_LIT);
+            let val = vm.run(&mut heap).unwrap();
+            (heap.value_to_string(val), fused)
+        };
+
+        let (out, fused) =
+            check_fused("const o = { a: 1 };\n[o.a, Object.keys(o).join('-')].join(':');");
+        assert!(fused);
+        assert_eq!(out, "1:a");
+
+        let (out, fused) = check_fused(
+            "const o = { a: 1, b: 2 };\n[o.a, o.b, Object.keys(o).join('-')].join(':');",
+        );
+        assert!(fused);
+        assert_eq!(out, "1:2:a-b");
+
+        let (out, fused) = check_fused(
+            "const o = { a: 1, b: 2, c: 3 };\n[o.a, o.b, o.c, Object.keys(o).join('-')].join(':');",
+        );
+        assert!(fused);
+        assert_eq!(out, "1:2:3:a-b-c");
+
+        let (out, fused) = check_fused(
+            "const o = { a: 1, b: 2, c: 3, d: 4 };\n[o.a, o.b, o.c, o.d, Object.keys(o).join('-')].join(':');",
+        );
+        assert!(fused);
+        assert_eq!(out, "1:2:3:4:a-b-c-d");
+
+        let (out, fused) =
+            check_fused("let x = 1;\nconst o = { a: x, b: (x = 2) };\n[o.a, o.b, x].join(',');");
+        assert!(fused);
+        assert_eq!(out, "1,2,2");
+
+        let (out, fused) = check_fused(
+            "let x = 1;\nconst o = { a: x, b: ++x, c: x };\n[o.a, o.b, o.c].join(',');",
+        );
+        assert!(fused);
+        assert_eq!(out, "1,2,2");
+
+        let (out, fused) = check_fused("let x = 10;\nx = { a: x, b: 20 };\n[x.a, x.b].join(',');");
+        assert!(fused);
+        assert_eq!(out, "10,20");
+
+        let out = run_js(
+            "const log = [];\nconst f = (k, v) => (log.push(k), v);\nconst o = { a: f('a', 1), b: f('b', 2), c: f('c', 3), d: f('d', 4) };\nlog.join(',') + ':' + [o.a, o.b, o.c, o.d].join(',');",
+        );
+        assert_eq!(out, "a,b,c,d:1,2,3,4");
+
+        let out = run_js(
+            "const log = [];\ntry { ({ a: (log.push('a'), 1), b: (() => { log.push('b'); throw new Error('boom'); })(), c: (log.push('c'), 3) }); } catch (e) { log.push(e.message); }\nlog.join(',');",
+        );
+        assert_eq!(out, "a,b,boom");
+
+        let (out, fused) = check_fused(
+            "const o = { fn: function() {}, arrow: () => {}, cls: class {} };\n[o.fn.name, o.arrow.name, o.cls.name].join(',');",
+        );
+        assert!(fused);
+        assert_eq!(out, "fn,arrow,cls");
+
+        let (out, fused) = check_fused(
+            "const proto = Object.create(null);\nproto.p = 9;\nconst o = { __proto__: proto, a: 1 };\n[o.p, o.a, Object.hasOwn(o, '__proto__')].join(',');",
+        );
+        assert!(!fused);
+        assert_eq!(out, "9,1,false");
+
+        let (out, fused) = check_fused(
+            "const __proto__ = 7;\nconst o = { __proto__, a: 1 };\n[o.__proto__, o.a, Object.hasOwn(o, '__proto__'), Object.getPrototypeOf(o) === Object.prototype].join(',');",
+        );
+        assert!(!fused);
+        assert_eq!(out, "7,1,true,true");
+
+        let (out, fused) = check_fused(
+            "const o = { 0: 'first', '0': 'second', a: 1 };\n[o[0], o.a, Object.keys(o).join('-')].join(',');",
+        );
+        assert!(!fused);
+        assert_eq!(out, "second,1,0-a");
+
+        let out = run_js(
+            "const o = { a: 1, m() { return super.toString === Object.prototype.toString; } };\n[o.a, o.m()].join(',');",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js("eval('const o = { x: 1, y: 2 }; o.x + \",\" + o.y');");
+        assert_eq!(out, "1,2");
+
+        let (out, gcs) = run_js_gc(
+            "const list = [];\nfor (let i = 0; i < 64; i++) list.push({ id: i, name: 'item' + i, score: i % 7 });\n[list.length, list[0].name, list[63].id, list[63].name, list[63].score].join(',');",
+            4,
+        );
+        assert_eq!(out, "64,item0,63,item63,0");
         assert!(gcs > 0);
     }
 

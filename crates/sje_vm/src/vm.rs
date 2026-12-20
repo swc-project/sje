@@ -36,10 +36,10 @@ use crate::packed::{
     OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT,
     OP_LT_INT_IMM_JUMP_FALSE_BACK, OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK,
     OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY,
-    OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL,
-    OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW,
-    OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_TO_ELEM_KEY, OP_USHR, PackedInstr,
-    compute_needs_reg_init, lower_function,
+    OP_NEW_OBJECT, OP_NEW_OBJECT_LIT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN,
+    OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR,
+    OP_SHR_INT_IMM, OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_TO_ELEM_KEY,
+    OP_USHR, ObjLitDesc, PackedInstr, compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
@@ -443,6 +443,7 @@ pub struct PreparedModule {
     pub(crate) pure_ctors: Vec<PureCtorFastPath>,
     pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
+    pub(crate) obj_lits: Vec<ObjLitDesc>,
     pub(crate) global_cache: Vec<GlobalCacheEntry>,
     pub(crate) template_cache: Vec<JsValue>,
 }
@@ -530,6 +531,8 @@ impl PreparedModule {
         let push_key = heap.well_known.push;
         let consts_len = consts.len();
         let funcs_len = module.functions.len();
+        let mut obj_lits = Vec::new();
+        let mut resolve_shape = |keys: &[StrId]| heap.resolve_shape_chain(keys);
         let packed_code: Vec<Vec<PackedInstr>> = module
             .functions
             .iter()
@@ -546,6 +549,8 @@ impl PreparedModule {
                     consts_len,
                     length_key,
                     push_key,
+                    &mut obj_lits,
+                    &mut resolve_shape,
                 )
             })
             .collect();
@@ -562,6 +567,7 @@ impl PreparedModule {
             pure_ctors: Vec::new(),
             pure_ctors_initialized: false,
             packed_code,
+            obj_lits,
             global_cache,
             template_cache,
         }
@@ -829,6 +835,33 @@ fn fast_less_eq(a: JsValue, b: JsValue) -> Option<bool> {
 #[inline(never)]
 fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
     heap.add_str_fast(a, b)
+}
+
+#[inline(never)]
+fn vm_exec_new_object_lit(
+    heap: &mut Heap,
+    prepared: &PreparedModule,
+    regs: &mut [JsValue; REG_WINDOW],
+    instr: PackedInstr,
+) -> bool {
+    let count = instr.b() as usize;
+    debug_assert!((1..=4).contains(&count));
+    debug_assert!((instr.d() as usize) < prepared.obj_lits.len());
+    // SAFETY: `lower_function` verified `instr.d() < obj_lits.len()` and `count` in `1..=4`.
+    let desc = unsafe { *prepared.obj_lits.get_unchecked(instr.d() as usize) };
+    let vals = [
+        regs[desc.val_regs[0] as usize],
+        regs[desc.val_regs[1] as usize],
+        regs[desc.val_regs[2] as usize],
+        regs[desc.val_regs[3] as usize],
+    ];
+    let oid = heap.alloc_object_with_shape_inline(
+        Some(heap.protos.object_proto),
+        desc.shape_id,
+        &vals[..count],
+    );
+    regs[instr.a() as usize] = JsValue::from_obj_id(oid);
+    heap.alloc_since_gc >= heap.gc_threshold
 }
 
 #[cold]
@@ -1485,6 +1518,7 @@ impl Vm {
         let push_key = heap.well_known.push;
         let consts_len = self.prepared.consts.len();
         let funcs_len = self.prepared.func_meta.len();
+        let mut resolve_shape = |keys: &[StrId]| heap.resolve_shape_chain(keys);
         for (local_idx, func) in module.functions.iter().enumerate() {
             let cur_proto_id = fn_off + local_idx as u32;
             let meta = self.prepared.func_meta[cur_proto_id as usize];
@@ -1498,6 +1532,8 @@ impl Vm {
                 consts_len,
                 length_key,
                 push_key,
+                &mut self.prepared.obj_lits,
+                &mut resolve_shape,
             ));
         }
         self.prepared.module.strings.extend(module.strings);
@@ -3286,6 +3322,13 @@ impl Vm {
                             let oid = heap.alloc_object_with_capacity(instr.d() as usize);
                             regs[instr.a() as usize] = JsValue::from_obj_id(oid);
                             if heap.alloc_since_gc >= heap.gc_threshold {
+                                cold_path();
+                                break InnerExit::GcSafepoint;
+                            }
+                        }
+                        OP_NEW_OBJECT_LIT => {
+                            pc += instr.b() as usize;
+                            if vm_exec_new_object_lit(heap, prepared, regs, instr) {
                                 cold_path();
                                 break InnerExit::GcSafepoint;
                             }

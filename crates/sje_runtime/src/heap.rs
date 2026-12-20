@@ -2911,7 +2911,22 @@ impl Heap {
         // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
         // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
         unsafe {
-            core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
+            match values.len() {
+                0 => {}
+                1 => slots_ptr.write(*values.get_unchecked(0)),
+                2 => {
+                    slots_ptr.write(*values.get_unchecked(0));
+                    slots_ptr.add(1).write(*values.get_unchecked(1));
+                }
+                3 => {
+                    slots_ptr.write(*values.get_unchecked(0));
+                    slots_ptr.add(1).write(*values.get_unchecked(1));
+                    slots_ptr.add(2).write(*values.get_unchecked(2));
+                }
+                _ => {
+                    core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, INLINE_SLOT_CAP);
+                }
+            }
         }
         let obj = JsObject::new_inline_with_shape(
             prototype,

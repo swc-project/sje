@@ -10544,7 +10544,91 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    fn try_compile_plain_object_literal(
+        &mut self,
+        obj: ObjectExpression<B>,
+        dst: u16,
+    ) -> CompileResult<bool> {
+        let props = obj.properties(self.ast);
+        let len = props.len();
+        if len == 0 || len > 4 {
+            return Ok(false);
+        }
+
+        let mut keys: [Option<Cow<'a, str>>; 4] = [const { None }; 4];
+        let mut val_exprs: [Option<Expr<B>>; 4] = [None; 4];
+        for (idx, id) in props.iter().enumerate() {
+            let prop = self.ast.get_node_in_sub_range(id);
+            let ObjectPropertyKindData::ObjectProperty(p) =
+                self.ast.object_property_kind_data(prop)
+            else {
+                return Ok(false);
+            };
+            if p.kind(self.ast) != PropertyKind::Init || p.method(self.ast) || p.computed(self.ast)
+            {
+                return Ok(false);
+            }
+            let Some(kname) = self.static_property_key_name(p.key(self.ast)) else {
+                return Ok(false);
+            };
+            if kname.as_ref() == "__proto__"
+                || keys[..idx]
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(kname.as_ref()))
+            {
+                return Ok(false);
+            }
+            keys[idx] = Some(kname);
+            val_exprs[idx] = Some(p.value(self.ast));
+        }
+
+        let save = self.cur().next_reg;
+        let mut val_regs = [0u16; 4];
+        for idx in 0..len {
+            let cur_high = self.cur().next_reg;
+            let expr = val_exprs[idx].expect("property expression present");
+            let r = if self.anonymous_fn_def(expr).is_some() {
+                let tmp = self.cur_mut().alloc_reg();
+                let key_name = keys[idx].as_ref().expect("property key present").clone();
+                self.compile_named_expr_into(expr, tmp, Some(FnName::Static(key_name)))?;
+                tmp
+            } else {
+                let mut r = self.compile_operand_kept(expr, |c| {
+                    val_exprs[idx + 1..len]
+                        .iter()
+                        .any(|later| c.expr_may_write_local_reg(later.expect("property expr")))
+                })?;
+                if r == dst {
+                    let copy = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::Move { dst: copy, src: r });
+                    r = copy;
+                }
+                r
+            };
+            val_regs[idx] = r;
+            self.cur_mut().next_reg = if r >= cur_high { r + 1 } else { cur_high };
+        }
+
+        self.cur_mut().emit(Instr::NewObject {
+            dst,
+            cap: len as u16,
+        });
+        for idx in 0..len {
+            let key_id = self.intern_cow(keys[idx].take().expect("property key present"));
+            self.cur_mut().emit(Instr::DefineOwnProp {
+                obj: dst,
+                key: key_id,
+                val: val_regs[idx],
+            });
+        }
+        self.cur_mut().next_reg = save;
+        Ok(true)
+    }
+
     fn compile_object_literal(&mut self, obj: ObjectExpression<B>, dst: u16) -> CompileResult {
+        if self.try_compile_plain_object_literal(obj, dst)? {
+            return Ok(());
+        }
         let props = obj.properties(self.ast);
 
         self.cur_mut().emit(Instr::NewObject {

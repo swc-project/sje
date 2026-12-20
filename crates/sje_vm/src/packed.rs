@@ -116,8 +116,19 @@ pub(crate) const OP_INC_LE_BACK: u8 = 85;
 pub(crate) const OP_INC_LT_INT_IMM_BACK: u8 = 86;
 pub(crate) const OP_ADD_LE_BACK: u8 = 87;
 pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 88;
+/// Compact 8-byte descriptor for a fused 1..=4-property plain object literal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjLitDesc {
+    pub(crate) shape_id: u32,
+    pub(crate) val_regs: [u8; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ObjLitDesc>() == 8);
+
 /// `CoerceThis`: falls back to the original instruction only when `this` is not an object.
 pub(crate) const OP_COERCE_THIS: u8 = 89;
+/// Fused `NewObject` + `1..=4` `DefineOwnProp` into one pre-shaped inline object allocation.
+pub(crate) const OP_NEW_OBJECT_LIT: u8 = 90;
 /// `regs[a] = EMPTY` (the uninitialized sentinel of a lexical binding).
 pub(crate) const OP_LOAD_EMPTY: u8 = 190;
 /// Falls back to `Instr::CheckTdz`, which throws, when `regs[a]` is `EMPTY`.
@@ -219,6 +230,8 @@ pub(crate) fn lower_function(
     consts_len: usize,
     length_key: StrId,
     push_key: StrId,
+    obj_lits: &mut Vec<ObjLitDesc>,
+    resolve_shape: &mut impl FnMut(&[StrId]) -> Option<u32>,
 ) -> Vec<PackedInstr> {
     let code = &func.code;
     let len = code.len();
@@ -733,6 +746,58 @@ pub(crate) fn lower_function(
             }
             i += 1;
             continue;
+        }
+
+        // Fused plain 1..=4-property object literal:
+        //   NewObject { dst, cap } (cap <= 4)
+        //   DefineOwnProp { obj: dst, key: k0, val: v0 } ... (1..=4 contiguous, distinct keys)
+        // -> OP_NEW_OBJECT_LIT (a = dst, b = count, c = 0, d = lit_idx) + count * OP_NOP
+        if let Instr::NewObject { dst, cap } = code[i]
+            && cap <= 4
+            && let Some(dst_u8) = fit_reg(dst, num_regs)
+            && obj_lits.len() < u32::MAX as usize
+        {
+            let mut count = 0usize;
+            let mut keys = [StrId(0); 4];
+            let mut val_regs = [0u8; 4];
+            while count < 4 && i + 1 + count < len && !is_target[i + 1 + count] {
+                let Instr::DefineOwnProp { obj, key, val } = code[i + 1 + count] else {
+                    break;
+                };
+                if obj != dst || val == dst {
+                    break;
+                }
+                let Some(val_u8) = fit_reg(val, num_regs) else {
+                    break;
+                };
+                let Some(&sid) = str_ids.get(key as usize) else {
+                    break;
+                };
+                if keys[..count].contains(&sid) {
+                    break;
+                }
+                keys[count] = sid;
+                val_regs[count] = val_u8;
+                count += 1;
+            }
+            if count > 0
+                && let Some(shape_id) = resolve_shape(&keys[..count])
+            {
+                let lit_idx = obj_lits.len() as u32;
+                obj_lits.push(ObjLitDesc { shape_id, val_regs });
+                out.push(PackedInstr::new(
+                    OP_NEW_OBJECT_LIT,
+                    dst_u8,
+                    count as u8,
+                    0,
+                    lit_idx,
+                ));
+                for _ in 0..count {
+                    out.push(PackedInstr::nop());
+                }
+                i += 1 + count;
+                continue;
+            }
         }
 
         let packed = lower_single(
