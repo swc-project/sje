@@ -1524,6 +1524,15 @@ fn ab_transfer_fixed(
 // DataView Constructor & Getters/Setters
 // ============================================================================
 
+fn view_buffer(heap: &Heap, oid: ObjId) -> JsResult<&ArrayBufferState> {
+    match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) if !ab.detached => Ok(ab),
+        _ => Err(JsError::type_error(
+            "Cannot create a view on a detached buffer",
+        )),
+    }
+}
+
 fn dv_ctor_fn(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -1536,24 +1545,18 @@ fn dv_ctor_fn(
             "First argument to DataView constructor must be an ArrayBuffer",
         ));
     };
-    let (buf_len, detached) = match heap.get_object(buf_oid).exotic() {
-        Some(ExoticObject::ArrayBuffer(ab)) => (ab.data.len(), ab.detached),
-        _ => {
-            return Err(JsError::type_error(
-                "First argument to DataView constructor must be an ArrayBuffer",
-            ));
-        }
-    };
-    if detached {
-        return Err(JsError::type_error(
-            "Cannot create DataView on detached ArrayBuffer",
-        ));
+    if !matches!(
+        heap.get_object(buf_oid).exotic(),
+        Some(ExoticObject::ArrayBuffer(_))
+    ) {
+        return Err(JsError::type_error("DataView requires an ArrayBuffer"));
     }
     let byte_offset = parse_byte_len(
         heap,
         invoker,
         args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
     )?;
+    let buf_len = view_buffer(heap, buf_oid)?.data.len();
     if byte_offset > buf_len {
         return Err(JsError::range_error(
             "Start offset is outside the bounds of the buffer",
@@ -1561,11 +1564,15 @@ fn dv_ctor_fn(
     }
     let byte_length = match args.get(2).copied() {
         Some(v) if !v.is_undefined() => {
-            let l = parse_byte_len(heap, invoker, v)?;
-            if byte_offset + l > buf_len {
+            let len = parse_byte_len(heap, invoker, v)?;
+            if len > buf_len - byte_offset {
                 return Err(JsError::range_error("Invalid DataView length"));
             }
-            Some(l)
+            // ToIndex can shrink or detach the buffer after the first bounds check.
+            if byte_offset + len > view_buffer(heap, buf_oid)?.data.len() {
+                return Err(JsError::range_error("Invalid DataView length"));
+            }
+            Some(len)
         }
         _ => None,
     };
@@ -2104,17 +2111,6 @@ fn ta_ctor_dispatch(
             Some(ExoticObject::ArrayBuffer(_))
         )
     {
-        let (buf_len, detached, resizable) = match heap.get_object(buf_oid).exotic() {
-            Some(ExoticObject::ArrayBuffer(ab)) => {
-                (ab.data.len(), ab.detached, ab.max_byte_length.is_some())
-            }
-            _ => unreachable!(),
-        };
-        if detached {
-            return Err(JsError::type_error(
-                "Cannot create TypedArray on detached ArrayBuffer",
-            ));
-        }
         let byte_offset = parse_byte_len(
             heap,
             invoker,
@@ -2125,15 +2121,23 @@ fn ta_ctor_dispatch(
                 "start offset must be a multiple of BYTES_PER_ELEMENT",
             ));
         }
+        let length = args
+            .get(2)
+            .copied()
+            .filter(|v| !v.is_undefined())
+            .map(|v| parse_byte_len(heap, invoker, v))
+            .transpose()?;
+        let buffer = view_buffer(heap, buf_oid)?;
+        let buf_len = buffer.data.len();
+        let resizable = buffer.max_byte_length.is_some();
         if byte_offset > buf_len {
             return Err(JsError::range_error(
                 "start offset is outside buffer bounds",
             ));
         }
-        let len_opt = match args.get(2).copied() {
-            Some(v) if !v.is_undefined() => {
-                let l = parse_byte_len(heap, invoker, v)?;
-                if byte_offset + l * elem_sz > buf_len {
+        let len_opt = match length {
+            Some(l) => {
+                if l > (buf_len - byte_offset) / elem_sz {
                     return Err(JsError::range_error("Invalid typed array length"));
                 }
                 Some(l)
