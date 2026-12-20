@@ -28,6 +28,7 @@ mod chunking;
 mod from_async;
 pub(crate) use from_async::array_from_async;
 mod promise;
+pub(crate) use promise::alloc_closure;
 pub use promise::invoke_promise_resolver;
 mod concat;
 mod includes;

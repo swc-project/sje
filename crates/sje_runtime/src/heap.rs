@@ -1459,6 +1459,8 @@ pub struct BuiltinPrototypes {
     pub weak_set_proto: ObjId,
     pub weak_ref_proto: ObjId,
     pub finalization_registry_proto: ObjId,
+    pub disposable_stack_proto: ObjId,
+    pub async_disposable_stack_proto: ObjId,
     pub array_buffer_proto: ObjId,
     pub shared_array_buffer_proto: ObjId,
     pub data_view_proto: ObjId,
@@ -1853,6 +1855,8 @@ impl Heap {
         let weak_set_proto = alloc_proto(Some(object_proto));
         let weak_ref_proto = alloc_proto(Some(object_proto));
         let finalization_registry_proto = alloc_proto(Some(object_proto));
+        let disposable_stack_proto = alloc_proto(Some(object_proto));
+        let async_disposable_stack_proto = alloc_proto(Some(object_proto));
         let array_buffer_proto = alloc_proto(Some(object_proto));
         let shared_array_buffer_proto = alloc_proto(Some(object_proto));
         let data_view_proto = alloc_proto(Some(object_proto));
@@ -1962,6 +1966,8 @@ impl Heap {
                 weak_set_proto,
                 weak_ref_proto,
                 finalization_registry_proto,
+                disposable_stack_proto,
+                async_disposable_stack_proto,
                 array_buffer_proto,
                 shared_array_buffer_proto,
                 data_view_proto,
@@ -5627,6 +5633,10 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(
             self.protos.finalization_registry_proto,
         ));
+        worklist.push(JsValue::from_obj_id(self.protos.disposable_stack_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_disposable_stack_proto,
+        ));
         worklist.push(JsValue::from_obj_id(self.protos.array_buffer_proto));
         worklist.push(JsValue::from_obj_id(self.protos.shared_array_buffer_proto));
         worklist.push(JsValue::from_obj_id(self.protos.data_view_proto));
@@ -5839,6 +5849,13 @@ impl Heap {
                                         worklist.push(fr.cleanup_callback);
                                         for c in &fr.cells {
                                             worklist.push(c.held_value);
+                                        }
+                                    }
+                                    ExoticObject::DisposableStack(ds) => {
+                                        for r in &ds.resources {
+                                            worklist.push(r.value);
+                                            worklist.push(r.method);
+                                            worklist.extend(r.arg);
                                         }
                                     }
                                     ExoticObject::ArrayBuffer(_) => {}
