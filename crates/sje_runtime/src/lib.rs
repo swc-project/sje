@@ -1996,4 +1996,102 @@ mod tests {
         let res = call_index_of(&mut heap, utf8_hay, &[utf8_needle]);
         assert_eq!(res, JsValue::from_i32(5));
     }
+
+    #[test]
+    fn string_concat_i32_arena_boundaries() {
+        fn assert_concat_both(heap: &mut Heap, s_id: StrId, expected_str: &str, n: i32) {
+            let expected_ascii = expected_str.is_ascii();
+
+            let right = heap.alloc_concat_str_i32(s_id, n);
+            assert_eq!(heap.get_str(right), format!("{expected_str}{n}"));
+            assert_eq!(heap.get_string(right).is_ascii(), expected_ascii);
+
+            let left = heap.alloc_concat_i32_str(n, s_id);
+            assert_eq!(heap.get_str(left), format!("{n}{expected_str}"));
+            assert_eq!(heap.get_string(left).is_ascii(), expected_ascii);
+        }
+
+        // Fresh heap starts with `cur_rem == 0`, so the first concat hits the slow
+        // path to allocate chunk 0 and subsequent concats take the fused fast path.
+        let mut heap = Heap::new();
+        let prefix = heap.intern("item-");
+        assert_concat_both(&mut heap, prefix, "item-", 0);
+        assert_concat_both(&mut heap, prefix, "item-", 9);
+        assert_concat_both(&mut heap, prefix, "item-", 10);
+        assert_concat_both(&mut heap, prefix, "item-", 99);
+        assert_concat_both(&mut heap, prefix, "item-", 100);
+        assert_concat_both(&mut heap, prefix, "item-", 999);
+        assert_concat_both(&mut heap, prefix, "item-", 1_000);
+        assert_concat_both(&mut heap, prefix, "item-", 9_999);
+        assert_concat_both(&mut heap, prefix, "item-", 10_000);
+        assert_concat_both(&mut heap, prefix, "item-", -1);
+        assert_concat_both(&mut heap, prefix, "item-", -10);
+        assert_concat_both(&mut heap, prefix, "item-", i32::MAX);
+        assert_concat_both(&mut heap, prefix, "item-", i32::MIN);
+
+        // Empty and non-ASCII strings through both fast and slow paths.
+        let empty = heap.well_known.empty;
+        assert_concat_both(&mut heap, empty, "", 0);
+        assert_concat_both(&mut heap, empty, "", 42);
+        assert_concat_both(&mut heap, empty, "", i32::MIN);
+
+        let non_ascii = heap.alloc_str("café-");
+        assert_concat_both(&mut heap, non_ascii, "café-", 7);
+        assert_concat_both(&mut heap, non_ascii, "café-", 1_234);
+        assert_concat_both(&mut heap, non_ascii, "café-", i32::MIN);
+
+        // Boundary lengths around `STRING_ARENA_MAX_LEN - 11` (245) and
+        // `STRING_ARENA_MAX_LEN` (256), transitioning between fused arena fast path,
+        // slow arena path, and owned `Vec` fallback.
+        for len in [
+            heap::STRING_ARENA_MAX_LEN - 12,
+            heap::STRING_ARENA_MAX_LEN - 11,
+            heap::STRING_ARENA_MAX_LEN - 10,
+            heap::STRING_ARENA_MAX_LEN - 1,
+            heap::STRING_ARENA_MAX_LEN,
+            heap::STRING_ARENA_MAX_LEN + 1,
+        ] {
+            let text = "p".repeat(len);
+            let sid = heap.alloc_string(text.clone());
+            assert_concat_both(&mut heap, sid, &text, 0);
+            assert_concat_both(&mut heap, sid, &text, 9_999);
+            assert_concat_both(&mut heap, sid, &text, i32::MAX);
+            assert_concat_both(&mut heap, sid, &text, i32::MIN);
+        }
+
+        // Sweep across multiple 64 KiB arena chunk boundaries with varying lengths
+        // so `cur_rem` crosses `< a_len + 11` and rolls into fresh chunks cleanly.
+        let mut rooted = Vec::new();
+        let long_arena_prefix_text = "k".repeat(200);
+        let long_arena_prefix = heap.alloc_string(long_arena_prefix_text.clone());
+        for i in 0..800i32 {
+            let n = if i % 7 == 0 {
+                i32::MIN
+            } else if i % 5 == 0 {
+                -i
+            } else {
+                i * 17
+            };
+            let s1 = heap.alloc_concat_str_i32(long_arena_prefix, n);
+            let s2 = heap.alloc_concat_i32_str(n, prefix);
+            assert_eq!(heap.get_str(s1), format!("{long_arena_prefix_text}{n}"));
+            assert_eq!(heap.get_str(s2), format!("{n}item-"));
+            if i % 50 == 0 {
+                rooted.push((s1, format!("{long_arena_prefix_text}{n}")));
+                rooted.push((s2, format!("{n}item-")));
+            }
+        }
+        assert!(heap.string_arena_active_chunks() >= 3);
+
+        let roots: Vec<JsValue> = rooted
+            .iter()
+            .map(|&(sid, _)| JsValue::from_str_id(sid))
+            .collect();
+        heap.collect_garbage(&roots);
+        for &(sid, ref expected) in &rooted {
+            assert_eq!(heap.get_str(sid), expected);
+        }
+        heap.collect_garbage(&[]);
+        assert!(heap.string_arena_active_chunks() <= 1);
+    }
 }
