@@ -1990,12 +1990,7 @@ fn string_index_of(
             "String method called on null or undefined",
         ));
     }
-    let from = args
-        .get(1)
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_int32_val(v).max(0) as usize)
-        .unwrap_or(0);
+    let from = args.get(1).map_or(0, |&v| heap.to_number(v) as usize);
     let needle_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
 
     // Zero-allocation fast path when both receiver and needle are already heap strings.
@@ -2034,16 +2029,28 @@ fn string_index_of(
             .unwrap_or(-1);
         return Ok(JsValue::from_i32(pos));
     }
-    let byte_start = s
-        .char_indices()
-        .nth(from)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len());
-    let pos = s[byte_start..]
-        .find(&needle)
-        .map(|bp| (from + s[byte_start..byte_start + bp].chars().count()) as i32)
-        .unwrap_or(-1);
-    Ok(JsValue::from_i32(pos))
+    Ok(search_utf16(&s, &needle, from, false))
+}
+
+fn search_utf16(s: &str, needle: &str, position: usize, reverse: bool) -> JsValue {
+    let units: Vec<_> = s.encode_utf16().collect();
+    let needle: Vec<_> = needle.encode_utf16().collect();
+    let start = position.min(units.len());
+    if needle.is_empty() {
+        return from_usize_len(start);
+    }
+    let index = if reverse {
+        let end = (start + needle.len()).min(units.len());
+        units[..end]
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+    } else {
+        units[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|i| i + start)
+    };
+    index.map_or(JsValue::from_i32(-1), from_usize_len)
 }
 
 fn string_last_index_of(
@@ -2054,11 +2061,19 @@ fn string_last_index_of(
 ) -> JsResult<JsValue> {
     let s = require_string(heap, this_val)?;
     let needle = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let pos = s
-        .rfind(&needle)
-        .map(|bp| s[..bp].chars().count() as i32)
-        .unwrap_or(-1);
-    Ok(JsValue::from_i32(pos))
+    let pos = args.get(1).map_or(f64::NAN, |&v| heap.to_number(v));
+    let from = if pos.is_nan() {
+        usize::MAX
+    } else {
+        pos as usize
+    };
+    if s.is_ascii() && needle.is_ascii() {
+        let end = from.saturating_add(needle.len()).min(s.len());
+        return Ok(s[..end]
+            .rfind(&needle)
+            .map_or(JsValue::from_i32(-1), from_usize_len));
+    }
+    Ok(search_utf16(&s, &needle, from, true))
 }
 
 fn string_includes(
