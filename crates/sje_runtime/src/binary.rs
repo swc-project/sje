@@ -1709,7 +1709,12 @@ fn ab_slice_to_immutable(
                     "ArrayBuffer is too small for the requested slice",
                 ));
             }
-            ab.data[first..first + new_len].to_vec()
+            if new_len == 0 {
+                // The receiver may have shrunk below `first`; copy nothing.
+                Vec::new()
+            } else {
+                ab.data[first..first + new_len].to_vec()
+            }
         }
         _ => unreachable!(),
     };

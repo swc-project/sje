@@ -5500,6 +5500,11 @@ mod tests {
         );
         assert_eq!(out, "false,true,3");
 
+        let out = run_js(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const i = b.sliceToImmutable(6, { valueOf() { b.resize(2); return 1; } }); [i.immutable, i.byteLength].join()",
+        );
+        assert_eq!(out, "true,0");
+
         assert_eq!(run_js("new ArrayBuffer(1).immutable"), "false");
 
         assert_eq!(
