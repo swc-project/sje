@@ -4005,6 +4005,51 @@ mod tests {
     }
 
     #[test]
+    fn regexp_constructor_pattern() {
+        assert_eq!(run_js("const re = /a/; RegExp(re) === re"), "true");
+
+        assert_eq!(run_js("const re = /a/; new RegExp(re) === re"), "false");
+
+        assert_eq!(run_js("const re = /a/; RegExp(re, 'g') === re"), "false");
+
+        assert_eq!(
+            run_js("const o = { constructor: RegExp, [Symbol.match]: true }; RegExp(o) === o"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("String(new RegExp({ [Symbol.match]: true, source: 'b', flags: 'i' }))"),
+            "/b/i"
+        );
+
+        assert_eq!(
+            run_js("String(new RegExp({ [Symbol.match]: true, source: 'b', flags: 'i' }, 'g'))"),
+            "/b/g"
+        );
+
+        assert_eq!(
+            run_js_err(
+                "RegExp({ [Symbol.match]: true, get constructor() { throw new TypeError(); } })"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, Symbol.match, { get() { re.compile('b'); } }); new RegExp(re).source"
+            ),
+            "b"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, Symbol.match, { get() { re.compile('b'); } }); 'abba'.split(re).join()"
+            ),
+            "a,,a"
+        );
+    }
+
+    #[test]
     fn regexp_exec_last_index() {
         assert_eq!(
             run_js(

@@ -3750,6 +3750,21 @@ impl Heap {
         ctor.is_object_like().then_some(ctor)
     }
 
+    /// Returns `true` if `IsRegExp(re)` for the RegExp object `re` cannot call
+    /// user code, so that the fast paths can skip `Construct(%RegExp%, « re,
+    /// flags »)`: `re` has no own `@@match`, and `RegExp.prototype[@@match]`
+    /// is a data property.
+    pub(crate) fn regexp_is_regexp_is_pure(&self, re: JsValue) -> bool {
+        let Some(oid) = re.as_obj_id() else {
+            return false;
+        };
+        let sym = self.well_known_symbols.match_sym;
+        !self.has_own_object_symbol_prop(oid, sym)
+            && self
+                .get_own_prop_attrs(self.protos.regexp_proto, PropKey::Sym(sym))
+                .is_some_and(|a| matches!(a.kind, PropKind::Data { .. }))
+    }
+
     /// Returns `true` if `SpeciesConstructor` of a pristine RegExp object returns
     /// `%RegExp%` without calling user code.
     pub(crate) fn regexp_species_is_pristine(&self) -> bool {
@@ -3844,8 +3859,12 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     }
 
     let ctor = heap.alloc_object();
-    let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
-    heap.init_builtin_function(ctor, NativeCallSlots::constructor(ctor_fn), Some(proto));
+    let slots = NativeCallSlots {
+        call: heap.register_native_fn("RegExp", 2, regexp_call),
+        construct: Some(heap.register_native_fn("RegExp", 2, regexp_construct)),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(ctor, slots, Some(proto));
     install_method(heap, ctor, "escape", 1, regexp_escape);
     let species_key = PropKey::Sym(heap.well_known_symbols.species);
     define_getter(
@@ -4078,39 +4097,97 @@ fn install_method(
     heap.install_method(obj, name, arity, func);
 }
 
-fn regexp_ctor(
+/// `RegExp(pattern, flags)` called as a function.
+fn regexp_call(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    regexp_ctor(heap, invoker, args, false)
+}
+
+/// `new RegExp(pattern, flags)`. The caller sets the prototype from
+/// `new.target`.
+fn regexp_construct(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    regexp_ctor(heap, invoker, args, true)
+}
+
+/// `RegExp(pattern, flags)`. `is_construct` tells whether `NewTarget` is
+/// defined.
+fn regexp_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
     let p_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let f_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let (pattern, flags) = if let Some(re) = heap.as_regexp(p_arg) {
-        let fl = if f_arg.is_undefined() {
-            re.flags.canonical_string()
-        } else {
+    let mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<JsValue> {
+        let pattern_is_regexp = regexp_protocol::is_regexp(heap, invoker, p_arg)?;
+        if !is_construct && pattern_is_regexp && f_arg.is_undefined() {
+            let k_ctor = heap.well_known.constructor;
+            let pattern_ctor = heap.get_property_invoker(invoker, p_arg, k_ctor)?;
+            if heap.regexp_pristine_constructor() == Some(pattern_ctor) {
+                return Ok(p_arg);
+            }
+        }
+        // `IsRegExp` and `Get(pattern, "constructor")` can call
+        // `RegExp.prototype.compile`, so read the source after them.
+        let (p, f) = if let Some(re) = heap.as_regexp(p_arg) {
+            if f_arg.is_undefined() {
+                let flags = re.flags.canonical_string();
+                return alloc_regexp_value(heap, &re.source, &flags);
+            }
+            let source = re.source.clone();
             let sid = heap.to_string_checked(invoker, f_arg)?;
-            heap.get_str(sid).to_owned()
-        };
-        (re.source.clone(), fl)
-    } else {
-        let pat = if p_arg.is_undefined() {
-            String::new()
+            let flags = heap.get_str(sid).to_owned();
+            return alloc_regexp_value(heap, &source, &flags);
+        } else if pattern_is_regexp {
+            let k_source = heap.intern("source");
+            let p = heap.get_property_invoker(invoker, p_arg, k_source)?;
+            heap.push_temp_root(p);
+            let f = if f_arg.is_undefined() {
+                let k_flags = heap.intern("flags");
+                heap.get_property_invoker(invoker, p_arg, k_flags)?
+            } else {
+                f_arg
+            };
+            heap.push_temp_root(f);
+            (p, f)
         } else {
-            let sid = heap.to_string_checked(invoker, p_arg)?;
-            heap.get_str(sid).to_owned()
+            (p_arg, f_arg)
         };
-        let fl = if f_arg.is_undefined() {
-            String::new()
-        } else {
-            let sid = heap.to_string_checked(invoker, f_arg)?;
-            heap.get_str(sid).to_owned()
-        };
-        (pat, fl)
-    };
-    let oid = heap.alloc_regexp(&pattern, &flags)?;
-    Ok(JsValue::from_obj_id(oid))
+        let pattern = to_string_or_empty(heap, invoker, p)?;
+        let flags = to_string_or_empty(heap, invoker, f)?;
+        alloc_regexp_value(heap, &pattern, &flags)
+    })();
+    heap.truncate_temp_roots(mark);
+    res
+}
+
+/// `ToString(v)`, or the empty string if `v` is `undefined`.
+fn to_string_or_empty(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    v: JsValue,
+) -> JsResult<String> {
+    if v.is_undefined() {
+        return Ok(String::new());
+    }
+    let sid = heap.to_string_checked(invoker, v)?;
+    Ok(heap.get_str(sid).to_owned())
+}
+
+/// Allocates a RegExp object and returns it as a value.
+fn alloc_regexp_value(heap: &mut Heap, pattern: &str, flags: &str) -> JsResult<JsValue> {
+    Ok(JsValue::from_obj_id(heap.alloc_regexp(pattern, flags)?))
 }
 
 /// ES2025 `RegExp.escape(S)` escaping regex syntax characters and initial ASCII alphanumerics.
@@ -4584,7 +4661,9 @@ pub fn regexp_sym_match_all(
     let res = (|| -> JsResult<JsValue> {
         let (matcher, global, full_unicode) = match heap.pristine_regexp(this_val) {
             // `Construct(%RegExp%, « R, flags »)` copies the matcher of `R`.
-            Some(compiled) if heap.regexp_species_is_pristine() => {
+            Some(compiled)
+                if heap.regexp_species_is_pristine() && heap.regexp_is_regexp_is_pure(this_val) =>
+            {
                 let k_last = heap.regexp_pristine.last_index;
                 let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
                 let last_index = heap.to_number(heap.get_object_prop(re_oid, k_last));
@@ -4903,7 +4982,9 @@ pub fn regexp_sym_split(
         let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.split]")?;
         heap.temp_roots.push(JsValue::from_str_id(input_sid));
         match heap.pristine_regexp(this_val) {
-            Some(compiled) if heap.regexp_species_is_pristine() => {
+            Some(compiled)
+                if heap.regexp_species_is_pristine() && heap.regexp_is_regexp_is_pure(this_val) =>
+            {
                 // The splitter is a copy of `this_val` with the `y` flag, so
                 // later changes to `this_val` do not affect it. It is created
                 // only when needed: user code cannot observe it before then.
