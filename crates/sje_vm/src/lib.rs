@@ -1626,6 +1626,29 @@ mod tests {
 
     #[test]
     fn decimal_number_strings() {
+        assert_eq!(run_js("isNaN({ valueOf() { return 5; } })"), "false");
+
+        assert_eq!(run_js("isFinite(new Date(0))"), "true");
+
+        assert_eq!(
+            run_js("parseFloat({ toString() { return '1.5x'; } })"),
+            "1.5"
+        );
+
+        assert_eq!(
+            run_js("try { isNaN(Symbol()); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("try { isFinite(1n); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        let out =
+            run_js("try { Number.parseFloat({ toString() { throw 42; } }); } catch (e) { e; }");
+        assert_eq!(out, "42");
+
         assert_eq!(run_js("Number('\\uFEFF1\\u3000')"), "1");
 
         assert_eq!(run_js("Number('\\u{85}1')"), "NaN");

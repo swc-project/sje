@@ -587,21 +587,21 @@ fn builtin_function_ctor(
 
 fn global_is_nan(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     Ok(JsValue::from_bool(n.is_nan()))
 }
 
 fn global_is_finite(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let n = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     Ok(JsValue::from_bool(n.is_finite()))
 }
 
@@ -663,12 +663,13 @@ fn global_parse_int(
 
 fn global_parse_float(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let raw = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let s = raw.trim_start();
+    let raw =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let s = heap.get_str(raw).trim_start();
     if s.starts_with("Infinity") || s.starts_with("+Infinity") {
         return Ok(JsValue::from_f64(f64::INFINITY));
     }
