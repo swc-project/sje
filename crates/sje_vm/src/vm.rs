@@ -309,7 +309,7 @@ impl PureCtorFastPath {
     #[cold]
     #[inline(never)]
     pub fn prepare_cache_slow(&mut self, heap: &mut Heap, fid: FuncId) -> Option<(ObjId, u32)> {
-        let proto_obj = heap.closure_prototype(fid);
+        let proto_obj = heap.closure_instance_proto(fid).as_obj_id()?;
         let keys = &self.keys[..self.field_count as usize];
         if !heap.proto_chain_allows_fast_define(proto_obj, keys) {
             return None;
@@ -1995,14 +1995,17 @@ impl Vm {
         if is_generator {
             self.run_generator_prologue(heap, gen_obj, proto_id)?;
             // OrdinaryCreateFromConstructor(F, "%GeneratorPrototype%") runs after the
-            // parameters are bound, so it reads `F.prototype` now. Objects can inherit only
-            // from ordinary objects, so any other value keeps the default prototype.
+            // parameters are bound, so it reads `F.prototype` now. A primitive keeps the
+            // default prototype.
             if let Some(fid) = closure_id
                 && heap.get_closure(fid).has_prototype
-                && heap.get_closure(fid).prototype_value.is_none()
+                && heap
+                    .get_closure(fid)
+                    .prototype_value
+                    .is_none_or(|value| value.is_object_like())
             {
-                let proto = heap.closure_prototype(fid);
-                heap.init_object_prototype(gen_obj, Some(proto));
+                let proto = heap.closure_instance_proto(fid);
+                heap.init_object_prototype(gen_obj, proto);
             }
         }
         Ok(gen_obj)
@@ -2968,11 +2971,11 @@ impl Vm {
                         self.regs[base + dst as usize] = v;
                     })
             } else {
-                let proto_obj = match proto_obj_opt {
-                    Some(p) => p,
-                    None => heap.closure_prototype(fid),
+                let proto = match proto_obj_opt {
+                    Some(p) => ObjProto::from_obj_id(p),
+                    None => heap.closure_instance_proto(fid),
                 };
-                let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                let inst = heap.alloc_object_with_obj_proto(proto);
                 let init_res = if let Some(fi) = field_init {
                     let root_mark = heap.temp_roots_mark();
                     heap.push_temp_root(JsValue::from_obj_id(inst));
@@ -7095,15 +7098,18 @@ impl JsInvoker for Vm {
                     new_target,
                 );
             }
-            let proto_obj = if new_target == target {
-                heap.closure_prototype(fid)
+            let proto = if new_target == target {
+                heap.closure_instance_proto(fid)
             } else {
                 let proto_key = heap.well_known.prototype;
-                heap.get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto)
+                let proto = heap.get_property_invoker(self, new_target, proto_key)?;
+                if proto.is_object_like() {
+                    ObjProto::from_value(proto)
+                } else {
+                    ObjProto::from_obj_id(heap.protos.object_proto)
+                }
             };
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
+            let inst = heap.alloc_object_with_obj_proto(proto);
             let field_init = heap.get_closure(fid).field_init;
             if let Some(fi) = field_init {
                 let root_mark = heap.temp_roots_mark();
@@ -7196,22 +7202,26 @@ impl JsInvoker for Vm {
                     ));
                 }
                 let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.iterator_proto);
+                let proto = heap.get_property_invoker(self, new_target, proto_key)?;
+                let proto = if proto.is_object_like() {
+                    ObjProto::from_value(proto)
+                } else {
+                    ObjProto::from_obj_id(heap.protos.iterator_proto)
+                };
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_obj_proto(proto),
                 ));
             }
             if new_target != target && Some(oid) == heap.object_ctor {
                 let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto);
+                let proto = heap.get_property_invoker(self, new_target, proto_key)?;
+                let proto = if proto.is_object_like() {
+                    ObjProto::from_value(proto)
+                } else {
+                    ObjProto::from_obj_id(heap.protos.object_proto)
+                };
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_obj_proto(proto),
                 ));
             }
             custom_construct_nid = slots.and_then(|slots| slots.construct);
@@ -7235,8 +7245,9 @@ impl JsInvoker for Vm {
             let proto_key = heap.well_known.prototype;
             let proto_res = heap.get_property_invoker(self, new_target, proto_key);
             heap.truncate_temp_roots(root_mark);
-            if let Some(pid) = proto_res?.as_obj_id() {
-                heap.set_object_prototype(inst_oid, Some(pid));
+            let proto = proto_res?;
+            if proto.is_object_like() {
+                heap.set_object_proto(inst_oid, ObjProto::from_value(proto));
             }
             // `RegExpAlloc` enables the legacy features only when `new.target`
             // is `%RegExp%`.

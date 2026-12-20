@@ -1168,6 +1168,26 @@ mod tests {
             "const o = Object.create([1, 2]);\nfor (let i = 0; i < 64; i++) ({ i }); o[1];",
         );
         assert_eq!(out, "2");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = [1, 2, 3]; const o = new F(); [Object.getPrototypeOf(o) === F.prototype, o.length, o.reduce((a, b) => a + b), o instanceof F].join();",
+        );
+        assert_eq!(out, "true,3,6,true");
+
+        let out = run_js(
+            "function F(a) { this.a = a; }\nconst r = []; for (let i = 0; i < 4; i++) { if (i === 2) F.prototype = [9]; r.push(new F(i)[0]); } r.join();",
+        );
+        assert_eq!(out, ",,9,9");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = function P() {}; const o = Reflect.construct(Object, [], F); [o.name, typeof o.call].join();",
+        );
+        assert_eq!(out, "P,function");
+
+        let out = run_js(
+            "function* g() {}\ng.prototype = [5, 6]; const it = g(); [Object.getPrototypeOf(it) === g.prototype, it[1]].join();",
+        );
+        assert_eq!(out, "true,6");
     }
 
     #[test]

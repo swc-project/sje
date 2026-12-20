@@ -2733,11 +2733,11 @@ unsafe fn sje_rt_construct_miss(
             if let Some((entry, proto_opt)) = lookup_native_construct_entry(ctx, fid) {
                 let inst = {
                     let heap = (*ctx).heap();
-                    let proto_obj = match proto_opt {
-                        Some(p) => p,
-                        None => heap.closure_prototype(fid),
+                    let proto = match proto_opt {
+                        Some(p) => ObjProto::from_obj_id(p),
+                        None => heap.closure_instance_proto(fid),
                     };
-                    let inst = heap.alloc_object_with_proto(Some(proto_obj));
+                    let inst = heap.alloc_object_with_obj_proto(proto);
                     (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
                     inst
                 };

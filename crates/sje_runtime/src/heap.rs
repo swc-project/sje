@@ -1375,12 +1375,16 @@ pub struct JsClosure {
     pub length_slot: FnNameSlot,
     pub arity: u16,
     /// The `[[Prototype]]` of objects that `new` creates with this closure, or `None`
-    /// until the `prototype` object is lazily allocated.
+    /// until the `prototype` object is lazily allocated or while `prototype_value`
+    /// holds an object.
     pub prototype: Option<ObjId>,
-    /// Value of the `prototype` own property when it is not an ordinary object, for
-    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
-    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
-    /// GetPrototypeFromConstructor).
+    /// Value of the `prototype` own property when it is not an `ObjId` object.
+    ///
+    /// For a primitive, for example after `F.prototype = 1`, `prototype` holds
+    /// `%Object.prototype%`, which `new` uses as the `[[Prototype]]` of new objects
+    /// (ECMA-262 GetPrototypeFromConstructor). For another object, such as an array,
+    /// `prototype` is `None` and `new` uses this object; see
+    /// [`Heap::closure_instance_proto`].
     pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
@@ -3284,8 +3288,8 @@ impl Heap {
 
     /// Sets the `[[Prototype]]` of `obj_id`, a new object that user code cannot reach
     /// yet. No cache depends on its prototype, so no cache is invalidated.
-    pub fn init_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
-        self.get_object_mut(obj_id).prototype = ObjProto::from_option(proto);
+    pub fn init_object_prototype(&mut self, obj_id: ObjId, proto: ObjProto) {
+        self.get_object_mut(obj_id).prototype = proto;
     }
 
     /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
@@ -5855,12 +5859,41 @@ impl Heap {
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.
+    ///
+    /// When the `prototype` property holds an object that is not an `ObjId` object,
+    /// such as an array, this returns `%Object.prototype%`; use
+    /// [`Self::closure_instance_proto`] for the prototype of new instances.
     #[inline]
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
-        if let Some(proto) = self.get_closure(func_id).prototype {
+        let closure = self.get_closure(func_id);
+        if let Some(proto) = closure.prototype {
             return proto;
         }
+        if closure.prototype_value.is_some() {
+            return self.protos.object_proto;
+        }
         self.init_closure_prototype(func_id)
+    }
+
+    /// Returns the `[[Prototype]]` of objects that `new` creates with the closure
+    /// `func_id` as `new.target` (ECMA-262 GetPrototypeFromConstructor): its
+    /// `prototype` property when that is an object, else `%Object.prototype%`.
+    #[inline]
+    pub fn closure_instance_proto(&mut self, func_id: FuncId) -> ObjProto {
+        if let Some(proto) = self.get_closure(func_id).prototype {
+            return ObjProto::from_obj_id(proto);
+        }
+        self.closure_instance_proto_slow(func_id)
+    }
+
+    #[cold]
+    fn closure_instance_proto_slow(&mut self, func_id: FuncId) -> ObjProto {
+        if let Some(value) = self.get_closure(func_id).prototype_value
+            && value.is_object_like()
+        {
+            return ObjProto::from_value(value);
+        }
+        ObjProto::from_obj_id(self.closure_prototype(func_id))
     }
 
     /// Returns the value of the `prototype` own property of a JS closure.
@@ -5878,9 +5911,14 @@ impl Heap {
         if let Some(proto) = value.as_obj_id() {
             closure.prototype = Some(proto);
             closure.prototype_value = None;
+        } else if value.is_object_like() {
+            // `new` uses another object, such as an array, as the prototype of new
+            // objects. `prototype` is `None`, so the fast paths of `new`, which
+            // need an `ObjId`, use `Heap::closure_instance_proto`.
+            closure.prototype = None;
+            closure.prototype_value = Some(value);
         } else {
-            // Objects can only inherit from ordinary objects, so `new` uses
-            // `%Object.prototype%` for any other value.
+            // `new` uses `%Object.prototype%` for a primitive.
             closure.prototype = Some(object_proto);
             closure.prototype_value = Some(value);
         }

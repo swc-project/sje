@@ -11,7 +11,7 @@ use sje_value::{JsValue, ObjId};
 use crate::{
     error::{JsError, JsResult},
     exotic::{ExoticObject, IterKind},
-    heap::{Heap, JsInvoker, NativeCallSlots, PropKey},
+    heap::{Heap, JsInvoker, NativeCallSlots, ObjProto, PropKey},
 };
 
 fn validate_buffer_length(len: usize, max_len: Option<usize>) -> JsResult<()> {
@@ -1208,14 +1208,14 @@ impl Heap {
         )?;
         let proto = if let Some(target) = new_target {
             validate_buffer_length(len, max_len)?;
-            self.get_property_invoker(invoker, target, self.well_known.prototype)?
-                .as_obj_id()
+            Some(self.get_property_invoker(invoker, target, self.well_known.prototype)?)
+                .filter(|proto| proto.is_object_like())
         } else {
             None
         };
         let buffer = self.alloc_array_buffer(len, max_len, shared)?;
         if let Some(proto) = proto {
-            self.set_object_prototype(buffer, Some(proto));
+            self.set_object_proto(buffer, ObjProto::from_value(proto));
         }
         Ok(JsValue::from_obj_id(buffer))
     }
@@ -1801,24 +1801,26 @@ impl Heap {
         if byte_length.is_some_and(|len| byte_offset.saturating_add(len) > buf_len) {
             return Err(JsError::range_error("Invalid DataView length"));
         }
-        let mut proto = self.protos.data_view_proto;
+        let mut proto = ObjProto::from_obj_id(self.protos.data_view_proto);
         if let Some(target) = new_target {
             let root_mark = self.push_gc_root(buf_val);
             let proto_res = self.get_property_invoker(invoker, target, self.well_known.prototype);
             self.truncate_gc_roots(root_mark);
-            if let Some(pid) = proto_res?.as_obj_id() {
-                proto = pid;
+            let proto_val = proto_res?;
+            if proto_val.is_object_like() {
+                proto = ObjProto::from_value(proto_val);
             }
         }
         self.check_data_view_range(buf_oid, byte_offset, byte_length)?;
         let oid = self.alloc_exotic_object(
-            Some(proto),
+            None,
             ExoticObject::DataView(Box::new(DataViewState {
                 buffer: buf_oid,
                 byte_offset,
                 byte_length,
             })),
         );
+        self.set_object_proto(oid, proto);
         Ok(JsValue::from_obj_id(oid))
     }
 
