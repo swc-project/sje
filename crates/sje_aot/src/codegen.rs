@@ -455,6 +455,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetFieldInit { .. }
             | Instr::DefineMethod { .. }
             | Instr::SuperCall { .. }
+            | Instr::SuperCallFrom { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
             | Instr::GetSuperBase { .. }
@@ -8836,6 +8837,7 @@ fn lower_function(
             | Instr::SetFieldInit { .. }
             | Instr::DefineMethod { .. }
             | Instr::SuperCall { .. }
+            | Instr::SuperCallFrom { .. }
             | Instr::GetSuperProp { .. }
             | Instr::GetSuperElem { .. }
             | Instr::GetSuperBase { .. }

@@ -2453,6 +2453,74 @@ mod tests {
     }
 
     #[test]
+    fn derived_constructor_this_binding() {
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor() { this.x = 1; super(); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor() { super(this); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B { m() {} }\nclass C extends B { constructor() { super.m(); super(); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor() { super[super()]; } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor(a = this) { super(); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "let n = 0; class B { constructor() { n++; } }\nclass C extends B { f = n; constructor() { super(); try { super(); } catch (e) { this.e = e.name; } } }\nconst c = new C(); [n, c.f, c.e].join();",
+        );
+        assert_eq!(out, "2,1,ReferenceError");
+
+        let out = run_js(
+            "class B { constructor() { this.b = 1; } }\nclass C extends B { constructor() { if (this === undefined) {} } }\nlet e = ''; try { new C(); } catch (x) { e = x.name; } e;",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "class B { constructor() { this.b = 1; } }\nclass C extends B { constructor() { const f = () => this; super(); this.same = f() === this; } }\nnew C().same;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class B { constructor() { this.b = 2; } }\nclass C extends B { constructor() { (() => super())(); this.c = this.b; } }\nnew C().c;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "class B { constructor() { this.b = 3; } }\nclass C extends B { constructor() { return (() => { super(); return this; })(); } }\nnew C().b;",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor() { (() => this)(); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class B {}\nclass C extends B { constructor() { const f = () => super(); f(); f(); } }\nnew C();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "const cs = []; for (let i = 0; i < 2; i++) { class B { constructor() { this.i = i; } } cs.push(class extends B { constructor() { (() => super())(); } }); }\n[new cs[0]().i, new cs[1]().i].join();",
+        );
+        assert_eq!(out, "0,1");
+    }
+
+    #[test]
     fn private_methods_and_accessors() {
         let out = run_js(
             "class C { #m() {} get() { return this.#m; } }\nnew C().get() === new C().get();",

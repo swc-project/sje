@@ -501,6 +501,19 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
     } = 84,
+    /// `super(...)` in an arrow function nested in the derived class constructor `regs[func]`,
+    /// which was called with the `new.target` value `regs[func + 1]` (ECMA-262 SuperCall).
+    /// `dst` = the new `this` value.
+    ///
+    /// Binds `this` in the frame of that constructor call when it is still running. Throws a
+    /// `ReferenceError` when `this` is already bound. `argc == u16::MAX` means that
+    /// `regs[args_start]` is an array of the arguments, as in `SuperCall`.
+    SuperCallFrom {
+        dst: u16,
+        func: u16,
+        args_start: u16,
+        argc: u16,
+    } = 220,
     GetSuperProp {
         dst: u16,
         key: u32,
