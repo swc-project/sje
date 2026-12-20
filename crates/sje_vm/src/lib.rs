@@ -785,6 +785,69 @@ mod tests {
     }
 
     #[test]
+    fn function_object_prototypes() {
+        let out = run_js(
+            "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.hasOwn(B, 'm')].join();",
+        );
+        assert_eq!(out, "true,B,true,false");
+
+        let out = run_js(
+            "class A { static m() { return 'A'; } }\nclass B extends A { static m() { return super.m() + 'B'; } }\nB.m();",
+        );
+        assert_eq!(out, "AB");
+
+        let out = run_js(
+            "class A { static set v(x) { this.got = x; } }\nclass B extends A {}\nB.v = 1; [B.got, Object.hasOwn(B, 'v')].join();",
+        );
+        assert_eq!(out, "1,false");
+
+        let out = run_js(
+            "class B extends Uint8Array {}\n[Object.getPrototypeOf(B) === Uint8Array, B.BYTES_PER_ELEMENT].join();",
+        );
+        assert_eq!(out, "true,1");
+
+        let out = run_js(
+            "class C extends null {}\n[Object.getPrototypeOf(C) === Function.prototype, Object.getPrototypeOf(C.prototype)].join();",
+        );
+        assert_eq!(out, "true,");
+
+        let out = run_js_err_name("class C extends null {}\nnew C();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "class A { constructor() { this.v = 'A'; } }\nclass A2 { constructor() { this.v = 'A2'; } }\nclass B extends A {}\nObject.setPrototypeOf(B, A2); new B().v;",
+        );
+        assert_eq!(out, "A2");
+
+        let out = run_js(
+            "const p = { x: 1 };\nfunction f() {}\nObject.setPrototypeOf(f, p); [Object.getPrototypeOf(f) === p, f.x, 'call' in f, p.isPrototypeOf(f)].join();",
+        );
+        assert_eq!(out, "true,1,false,true");
+
+        let out = run_js(
+            "function f() {}\nf.__proto__ = null; [Object.getPrototypeOf(f), f.call, 'name' in f].join();",
+        );
+        assert_eq!(out, ",,true");
+
+        let out = run_js("const p = { x: 2 };\nObject.setPrototypeOf(Math.max, p); Math.max.x;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f() {}\nfunction g() {}\nObject.setPrototypeOf(f, g); [Reflect.setPrototypeOf(g, f), f instanceof Function, Function.prototype.isPrototypeOf(f)].join();",
+        );
+        assert_eq!(out, "false,true,true");
+
+        let out =
+            run_js("function f() {}\nObject.preventExtensions(f); Reflect.setPrototypeOf(f, {});");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "const p = {};\nfunction f() {}\nObject.setPrototypeOf(f, p); Object.getPrototypeOf(Function.prototype.bind.call(f)) === p;",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn builtin_property_enumerability() {
         let desc = |target: &str, key: &str| {
             run_js(&format!(
@@ -8234,7 +8297,8 @@ mod tests {
                 is_constructor: true,
                 extra_props: None,
                 home_object: None,
-                super_ctor: None,
+                proto_override: None,
+                is_derived: false,
                 field_init: None,
                 module_exports: None,
             });

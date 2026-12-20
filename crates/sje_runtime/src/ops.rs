@@ -1604,6 +1604,9 @@ impl Heap {
                 {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
+                if let Some(proto) = self.get_closure(fid).proto_override {
+                    return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+                }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.function_proto,
@@ -1659,6 +1662,9 @@ impl Heap {
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
+                }
+                if let Some(proto) = self.native_fn(nid).proto_override {
+                    return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
@@ -1816,6 +1822,9 @@ impl Heap {
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
+            if let Some(proto) = self.get_closure(fid).proto_override {
+                return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+            }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
             }
@@ -1836,6 +1845,9 @@ impl Heap {
             }
             if self.is_builtin_fn_prop(target, key) {
                 return Ok(self.builtin_fn_prop_value(target, key));
+            }
+            if let Some(proto) = self.native_fn(nid).proto_override {
+                return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
             }
             if let Some(&method) = self.function_methods.get(&key) {
                 return Ok(JsValue::from_native_fn_id(method));
@@ -2342,10 +2354,26 @@ impl Heap {
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
     }
 
+    /// Reads `pkey` from `proto`, the `[[Prototype]]` override of a closure or native
+    /// function that has no own `pkey`, with the function as the getter `receiver`.
+    fn get_inherited_function_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        proto: JsValue,
+        pkey: PropKey,
+        receiver: JsValue,
+    ) -> JsResult<JsValue> {
+        if proto.is_null() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        self.get_prop_key_with_receiver_invoker(invoker, proto, pkey, receiver)
+    }
+
     /// Applies an inherited setter or non-writable data property for a write of `pkey`
     /// to the closure or native function `receiver`, whose ordinary own properties are
-    /// in `extra`. The prototype of a function is `Function.prototype`, but `extra`
-    /// inherits from `Object.prototype`, so `Function.prototype` is checked here.
+    /// in `extra`. The prototype of a function is `Function.prototype` or its
+    /// `[[Prototype]]` override, but `extra` inherits from `Object.prototype`, so the
+    /// function prototype chain is checked here.
     /// For example, after `delete f.name`, `f.name = "x"` must respect the
     /// non-writable `Function.prototype.name`. Returns the result of the write when it is
     /// done here, and `None` when the caller must write an own property.
@@ -2359,6 +2387,14 @@ impl Heap {
     ) -> JsResult<Option<bool>> {
         if extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some()) {
             return Ok(None);
+        }
+        if let Some(proto) = self.function_proto_override(receiver) {
+            if proto.is_null() {
+                return Ok(None);
+            }
+            return self
+                .ordinary_set(invoker, proto, pkey, value, receiver)
+                .map(Some);
         }
         let function_proto = self.protos.function_proto;
         let mut cur = Some(function_proto);
@@ -2588,6 +2624,9 @@ impl Heap {
                 {
                     return Ok(true);
                 }
+                if let Some(proto) = self.get_closure(fid).proto_override {
+                    return self.has_inherited_function_prop(proto, key);
+                }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
             if let Some(mid) = target.as_map_id() {
@@ -2619,6 +2658,9 @@ impl Heap {
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
                     return Ok(true);
+                }
+                if let Some(proto) = self.native_fn(nid).proto_override {
+                    return self.has_inherited_function_prop(proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
@@ -2714,7 +2756,6 @@ impl Heap {
             if key_id == self.well_known.name
                 || key_id == self.well_known.length
                 || self.is_builtin_closure_prototype(fid, key_id)
-                || self.function_methods.contains_key(&key_id)
             {
                 return Ok(true);
             }
@@ -2723,13 +2764,14 @@ impl Heap {
             {
                 return Ok(true);
             }
-            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
+            if let Some(proto) = self.get_closure(fid).proto_override {
+                return self.has_inherited_function_prop(proto, JsValue::from_str_id(key_id));
+            }
+            return Ok(self.function_methods.contains_key(&key_id)
+                || self.has_object_prop(self.protos.function_proto, key_id));
         }
         if let Some(nid) = target.as_native_fn_id() {
-            if key_id == self.well_known.name
-                || key_id == self.well_known.length
-                || self.function_methods.contains_key(&key_id)
-            {
+            if key_id == self.well_known.name || key_id == self.well_known.length {
                 return Ok(true);
             }
             if let Some(extra) = self.native_fn(nid).extra_props
@@ -2737,9 +2779,22 @@ impl Heap {
             {
                 return Ok(true);
             }
-            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
+            if let Some(proto) = self.native_fn(nid).proto_override {
+                return self.has_inherited_function_prop(proto, JsValue::from_str_id(key_id));
+            }
+            return Ok(self.function_methods.contains_key(&key_id)
+                || self.has_object_prop(self.protos.function_proto, key_id));
         }
         Ok(false)
+    }
+
+    /// Evaluates `key in proto` for `proto`, the `[[Prototype]]` override of a closure
+    /// or native function that has no own `key`.
+    fn has_inherited_function_prop(&mut self, proto: JsValue, key: JsValue) -> JsResult<bool> {
+        if proto.is_null() {
+            return Ok(false);
+        }
+        self.has_property(proto, key)
     }
 
     /// Evaluates `delete target[key]`, dispatching through `Proxy` `deleteProperty` trap.
@@ -3008,27 +3063,15 @@ impl Heap {
             return Ok(false);
         };
 
-        let mut cur = if let Some(oid) = lhs.as_obj_id() {
-            self.get_object(oid).prototype
-        } else if lhs.is_array() {
-            Some(self.protos.array_proto)
-        } else if lhs.is_map() {
-            Some(self.protos.map_proto)
-        } else if lhs.is_set() {
-            Some(self.protos.set_proto)
-        } else if lhs.is_error() {
-            Some(self.protos.error_proto)
-        } else if lhs.is_callable() {
-            Some(self.protos.function_proto)
-        } else {
-            None
-        };
-
-        while let Some(proto) = cur {
-            if proto == target_proto {
+        // The chain of a function can hold other functions before it reaches an
+        // ordinary object.
+        let target_proto = JsValue::from_obj_id(target_proto);
+        let mut cur = self.ordinary_prototype_of(lhs);
+        while !cur.is_null() {
+            if cur == target_proto {
                 return Ok(true);
             }
-            cur = self.get_object(proto).prototype;
+            cur = self.ordinary_prototype_of(cur);
         }
         Ok(false)
     }

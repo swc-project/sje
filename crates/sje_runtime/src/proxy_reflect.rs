@@ -2031,32 +2031,12 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         target: JsValue,
     ) -> JsResult<JsValue> {
-        if let Some(oid) = target.as_obj_id() {
-            if self.is_proxy_obj(oid) {
-                return self.proxy_get_prototype_of(invoker, oid);
-            }
-            return Ok(self
-                .get_object(oid)
-                .prototype
-                .map(JsValue::from_obj_id)
-                .unwrap_or(JsValue::NULL));
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
+            return self.proxy_get_prototype_of(invoker, oid);
         }
-        if target.is_array() {
-            return Ok(JsValue::from_obj_id(self.protos.array_proto));
-        }
-        if target.is_callable() {
-            return Ok(JsValue::from_obj_id(self.protos.function_proto));
-        }
-        if target.is_map() {
-            return Ok(JsValue::from_obj_id(self.protos.map_proto));
-        }
-        if target.is_set() {
-            return Ok(JsValue::from_obj_id(self.protos.set_proto));
-        }
-        if target.is_error() {
-            return Ok(JsValue::from_obj_id(self.protos.error_proto));
-        }
-        Ok(JsValue::NULL)
+        Ok(self.ordinary_prototype_of(target))
     }
 
     /// Helper: sets prototype of an object (handling Proxy transparently).
@@ -2070,6 +2050,9 @@ impl Heap {
             return Err(JsError::type_error(
                 "Object prototype may only be an Object or null",
             ));
+        }
+        if target.is_callable() {
+            return self.function_set_prototype_of(invoker, target, proto);
         }
         let Some(oid) = target.as_obj_id() else {
             return Ok(false);
@@ -2098,6 +2081,35 @@ impl Heap {
             cur = self.get_object(p).prototype;
         }
         self.set_object_prototype(oid, new_proto);
+        Ok(true)
+    }
+
+    /// Runs `OrdinarySetPrototypeOf` on the closure or native function `target`.
+    fn function_set_prototype_of(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        proto: JsValue,
+    ) -> JsResult<bool> {
+        if self.ordinary_prototype_of(target) == proto {
+            return Ok(true);
+        }
+        if !self.is_extensible_val(invoker, target)? {
+            return Ok(false);
+        }
+        // Reject a cycle. The walk stops at a Proxy, whose prototype is not known
+        // without running its trap.
+        let mut cur = proto;
+        while !cur.is_null() {
+            if cur == target {
+                return Ok(false);
+            }
+            if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
+                break;
+            }
+            cur = self.ordinary_prototype_of(cur);
+        }
+        self.set_function_proto(target, proto);
         Ok(true)
     }
 

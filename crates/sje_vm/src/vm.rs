@@ -2435,7 +2435,7 @@ impl Vm {
             if !rare.new_target.is_undefined()
                 && finished
                     .closure_id()
-                    .is_some_and(|cid| heap.get_closure(cid).super_ctor.is_some())
+                    .is_some_and(|cid| heap.get_closure(cid).is_derived)
             {
                 if !ret_val.is_object_like() {
                     if !ret_val.is_undefined() {
@@ -2527,7 +2527,7 @@ impl Vm {
                     cl.prototype,
                     cl.proto_id,
                     cl.bound_this,
-                    cl.super_ctor.is_some(),
+                    cl.is_derived,
                     cl.field_init,
                     cl.module_exports,
                 )
@@ -3583,10 +3583,7 @@ impl Vm {
                                     let rare = rare_frames.pop().unwrap();
                                     if !rare.new_target.is_undefined()
                                         && finished_closure_id != NONE_U32
-                                        && heap
-                                            .get_closure(FuncId(finished_closure_id))
-                                            .super_ctor
-                                            .is_some()
+                                        && heap.get_closure(FuncId(finished_closure_id)).is_derived
                                     {
                                         if !ret_val.is_object_like() {
                                             if !ret_val.is_undefined() {
@@ -4765,7 +4762,8 @@ impl Vm {
                     is_constructor: !child.is_arrow && !child.is_generator && !child.is_async,
                     extra_props: None,
                     home_object,
-                    super_ctor: None,
+                    proto_override: None,
+                    is_derived: false,
                     field_init: None,
                     module_exports,
                 });
@@ -5086,8 +5084,15 @@ impl Vm {
             }
             Instr::SetSuperCtor { func, super_ctor } => {
                 if let Some(fid) = self.regs[base + func as usize].as_func_id() {
+                    // ECMA-262 ClassDefinitionEvaluation: the constructor of a derived
+                    // class inherits from the superclass, or from
+                    // `%Function.prototype%` for `extends null`.
                     let sc = self.regs[base + super_ctor as usize];
-                    heap.get_closure_mut(fid).super_ctor = Some(sc);
+                    let cl = heap.get_closure_mut(fid);
+                    cl.is_derived = true;
+                    if sc.is_object_like() {
+                        heap.set_function_proto(JsValue::from_func_id(fid), sc);
+                    }
                 }
                 Ok(None)
             }
@@ -5837,11 +5842,14 @@ impl Vm {
         let Some(fid) = self.frames[frame_idx].closure_id() else {
             return Err(JsError::reference_error("super() outside constructor"));
         };
-        let super_ctor = heap.get_closure(fid).super_ctor;
         let field_init = heap.get_closure(fid).field_init;
-        let Some(sc) = super_ctor else {
-            return Err(JsError::type_error("Super constructor is not defined"));
-        };
+        // ECMA-262 GetSuperConstructor: the `[[Prototype]]` of the active function.
+        let sc = heap.ordinary_prototype_of(JsValue::from_func_id(fid));
+        if !heap.is_constructor_val(sc) {
+            return Err(JsError::type_error(
+                "Super constructor is not a constructor",
+            ));
+        }
         let args: Vec<JsValue> = if argc == u16::MAX {
             match self.regs[base + args_start as usize].as_arr_id() {
                 Some(aid) => heap.get_array(aid).elements.clone(),
@@ -5899,11 +5907,15 @@ impl Vm {
                 };
                 Some(JsValue::from_obj_id(proto))
             }
-            Some(h) if h.is_function() => Some(
-                heap.get_closure(h.as_func_id().unwrap())
-                    .super_ctor
-                    .unwrap_or(JsValue::from_obj_id(heap.protos.function_proto)),
-            ),
+            Some(h) if h.is_function() => {
+                let proto = heap.ordinary_prototype_of(h);
+                if proto.is_null() {
+                    return Err(JsError::type_error(
+                        "Cannot read properties of null (reading a super property)",
+                    ));
+                }
+                Some(proto)
+            }
             _ => None,
         };
         let Some(super_target) = super_obj else {
@@ -6277,7 +6289,7 @@ impl JsInvoker for Vm {
         if let Some(fid) = target.as_func_id() {
             let (cl_proto, is_arrow, has_super) = {
                 let cl = heap.get_closure(fid);
-                (cl.proto_id, cl.is_arrow, cl.super_ctor.is_some())
+                (cl.proto_id, cl.is_arrow, cl.is_derived)
             };
             let func_proto = &self.prepared.module.functions[cl_proto as usize];
             if is_arrow || func_proto.is_generator || func_proto.is_async {
