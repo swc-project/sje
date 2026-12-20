@@ -215,10 +215,12 @@ fn index_of(hay: &JsString, needle: &JsString, from: usize) -> JsValue {
     }
     let s = hay.as_str();
     let n = needle.as_str();
-    let (mut b, split) = utf16_to_byte(s, from);
+    // An empty needle matches at `from` itself, also between the two halves of
+    // a surrogate pair, so the index must not round to a character boundary.
     if n.is_empty() {
         return from_usize_len(from.min(hay.utf16_len()));
     }
+    let (mut b, split) = utf16_to_byte(s, from);
     // A needle cannot start with the second half of a surrogate pair.
     if split {
         b += 4;
@@ -230,9 +232,15 @@ fn index_of(hay: &JsString, needle: &JsString, from: usize) -> JsValue {
 }
 
 /// Returns the largest index `i <= start` where `needle` occurs in `hay`, or -1.
+/// `start` must be at most the length of `hay`.
 fn last_index_of(hay: &JsString, needle: &JsString, start: usize) -> JsValue {
     let s = hay.as_str();
     let n = needle.as_str();
+    // An empty needle matches at `start` itself, also between the two halves
+    // of a surrogate pair, so the index must not round to a character boundary.
+    if n.is_empty() {
+        return from_usize_len(start);
+    }
     if hay.is_ascii() && !needle.is_ascii() {
         return JsValue::from_i32(-1);
     }

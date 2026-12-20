@@ -9840,6 +9840,18 @@ mod tests {
         let out = run_js("'a\\u{1F600}b'.at(-1)");
         assert_eq!(out, "b");
 
+        let out = run_js("'\\u{1F600}'.lastIndexOf('', 1)");
+        assert_eq!(out, "1");
+
+        let out = run_js("'\\u{1F600}'.indexOf('', 1)");
+        assert_eq!(out, "1");
+
+        let out = run_js("'\\u{1F600}'.startsWith('', 1)");
+        assert_eq!(out, "true");
+
+        let out = run_js("'\\u{1F600}'.endsWith('', 1)");
+        assert_eq!(out, "true");
+
         let out = run_js("'a\\u{1F600}b'.startsWith('b', 3)");
         assert_eq!(out, "true");
 
