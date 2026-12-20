@@ -1937,7 +1937,15 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub fn failed_assignment_error(&self, key: PropKey) -> JsError {
-        let name = match key {
+        JsError::type_error(format!(
+            "Cannot assign to property '{}'",
+            self.prop_key_display(key)
+        ))
+    }
+
+    /// Returns the property key `key` as text for an error message.
+    fn prop_key_display(&self, key: PropKey) -> String {
+        match key {
             PropKey::Str(s) => self.get_str(s).to_owned(),
             PropKey::Sym(sym) => {
                 let d = self
@@ -1947,8 +1955,22 @@ impl Heap {
                     .unwrap_or("");
                 format!("Symbol({d})")
             }
-        };
-        JsError::type_error(format!("Cannot assign to property '{name}'"))
+        }
+    }
+
+    /// The `TypeError` for a `delete` of the property key value `key` that
+    /// `[[Delete]]` rejects in strict mode code (ECMA-262 `delete` operator).
+    #[cold]
+    #[inline(never)]
+    pub fn failed_delete_error_val(&mut self, key: JsValue) -> JsError {
+        if key.is_object_like() {
+            return JsError::type_error("Cannot delete property");
+        }
+        let pkey = self.to_prop_key(key);
+        JsError::type_error(format!(
+            "Cannot delete property '{}'",
+            self.prop_key_display(pkey)
+        ))
     }
 
     /// [`Self::failed_assignment_error`] for the property key value `key` of a computed
@@ -2865,7 +2887,18 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
-        if key.is_object_like() && !target.is_nullish() {
+        if target.is_nullish() {
+            // ECMA-262 `delete`: ToObject(base) throws before the key is converted.
+            let base = if target.is_null() {
+                "null"
+            } else {
+                "undefined"
+            };
+            return Err(JsError::type_error(format!(
+                "Cannot delete properties of {base}"
+            )));
+        }
+        if key.is_object_like() {
             let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
             return self.delete_element_invoker(invoker, target, key);
         }
@@ -2976,6 +3009,13 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
+            if self.is_builtin_closure_prototype(fid, key_id) {
+                // The built-in `prototype` property of a constructor or a generator
+                // function is not configurable. Methods, async functions, and arrow
+                // functions have no such property, so `prototype` is an ordinary
+                // property on them.
+                return false;
+            }
             if self.fn_prop_slot(target, key_id).is_some() {
                 if self.is_builtin_fn_prop(target, key_id) {
                     self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
@@ -3014,6 +3054,12 @@ impl Heap {
                 return self.delete_object_prop(extra, key_id);
             }
             return true;
+        }
+        if let Some(sid) = target.as_str_id() {
+            // The `length` and index properties of a string are not configurable.
+            return key_id != self.well_known.length
+                && !crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
+                    .is_some_and(|idx| idx < self.get_string(sid).utf16_len());
         }
         true
     }

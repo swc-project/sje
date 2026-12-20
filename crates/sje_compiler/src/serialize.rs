@@ -844,13 +844,14 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 13] = [
+const HIGH_OPCODES: [u8; 14] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
     210, // Source phase `import()`.
     211, // Defer phase `import()`.
+    220, // `super()` in an arrow function.
     230, // `for-in` key checks.
     250, // `new` with spread arguments.
 ];
@@ -927,7 +928,7 @@ macro_rules! dispatch_op_shape {
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 | 92 => $u16x2_u32,
-            66 | 69 | 70 | 117 | 194 | 230 => $u16x4,
+            66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -974,7 +975,7 @@ macro_rules! dispatch_le_decode_shape {
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 230 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1269,6 +1270,12 @@ const _: () = {
                 val,
                 strict,
             } => check_u16x4(&instr, 194, base, key, val, strict),
+            Instr::SuperCallFrom {
+                dst,
+                func,
+                args_start,
+                argc,
+            } => check_u16x4(&instr, 220, dst, func, args_start, argc),
             Instr::ThrowReferenceError { msg } => check_u32(&instr, 195, msg),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
@@ -1899,6 +1906,12 @@ const _: () = {
             dst: 0,
             spec: 0,
             opts: 0,
+        },
+        Instr::SuperCallFrom {
+            dst: 0,
+            func: 0,
+            args_start: 0,
+            argc: 0,
         },
         Instr::ForInHas {
             state: 0,
