@@ -14,6 +14,7 @@ pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
 pub mod regexp;
+mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
@@ -1619,12 +1620,13 @@ mod tests {
             regexp::regexp_sym_match_all(&mut heap, &mut NoopInvoker, re_match_all, &[input_val])
                 .unwrap();
         let iter_oid = iter_val.as_obj_id().unwrap();
-        let match_all_len = match heap.get_object(iter_oid).exotic() {
-            Some(ExoticObject::ArrayIterator { target, .. }) => {
-                heap.get_array(target.as_arr_id().unwrap()).elements.len()
-            }
-            _ => panic!("expected ArrayIterator from Symbol.matchAll"),
-        };
+        let mut match_all_len = 0;
+        while !regexp_protocol::step_iterator(&mut heap, &mut NoopInvoker, iter_oid)
+            .unwrap()
+            .1
+        {
+            match_all_len += 1;
+        }
         assert_eq!(match_all_len, 1000);
 
         let re_split = JsValue::from_obj_id(heap.alloc_regexp("b", "u").unwrap());

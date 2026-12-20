@@ -2473,6 +2473,89 @@ mod tests {
     }
 
     #[test]
+    fn regexp_symbol_methods_generic_protocol() {
+        assert_eq!(
+            run_js(
+                "const re = /a/; re.exec = () => ({ 0: 'x', length: 1, index: 1 }); 'abc'.replace(re, '-')"
+            ),
+            "a-c"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; re.exec = () => ({ 0: 'a', length: 1, index: 0, groups: { n: 'N' } }); 'ab'.replace(re, '[$<n>]')"
+            ),
+            "[N]b"
+        );
+
+        assert_eq!(
+            run_js(
+                "String(RegExp.prototype[Symbol.match].call({ flags: '', exec: () => null }, 'a'))"
+            ),
+            "null"
+        );
+
+        assert_eq!(
+            run_js(
+                "let seen = ''; const re = /b/; re.constructor = { [Symbol.species]: function (src, flags) { seen = flags; return new RegExp(src.source, flags); } }; 'abc'.split(re).join() + ':' + seen"
+            ),
+            "a,c:y"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /b/g; re.exec = function (s) { return RegExp.prototype.exec.call(this, s); }; re.lastIndex = 2; [re[Symbol.search]('abc'), re.lastIndex].join()"
+            ),
+            "1,2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; Object.defineProperty(re, 'flags', { value: '' }); 'aa'.replace(re, 'b')"
+            ),
+            "ba"
+        );
+
+        assert_eq!(
+            run_js(
+                "const it = 'ab'.matchAll(/./g); let n = 0; const exec = RegExp.prototype.exec; RegExp.prototype.exec = function (s) { n++; return exec.call(this, s); }; [...it].length + ':' + n"
+            ),
+            "2:3"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /(?:)/g; Object.defineProperty(re, 'lastIndex', { writable: false }); let err = ''; try { 'a'.match(re); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn regexp_exec_last_index() {
+        assert_eq!(
+            run_js(
+                "const re = /a/y; Object.defineProperty(re, 'lastIndex', { writable: false, value: 0 }); let err = ''; try { re.exec('b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /./gu; re.lastIndex = 1; const m = re.exec('\\u{1F600}'); [m.index, re.lastIndex].join()"
+            ),
+            "0,2"
+        );
+
+        assert_eq!(
+            run_js(
+                "let reads = 0; const re = /a/; re.lastIndex = { valueOf() { reads++; return 0; } }; re.exec('a'); reads"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
     fn regexp_matching_and_string_methods() {
         assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
 
