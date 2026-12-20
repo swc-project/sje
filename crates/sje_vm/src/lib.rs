@@ -8919,6 +8919,48 @@ mod tests {
     }
 
     #[test]
+    fn object_has_own_property() {
+        let out = run_js(
+            "function f() {}\nf.x = 1;\n[Object.hasOwn(f, 'x'), Object.hasOwn(f, 'length'), Object.hasOwn(f, 'y')].join();",
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_js(
+            "const a = Array.prototype.map.call({ length: 2, 1: 1 }, (x) => x);\n[Object.hasOwn(a, '0'), a.hasOwnProperty(1)].join();",
+        );
+        assert_eq!(out, "false,true");
+
+        let out = run_js("Object.hasOwn('ab', '1');");
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.prototype.hasOwnProperty.call('ab', 'length');");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const m = new Map();\nm.x = 1;\n[Object.hasOwn(m, 'x'), m.hasOwnProperty('x')].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { getOwnPropertyDescriptor: () => ({ value: 1, configurable: true }) });\n[Object.hasOwn(p, 'a'), Object.prototype.hasOwnProperty.call(p, 'a')].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const s = Symbol();\nObject.hasOwn({ [s]: 1 }, { [Symbol.toPrimitive]: () => s });",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("Object.hasOwn(null, { toString() { throw new Error(); } });");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "Object.prototype.hasOwnProperty.call(null, { toString() { throw new RangeError(); } });",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
     fn object_to_string_builtin_tags() {
         let out = run_js("Object.prototype.toString.call(Math);");
         assert_eq!(out, "[object Math]");
