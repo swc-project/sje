@@ -64,8 +64,8 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
-/// layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `190..=191`) and the
+/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -132,17 +132,20 @@ pub enum Instr {
         slot: u16,
         src: u16,
     } = 13,
-    /// Mark a captured lexical binding as uninitialized before creating closures.
-    UninitLexical {
-        slot: u16,
-    } = 122,
-    /// Throw ReferenceError for a read in the temporal dead zone.
-    CheckInitialized {
-        src: u16,
-    } = 123,
     ReboxLocalCell {
         slot: u16,
     } = 77,
+    /// Stores the uninitialized sentinel in `dst`, so that a later `CheckTdz` on a
+    /// `let`, `const`, or `class` binding before its declaration runs throws.
+    LoadEmpty {
+        dst: u16,
+    } = 190,
+    /// Throws a `ReferenceError` for the binding named by string `name` if `src` holds
+    /// the uninitialized sentinel (the binding is in its temporal dead zone).
+    CheckTdz {
+        src: u16,
+        name: u32,
+    } = 191,
     LoadNewTarget {
         dst: u16,
     } = 78,
@@ -687,6 +690,9 @@ pub struct FunctionProto {
     pub is_async: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
+    /// Whether this function is strict mode code. A failed assignment in strict mode code
+    /// throws (ECMA-262 PutValue).
+    pub strict: bool,
     /// Total registers in this function's frame.
     pub num_regs: u16,
     /// Number of heap upvalue cells allocated when entering this function.
