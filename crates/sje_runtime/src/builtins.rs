@@ -4068,7 +4068,23 @@ fn object_proto_has_own(
         None if is_function_value(this_val) => {
             heap.get_own_prop_attrs_val(this_val, pkey).is_some()
         }
-        None => false,
+        None => match (this_val.as_arr_id(), pkey) {
+            (Some(aid), PropKey::Str(s)) => {
+                let arr = heap.get_array(aid);
+                s == heap.well_known.length
+                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
+                        .and_then(|i| arr.elements.get(i))
+                        .is_some_and(|v| !v.is_empty())
+                    || arr
+                        .extra_props
+                        .is_some_and(|e| heap.has_own_object_prop(e, s))
+            }
+            (Some(aid), PropKey::Sym(sym)) => heap
+                .get_array(aid)
+                .extra_props
+                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
+            (None, _) => false,
+        },
     };
     Ok(JsValue::from_bool(has))
 }
