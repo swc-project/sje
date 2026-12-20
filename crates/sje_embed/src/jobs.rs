@@ -93,9 +93,20 @@ impl Context {
         Ok(())
     }
 
+    /// Enables reporting unhandled Promise rejections during job polling.
+    /// Call this before evaluating scripts or calling functions to track their
+    /// rejections. Tracking is off by default. When enabled, the context keeps
+    /// rejected Promises alive until they are handled or reported, so drive
+    /// [`Self::run_jobs`] or [`Self::poll_jobs`] regularly.
+    pub fn track_rejections(&mut self) {
+        self.heap.track_rejections();
+    }
+
     /// Runs queued JS microtasks and polls each scheduled Rust future once
     /// with the caller's waker. Returns `Ready` when no Rust jobs remain.
     /// A bare pending JavaScript Promise does not count as a Rust job.
+    /// With [`Self::track_rejections`] enabled, each poll consumes any rejections
+    /// still unhandled after draining microtasks and returns one as an exception.
     pub fn poll_jobs(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<()>> {
         self.drain_microtasks()?;
         let count = self.jobs.0.borrow().len();
@@ -138,7 +149,8 @@ impl Context {
         }
     }
 
-    /// Drives microtasks and Rust jobs until the queue is empty.
+    /// Drives microtasks and Rust jobs until the queue is empty or
+    /// [`Self::poll_jobs`] reports an error, including a tracked rejection.
     pub async fn run_jobs(&mut self) -> Result<()> {
         poll_fn(|cx| self.poll_jobs(cx)).await
     }

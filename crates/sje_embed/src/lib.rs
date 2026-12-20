@@ -114,7 +114,6 @@ impl Engine {
     /// Creates a fresh global environment and heap.
     pub fn context(&self) -> Context {
         let mut heap = Heap::new();
-        heap.track_rejections();
         let vm = Vm::new(self.initial.clone(), &mut heap);
         Context {
             heap,
@@ -289,6 +288,9 @@ mod tests {
         let result = cx.call(&read, std::slice::from_ref(&copy))?;
         assert!(cx.heap.gc_collections > 0);
         assert_eq!(cx.display(&result)?, "42");
+
+        let reject = cx.eval("x => Promise.reject(x)")?;
+        cx.call(&reject, std::slice::from_ref(&copy))?;
 
         let weak = cx.eval("x => new WeakRef(x)")?;
         let reference = cx.call(&weak, &[copy])?;
@@ -628,6 +630,7 @@ mod tests {
     #[test]
     fn rejections() -> Result<()> {
         let mut cx = context();
+        cx.track_rejections();
         let promise = cx.eval("Promise.reject({ code: 42 })")?;
         let Err(Error::Exception { value, .. }) = ready(cx.await_promise(&promise)) else {
             panic!()
