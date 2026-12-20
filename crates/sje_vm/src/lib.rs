@@ -845,6 +845,16 @@ mod tests {
             "const p = {};\nfunction f() {}\nObject.setPrototypeOf(f, p); Object.getPrototypeOf(Function.prototype.bind.call(f)) === p;",
         );
         assert_eq!(out, "true");
+
+        let out = run_js(
+            "class A {}\nclass B extends new Proxy(A, {}) {}\n['call' in B, 'x' in B].join();",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "function f() {}\nObject.setPrototypeOf(f, new Proxy({}, { has(t, k) { return k === 'x'; } })); ['x' in f, 'y' in f].join();",
+        );
+        assert_eq!(out, "true,false");
     }
 
     #[test]

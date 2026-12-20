@@ -2596,11 +2596,23 @@ impl Heap {
             let pkey = self.to_prop_key(key);
             return self.proxy_has(invoker, oid, pkey);
         }
-        self.has_property(target, key)
+        self.ordinary_has_property(invoker, target, key)
     }
 
-    /// Evaluates `key in target`.
+    /// Evaluates `key in target` without a host invoker, so a Proxy trap on the
+    /// prototype chain of a function cannot run.
     pub fn has_property(&mut self, target: JsValue, key: JsValue) -> JsResult<bool> {
+        self.has_property_invoker(&mut crate::heap::NoopInvoker, target, key)
+    }
+
+    /// Evaluates `key in target` for a `target` that is not a Proxy. `key` is a
+    /// primitive.
+    fn ordinary_has_property(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<bool> {
         if !target.is_object_like() {
             return Err(JsError::type_error(
                 "Cannot use 'in' operator to search in non-object",
@@ -2625,7 +2637,7 @@ impl Heap {
                     return Ok(true);
                 }
                 if let Some(proto) = self.get_closure(fid).proto_override {
-                    return self.has_inherited_function_prop(proto, key);
+                    return self.has_inherited_function_prop(invoker, proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
@@ -2660,7 +2672,7 @@ impl Heap {
                     return Ok(true);
                 }
                 if let Some(proto) = self.native_fn(nid).proto_override {
-                    return self.has_inherited_function_prop(proto, key);
+                    return self.has_inherited_function_prop(invoker, proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
@@ -2765,7 +2777,11 @@ impl Heap {
                 return Ok(true);
             }
             if let Some(proto) = self.get_closure(fid).proto_override {
-                return self.has_inherited_function_prop(proto, JsValue::from_str_id(key_id));
+                return self.has_inherited_function_prop(
+                    invoker,
+                    proto,
+                    JsValue::from_str_id(key_id),
+                );
             }
             return Ok(self.function_methods.contains_key(&key_id)
                 || self.has_object_prop(self.protos.function_proto, key_id));
@@ -2780,7 +2796,11 @@ impl Heap {
                 return Ok(true);
             }
             if let Some(proto) = self.native_fn(nid).proto_override {
-                return self.has_inherited_function_prop(proto, JsValue::from_str_id(key_id));
+                return self.has_inherited_function_prop(
+                    invoker,
+                    proto,
+                    JsValue::from_str_id(key_id),
+                );
             }
             return Ok(self.function_methods.contains_key(&key_id)
                 || self.has_object_prop(self.protos.function_proto, key_id));
@@ -2790,11 +2810,16 @@ impl Heap {
 
     /// Evaluates `key in proto` for `proto`, the `[[Prototype]]` override of a closure
     /// or native function that has no own `key`.
-    fn has_inherited_function_prop(&mut self, proto: JsValue, key: JsValue) -> JsResult<bool> {
+    fn has_inherited_function_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        proto: JsValue,
+        key: JsValue,
+    ) -> JsResult<bool> {
         if proto.is_null() {
             return Ok(false);
         }
-        self.has_property(proto, key)
+        self.has_property_invoker(invoker, proto, key)
     }
 
     /// Evaluates `delete target[key]`, dispatching through `Proxy` `deleteProperty` trap.
