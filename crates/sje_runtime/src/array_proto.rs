@@ -45,16 +45,22 @@ fn arg(args: &[JsValue], idx: usize) -> JsValue {
     args.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
 }
 
-/// `ToObject(this)`. Primitives other than `null` and `undefined` stay
-/// primitive; the element helpers treat them like their wrapper objects.
+/// Keep a primitive receiver's wrapper alive across getters and callbacks.
+/// Object receivers are already rooted by the caller.
 #[inline]
-fn to_object(this: JsValue, method: &str) -> JsResult<JsValue> {
-    if this.is_nullish() {
-        return Err(JsError::type_error(format!(
-            "Array.prototype.{method} called on null or undefined"
-        )));
-    }
-    Ok(this)
+fn with_object<R>(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    this: JsValue,
+    f: impl FnOnce(&mut Heap, &mut dyn JsInvoker, JsValue) -> JsResult<R>,
+) -> JsResult<R> {
+    rooted(heap, inv, |heap, inv| {
+        let o = heap.to_object(this)?;
+        if o != this {
+            heap.push_temp_root(o);
+        }
+        f(heap, inv, o)
+    })
 }
 
 fn require_callable(heap: &Heap, f: JsValue, method: &str) -> JsResult<()> {
@@ -207,11 +213,6 @@ fn has_index(heap: &mut Heap, inv: &mut dyn JsInvoker, o: JsValue, k: u64) -> Js
     {
         return Ok(true);
     }
-    if !o.is_object_like() {
-        return Ok(o
-            .as_str_id()
-            .is_some_and(|sid| k < heap.get_string(sid).utf16_len() as u64));
-    }
     heap.has_property_invoker(inv, o, index_value(k))
 }
 
@@ -252,16 +253,6 @@ fn set_key(
     key: PropKey,
     v: JsValue,
 ) -> JsResult<()> {
-    if !o.is_object_like() {
-        // The wrapper object of a string has read-only indices and length;
-        // other wrapper objects accept the write and are then discarded.
-        if o.is_string() {
-            return Err(JsError::type_error(
-                "Cannot assign to read only property of string",
-            ));
-        }
-        return Ok(());
-    }
     if heap.ordinary_set(inv, o, key, v, o)? {
         return Ok(());
     }
@@ -320,16 +311,6 @@ fn set_length(heap: &mut Heap, inv: &mut dyn JsInvoker, o: JsValue, len: u64) ->
 
 /// `DeletePropertyOrThrow(o, k)` for an integer index `k`.
 fn delete_index(heap: &mut Heap, inv: &mut dyn JsInvoker, o: JsValue, k: u64) -> JsResult<()> {
-    if !o.is_object_like() {
-        if let Some(sid) = o.as_str_id()
-            && k < heap.get_string(sid).utf16_len() as u64
-        {
-            return Err(JsError::type_error(format!(
-                "Cannot delete property '{k}' of string"
-            )));
-        }
-        return Ok(());
-    }
     if heap.delete_element_invoker(inv, o, index_value(k))? {
         Ok(())
     } else {
@@ -587,23 +568,24 @@ fn iterate_until(
     method: &str,
     stop_on: Option<bool>,
 ) -> JsResult<bool> {
-    let o = to_object(this, method)?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let cb = arg(args, 0);
-    require_callable(heap, cb, method)?;
-    let this_arg = arg(args, 1);
-    for k in 0..len {
-        let Some(v) = get_if_present(heap, inv, o, k)? else {
-            continue;
-        };
-        let res = inv.invoke(heap, cb, this_arg, &[v, index_value(k), o])?;
-        if let Some(stop) = stop_on
-            && heap.to_boolean(res) == stop
-        {
-            return Ok(true);
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let cb = arg(args, 0);
+        require_callable(heap, cb, method)?;
+        let this_arg = arg(args, 1);
+        for k in 0..len {
+            let Some(v) = get_if_present(heap, inv, o, k)? else {
+                continue;
+            };
+            let res = inv.invoke(heap, cb, this_arg, &[v, index_value(k), o])?;
+            if let Some(stop) = stop_on
+                && heap.to_boolean(res) == stop
+            {
+                return Ok(true);
+            }
         }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 /// `Array.prototype.forEach`.
@@ -646,12 +628,11 @@ pub(crate) fn map(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "map")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let cb = arg(args, 0);
-    require_callable(heap, cb, "map")?;
-    let this_arg = arg(args, 1);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let cb = arg(args, 0);
+        require_callable(heap, cb, "map")?;
+        let this_arg = arg(args, 1);
         let a = match species_target(heap, inv, o, len)? {
             SpeciesTarget::Fresh(aid) => {
                 for k in 0..len {
@@ -684,12 +665,11 @@ pub(crate) fn filter(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "filter")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let cb = arg(args, 0);
-    require_callable(heap, cb, "filter")?;
-    let this_arg = arg(args, 1);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let cb = arg(args, 0);
+        require_callable(heap, cb, "filter")?;
+        let this_arg = arg(args, 1);
         let target = species_target(heap, inv, o, 0)?;
         let slot = heap.push_gc_root(JsValue::UNDEFINED);
         let mut to = 0;
@@ -723,12 +703,11 @@ fn find_via_predicate(
     method: &str,
     from_end: bool,
 ) -> JsResult<Option<(u64, JsValue)>> {
-    let o = to_object(this, method)?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let pred = arg(args, 0);
-    require_callable(heap, pred, method)?;
-    let this_arg = arg(args, 1);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let pred = arg(args, 0);
+        require_callable(heap, pred, method)?;
+        let this_arg = arg(args, 1);
         let slot = heap.push_gc_root(JsValue::UNDEFINED);
         for i in 0..len {
             let k = if from_end { len - 1 - i } else { i };
@@ -796,17 +775,16 @@ fn reduce_impl(
     method: &str,
     from_end: bool,
 ) -> JsResult<JsValue> {
-    let o = to_object(this, method)?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let cb = arg(args, 0);
-    require_callable(heap, cb, method)?;
-    if len == 0 && args.len() < 2 {
-        return Err(JsError::type_error(
-            "Reduce of empty array with no initial value",
-        ));
-    }
-    let index_at = |i: u64| if from_end { len - 1 - i } else { i };
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let cb = arg(args, 0);
+        require_callable(heap, cb, method)?;
+        if len == 0 && args.len() < 2 {
+            return Err(JsError::type_error(
+                "Reduce of empty array with no initial value",
+            ));
+        }
+        let index_at = |i: u64| if from_end { len - 1 - i } else { i };
         let slot = heap.push_gc_root(JsValue::UNDEFINED);
         let mut i = 0;
         let mut acc = if args.len() >= 2 {
@@ -884,35 +862,36 @@ pub(crate) fn index_of(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "indexOf")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len == 0 {
-        return Ok(JsValue::from_i32(-1));
-    }
-    let target = arg(args, 0);
-    let Some(mut k) = search_start(heap, inv, arg(args, 1), len)? else {
-        return Ok(JsValue::from_i32(-1));
-    };
-    if let Some(aid) = plain_array(heap, o) {
-        let elems = &heap.get_array(aid).elements;
-        let end = len.min(elems.len() as u64);
-        while k < end {
-            let v = elems[k as usize];
-            if !v.is_empty() && heap.strict_eq(v, target) {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len == 0 {
+            return Ok(JsValue::from_i32(-1));
+        }
+        let target = arg(args, 0);
+        let Some(mut k) = search_start(heap, inv, arg(args, 1), len)? else {
+            return Ok(JsValue::from_i32(-1));
+        };
+        if let Some(aid) = plain_array(heap, o) {
+            let elems = &heap.get_array(aid).elements;
+            let end = len.min(elems.len() as u64);
+            while k < end {
+                let v = elems[k as usize];
+                if !v.is_empty() && heap.strict_eq(v, target) {
+                    return Ok(index_value(k));
+                }
+                k += 1;
+            }
+        }
+        while k < len {
+            if let Some(v) = get_if_present(heap, inv, o, k)?
+                && heap.strict_eq(v, target)
+            {
                 return Ok(index_value(k));
             }
             k += 1;
         }
-    }
-    while k < len {
-        if let Some(v) = get_if_present(heap, inv, o, k)?
-            && heap.strict_eq(v, target)
-        {
-            return Ok(index_value(k));
-        }
-        k += 1;
-    }
-    Ok(JsValue::from_i32(-1))
+        Ok(JsValue::from_i32(-1))
+    })
 }
 
 /// `Array.prototype.lastIndexOf`.
@@ -922,37 +901,38 @@ pub(crate) fn last_index_of(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "lastIndexOf")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len == 0 {
-        return Ok(JsValue::from_i32(-1));
-    }
-    let target = arg(args, 0);
-    let n = if args.len() > 1 {
-        to_integer_or_infinity(heap, inv, args[1])?
-    } else {
-        len as f64 - 1.0
-    };
-    let start = if n >= 0.0 {
-        n.min(len as f64 - 1.0)
-    } else {
-        len as f64 + n
-    };
-    if start < 0.0 {
-        return Ok(JsValue::from_i32(-1));
-    }
-    let mut k = start as u64;
-    loop {
-        if let Some(v) = get_if_present(heap, inv, o, k)?
-            && heap.strict_eq(v, target)
-        {
-            return Ok(index_value(k));
-        }
-        if k == 0 {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len == 0 {
             return Ok(JsValue::from_i32(-1));
         }
-        k -= 1;
-    }
+        let target = arg(args, 0);
+        let n = if args.len() > 1 {
+            to_integer_or_infinity(heap, inv, args[1])?
+        } else {
+            len as f64 - 1.0
+        };
+        let start = if n >= 0.0 {
+            n.min(len as f64 - 1.0)
+        } else {
+            len as f64 + n
+        };
+        if start < 0.0 {
+            return Ok(JsValue::from_i32(-1));
+        }
+        let mut k = start as u64;
+        loop {
+            if let Some(v) = get_if_present(heap, inv, o, k)?
+                && heap.strict_eq(v, target)
+            {
+                return Ok(index_value(k));
+            }
+            if k == 0 {
+                return Ok(JsValue::from_i32(-1));
+            }
+            k -= 1;
+        }
+    })
 }
 
 /// `Array.prototype.includes`.
@@ -962,37 +942,38 @@ pub(crate) fn includes(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "includes")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len == 0 {
-        return Ok(JsValue::FALSE);
-    }
-    let target = arg(args, 0);
-    let Some(mut k) = search_start(heap, inv, arg(args, 1), len)? else {
-        return Ok(JsValue::FALSE);
-    };
-    if let Some(aid) = plain_array(heap, o) {
-        let elems = &heap.get_array(aid).elements;
-        let end = len.min(elems.len() as u64);
-        while k < end {
-            let v = elems[k as usize];
-            if v.is_empty() {
-                break;
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len == 0 {
+            return Ok(JsValue::FALSE);
+        }
+        let target = arg(args, 0);
+        let Some(mut k) = search_start(heap, inv, arg(args, 1), len)? else {
+            return Ok(JsValue::FALSE);
+        };
+        if let Some(aid) = plain_array(heap, o) {
+            let elems = &heap.get_array(aid).elements;
+            let end = len.min(elems.len() as u64);
+            while k < end {
+                let v = elems[k as usize];
+                if v.is_empty() {
+                    break;
+                }
+                if heap.same_value_zero(v, target) {
+                    return Ok(JsValue::TRUE);
+                }
+                k += 1;
             }
+        }
+        while k < len {
+            let v = get_index(heap, inv, o, k)?;
             if heap.same_value_zero(v, target) {
                 return Ok(JsValue::TRUE);
             }
             k += 1;
         }
-    }
-    while k < len {
-        let v = get_index(heap, inv, o, k)?;
-        if heap.same_value_zero(v, target) {
-            return Ok(JsValue::TRUE);
-        }
-        k += 1;
-    }
-    Ok(JsValue::FALSE)
+        Ok(JsValue::FALSE)
+    })
 }
 
 // ============================================================================
@@ -1006,17 +987,18 @@ pub(crate) fn push(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "push")?;
-    let mut len = length_of_array_like(heap, inv, o)?;
-    if len + args.len() as u64 > MAX_SAFE_INTEGER {
-        return Err(length_overflow());
-    }
-    for &item in args {
-        set_index(heap, inv, o, len, item)?;
-        len += 1;
-    }
-    set_length(heap, inv, o, len)?;
-    Ok(index_value(len))
+    with_object(heap, inv, this, |heap, inv, o| {
+        let mut len = length_of_array_like(heap, inv, o)?;
+        if len + args.len() as u64 > MAX_SAFE_INTEGER {
+            return Err(length_overflow());
+        }
+        for &item in args {
+            set_index(heap, inv, o, len, item)?;
+            len += 1;
+        }
+        set_length(heap, inv, o, len)?;
+        Ok(index_value(len))
+    })
 }
 
 /// `Array.prototype.pop`.
@@ -1026,13 +1008,12 @@ pub(crate) fn pop(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "pop")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len == 0 {
-        set_length(heap, inv, o, 0)?;
-        return Ok(JsValue::UNDEFINED);
-    }
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len == 0 {
+            set_length(heap, inv, o, 0)?;
+            return Ok(JsValue::UNDEFINED);
+        }
         let new_len = len - 1;
         let element = get_index(heap, inv, o, new_len)?;
         heap.push_temp_root(element);
@@ -1049,13 +1030,12 @@ pub(crate) fn shift(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "shift")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len == 0 {
-        set_length(heap, inv, o, 0)?;
-        return Ok(JsValue::UNDEFINED);
-    }
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len == 0 {
+            set_length(heap, inv, o, 0)?;
+            return Ok(JsValue::UNDEFINED);
+        }
         let first = get_index(heap, inv, o, 0)?;
         heap.push_temp_root(first);
         for k in 1..len {
@@ -1089,22 +1069,23 @@ pub(crate) fn unshift(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "unshift")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let count = args.len() as u64;
-    if count > 0 {
-        if len + count > MAX_SAFE_INTEGER {
-            return Err(length_overflow());
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let count = args.len() as u64;
+        if count > 0 {
+            if len + count > MAX_SAFE_INTEGER {
+                return Err(length_overflow());
+            }
+            for k in (0..len).rev() {
+                move_index(heap, inv, o, k, k + count)?;
+            }
+            for (j, &item) in args.iter().enumerate() {
+                set_index(heap, inv, o, j as u64, item)?;
+            }
         }
-        for k in (0..len).rev() {
-            move_index(heap, inv, o, k, k + count)?;
-        }
-        for (j, &item) in args.iter().enumerate() {
-            set_index(heap, inv, o, j as u64, item)?;
-        }
-    }
-    set_length(heap, inv, o, len + count)?;
-    Ok(index_value(len + count))
+        set_length(heap, inv, o, len + count)?;
+        Ok(index_value(len + count))
+    })
 }
 
 /// `Array.prototype.reverse`.
@@ -1114,9 +1095,8 @@ pub(crate) fn reverse(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "reverse")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
         let lower_slot = heap.push_gc_root(JsValue::UNDEFINED);
         for lower in 0..len / 2 {
             let upper = len - lower - 1;
@@ -1160,28 +1140,29 @@ pub(crate) fn fill(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "fill")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let value = arg(args, 0);
-    let rel_start = to_integer_or_infinity(heap, inv, arg(args, 1))?;
-    let start = relative_index(rel_start, len);
-    let end = relative_end(heap, inv, arg(args, 2), len)?;
-    if start >= end {
-        return Ok(o);
-    }
-    if let Some(aid) = plain_mutable_array(heap, o)
-        && let Some(slice) = heap
-            .get_array_mut(aid)
-            .elements
-            .get_mut(start as usize..end as usize)
-    {
-        slice.fill(value);
-        return Ok(o);
-    }
-    for k in start..end {
-        set_index(heap, inv, o, k, value)?;
-    }
-    Ok(o)
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let value = arg(args, 0);
+        let rel_start = to_integer_or_infinity(heap, inv, arg(args, 1))?;
+        let start = relative_index(rel_start, len);
+        let end = relative_end(heap, inv, arg(args, 2), len)?;
+        if start >= end {
+            return Ok(o);
+        }
+        if let Some(aid) = plain_mutable_array(heap, o)
+            && let Some(slice) = heap
+                .get_array_mut(aid)
+                .elements
+                .get_mut(start as usize..end as usize)
+        {
+            slice.fill(value);
+            return Ok(o);
+        }
+        for k in start..end {
+            set_index(heap, inv, o, k, value)?;
+        }
+        Ok(o)
+    })
 }
 
 /// `Array.prototype.copyWithin`.
@@ -1191,31 +1172,30 @@ pub(crate) fn copy_within(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "copyWithin")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel_target = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let to = relative_index(rel_target, len);
-    let rel_start = to_integer_or_infinity(heap, inv, arg(args, 1))?;
-    let from = relative_index(rel_start, len);
-    let end = relative_end(heap, inv, arg(args, 2), len)?;
-    let count = end.saturating_sub(from).min(len - to);
-    if count == 0 {
-        return Ok(o);
-    }
-    if let Some(aid) = plain_mutable_array(heap, o) {
-        let elems = &mut heap.get_array_mut(aid).elements;
-        let (from, to, count) = (from as usize, to as usize, count as usize);
-        // A hole can inherit an indexed property from the prototype chain,
-        // so a source range with holes uses `HasProperty` and `Get`.
-        if from + count <= elems.len()
-            && to + count <= elems.len()
-            && !elems[from..from + count].iter().any(|v| v.is_empty())
-        {
-            elems.copy_within(from..from + count, to);
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel_target = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let to = relative_index(rel_target, len);
+        let rel_start = to_integer_or_infinity(heap, inv, arg(args, 1))?;
+        let from = relative_index(rel_start, len);
+        let end = relative_end(heap, inv, arg(args, 2), len)?;
+        let count = end.saturating_sub(from).min(len - to);
+        if count == 0 {
             return Ok(o);
         }
-    }
-    rooted(heap, inv, |heap, inv| {
+        if let Some(aid) = plain_mutable_array(heap, o) {
+            let elems = &mut heap.get_array_mut(aid).elements;
+            let (from, to, count) = (from as usize, to as usize, count as usize);
+            // A hole can inherit an indexed property from the prototype chain,
+            // so a source range with holes uses `HasProperty` and `Get`.
+            if from + count <= elems.len()
+                && to + count <= elems.len()
+                && !elems[from..from + count].iter().any(|v| v.is_empty())
+            {
+                elems.copy_within(from..from + count, to);
+                return Ok(o);
+            }
+        }
         if from < to && to < from + count {
             for i in (0..count).rev() {
                 move_index(heap, inv, o, from + i, to + i)?;
@@ -1236,24 +1216,23 @@ pub(crate) fn splice(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "splice")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let start = relative_index(rel_start, len);
-    let items = args.get(2..).unwrap_or(&[]);
-    let item_count = items.len() as u64;
-    let skip = match args.len() {
-        0 => 0,
-        1 => len - start,
-        _ => {
-            let dc = to_integer_or_infinity(heap, inv, args[1])?;
-            dc.clamp(0.0, (len - start) as f64) as u64
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let start = relative_index(rel_start, len);
+        let items = args.get(2..).unwrap_or(&[]);
+        let item_count = items.len() as u64;
+        let skip = match args.len() {
+            0 => 0,
+            1 => len - start,
+            _ => {
+                let dc = to_integer_or_infinity(heap, inv, args[1])?;
+                dc.clamp(0.0, (len - start) as f64) as u64
+            }
+        };
+        if len + item_count - skip > MAX_SAFE_INTEGER {
+            return Err(length_overflow());
         }
-    };
-    if len + item_count - skip > MAX_SAFE_INTEGER {
-        return Err(length_overflow());
-    }
-    rooted(heap, inv, |heap, inv| {
         let a = array_species_create(heap, inv, o, skip)?;
         heap.push_temp_root(a);
         for k in 0..skip {
@@ -1294,14 +1273,15 @@ pub(crate) fn at(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "at")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let k = if rel >= 0.0 { rel } else { len as f64 + rel };
-    if k < 0.0 || k >= len as f64 {
-        return Ok(JsValue::UNDEFINED);
-    }
-    get_index(heap, inv, o, k as u64)
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let k = if rel >= 0.0 { rel } else { len as f64 + rel };
+        if k < 0.0 || k >= len as f64 {
+            return Ok(JsValue::UNDEFINED);
+        }
+        get_index(heap, inv, o, k as u64)
+    })
 }
 
 /// `Array.prototype.slice`.
@@ -1311,13 +1291,12 @@ pub(crate) fn slice(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "slice")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let start = relative_index(rel_start, len);
-    let end = relative_end(heap, inv, arg(args, 1), len)?;
-    let count = end.saturating_sub(start);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let start = relative_index(rel_start, len);
+        let end = relative_end(heap, inv, arg(args, 1), len)?;
+        let count = end.saturating_sub(start);
         let a = array_species_create(heap, inv, o, count)?;
         heap.push_temp_root(a);
         for n in 0..count {
@@ -1338,8 +1317,7 @@ pub(crate) fn concat(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "concat")?;
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
         let a = array_species_create(heap, inv, o, 0)?;
         heap.push_temp_root(a);
         let mut n: u64 = 0;
@@ -1432,15 +1410,14 @@ pub(crate) fn flat(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "flat")?;
-    let source_len = length_of_array_like(heap, inv, o)?;
-    let depth_arg = arg(args, 0);
-    let depth = if depth_arg.is_undefined() {
-        1.0
-    } else {
-        to_integer_or_infinity(heap, inv, depth_arg)?.max(0.0)
-    };
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let source_len = length_of_array_like(heap, inv, o)?;
+        let depth_arg = arg(args, 0);
+        let depth = if depth_arg.is_undefined() {
+            1.0
+        } else {
+            to_integer_or_infinity(heap, inv, depth_arg)?.max(0.0)
+        };
         let a = array_species_create(heap, inv, o, 0)?;
         heap.push_temp_root(a);
         flatten_into_array(heap, inv, a, o, source_len, 0, depth, None, 0)?;
@@ -1455,12 +1432,11 @@ pub(crate) fn flat_map(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "flatMap")?;
-    let source_len = length_of_array_like(heap, inv, o)?;
-    let mapper = arg(args, 0);
-    require_callable(heap, mapper, "flatMap")?;
-    let this_arg = arg(args, 1);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let source_len = length_of_array_like(heap, inv, o)?;
+        let mapper = arg(args, 0);
+        require_callable(heap, mapper, "flatMap")?;
+        let this_arg = arg(args, 1);
         let a = array_species_create(heap, inv, o, 0)?;
         heap.push_temp_root(a);
         flatten_into_array(
@@ -1485,9 +1461,8 @@ pub(crate) fn to_reversed(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "toReversed")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
         let aid = alloc_result(heap, len)?;
         for k in 0..len {
             let v = get_index(heap, inv, o, len - 1 - k)?;
@@ -1504,18 +1479,17 @@ pub(crate) fn with(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "with")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let actual = if rel >= 0.0 { rel } else { len as f64 + rel };
-    if actual < 0.0 || actual >= len as f64 {
-        return Err(JsError::range_error(
-            "Invalid index for Array.prototype.with",
-        ));
-    }
-    let actual = actual as u64;
-    let value = arg(args, 1);
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let actual = if rel >= 0.0 { rel } else { len as f64 + rel };
+        if actual < 0.0 || actual >= len as f64 {
+            return Err(JsError::range_error(
+                "Invalid index for Array.prototype.with",
+            ));
+        }
+        let actual = actual as u64;
+        let value = arg(args, 1);
         let aid = alloc_result(heap, len)?;
         for k in 0..len {
             let v = if k == actual {
@@ -1536,24 +1510,23 @@ pub(crate) fn to_spliced(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "toSpliced")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
-    let start = relative_index(rel_start, len);
-    let items = args.get(2..).unwrap_or(&[]);
-    let skip = match args.len() {
-        0 => 0,
-        1 => len - start,
-        _ => {
-            let sc = to_integer_or_infinity(heap, inv, args[1])?;
-            sc.clamp(0.0, (len - start) as f64) as u64
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let rel_start = to_integer_or_infinity(heap, inv, arg(args, 0))?;
+        let start = relative_index(rel_start, len);
+        let items = args.get(2..).unwrap_or(&[]);
+        let skip = match args.len() {
+            0 => 0,
+            1 => len - start,
+            _ => {
+                let sc = to_integer_or_infinity(heap, inv, args[1])?;
+                sc.clamp(0.0, (len - start) as f64) as u64
+            }
+        };
+        let new_len = len + items.len() as u64 - skip;
+        if new_len > MAX_SAFE_INTEGER {
+            return Err(length_overflow());
         }
-    };
-    let new_len = len + items.len() as u64 - skip;
-    if new_len > MAX_SAFE_INTEGER {
-        return Err(length_overflow());
-    }
-    rooted(heap, inv, |heap, inv| {
         let aid = alloc_result(heap, new_len)?;
         for k in 0..start {
             let v = get_index(heap, inv, o, k)?;
@@ -1746,12 +1719,11 @@ pub(crate) fn sort(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cmp = sort_comparator(heap, arg(args, 0), "sort")?;
-    let o = to_object(this, "sort")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len <= 1 {
-        return Ok(o);
-    }
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len <= 1 {
+            return Ok(o);
+        }
         let items = sort_indexed_properties(heap, inv, o, len, cmp, true)?;
         if let Some(aid) = plain_mutable_array(heap, o)
             && heap.get_array(aid).elements.len() == items.len()
@@ -1777,12 +1749,11 @@ pub(crate) fn to_sorted(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let cmp = sort_comparator(heap, arg(args, 0), "toSorted")?;
-    let o = to_object(this, "toSorted")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    if len > MAX_ARRAY_LENGTH {
-        return Err(JsError::range_error("Invalid array length"));
-    }
-    rooted(heap, inv, |heap, inv| {
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        if len > MAX_ARRAY_LENGTH {
+            return Err(JsError::range_error("Invalid array length"));
+        }
         let items = sort_indexed_properties(heap, inv, o, len, cmp, false)?;
         Ok(JsValue::from_arr_id(heap.alloc_array(items)))
     })
@@ -1799,33 +1770,34 @@ pub(crate) fn join(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "join")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let sep_val = arg(args, 0);
-    let sep = if sep_val.is_undefined() {
-        ",".to_owned()
-    } else {
-        let sid = heap.to_string_checked(inv, sep_val)?;
-        heap.get_str(sid).to_owned()
-    };
-    let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
-        let mut out = String::new();
-        for k in 0..len {
-            if k > 0 {
-                out.push_str(&sep);
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let sep_val = arg(args, 0);
+        let sep = if sep_val.is_undefined() {
+            ",".to_owned()
+        } else {
+            let sid = heap.to_string_checked(inv, sep_val)?;
+            heap.get_str(sid).to_owned()
+        };
+        let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
+            let mut out = String::new();
+            for k in 0..len {
+                if k > 0 {
+                    out.push_str(&sep);
+                }
+                let v = get_index(heap, inv, o, k)?;
+                if !v.is_nullish() {
+                    let sid = heap.to_string_checked(inv, v)?;
+                    out.push_str(heap.get_str(sid));
+                }
             }
-            let v = get_index(heap, inv, o, k)?;
-            if !v.is_nullish() {
-                let sid = heap.to_string_checked(inv, v)?;
-                out.push_str(heap.get_str(sid));
-            }
-        }
-        Ok(out)
-    })?
-    else {
-        return Ok(JsValue::from_str_id(heap.well_known.empty));
-    };
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+            Ok(out)
+        })?
+        else {
+            return Ok(JsValue::from_str_id(heap.well_known.empty));
+        };
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    })
 }
 
 /// Runs `f` while `o` is on the cycle guard of `join` and `toLocaleString`,
@@ -1838,9 +1810,6 @@ fn with_join_guard<R>(
     o: JsValue,
     f: impl FnOnce(&mut Heap, &mut dyn JsInvoker) -> JsResult<R>,
 ) -> JsResult<Option<R>> {
-    if !o.is_object_like() {
-        return f(heap, inv).map(Some);
-    }
     if heap.active_array_joins.contains(&o) {
         return Ok(None);
     }
@@ -1858,36 +1827,37 @@ pub(crate) fn to_locale_string(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "toLocaleString")?;
-    let len = length_of_array_like(heap, inv, o)?;
-    let k_method = heap.intern("toLocaleString");
-    let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
-        let mut out = String::new();
-        for k in 0..len {
-            if k > 0 {
-                out.push(',');
-            }
-            let v = get_index(heap, inv, o, k)?;
-            if v.is_nullish() {
-                continue;
-            }
-            let s = rooted(heap, inv, |heap, inv| {
-                heap.push_temp_root(v);
-                let f = heap.get_property_invoker(inv, v, k_method)?;
-                if !heap.is_callable_val(f) {
-                    return Err(JsError::type_error("toLocaleString is not a function"));
+    with_object(heap, inv, this, |heap, inv, o| {
+        let len = length_of_array_like(heap, inv, o)?;
+        let k_method = heap.intern("toLocaleString");
+        let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
+            let mut out = String::new();
+            for k in 0..len {
+                if k > 0 {
+                    out.push(',');
                 }
-                let res = inv.invoke(heap, f, v, &[])?;
-                heap.to_string_checked(inv, res)
-            })?;
-            out.push_str(heap.get_str(s));
-        }
-        Ok(out)
-    })?
-    else {
-        return Ok(JsValue::from_str_id(heap.well_known.empty));
-    };
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+                let v = get_index(heap, inv, o, k)?;
+                if v.is_nullish() {
+                    continue;
+                }
+                let s = rooted(heap, inv, |heap, inv| {
+                    heap.push_temp_root(v);
+                    let f = heap.get_property_invoker(inv, v, k_method)?;
+                    if !heap.is_callable_val(f) {
+                        return Err(JsError::type_error("toLocaleString is not a function"));
+                    }
+                    let res = inv.invoke(heap, f, v, &[])?;
+                    heap.to_string_checked(inv, res)
+                })?;
+                out.push_str(heap.get_str(s));
+            }
+            Ok(out)
+        })?
+        else {
+            return Ok(JsValue::from_str_id(heap.well_known.empty));
+        };
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    })
 }
 
 /// `Array.prototype.toString`.
@@ -1897,14 +1867,15 @@ pub(crate) fn to_string(
     this: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let o = to_object(this, "toString")?;
-    let k_join = heap.intern("join");
-    let f = heap.get_property_invoker(inv, o, k_join)?;
-    if heap.is_callable_val(f) {
-        inv.invoke(heap, f, o, &[])
-    } else {
-        crate::builtins::object_proto_to_string(heap, inv, o, &[])
-    }
+    with_object(heap, inv, this, |heap, inv, o| {
+        let k_join = heap.intern("join");
+        let f = heap.get_property_invoker(inv, o, k_join)?;
+        if heap.is_callable_val(f) {
+            inv.invoke(heap, f, o, &[])
+        } else {
+            crate::builtins::object_proto_to_string(heap, inv, o, &[])
+        }
+    })
 }
 
 // ============================================================================
