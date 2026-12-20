@@ -5579,6 +5579,45 @@ mod tests {
         );
         assert_eq!(out, "Error");
 
+        let out = run_js_err_name("new Set([1]).union({ size: undefined, has() {}, keys() {} });");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new Set([1]).difference({ size: 1, keys() {} });");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new Set([1]).isSubsetOf([1]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "new Set([1]).isSubsetOf({ size: 1, has: v => v === 1, keys() { throw new Error('keys'); } });",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "[...new Set([1, 2]).difference({ size: 2, has: v => v === 1, keys() { throw new Error('keys'); } })].join(',');",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "[...new Set([1, 2, 3]).symmetricDifference({ size: 1, has() {}, keys: () => [-0, 4, 4][Symbol.iterator]() })].map(v => Object.is(v, -0) ? '-0' : v).join(',');",
+        );
+        assert_eq!(out, "1,2,3,0,4");
+
+        let out = run_js(
+            "[...new Set([1]).union({ size: 1, has() {}, keys: () => [-0][Symbol.iterator]() })].map(v => Object.is(v, -0) ? '-0' : v).join(',');",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "let n = 0; new Set([1, 2]).isSupersetOf({ size: 0, has() {}, keys() { return { next() { return { value: 3, done: false }; }, return() { n++; return {}; } }; } }) + ',' + n;",
+        );
+        assert_eq!(out, "false,1");
+
+        let out = run_js(
+            "const s = new Set(['a', 'b']); [...s.difference({ size: 1, get has() { s.add('q'); return () => {}; }, keys: () => ['b'][Symbol.iterator]() })].join(',');",
+        );
+        assert_eq!(out, "a,q");
+
         let out = run_js(
             "const e = new URIError('bad', { cause: 'root' }); [e.name, e.message, e.cause, Error.isError(e), Error.isError({})].join(',');",
         );
