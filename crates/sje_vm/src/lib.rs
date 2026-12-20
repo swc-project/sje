@@ -356,6 +356,15 @@ mod tests {
         let result = run_js("const f = function inner() { return () => inner }; f()() === f");
         assert_eq!(result, "true");
 
+        let result = run_js("var f = function g() { g = 1; return g }; f() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js("var f = function g() { ++g; return g }; f() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js_err("var f = function g() { 'use strict'; g = 1 }; f()");
+        assert_eq!(result, "TypeError");
+
         let result = run_js("const f = function inner(inner) { return inner }; f(3)");
         assert_eq!(result, "3");
 

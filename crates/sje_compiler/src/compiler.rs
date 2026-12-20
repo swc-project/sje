@@ -988,12 +988,20 @@ struct HoistedVar<'a> {
     annex_b: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Mutable,
+    Const,
+    /// A named function expression has a non-strict immutable binding.
+    FunctionName,
+}
+
 #[derive(Clone, Debug)]
 struct LocalBinding<'a> {
     name: Cow<'a, str>,
     storage: VarStorage,
     scope_depth: u32,
-    is_const: bool,
+    kind: BindingKind,
 }
 
 #[derive(Clone, Debug)]
@@ -1314,6 +1322,20 @@ impl<'a, B> FunctionBuilder<'a, B> {
         captured: bool,
         is_const: bool,
     ) -> VarStorage {
+        let kind = if is_const {
+            BindingKind::Const
+        } else {
+            BindingKind::Mutable
+        };
+        self.declare_binding(name, captured, kind)
+    }
+
+    fn declare_binding(
+        &mut self,
+        name: Cow<'a, str>,
+        captured: bool,
+        kind: BindingKind,
+    ) -> VarStorage {
         for b in self.locals.iter().rev() {
             if b.scope_depth != self.scope_depth {
                 break;
@@ -1332,7 +1354,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind,
         });
         storage
     }
@@ -1368,7 +1390,11 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind: if is_const {
+                BindingKind::Const
+            } else {
+                BindingKind::Mutable
+            },
         });
         Ok(storage)
     }
@@ -1386,10 +1412,10 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, bool)> {
+    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.scope_depth, b.is_const));
+                return Some((b.storage, b.scope_depth, b.kind));
             }
         }
         None
@@ -1398,7 +1424,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.is_const));
+                return Some((b.storage, b.kind == BindingKind::Const));
             }
         }
         None
@@ -1433,7 +1459,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some(b.is_const);
+                return Some(b.kind == BindingKind::Const);
             }
         }
         None
@@ -2642,10 +2668,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
         let fn_idx = self.fn_stack.len() - 1;
-        if let Some((storage, scope_depth, is_const)) =
-            self.fn_stack[fn_idx].lookup_local_full(name)
-        {
-            if is_const {
+        if let Some((storage, scope_depth, kind)) = self.fn_stack[fn_idx].lookup_local_full(name) {
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -2660,14 +2684,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
-            if let Some((_, scope_depth, is_const)) = fb.lookup_local_full(name) {
-                outer_match = Some((idx, scope_depth, is_const));
+            if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
+                outer_match = Some((idx, scope_depth, kind));
                 break;
             }
         }
 
-        if let Some((idx, scope_depth, is_const)) = outer_match {
-            if is_const {
+        if let Some((idx, scope_depth, kind)) = outer_match {
+            if kind == BindingKind::FunctionName && !self.cur().strict && self.class_depth == 0 {
+                return Ok(());
+            }
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -6218,14 +6245,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 }
                 Ok(())
@@ -7336,8 +7363,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let inner_binding = func.id(self.ast).map(|id| {
                     let name = self.ast.get_utf8(id.name(self.ast));
                     self.enter_scope();
-                    self.cur_mut()
-                        .declare_local_with_const(Cow::Borrowed(name), true, true)
+                    self.cur_mut().declare_binding(
+                        Cow::Borrowed(name),
+                        true,
+                        BindingKind::FunctionName,
+                    )
                 });
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
