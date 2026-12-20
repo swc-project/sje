@@ -1198,6 +1198,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sje_workflow"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "sje_compiler",
+ "sje_runtime",
+ "sje_value",
+ "sje_vm",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
