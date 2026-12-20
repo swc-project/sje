@@ -2760,6 +2760,22 @@ mod tests {
 
     #[test]
     fn classes_private_fields_and_semantics() {
+        let out = run_js("class M extends Map { #x=1; get x(){return this.#x} } new M().x");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("class S extends Set { #m(){return 3} get x(){return this.#m()} } new S().x");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "class B { constructor(){return Math.max} } class C extends B { #x=2; static read(o){return o.#x} } C.read(new C())",
+        );
+        assert_eq!(out, "2");
+
+        let out =
+            run_js_err("class M extends Map { #x; static read(o){return o.#x} } M.read(new Map())");
+        assert_eq!(out, "TypeError");
+
         let out = run_js(
             "class Base { #secret = 10; constructor(x) { this.x = x; } getSecret() { return this.#secret; } static check(o) { return #secret in o; } greet() { return 'hi:' + this.x; } }\nclass Sub extends Base { static tag = 'S'; static { Sub.tag += '!'; } constructor(x, y) { super(x); this.y = y; } greet() { return super.greet() + '+' + this.y; } }\nconst s = new Sub(2, 3); [s.greet(), s.getSecret(), Base.check(s), Base.check({}), Sub.tag, s instanceof Base, s instanceof Sub].join(',');",
         );

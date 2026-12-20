@@ -5771,7 +5771,11 @@ impl Heap {
             }
             return None;
         }
-        None
+        if create {
+            self.ensure_aux_extra_props(target)
+        } else {
+            self.aux_extra_props(target)
+        }
     }
 
     /// Allocates a unique runtime private brand ID for a class evaluation.
@@ -5799,7 +5803,8 @@ impl Heap {
                 .extra_props
                 .is_none_or(|extra| self.get_object(extra).is_extensible());
         }
-        true
+        self.aux_extra_props(target)
+            .is_none_or(|extra| self.get_object(extra).is_extensible())
     }
 
     /// Defines a private field or method on `target`.
