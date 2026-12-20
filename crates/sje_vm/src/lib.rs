@@ -1600,6 +1600,21 @@ mod tests {
 
         let out = keys("const o = { a: 1, b: 2 }; for (const k in o) { o.c = 3; ks.push(k); }");
         assert_eq!(out, "a,b");
+
+        let out = keys(
+            "const t = { a: 1, b: 2 }; for (const k in new Proxy(t, {})) { delete t.b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const p = new Proxy({ a: 1, b: 2 }, { getOwnPropertyDescriptor(t, k) { ks.push('gopd:' + k); return Reflect.getOwnPropertyDescriptor(t, k); } }); for (const k in p) { ks.push(k); break; }",
+        );
+        assert_eq!(out, "gopd:a,a");
+
+        let out = keys(
+            "const p = new Proxy({}, { ownKeys: () => ['a', 'b'], getOwnPropertyDescriptor: (t, k) => k === 'a' ? undefined : { value: 1, enumerable: false, configurable: true } }); for (const k in p) ks.push(k);",
+        );
+        assert_eq!(out, "");
     }
 
     #[test]

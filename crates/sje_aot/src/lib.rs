@@ -1192,6 +1192,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+
+        let (vm, aot) = run_both_all_native(
+            "function f(t, p) { const ks = []; for (const k in p) { delete t.b; ks.push(k); } return ks.join(); }\nconst t = { a: 1, b: 2 };\nf(t, new Proxy(t, {}));",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function f(o) { for (const k in o); }\nf(new Proxy({ a: 1 }, { getOwnPropertyDescriptor() { throw 43; } }));",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(43)));
     }
 
     #[test]

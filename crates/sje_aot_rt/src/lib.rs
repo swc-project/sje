@@ -1454,7 +1454,13 @@ unsafe extern "C" fn sje_rt_for_in_has(
 ) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
-        heap.for_in_has(v(state), v(obj), v(key), v(idx)).raw_bits()
+        if let Some(next) = heap.for_in_has(v(state), v(obj), v(key), v(idx)) {
+            return next.raw_bits();
+        }
+        let vm = (*ctx).vm();
+        let res = heap.for_in_has_proxy(vm, v(obj), v(key));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 

@@ -24,8 +24,10 @@ impl Heap {
     /// once, and a key of a prototype is not listed when an object before it on the
     /// chain has an own property with that key, even a non-enumerable one.
     ///
-    /// A `Proxy` on the chain is enumerated with its `ownKeys`,
-    /// `getOwnPropertyDescriptor`, and `getPrototypeOf` traps.
+    /// A `Proxy` on the chain is enumerated with its `ownKeys` and `getPrototypeOf`
+    /// traps. Each of its keys shadows the same key on later objects, and
+    /// [`Heap::for_in_has_proxy`] checks the descriptor of the key when the loop
+    /// reaches it.
     pub fn for_in_keys(&mut self, invoker: &mut dyn JsInvoker, target: JsValue) -> JsResult<ArrId> {
         let keys = match self.for_in_own_keys_fast(target) {
             Some(keys) => keys,
@@ -50,40 +52,96 @@ impl Heap {
     ///   [`FOR_IN_DENSE_ARRAY`], and such a key needs only a check of the element.
     /// - Otherwise `state` is a boolean, and each key is checked.
     ///
-    /// The check runs no JavaScript code: it keeps `key` when it reaches a `Proxy` on
-    /// the prototype chain.
+    /// This check runs no JavaScript code. It returns `None` when the object that
+    /// can own `key` is a `Proxy`: then [`Heap::for_in_has_proxy`] must check `key`.
     pub fn for_in_has(
         &mut self,
         state: JsValue,
         target: JsValue,
         key: JsValue,
         idx: JsValue,
-    ) -> JsValue {
+    ) -> Option<JsValue> {
         if state.is_undefined() {
             if let Some(aid) = target.as_arr_id() {
                 let arr = self.get_array(aid);
                 if arr.extra_props.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
-                    return JsValue::from_i32(FOR_IN_DENSE_ARRAY);
+                    return Some(JsValue::from_i32(FOR_IN_DENSE_ARRAY));
                 }
-                return JsValue::TRUE;
+                return Some(JsValue::TRUE);
             }
-            let ordinary = target
-                .as_obj_id()
-                .is_none_or(|oid| !self.get_object(oid).has_exotic());
+            if let Some(oid) = target.as_obj_id() {
+                if self.for_in_chain_has_proxy(oid) {
+                    return None;
+                }
+                if self.get_object(oid).has_exotic() {
+                    return Some(JsValue::TRUE);
+                }
+            }
             // The version is never `0`, so an integer state is truthy.
-            return match i32::try_from(self.proto_set_version) {
-                Ok(version) if ordinary => JsValue::from_i32(version),
-                _ => JsValue::TRUE,
-            };
+            return Some(match i32::try_from(self.proto_set_version) {
+                Ok(version) => JsValue::from_i32(version),
+                Err(_) => JsValue::TRUE,
+            });
         }
         if self.for_in_state_is_current(state, target, idx) {
-            return state;
+            return Some(state);
         }
-        let has = self.for_in_has_key(target, key);
+        let has = self.for_in_has_key(target, key)?;
         if has && state.as_i32() == Some(FOR_IN_DENSE_ARRAY) {
-            return state;
+            return Some(state);
         }
-        JsValue::from_bool(has)
+        Some(JsValue::from_bool(has))
+    }
+
+    /// Checks `key` like [`Heap::for_in_has`] when a `Proxy` can own it, and returns
+    /// the next `state`. As in the `next` method of a for-in iterator (ECMA-262
+    /// 14.7.5.10.2.1), the check runs `[[GetOwnProperty]]` at the time the loop visits
+    /// `key`, so it sees deletions and calls the `getOwnPropertyDescriptor` trap only
+    /// for keys that the loop reaches. The first object on the prototype chain of
+    /// `target` that has an own property `key` decides whether the loop visits it.
+    pub fn for_in_has_proxy(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(sid) = key.as_str_id() else {
+            return Ok(JsValue::TRUE);
+        };
+        let key = PropKey::Str(self.intern_str_id(sid));
+        let root_mark = self.temp_roots_mark();
+        let res = (|| -> JsResult<bool> {
+            let mut cur = target;
+            while cur.is_object_like() {
+                self.push_temp_root(cur);
+                let enumerable = if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
+                    self.get_own_property_val(invoker, cur, key)?
+                        .map(|desc| desc.enumerable == Some(true))
+                } else {
+                    self.get_own_prop_attrs_val(cur, key)
+                        .map(|attrs| attrs.enumerable)
+                };
+                if let Some(enumerable) = enumerable {
+                    return Ok(enumerable);
+                }
+                cur = self.get_prototype_of_val(invoker, cur)?;
+            }
+            Ok(false)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res.map(JsValue::from_bool)
+    }
+
+    /// Returns `true` if `oid` or an object on its prototype chain is a `Proxy`.
+    fn for_in_chain_has_proxy(&self, oid: ObjId) -> bool {
+        let mut cur = Some(oid);
+        while let Some(oid) = cur {
+            if self.is_proxy_obj(oid) {
+                return true;
+            }
+            cur = self.get_object(oid).prototype;
+        }
+        false
     }
 
     /// Returns `true` if the `for-in` loop `state` from [`Heap::for_in_has`] shows
@@ -102,31 +160,30 @@ impl Heap {
         }
     }
 
-    /// Returns `false` if `target` no longer has the property `key`.
-    fn for_in_has_key(&mut self, target: JsValue, key: JsValue) -> bool {
+    /// Returns `false` if `target` no longer has the property `key`, or `None` when
+    /// the check reaches a `Proxy`.
+    fn for_in_has_key(&mut self, target: JsValue, key: JsValue) -> Option<bool> {
         let Some(sid) = key.as_str_id() else {
-            return true;
+            return Some(true);
         };
         if let Some(oid) = target.as_obj_id() {
             let key = self.to_property_key(key);
             let mut cur = Some(oid);
             while let Some(oid) = cur {
                 let obj = self.get_object(oid);
-                if let Some(exotic) = obj.exotic()
-                    && !matches!(
-                        exotic,
-                        ExoticObject::PrimitiveWrapper(_) | ExoticObject::TypedArray(_)
-                    )
-                {
+                match obj.exotic() {
+                    Some(ExoticObject::Proxy(_)) => return None,
+                    Some(ExoticObject::PrimitiveWrapper(_) | ExoticObject::TypedArray(_))
+                    | None => {}
                     // Other exotic objects can have keys that are not in their shape.
-                    return true;
+                    Some(_) => return Some(true),
                 }
                 if self.has_own_object_prop(oid, key) {
-                    return true;
+                    return Some(true);
                 }
                 cur = self.get_object(oid).prototype;
             }
-            return false;
+            return Some(false);
         }
         if let Some(aid) = target.as_arr_id()
             && let Some(i) = parse_canonical_array_index(self.get_str(sid))
@@ -136,12 +193,12 @@ impl Heap {
                 .get(i)
                 .is_some_and(|v| !v.is_empty())
         {
-            return true;
+            return Some(true);
         }
         if !target.is_object_like() {
-            return true;
+            return Some(true);
         }
-        self.has_property(target, key).unwrap_or(true)
+        Some(self.has_property(target, key).unwrap_or(true))
     }
 
     /// Returns the `for-in` keys of a plain object or array `target` when no object
@@ -308,8 +365,9 @@ impl Heap {
                         continue;
                     }
                     let enumerable = if proxy.is_some() {
-                        self.get_own_property_val(invoker, cur, PropKey::Str(key))?
-                            .map(|desc| desc.enumerable == Some(true))
+                        // `Heap::for_in_has_proxy` reads the descriptor when the loop
+                        // reaches the key.
+                        Some(true)
                     } else {
                         self.get_own_prop_attrs_val(cur, PropKey::Str(key))
                             .map(|attrs| attrs.enumerable)

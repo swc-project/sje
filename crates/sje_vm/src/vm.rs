@@ -2667,9 +2667,12 @@ impl Vm {
                             let target = regs[instr.b() as usize];
                             let idx = regs[instr.d() as usize];
                             if !heap.for_in_state_is_current(state, target, idx) {
-                                // The check runs no JavaScript code and cannot throw.
                                 let key = regs[instr.c() as usize];
-                                regs[instr.a() as usize] = heap.for_in_has(state, target, key, idx);
+                                match heap.for_in_has(state, target, key, idx) {
+                                    Some(next) => regs[instr.a() as usize] = next,
+                                    // A `Proxy` check can run JavaScript code.
+                                    None => break InnerExit::Orig((pc - 1) as u32),
+                                }
                             }
                         }
                         OP_MOVE => {
@@ -5034,8 +5037,12 @@ impl Vm {
                 let target = self.regs[base + obj as usize];
                 let k = self.regs[base + key as usize];
                 let i = self.regs[base + idx as usize];
-                let reg = &mut self.regs[base + state as usize];
-                *reg = heap.for_in_has(*reg, target, k, i);
+                let s = self.regs[base + state as usize];
+                let next = match heap.for_in_has(s, target, k, i) {
+                    Some(next) => next,
+                    None => heap.for_in_has_proxy(self, target, k)?,
+                };
+                self.regs[base + state as usize] = next;
                 Ok(None)
             }
             Instr::SetProto { obj, proto } => {

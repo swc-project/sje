@@ -139,6 +139,8 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
             | Instr::ObjectKeys { .. }
+            // The check of a key that a `Proxy` can own runs its traps.
+            | Instr::ForInHas { .. }
             // A global binding can be an accessor property of the global object.
             | Instr::GetGlobal { .. }
             | Instr::SetGlobal { .. }
@@ -8506,9 +8508,16 @@ fn lower_function(
                 let s = b.use_var(vars[state as usize]);
                 let o = b.use_var(vars[obj as usize]);
                 let i = b.use_var(vars[idx as usize]);
-                let next = emit_for_in_has_inline(&mut b, ctx_val, ptr_ty, s, o, i, h, |b| {
-                    b.use_var(vars[key as usize])
-                });
+                let next = emit_for_in_has_inline(
+                    &mut b,
+                    &roots,
+                    ctx_val,
+                    ptr_ty,
+                    [s, o, i],
+                    h,
+                    &mut exc_block,
+                    |b| b.use_var(vars[key as usize]),
+                );
                 b.def_var(vars[state as usize], next);
             }
             Instr::SetProto { obj, proto: p_reg } => {
@@ -9565,15 +9574,18 @@ fn next_fall_block(
 /// Lowers `ForInHas` with inline fast paths for the two integer states that
 /// `sje_rt_for_in_has` stores: the unchanged `Heap::proto_set_version`, and
 /// `FOR_IN_DENSE_ARRAY` with an element still at `idx`. Returns the next state.
+///
+/// The helper runs the traps of a `Proxy` that can own the key, so the slow path
+/// spills GC roots and checks for an exception.
 #[allow(clippy::too_many_arguments)]
 fn emit_for_in_has_inline(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
     ctx: Value,
     ptr_ty: types::Type,
-    state: Value,
-    obj: Value,
-    idx: Value,
+    [state, obj, idx]: [Value; 3],
     slow_fn: FuncRef,
+    exc_block: &mut Option<Block>,
     key: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
 ) -> Value {
     let dense_blk = b.create_block();
@@ -9653,9 +9665,10 @@ fn emit_for_in_has_inline(
 
     b.switch_to_block(slow_blk);
     let k = key(b);
+    roots.spill(b);
     let call = b.ins().call(slow_fn, &[ctx, state, obj, k, idx]);
     let res = b.inst_results(call)[0];
-    b.ins().jump(join_blk, &[res.into()]);
+    emit_exc_check_or_jump(b, res, exc_block, join_blk, &[res.into()]);
 
     b.switch_to_block(join_blk);
     b.block_params(join_blk)[0]
