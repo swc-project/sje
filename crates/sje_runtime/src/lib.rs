@@ -1539,6 +1539,19 @@ mod tests {
     }
 
     #[test]
+    fn regexp_class_ranges_with_class_escapes() {
+        assert_eq!(regexp_match_end(r"[--\d]+", "", "-0-"), 3);
+
+        assert_eq!(regexp_match_end(r"[%-\d]+", "", "%1-"), 3);
+
+        assert_eq!(regexp_match_end(r"[\d-%]+", "", "1%-"), 3);
+
+        assert!(regexp_rejects(r"[\d-a]", "u"));
+
+        assert!(regexp_rejects(r"[a-\d]", "u"));
+    }
+
+    #[test]
     fn regexp_original_builtins_survive_gc() {
         let mut heap = Heap::new();
         let k_ctor = heap.well_known.constructor;

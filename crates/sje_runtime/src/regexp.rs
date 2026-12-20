@@ -1411,25 +1411,39 @@ impl Parser {
                 return Ok(Node::Class { negated, atoms });
             }
             let atom = self.parse_class_atom()?;
-            if let CharClassAtom::Single(lo) = atom
-                && self.peek_is('-')
+            let is_range = self.peek_is('-')
                 && self
                     .units
                     .get(self.pos + 1)
-                    .is_some_and(|&nu| nu != ']' as u32)
-            {
-                self.pos += 1;
-                if let CharClassAtom::Single(hi) = self.parse_class_atom()? {
+                    .is_some_and(|&nu| nu != ']' as u32);
+            if !is_range {
+                atoms.push(atom);
+                continue;
+            }
+            self.pos += 1;
+            let hi_atom = self.parse_class_atom()?;
+            match (atom, hi_atom) {
+                (CharClassAtom::Single(lo), CharClassAtom::Single(hi)) => {
                     if hi < lo {
                         return Err(JsError::syntax_error(
                             "Range out of order in character class",
                         ));
                     }
                     atoms.push(CharClassAtom::Range(lo, hi));
-                    continue;
+                }
+                _ if self.is_unicode() => {
+                    return Err(JsError::syntax_error(
+                        "Invalid character class range with a class escape",
+                    ));
+                }
+                // Annex B `CharacterRangeOrUnion`: a range with a class escape
+                // at either end is the union of both ends and `-`.
+                (lo_atom, hi_atom) => {
+                    atoms.push(lo_atom);
+                    atoms.push(CharClassAtom::Single('-' as u32));
+                    atoms.push(hi_atom);
                 }
             }
-            atoms.push(atom);
         }
         Err(JsError::syntax_error("Unterminated character class"))
     }
