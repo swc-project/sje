@@ -4,13 +4,27 @@ use cranelift_module::FuncId as ClFuncId;
 use sje_aot_rt::{MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
 use sje_compiler::{CompiledModule, FunctionProto, Instr};
 
-use crate::codegen::{estimate_native_frame_bytes, has_backward_jump};
+use crate::codegen::{
+    MAX_I32_DEPTH, estimate_native_frame_bytes, has_backward_jump, is_pure_int_body,
+};
 
 #[derive(Clone, Copy)]
-enum HelperDispatchState {
+enum DispatchState {
     Unvisited,
     Visiting,
-    Done(Option<(u32, u32)>),
+    Done(Option<CallBudget>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallBudget {
+    stack_bytes: u32,
+    alloc_ops: u32,
+}
+
+impl CallBudget {
+    pub fn poll_calls(self) -> bool {
+        self.alloc_ops > MAX_HELPER_UNPOLLED_ALLOC_OPS
+    }
 }
 
 fn may_allocate_without_gc_poll(instr: Instr) -> bool {
@@ -68,17 +82,14 @@ fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
         .count() as u32
 }
 
-/// Computes the conservative maximum native stack bytes required by each
-/// compiled function for native dispatch, returning `None` when a
-/// function is not compiled, can reach a loop through helper dispatch, can reach a
-/// direct native recursion cycle, exceeds `MAX_NATIVE_STACK_BYTES`, or can
-/// execute more than `MAX_HELPER_UNPOLLED_ALLOC_OPS` allocation-capable
-/// instructions without polling GC.
+/// Helper dispatch requires a loop-free tree with bounded allocations. Direct
+/// calls can poll on loop back edges and between calls in a large tree. Keep
+/// bounding each function's own straight-line work in both cases.
 fn compute_dispatch_budget(
     module: &CompiledModule,
     has_native: &[bool],
-    allow_loops: bool,
-) -> Vec<Option<u32>> {
+    direct: bool,
+) -> Vec<Option<CallBudget>> {
     debug_assert_eq!(module.functions.len(), has_native.len());
     let n = module.functions.len();
     let own_bytes: Vec<u32> = module
@@ -95,25 +106,29 @@ fn compute_dispatch_budget(
         has_native[idx]
             && own_bytes[idx] <= MAX_NATIVE_STACK_BYTES
             && own_allocs[idx] <= MAX_HELPER_UNPOLLED_ALLOC_OPS
-            && (allow_loops || !has_backward_jump(&module.functions[idx]))
+            && (direct || !has_backward_jump(&module.functions[idx]))
     };
-    let mut state = vec![HelperDispatchState::Unvisited; n];
+    let exceeds_budget = |idx: usize, bytes, allocs| {
+        own_bytes[idx].saturating_add(bytes) > MAX_NATIVE_STACK_BYTES
+            || (!direct && own_allocs[idx].saturating_add(allocs) > MAX_HELPER_UNPOLLED_ALLOC_OPS)
+    };
+    let mut state = vec![DispatchState::Unvisited; n];
     let mut stack: Vec<(usize, usize, u32, u32, bool)> = Vec::new();
 
     for start in 0..n {
-        if !matches!(state[start], HelperDispatchState::Unvisited) {
+        if !matches!(state[start], DispatchState::Unvisited) {
             continue;
         }
         if !eligible_self(start) {
-            state[start] = HelperDispatchState::Done(None);
+            state[start] = DispatchState::Done(None);
             continue;
         }
-        state[start] = HelperDispatchState::Visiting;
+        state[start] = DispatchState::Visiting;
         stack.push((start, 0, 0, 0, false));
 
         while let Some((u, pc, max_callee_bytes, sum_callee_allocs, unsafe_path)) = stack.pop() {
             if unsafe_path {
-                state[u] = HelperDispatchState::Done(None);
+                state[u] = DispatchState::Done(None);
                 if let Some(parent) = stack.last_mut() {
                     parent.4 = true;
                 }
@@ -141,30 +156,34 @@ fn compute_dispatch_budget(
                 {
                     continue;
                 }
+                // The unboxed integer twin checks its remaining depth and
+                // cannot call anything except itself. Charge its whole stack
+                // here, including the wrapper, and keep helper dispatch off.
+                if direct && v == u && is_pure_int_body(proto_id, &module.functions[u]) {
+                    cur_max_bytes = own_bytes[u].saturating_mul(MAX_I32_DEPTH);
+                    break;
+                }
                 match state[v] {
-                    HelperDispatchState::Visiting | HelperDispatchState::Done(None) => {
+                    DispatchState::Visiting | DispatchState::Done(None) => {
                         cur_unsafe = true;
                         break;
                     }
-                    HelperDispatchState::Done(Some((callee_bytes, callee_allocs))) => {
-                        cur_max_bytes = cur_max_bytes.max(callee_bytes);
-                        cur_sum_allocs = cur_sum_allocs.saturating_add(callee_allocs);
-                        if own_bytes[u].saturating_add(cur_max_bytes) > MAX_NATIVE_STACK_BYTES
-                            || own_allocs[u].saturating_add(cur_sum_allocs)
-                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
-                        {
+                    DispatchState::Done(Some(callee)) => {
+                        cur_max_bytes = cur_max_bytes.max(callee.stack_bytes);
+                        cur_sum_allocs = cur_sum_allocs.saturating_add(callee.alloc_ops);
+                        if exceeds_budget(u, cur_max_bytes, cur_sum_allocs) {
                             cur_unsafe = true;
                             break;
                         }
                     }
-                    HelperDispatchState::Unvisited => {
+                    DispatchState::Unvisited => {
                         if !eligible_self(v) {
-                            state[v] = HelperDispatchState::Done(None);
+                            state[v] = DispatchState::Done(None);
                             cur_unsafe = true;
                             break;
                         }
                         stack.push((u, idx, cur_max_bytes, cur_sum_allocs, false));
-                        state[v] = HelperDispatchState::Visiting;
+                        state[v] = DispatchState::Visiting;
                         stack.push((v, 0, 0, 0, false));
                         paused = true;
                         break;
@@ -176,27 +195,22 @@ fn compute_dispatch_budget(
                 continue;
             }
 
-            let total_bytes = own_bytes[u].saturating_add(cur_max_bytes);
-            let total_allocs = own_allocs[u].saturating_add(cur_sum_allocs);
-            let res = if cur_unsafe
-                || total_bytes > MAX_NATIVE_STACK_BYTES
-                || total_allocs > MAX_HELPER_UNPOLLED_ALLOC_OPS
-            {
+            let res = if cur_unsafe || exceeds_budget(u, cur_max_bytes, cur_sum_allocs) {
                 None
             } else {
-                Some((total_bytes, total_allocs))
+                Some(CallBudget {
+                    stack_bytes: own_bytes[u] + cur_max_bytes,
+                    alloc_ops: own_allocs[u].saturating_add(cur_sum_allocs),
+                })
             };
-            state[u] = HelperDispatchState::Done(res);
+            state[u] = DispatchState::Done(res);
             if let Some(parent) = stack.last_mut() {
                 match res {
                     None => parent.4 = true,
-                    Some((bytes, allocs)) => {
-                        parent.2 = parent.2.max(bytes);
-                        parent.3 = parent.3.saturating_add(allocs);
-                        if own_bytes[parent.0].saturating_add(parent.2) > MAX_NATIVE_STACK_BYTES
-                            || own_allocs[parent.0].saturating_add(parent.3)
-                                > MAX_HELPER_UNPOLLED_ALLOC_OPS
-                        {
+                    Some(callee) => {
+                        parent.2 = parent.2.max(callee.stack_bytes);
+                        parent.3 = parent.3.saturating_add(callee.alloc_ops);
+                        if exceeds_budget(parent.0, parent.2, parent.3) {
                             parent.4 = true;
                         }
                     }
@@ -208,18 +222,18 @@ fn compute_dispatch_budget(
     state
         .into_iter()
         .map(|s| match s {
-            HelperDispatchState::Done(Some((bytes, _))) => Some(bytes),
+            DispatchState::Done(budget) => budget,
             _ => None,
         })
         .collect()
 }
 
 /// Direct calls spill roots at the call site, so compiled loops can poll
-/// GC on back edges. Recursive and oversized call trees still need the VM.
+/// GC on back edges. Unbounded recursion and oversized call trees still need the VM.
 pub(crate) fn plan_direct_call_budgets(
     module: &CompiledModule,
     has_native: &[bool],
-) -> Vec<Option<u32>> {
+) -> Vec<Option<CallBudget>> {
     compute_dispatch_budget(module, has_native, true)
 }
 
@@ -244,14 +258,16 @@ pub(crate) fn plan_native_fns(
     fn_ids: &[Option<ClFuncId>],
     has_native: &[bool],
 ) -> Vec<NativeFnPlan> {
-    let stack_bytes = compute_dispatch_budget(module, has_native, false);
+    let budgets = compute_dispatch_budget(module, has_native, false);
     fn_ids
         .iter()
-        .zip(&stack_bytes)
+        .zip(&budgets)
         .zip(&module.functions)
-        .map(|((id, bytes), proto)| NativeFnPlan {
-            direct: match (*id, *bytes) {
-                (Some(fid), Some(bytes)) if proto.arity <= MAX_DIRECT_ARITY => Some((fid, bytes)),
+        .map(|((id, budget), proto)| NativeFnPlan {
+            direct: match (*id, *budget) {
+                (Some(fid), Some(budget)) if proto.arity <= MAX_DIRECT_ARITY => {
+                    Some((fid, budget.stack_bytes))
+                }
                 _ => None,
             },
             arity: proto.arity,

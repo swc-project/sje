@@ -388,7 +388,7 @@ mod object_tests {
         let fib_two = inspect_wrapper_elision(
             "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(10) + fib(12);",
         );
-        assert_eq!(fib_two, (vec![true, false], vec![true, true], 2, true));
+        assert_eq!(fib_two, (vec![true, true], vec![true, true], 3, true));
 
         let loop_one = inspect_wrapper_elision(
             "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; }\nsum(100);",
@@ -825,6 +825,22 @@ mod tests {
             .find(|proto| module.strings[proto.name_str as usize] == name)
             .unwrap();
         codegen::needs_root_frame(&module, proto)
+    }
+
+    #[test]
+    fn direct_call_gc() {
+        let src = "function make() { return { n: 21 }; }\nfunction batch() { make(); make(); make(); return make(); }\nfunction group() { batch(); batch(); batch(); return batch(); }\nfunction run() { const keep = group(); group(); group(); return keep.n + group().n; }\nrun();";
+        let module = compile_source(src, "direct.js").unwrap();
+        let native = vec![true; module.functions.len()];
+        let budgets = dispatch_budget::plan_direct_call_budgets(&module, &native);
+        assert!(budgets.iter().all(Option::is_some));
+        assert!(budgets[0].is_some_and(|budget| budget.poll_calls()));
+        assert!(!helper_dispatch_entry(src, "run"));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(src, 1);
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 
     #[test]
@@ -2868,6 +2884,32 @@ mod tests {
     }
 
     #[test]
+    fn recursive_integer_dispatch() {
+        let src = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfunction run(n) { return fib(n); }\nrun(10);";
+        let module = compile_source(src, "recursive.js").unwrap();
+        let native = vec![true; module.functions.len()];
+        let budgets = dispatch_budget::plan_direct_call_budgets(&module, &native);
+        assert!(budgets.iter().all(Option::is_some));
+        assert!(!helper_dispatch_entry(src, "run"));
+
+        let (vm, aot) = run_both_pure_i32(
+            "function rec(n, a, b, c) { if (n <= 0) return a + b + c; return rec(n - 1, a, b, c) ^ 1; }\nrec(301, 10, 20, 12);",
+        );
+        assert_eq!(vm, "43");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sum(n) { if (n <= 0) return 0; return n + sum(n - 1); }\nsum(300);",
+        );
+        assert_eq!(vm, "45150");
+        assert_eq!(vm, aot);
+
+        assert_pure_i32_range_error_parity(
+            "function rec(n) { if (n <= 0) return 0; return rec(n - 1) ^ 1; }\nrec(1) + rec(15000);",
+        );
+    }
+
+    #[test]
     fn pure_i32_tail_and_accum_loop_parity() {
         let count_down_ir =
             pure_i32_ir("function countDown(n) { if (n <= 0) return 0; return countDown(n - 1); }");
@@ -4870,7 +4912,7 @@ mod tests {
         assert_eq!(vm, "55,9,8");
         assert_eq!(vm, aot);
 
-        // Single-site recursive pure-i32 twins must stay on the VM stack.
+        // A deep call must deopt before it exhausts the native stack.
         let (err, unlinked) = run_native_aot_err(
             "function rec(n) { if (n <= 0) return 0; return rec(n - 1) ^ 1; }\nrec(1000000);",
         );

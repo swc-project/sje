@@ -339,7 +339,7 @@ impl<'a> RootFrame<'a> {
             .store(MachMemFlags::trusted(), len, frame, Self::LEN);
     }
 
-    /// Stores the registers to root for a cold loop-back-edge GC safepoint.
+    /// Stores the registers to root for a cold GC safepoint.
     ///
     /// Unlike [`Self::spill`], when the root set is empty and a frame is
     /// linked, this writes `len = 0` so dead objects from earlier spills in the
@@ -533,7 +533,7 @@ fn proto_uses_floats(compiled: &CompiledModule, proto: &FunctionProto) -> bool {
 
 /// Checks whether `proto`'s bytecode body uses only pure integer instructions
 /// (assuming `proto` has already been verified by [`is_native_eligible`]).
-fn is_pure_int_body(proto_id: u32, proto: &FunctionProto) -> bool {
+pub(crate) fn is_pure_int_body(proto_id: u32, proto: &FunctionProto) -> bool {
     if proto_id == 0 || proto.arity == 0 || !proto.upvalues.is_empty() {
         return false;
     }
@@ -3022,12 +3022,34 @@ impl HelperTable {
     }
 }
 
+/// A self-recursive integer twin takes a trailing depth argument. Array
+/// twins and non-recursive integer twins keep their original signature.
+#[derive(Clone, Copy)]
+struct I32Twin {
+    id: ClFuncId,
+    recursive: bool,
+}
+
+impl I32Twin {
+    fn call(self, b: &mut FunctionBuilder<'_>, callee: FuncRef, args: &[Value]) -> Value {
+        let call = if self.recursive {
+            let depth = b.ins().iconst(types::I32, i64::from(MAX_I32_DEPTH));
+            let mut params = [depth; MAX_DIRECT_ARITY as usize + 1];
+            params[..args.len()].copy_from_slice(args);
+            b.ins().call(callee, &params[..=args.len()])
+        } else {
+            b.ins().call(callee, args)
+        };
+        b.inst_results(call)[0]
+    }
+}
+
 /// Unboxed twin callable directly from a single-site `Instr::CallKnown` when
 /// its NaN-boxed wrapper is skipped.
 #[derive(Clone, Copy)]
 enum DirectTwin {
-    /// `fn(i32...) -> i64` (pure-`i32` or `i32`-array twin); negative result deopts.
-    I32(ClFuncId),
+    /// A negative result requests deoptimization.
+    I32(I32Twin),
     /// `fn(f64...) -> f64` (pure-`f64` twin); never deopts once all args are numeric.
     F64(ClFuncId),
 }
@@ -3724,7 +3746,7 @@ fn compile_to_cranelift_inner(
     // targeting wrapper-only twins from functions lowered by `lower_function`.
     // Wrapper-only twins always have `proto_id != 0`, no upvalues, and a loop
     // or self-recursion, so `plan_native_fns` never exports them in
-    // `native_fns`. Targets rejected by `direct_budgets` (such as recursive or
+    // `native_fns`. Targets rejected by `direct_budgets` (such as unbounded recursive or
     // oversized call trees) must stay on the VM stack and are never called
     // directly. When at most one direct-callable site calls a wrapper-only
     // twin, skip declaring/compiling its NaN-boxed wrapper and emit the direct
@@ -3757,7 +3779,7 @@ fn compile_to_cranelift_inner(
 
     // Pass 1c: Declare every needed NaN-boxed function AND unboxed twin.
     let mut fn_ids: Vec<Option<ClFuncId>> = vec![None; n];
-    let mut i32_fn_ids: Vec<Option<ClFuncId>> = vec![None; n];
+    let mut i32_twins: Vec<Option<I32Twin>> = vec![None; n];
     let mut f64_twins: Vec<Option<(ClFuncId, PureF64Plan)>> = (0..n).map(|_| None).collect();
     let mut i32_array_twins: Vec<Option<(ClFuncId, I32ArrayPlan)>> = Vec::new();
     let mut direct_twins: Vec<Option<DirectTwin>> = vec![None; n];
@@ -3793,14 +3815,19 @@ fn compile_to_cranelift_inner(
 
         if is_pure_i32[proto_id] {
             cl_module.clear_signature(&mut sig);
-            for _ in 0..proto.arity {
+            let recursive = pure_i32_has_self_call(proto);
+            for _ in 0..proto.arity + u16::from(recursive) {
                 sig.params.push(AbiParam::new(types::I32));
             }
             sig.returns.push(AbiParam::new(types::I64));
             let ifid = cl_module.declare_anonymous_function(&sig)?;
-            i32_fn_ids[proto_id] = Some(ifid);
+            let twin = I32Twin {
+                id: ifid,
+                recursive,
+            };
+            i32_twins[proto_id] = Some(twin);
             if allow_direct_twin {
-                direct_twins[proto_id] = Some(DirectTwin::I32(ifid));
+                direct_twins[proto_id] = Some(DirectTwin::I32(twin));
             }
         } else if let Some(plan) = f64_plans[proto_id].take() {
             cl_module.clear_signature(&mut sig);
@@ -3827,7 +3854,10 @@ fn compile_to_cranelift_inner(
             }
             i32_array_twins[proto_id] = Some((afid, plan));
             if allow_direct_twin {
-                direct_twins[proto_id] = Some(DirectTwin::I32(afid));
+                direct_twins[proto_id] = Some(DirectTwin::I32(I32Twin {
+                    id: afid,
+                    recursive: false,
+                }));
             }
         }
     }
@@ -3841,14 +3871,15 @@ fn compile_to_cranelift_inner(
 
     // Pass 2a: Define unboxed `i32` twin functions.
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
-        let Some(cl_ifid) = i32_fn_ids[proto_id] else {
+        let Some(twin) = i32_twins[proto_id] else {
             continue;
         };
+        let cl_ifid = twin.id;
         guard.fb_ctx_clean = false;
         let use_fast_compile = {
             let scratch = guard.get_mut();
             cl_module.clear_context(&mut scratch.ctx);
-            for _ in 0..proto.arity {
+            for _ in 0..proto.arity + u16::from(twin.recursive) {
                 scratch
                     .ctx
                     .func
@@ -4015,13 +4046,13 @@ fn compile_to_cranelift_inner(
 
             let has_loop = has_backward_jump(proto);
             let one_shot_entry = proto_id == 0 && !has_loop;
-            if let Some(cl_ifid) = i32_fn_ids[proto_id]
+            if let Some(twin) = i32_twins[proto_id]
                 && has_loop_or_self_call(proto_id as u32, proto)
             {
                 lower_pure_i32_wrapper(
                     proto_id as u32,
                     proto,
-                    cl_ifid,
+                    twin,
                     &mut helpers,
                     cl_module,
                     &mut scratch.ctx,
@@ -4047,7 +4078,10 @@ fn compile_to_cranelift_inner(
                 lower_pure_i32_wrapper(
                     proto_id as u32,
                     proto,
-                    *cl_afid,
+                    I32Twin {
+                        id: *cl_afid,
+                        recursive: false,
+                    },
                     &mut helpers,
                     cl_module,
                     &mut scratch.ctx,
@@ -4063,7 +4097,8 @@ fn compile_to_cranelift_inner(
                     proto,
                     &direct_ids,
                     &direct_twins,
-                    i32_fn_ids[proto_id],
+                    direct_budgets[proto_id].is_some_and(|budget| budget.poll_calls()),
+                    i32_twins[proto_id].map(|t| t.id),
                     cold_fallback,
                     called_in_loop_or_escaped[proto_id],
                     &mut helpers,
@@ -4427,9 +4462,17 @@ fn merge_target_bounds(
 /// Maximum bytecode length for 1-level self-recursion inlining in pure-`i32` twins.
 const MAX_SELF_INLINE_CODE_LEN: usize = 24;
 
-/// Maximum tail-loop iterations in a pure-`i32` twin before deoptimizing to the
-/// VM so `RangeError` stack-overflow semantics remain exact (VM cap is 10,000).
-const MAX_TAIL_LOOP_ITERS: i32 = 4096;
+/// Bound native frames independently of the VM's logical stack limit.
+/// On exhaustion the pure computation restarts in the VM with its original inputs.
+pub(crate) const MAX_I32_DEPTH: u32 = 64;
+
+/// The only calls permitted by `is_pure_int_body` are exact-arity self calls.
+fn pure_i32_has_self_call(proto: &FunctionProto) -> bool {
+    proto
+        .code
+        .iter()
+        .any(|instr| matches!(instr, Instr::CallKnown { .. }))
+}
 
 #[derive(Clone, Copy)]
 enum TailAddOperand {
@@ -4471,7 +4514,6 @@ struct BaseCaseGuard {
 struct TailLoopState {
     header: Block,
     acc_var: Option<Variable>,
-    iter_var: Variable,
 }
 
 /// Recognizes a trivial entry base-case guard at PC 0 (`if (a < b) return r;`
@@ -4742,6 +4784,7 @@ struct PureI32Shared<'a> {
     tail_loop: Option<TailLoopPlan>,
     base_guard: Option<BaseCaseGuard>,
     self_ref: Option<FuncRef>,
+    remaining: Option<Value>,
     deopt_block: Option<Block>,
 }
 
@@ -4764,10 +4807,18 @@ fn emit_pure_i32_self_call(
             .cl_module
             .declare_func_in_func(shared.self_ifid, b.func)
     });
-    let call = b.ins().call(callee, args);
+    let remaining = shared.remaining.expect("recursive twin depth");
+    let next = b.ins().iadd_imm_s(remaining, -1);
+    let exhausted = b.ins().icmp_imm_s(IntCC::Equal, next, 0);
+    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
+    let recurse = b.create_block();
+    b.ins().brif(exhausted, deopt, &[], recurse, &[]);
+    b.switch_to_block(recurse);
+    let mut params = [next; MAX_DIRECT_ARITY as usize + 1];
+    params[..args.len()].copy_from_slice(args);
+    let call = b.ins().call(callee, &params[..=args.len()]);
     let raw = b.inst_results(call)[0];
     let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
-    let deopt = get_pure_i32_deopt(b, &mut shared.deopt_block);
     let ok = b.create_block();
     b.ins().brif(is_deopt, deopt, &[], ok, &[]);
     b.switch_to_block(ok);
@@ -4843,7 +4894,7 @@ fn lower_pure_i32_body(
         }
         b.append_block_param(header, types::I32);
 
-        let iter_init = b.ins().iconst(types::I32, i64::from(MAX_TAIL_LOOP_ITERS));
+        let iter_init = shared.remaining.expect("recursive twin depth");
         let mut jump_args = [BlockArg::from(shared.zero_i32); MAX_DIRECT_ARITY as usize + 2];
         let mut arg_len = 0usize;
         for &p in init_params {
@@ -4881,14 +4932,10 @@ fn lower_pure_i32_body(
             b.def_var(v, val);
             v
         });
-        let iter_var = b.declare_var(types::I32);
-        b.def_var(iter_var, iter_param);
-
-        Some(TailLoopState {
-            header,
-            acc_var,
-            iter_var,
-        })
+        // Tail and non-tail calls consume the same budget, even in a
+        // function that uses both forms of recursion.
+        shared.remaining = Some(iter_param);
+        Some(TailLoopState { header, acc_var })
     } else {
         for r in 0..proto.num_regs {
             let var = b.declare_var(types::I32);
@@ -5434,7 +5481,7 @@ fn lower_pure_i32_body(
                         backedge_args[arg_len] = next_acc.into();
                         arg_len += 1;
                     }
-                    let cur_iter = b.use_var(tail_st.iter_var);
+                    let cur_iter = shared.remaining.expect("recursive twin depth");
                     let next_iter = b.ins().iadd_imm_s(cur_iter, -1);
                     backedge_args[arg_len] = next_iter.into();
                     arg_len += 1;
@@ -5663,7 +5710,9 @@ fn lower_pure_i32_function(
 
     let params_slice = b.block_params(entry_block);
     let mut entry_params = [params_slice[0]; MAX_DIRECT_ARITY as usize];
-    entry_params[..params_slice.len()].copy_from_slice(params_slice);
+    let arity = proto.arity as usize;
+    entry_params[..arity].copy_from_slice(&params_slice[..arity]);
+    let remaining = params_slice.get(arity).copied();
     let entry_bounds = [I32Range::TOP; MAX_DIRECT_ARITY as usize];
     let zero_i32 = b.ins().iconst(types::I32, 0);
 
@@ -5695,6 +5744,7 @@ fn lower_pure_i32_function(
         tail_loop,
         base_guard,
         self_ref: None,
+        remaining,
         deopt_block: None,
     };
     let mut outer_frame = PureI32Frame {
@@ -5740,7 +5790,7 @@ pub(crate) fn lower_pure_i32_ir(compiled: &CompiledModule, proto_id: usize) -> S
         ObjectBuilder::new(isa, "ir_test", cranelift_module::default_libcall_names()).unwrap();
     let mut obj = ObjectModule::new(builder);
     let mut sig = obj.make_signature();
-    for _ in 0..proto.arity {
+    for _ in 0..proto.arity + u16::from(pure_i32_has_self_call(proto)) {
         sig.params.push(AbiParam::new(types::I32));
     }
     sig.returns.push(AbiParam::new(types::I64));
@@ -5769,7 +5819,7 @@ fn has_loop_or_self_call(proto_id: u32, proto: &FunctionProto) -> bool {
 fn lower_pure_i32_wrapper(
     proto_id: u32,
     proto: &FunctionProto,
-    i32_twin: ClFuncId,
+    i32_twin: I32Twin,
     helpers: &mut HelperTable,
     cl_module: &mut dyn ClModule,
     ctx: &mut Context,
@@ -5777,7 +5827,7 @@ fn lower_pure_i32_wrapper(
     ptr_ty: types::Type,
 ) -> Result<(), String> {
     let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let twin_ref = cl_module.declare_func_in_func(i32_twin, b.func);
+    let twin_ref = cl_module.declare_func_in_func(i32_twin.id, b.func);
     let call_known_id = helpers.get_or_declare(cl_module, Helper::CallKnown)?;
     let call_known = cl_module.declare_func_in_func(call_known_id, b.func);
 
@@ -5807,8 +5857,7 @@ fn lower_pure_i32_wrapper(
     for i in 0..proto.arity as usize {
         i32_args[i] = b.ins().ireduce(types::I32, entry_params[2 + i]);
     }
-    let call = b.ins().call(twin_ref, &i32_args[..proto.arity as usize]);
-    let raw = b.inst_results(call)[0];
+    let raw = i32_twin.call(&mut b, twin_ref, &i32_args[..proto.arity as usize]);
     let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
     b.ins().brif(is_deopt, fallback_blk, &[], ret_fast_blk, &[]);
 
@@ -8585,6 +8634,7 @@ fn lower_function(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     direct_twins: &[Option<DirectTwin>],
+    poll_calls: bool,
     i32_twin: Option<ClFuncId>,
     cold_fallback: bool,
     called_in_loop_or_escaped: bool,
@@ -10618,6 +10668,11 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
+                if poll_calls {
+                    let ready = b.create_block();
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, ready)?;
+                    b.switch_to_block(ready);
+                }
                 let target_proto_fn = &compiled.functions[target_proto as usize];
                 let target_arity = target_proto_fn.arity;
                 if target_proto_fn.upvalues.is_empty()
@@ -11008,7 +11063,7 @@ fn lower_function(
     Ok(())
 }
 
-/// Polls `alloc_since_gc >= gc_threshold` on a loop back-edge, spilling live
+/// Polls `alloc_since_gc >= gc_threshold` at a call or loop back-edge, spilling live
 /// heap roots and calling `sje_rt_gc_safepoint` on a cold path before jumping
 /// to `tgt`.
 fn emit_gc_poll_jump(
@@ -13244,8 +13299,8 @@ fn emit_inline_direct_twin_call(
 ) -> Result<Value, String> {
     let arity = argc as usize;
     match twin {
-        DirectTwin::I32(twin_id) => {
-            let twin_ref = refs.direct_twin(b.func, target_proto as usize, twin_id);
+        DirectTwin::I32(twin) => {
+            let twin_ref = refs.direct_twin(b.func, target_proto as usize, twin.id);
             let mut arg_vals = [ctx_val; MAX_DIRECT_ARITY as usize];
             for i in 0..arity {
                 if arg_known[i].const_i32().is_none() {
@@ -13283,8 +13338,7 @@ fn emit_inline_direct_twin_call(
                     None => b.ins().ireduce(types::I32, arg_vals[i]),
                 };
             }
-            let call = b.ins().call(twin_ref, &i32_args[..arity]);
-            let raw = b.inst_results(call)[0];
+            let raw = twin.call(b, twin_ref, &i32_args[..arity]);
             let is_deopt = b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
             b.ins().brif(is_deopt, fallback_blk, &[], ret_fast_blk, &[]);
 
