@@ -3189,17 +3189,14 @@ fn object_has_own(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if target.is_nullish() {
-        return Err(JsError::type_error(
-            "Cannot convert undefined or null to object",
-        ));
-    }
-    let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    let has = heap
-        .get_own_prop_attrs_invoker(invoker, target, pkey)?
-        .is_some();
-    Ok(JsValue::from_bool(has))
+    let target = heap.to_object(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(target);
+    let res = heap
+        .to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))
+        .and_then(|key| heap.get_own_prop_attrs_invoker(invoker, target, key));
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_bool(res?.is_some()))
 }
 
 /// Returns whether `val` is a closure or native function, whose own properties the
@@ -3703,11 +3700,17 @@ fn object_proto_has_own(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = heap
-        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
-        .is_some();
-    Ok(JsValue::from_bool(has))
+    let key =
+        heap.to_prop_key_invoker(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    if let PropKey::Str(s) = key {
+        heap.push_temp_root(JsValue::from_str_id(s));
+    }
+    let res = heap
+        .to_object(this_val)
+        .and_then(|target| heap.get_own_prop_attrs_invoker(invoker, target, key));
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_bool(res?.is_some()))
 }
 
 fn object_proto_is_prototype_of(
