@@ -3928,6 +3928,14 @@ mod tests {
 
     #[test]
     fn generators_promises_and_async_await() {
+        let out = run_js("async function* g(){} Object.prototype.toString.call(g())");
+        assert_eq!(out, "[object AsyncGenerator]");
+
+        let out = run_js(
+            "async function* g(){} const p={}; g.prototype=p; Object.getPrototypeOf(g())===p",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js(
             "function* count(n) { for (let i = 1; i <= n; i++) yield i; }\n[...count(4)].join(',');",
         );
