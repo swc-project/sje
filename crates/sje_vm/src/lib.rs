@@ -11332,6 +11332,60 @@ mod tests {
     }
 
     #[test]
+    fn assignment_and_return_move_elimination_edge_cases() {
+        let out = run_js(
+            "function boom() { throw 'err'; }\nfunction f() { let x = 1; try { x = (x && boom()); } catch {} return x; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function boom() { throw 'err'; }\nfunction f() { let x = 1; try { x = [boom()]; } catch {} return x; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function boom() { throw 'err'; }\nfunction f() { let x = 1; try { x = -(x && boom()); } catch {} return x; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { let x = 1; try { x = y; } catch {} let y = 2; return x; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { let x = 1; try { return x; } finally { x = 2; } }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { let a = 1; a += (a = 2); return a; }\nf();");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f(g) { let x = 1; x = g?.(x); return x; }\n[f(v => v + 10), String(f(null))].join(',');",
+        );
+        assert_eq!(out, "11,undefined");
+
+        let out = run_js(
+            "function f() { let o = {}; let k = 'a'; let v = 42; o[k] = v; o.b = v; return [o.a, o.b].join(','); }\nf();",
+        );
+        assert_eq!(out, "42,42");
+
+        let out = run_js(
+            "function f() { let o = {}; let v = 10; (v = 20, o).k = v; o[v = 30] = v; return [o.k, o[30]].join(','); }\nf();",
+        );
+        assert_eq!(out, "10,20");
+
+        let out = run_js(
+            "function f() { let a = [0, 0, 0]; let i = 1; a[i] = i; a[2] = -i; return a.join(','); }\nf();",
+        );
+        assert_eq!(out, "0,1,-1");
+
+        let out = run_js(
+            "class A {}\nclass B extends A { constructor() { let x = 1; try { x = this; } catch {} super(); this.x = x; } }\nnew B().x;",
+        );
+        assert_eq!(out, "1");
+    }
+
+    #[test]
     fn vm_register_window_top_frame_and_call_self() {
         use crate::packed::{OP_CALL_SELF, OP_ORIG};
 

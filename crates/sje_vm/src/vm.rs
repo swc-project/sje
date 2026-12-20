@@ -4195,7 +4195,7 @@ impl Vm {
                                         break InnerExit::GcSafepoint;
                                     }
                                 } else {
-                                    pc += 2;
+                                    pc += 1;
                                 }
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
@@ -4220,7 +4220,7 @@ impl Vm {
                                         break InnerExit::GcSafepoint;
                                     }
                                 } else {
-                                    pc += 2;
+                                    pc += 1;
                                 }
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
@@ -4461,10 +4461,19 @@ impl Vm {
     ) -> JsResult<Option<FrameOutcome>> {
         let skip = match packed.op() {
             OP_BIT_OR_INT_IMM | OP_INC_LT_BACK | OP_INC_LE_BACK => packed.c() as usize,
-            OP_INC_LT_INT_IMM_BACK
-            | OP_ADD_LE_BACK
-            | OP_GT_INT_IMM_JUMP_FALSE_FWD
-            | OP_GT_INT_IMM_JUMP_FALSE_BACK => 2,
+            OP_INC_LT_INT_IMM_BACK | OP_ADD_LE_BACK => {
+                if matches!(
+                    self.prepared.module.functions[proto_id]
+                        .code
+                        .get(orig_pc as usize + 1),
+                    Some(Instr::Jump { .. })
+                ) {
+                    1
+                } else {
+                    2
+                }
+            }
+            OP_GT_INT_IMM_JUMP_FALSE_FWD | OP_GT_INT_IMM_JUMP_FALSE_BACK => 2,
             _ => 1,
         };
         let mut cur_pc = orig_pc as usize;
