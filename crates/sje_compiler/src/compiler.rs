@@ -990,12 +990,20 @@ struct HoistedVar<'a> {
     annex_b: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Mutable,
+    Const,
+    /// A named function expression has a non-strict immutable binding.
+    FunctionName,
+}
+
 #[derive(Clone, Debug)]
 struct LocalBinding<'a> {
     name: Cow<'a, str>,
     storage: VarStorage,
     scope_depth: u32,
-    is_const: bool,
+    kind: BindingKind,
 }
 
 #[derive(Clone, Debug)]
@@ -1316,6 +1324,20 @@ impl<'a, B> FunctionBuilder<'a, B> {
         captured: bool,
         is_const: bool,
     ) -> VarStorage {
+        let kind = if is_const {
+            BindingKind::Const
+        } else {
+            BindingKind::Mutable
+        };
+        self.declare_binding(name, captured, kind)
+    }
+
+    fn declare_binding(
+        &mut self,
+        name: Cow<'a, str>,
+        captured: bool,
+        kind: BindingKind,
+    ) -> VarStorage {
         for b in self.locals.iter().rev() {
             if b.scope_depth != self.scope_depth {
                 break;
@@ -1334,7 +1356,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind,
         });
         storage
     }
@@ -1370,7 +1392,11 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind: if is_const {
+                BindingKind::Const
+            } else {
+                BindingKind::Mutable
+            },
         });
         Ok(storage)
     }
@@ -1388,10 +1414,10 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, bool)> {
+    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.scope_depth, b.is_const));
+                return Some((b.storage, b.scope_depth, b.kind));
             }
         }
         None
@@ -1400,7 +1426,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.is_const));
+                return Some((b.storage, b.kind == BindingKind::Const));
             }
         }
         None
@@ -1435,7 +1461,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some(b.is_const);
+                return Some(b.kind == BindingKind::Const);
             }
         }
         None
@@ -2453,7 +2479,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
         }
-        if fn_idx == 0 {
+        // An ordinary function supplies its own arguments object unless a
+        // parameter or local already shadowed it. The expression name is outer.
+        if fn_idx == 0 || (name == "arguments" && !self.cur().is_arrow) {
             return None;
         }
         self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s)
@@ -2656,10 +2684,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
         let fn_idx = self.fn_stack.len() - 1;
-        if let Some((storage, scope_depth, is_const)) =
-            self.fn_stack[fn_idx].lookup_local_full(name)
-        {
-            if is_const {
+        if let Some((storage, scope_depth, kind)) = self.fn_stack[fn_idx].lookup_local_full(name) {
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -2674,14 +2700,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
-            if let Some((_, scope_depth, is_const)) = fb.lookup_local_full(name) {
-                outer_match = Some((idx, scope_depth, is_const));
+            if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
+                outer_match = Some((idx, scope_depth, kind));
                 break;
             }
         }
 
-        if let Some((idx, scope_depth, is_const)) = outer_match {
-            if is_const {
+        if let Some((idx, scope_depth, kind)) = outer_match {
+            if kind == BindingKind::FunctionName && !self.cur().strict && self.class_depth == 0 {
+                return Ok(());
+            }
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -3467,37 +3496,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::VariableDeclaration(vd) => {
                 self.predeclare_tdz_var_decl(vd, None, every_ref);
             }
-            DeclData::Class(cls) => {
-                let Some(id) = cls.id(self.ast) else {
-                    return;
-                };
-                // The class binding is initialized before any method, field initializer, or
-                // static block can run, so only the references in the class heritage, in the
-                // computed keys, and outside the class can use the binding before that.
-                let mut safe = Vec::new();
-                for id in cls.body(self.ast).body(self.ast).iter() {
-                    let elem = self.ast.get_node_in_sub_range(id);
-                    let node = match self.ast.class_element_data(elem) {
-                        ClassElementData::MethodDefinition(md) => md.value(self.ast).node_id(),
-                        ClassElementData::PropertyDefinition(pd) => match pd.value(self.ast) {
-                            Some(value) => value.node_id(),
-                            None => continue,
-                        },
-                        ClassElementData::StaticBlock(sb) => sb.node_id(),
-                        _ => continue,
-                    };
-                    safe.push(self.ast.span(node));
-                }
-                let var = HoistedVar {
-                    name: self.ast.get_utf8(id.name(self.ast)),
-                    node: id.node_id().into_raw(),
-                    captured: self.is_captured(id.node_id().into_raw()),
-                    annex_b: false,
-                };
-                self.predeclare_tdz_binding(var, false, init_end, &safe, every_ref);
-            }
+            DeclData::Class(cls) => self.predeclare_tdz_class(cls, false, init_end, every_ref),
             _ => {}
         }
+    }
+
+    fn predeclare_tdz_class(
+        &mut self,
+        cls: Class<B>,
+        is_const: bool,
+        init_end: u32,
+        every_ref: bool,
+    ) {
+        let Some(id) = cls.id(self.ast) else {
+            return;
+        };
+        // The class binding is initialized before any method, field initializer, or
+        // static block can run, so only the references in the class heritage, in the
+        // computed keys, and outside the class can use the binding before that.
+        let mut safe = Vec::new();
+        for id in cls.body(self.ast).body(self.ast).iter() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            let node = match self.ast.class_element_data(elem) {
+                ClassElementData::MethodDefinition(md) => md.value(self.ast).node_id(),
+                ClassElementData::PropertyDefinition(pd) => match pd.value(self.ast) {
+                    Some(value) => value.node_id(),
+                    None => continue,
+                },
+                ClassElementData::StaticBlock(sb) => sb.node_id(),
+                _ => continue,
+            };
+            safe.push(self.ast.span(node));
+        }
+        let var = HoistedVar {
+            name: self.ast.get_utf8(id.name(self.ast)),
+            node: id.node_id().into_raw(),
+            captured: self.is_captured(id.node_id().into_raw()),
+            annex_b: false,
+        };
+        self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
     }
 
     /// Declares the bindings of the lexical declaration `vd` in their temporal dead zone if a
@@ -6525,14 +6562,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 }
                 Ok(())
@@ -6638,10 +6675,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => false,
             }
         });
-        let entered_class_scope = has_computed_keys || has_private_members;
+        let inner_name = name.filter(|_| !bind_decl);
+        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
         if entered_class_scope {
             self.enter_scope();
         }
+        let inner_binding = inner_name.map(|name| {
+            if has_super || has_computed_keys {
+                self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
+            }
+            self.cur_mut()
+                .declare_local_with_const(Cow::Borrowed(name), true, true)
+        });
 
         let save = self.cur().next_reg;
 
@@ -6900,6 +6945,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
+        if let Some(binding) = inner_binding {
+            self.emit_store_storage(binding, dst);
+        }
         if name.is_none()
             && let Some(FnName::Key { reg, prefix }) = inferred_name
         {
@@ -7635,8 +7683,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ArrayExpression(arr) => self.compile_array_literal(arr, dst),
             ExprData::ObjectExpression(obj) => self.compile_object_literal(obj, dst),
             ExprData::Function(func) => {
+                let inner_binding = func.id(self.ast).and_then(|id| {
+                    // Allocating a cell for an unused name would force otherwise
+                    // native functions to fall back to the interpreter.
+                    if let SemanticData::Full { semantic, .. } = &self.semantic
+                        && let Some(symbol) = semantic.symbol_of(id.node_id().into_raw())
+                        && semantic.uses(symbol).is_empty()
+                    {
+                        return None;
+                    }
+                    let name = self.ast.get_utf8(id.name(self.ast));
+                    self.enter_scope();
+                    Some(self.cur_mut().declare_binding(
+                        Cow::Borrowed(name),
+                        true,
+                        BindingKind::FunctionName,
+                    ))
+                });
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
+                if let Some(binding) = inner_binding {
+                    self.emit_store_storage(binding, dst);
+                    self.leave_scope();
+                }
                 Ok(())
             }
             ExprData::ArrowFunctionExpression(arrow) => {

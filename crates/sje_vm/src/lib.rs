@@ -379,6 +379,61 @@ mod tests {
     }
 
     #[test]
+    fn named_expression_bindings() {
+        let result = run_js("const f = function recur(n) { return n ? recur(n - 1) : 42 }; f(3)");
+        assert_eq!(result, "42");
+
+        let result = run_js("const f = function inner() { return () => inner }; f()() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js("var f = function g() { g = 1; return g }; f() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js("var f = function g() { ++g; return g }; f() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js_err("var f = function g() { 'use strict'; g = 1 }; f()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js("var f = function arguments() { return arguments[0] }; f(42)");
+        assert_eq!(result, "42");
+
+        let result = run_js("var f = function arguments(arguments) { return arguments }; f(42)");
+        assert_eq!(result, "42");
+
+        let result =
+            run_js("var f = function arguments() { let arguments = 42; return arguments }; f()");
+        assert_eq!(result, "42");
+
+        let result = run_js("const f = function inner(inner) { return inner }; f(3)");
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("const C = class Inner { static self() { return Inner } }; C.self() === C");
+        assert_eq!(result, "true");
+
+        let result = run_js_err("(class C extends C {})");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js_err("let C = 1; (class C { [C]() {} })");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js_err("(class C extends (() => C)() {})");
+        assert_eq!(result, "ReferenceError");
+
+        let result = run_js("let f; let C = class X { [(f = () => X, 1)]() {} }; f() === C");
+        assert_eq!(result, "true");
+
+        let result = run_js("const C = class Inner { static value = Inner }; C.value === C");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const Inner = 1; const C = class Inner { get() { return Inner } }; new C().get() === C && Inner === 1",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn function_and_class_names() {
         let out = run_js("var f = function () {};\nf.name;");
         assert_eq!(out, "f");
