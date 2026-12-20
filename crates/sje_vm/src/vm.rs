@@ -3324,13 +3324,17 @@ impl Vm {
                                 && arr.extra_props.is_none()
                             {
                                 let i = idx as usize;
-                                if !arr.frozen {
-                                    if i < arr.elements.len() {
-                                        arr.elements[i] = v;
-                                    } else if arr.length_writable {
-                                        heap.resize_array_elements(aid, i + 1)?;
-                                        heap.get_array_mut(aid).elements[i] = v;
-                                    }
+                                if arr.frozen {
+                                    break InnerExit::Slow((pc - 1) as u32);
+                                }
+                                // An array without `extra_props` is extensible.
+                                if i < arr.elements.len() {
+                                    arr.elements[i] = v;
+                                } else if arr.length_writable {
+                                    heap.resize_array_elements(aid, i + 1)?;
+                                    heap.get_array_mut(aid).elements[i] = v;
+                                } else {
+                                    break InnerExit::Slow((pc - 1) as u32);
                                 }
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
@@ -4420,6 +4424,17 @@ impl Vm {
         }
     }
 
+    /// Finishes an assignment to the property `key` that `[[Set]]` rejected: strict mode
+    /// code throws a `TypeError`, and other code ignores the failure (ECMA-262 PutValue).
+    #[cold]
+    #[inline(never)]
+    fn failed_assignment(&self, heap: &Heap, proto_id: usize, key: PropKey) -> JsResult<()> {
+        if self.prepared.module.functions[proto_id].strict {
+            return Err(heap.failed_assignment_error(key));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn exec_slow_instr(
         &mut self,
@@ -4652,14 +4667,14 @@ impl Vm {
                     let obj = heap.get_object(oid);
                     obj.is_fast_shape().then_some((oid, obj.shape_id))
                 });
-                let res = heap.set_property_ic_invoker(self, target, key_id, v, &mut ic_val);
-                if res.is_ok()
-                    && let Some((oid, from_shape)) = pre_state
-                {
+                if !heap.set_property_ic_invoker(self, target, key_id, v, &mut ic_val)? {
+                    return self.failed_assignment(heap, proto_id, PropKey::Str(key_id));
+                }
+                if let Some((oid, from_shape)) = pre_state {
                     self.prepared.vm_ics[proto_id][ic_idx]
                         .update_write(heap, oid, from_shape, key_id, &ic_val);
                 }
-                res
+                Ok(())
             }
             Instr::GetElem { dst, obj, key } => {
                 let target = self.regs[base + obj as usize];
@@ -4672,7 +4687,13 @@ impl Vm {
                 let target = self.regs[base + obj as usize];
                 let k = self.regs[base + key as usize];
                 let v = self.regs[base + val as usize];
-                heap.set_element_invoker(self, target, k, v)
+                if !heap.set_element_invoker(self, target, k, v)? {
+                    cold_path();
+                    if self.prepared.module.functions[proto_id].strict {
+                        return Err(heap.failed_assignment_error_val(k));
+                    }
+                }
+                Ok(())
             }
             Instr::DefineOwnProp { obj, key, val } => {
                 let target = self.regs[base + obj as usize];
@@ -4762,7 +4783,7 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         frame_idx: usize,
-        _proto_id: usize,
+        proto_id: usize,
         base: usize,
         instr: Instr,
     ) -> JsResult<Option<FrameOutcome>> {
@@ -5283,16 +5304,16 @@ impl Vm {
                     }
                 }
                 if let Some(oid) = found_oid {
-                    heap.set_prop_key_invoker(
+                    if !heap.set_prop_key_invoker(
                         self,
                         JsValue::from_obj_id(oid),
                         PropKey::Str(key_id),
                         val,
-                    )
-                    .map(|()| {
-                        self.regs[base + handled as usize] = JsValue::TRUE;
-                        None
-                    })
+                    )? {
+                        self.failed_assignment(heap, proto_id, PropKey::Str(key_id))?;
+                    }
+                    self.regs[base + handled as usize] = JsValue::TRUE;
+                    Ok(None)
                 } else {
                     self.regs[base + handled as usize] = JsValue::FALSE;
                     Ok(None)

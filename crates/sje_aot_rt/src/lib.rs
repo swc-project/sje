@@ -1168,10 +1168,10 @@ unsafe fn sje_rt_set_prop_slow(
                 obj_ref.is_fast_shape().then_some(obj_ref.shape_id)
             };
             let mut ic = ShapeIc::new();
-            let res = heap
-                .set_property_ic_invoker(vm, target, key, value, &mut ic)
-                .map(|()| JsValue::UNDEFINED);
-            if res.is_ok() {
+            let res = heap.set_property_ic_invoker(vm, target, key, value, &mut ic);
+            let succeeded = matches!(res, Ok(true));
+            let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
+            if succeeded {
                 let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
                     ics[ic_i] = ic;
@@ -1183,11 +1183,29 @@ unsafe fn sje_rt_set_prop_slow(
             (*ctx).refresh_views();
             return (*ctx).finish(res);
         }
-        let res = heap
-            .set_prop_key_invoker(vm, target, PropKey::Str(key), value)
-            .map(|()| JsValue::UNDEFINED);
+        let res = heap.set_prop_key_invoker(vm, target, PropKey::Str(key), value);
+        let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
         (*ctx).refresh_views();
         (*ctx).finish(res)
+    }
+}
+
+/// Finishes a property assignment in the function `proto_id`: a rejected `[[Set]]` throws
+/// a `TypeError` in strict mode code and is ignored otherwise (ECMA-262 PutValue).
+#[inline]
+fn finish_set(
+    heap: &Heap,
+    vm: &Vm,
+    res: JsResult<bool>,
+    proto_id: u32,
+    key: PropKey,
+) -> JsResult<JsValue> {
+    match res {
+        Ok(false) if vm.prepared().module().functions[proto_id as usize].strict => {
+            Err(heap.failed_assignment_error(key))
+        }
+        Ok(_) => Ok(JsValue::UNDEFINED),
+        Err(e) => Err(e),
     }
 }
 
@@ -1229,13 +1247,21 @@ unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, val: u64) -> u64 {
+unsafe extern "C" fn sje_rt_set_elem(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
-        let res = (*ctx)
-            .heap()
-            .set_element_invoker(vm, v(obj), v(key), v(val))
-            .map(|()| JsValue::UNDEFINED);
+        let heap = (*ctx).heap();
+        let res = match heap.set_element_invoker(vm, v(obj), v(key), v(val)) {
+            Ok(false) if strict != 0 => Err(heap.failed_assignment_error_val(v(key))),
+            Ok(_) => Ok(JsValue::UNDEFINED),
+            Err(e) => Err(e),
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

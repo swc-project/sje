@@ -34,6 +34,10 @@ const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
 const FAST_TAIL_MARGIN: usize = 11;
 const FUNC_HEADER_BYTES: usize = 21;
+/// Bit of the function header byte 6 that holds `FunctionProto::has_rest`.
+const HAS_REST_BIT: u8 = 1;
+/// Bit of the function header byte 6 that holds `FunctionProto::strict`.
+const HAS_REST_STRICT_BIT: u8 = 2;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -573,7 +577,10 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     let hdr0 = (f.name_str as u64)
         | ((f.arity as u64) << 32)
-        | (u64::from(f.has_rest) << 48)
+        | (u64::from(
+            if f.has_rest { HAS_REST_BIT } else { 0 }
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+        ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
         | (u64::from(f.is_async) << 8)
@@ -730,11 +737,12 @@ unsafe fn write_function_proto(
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
             length: u16::from_le_bytes([prefix[19], prefix[20]]),
-            has_rest: prefix[6] != 0,
+            has_rest: prefix[6] & HAS_REST_BIT != 0,
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
+            strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -3145,6 +3153,7 @@ mod tests {
             assert_eq!(dec.is_generator, orig.is_generator);
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
+            assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3166,6 +3175,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             uses_arguments: true,
+            strict: true,
             num_regs: 16,
             num_local_cells: 3,
             captured_params: vec![(0, 1), (2, 2)],
@@ -4549,6 +4559,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 4,
             num_local_cells: 0,
             captured_params: Vec::new(),
@@ -4570,6 +4581,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             uses_arguments: true,
+            strict: false,
             num_regs: 0x7788,
             num_local_cells: 0x99aa,
             captured_params: vec![],
@@ -5842,7 +5854,8 @@ mod tests {
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
         bytes.extend_from_slice(&0u32.to_le_bytes()); // name_str
         bytes.extend_from_slice(&1u16.to_le_bytes()); // arity
-        bytes.extend_from_slice(&[0x02, 0x03, 0x7f, 0x80, 0xff]); // 5 non-canonical bool flags
+        // has_rest | strict, then 4 non-canonical bool flags
+        bytes.extend_from_slice(&[HAS_REST_BIT | HAS_REST_STRICT_BIT, 0x03, 0x7f, 0x80, 0xff]);
         bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
         bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
         bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
@@ -5873,6 +5886,7 @@ mod tests {
         );
         let f = &decoded.functions[0];
         assert!(f.has_rest && f.is_arrow && f.is_generator && f.is_async && f.uses_arguments);
+        assert!(f.strict);
         assert_eq!(
             f.upvalues,
             vec![UpvalueDesc {

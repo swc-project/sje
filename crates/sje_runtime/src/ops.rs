@@ -1823,6 +1823,53 @@ impl Heap {
         self.get_object_prop_invoker(invoker, self.protos.object_proto, receiver, pkey, None)
     }
 
+    /// The `TypeError` for a `[[Set]]` of the property `key` that returns `false`, which
+    /// strict mode code (ECMA-262 PutValue) and `Set(O, P, V, true)` throw.
+    #[cold]
+    #[inline(never)]
+    pub fn failed_assignment_error(&self, key: PropKey) -> JsError {
+        let name = match key {
+            PropKey::Str(s) => self.get_str(s).to_owned(),
+            PropKey::Sym(sym) => {
+                let d = self
+                    .get_symbol(sym)
+                    .description
+                    .map(|id| self.get_str(id))
+                    .unwrap_or("");
+                format!("Symbol({d})")
+            }
+        };
+        JsError::type_error(format!("Cannot assign to property '{name}'"))
+    }
+
+    /// [`Self::failed_assignment_error`] for the property key value `key` of a computed
+    /// member assignment. It does not convert an object key again.
+    #[cold]
+    #[inline(never)]
+    pub fn failed_assignment_error_val(&mut self, key: JsValue) -> JsError {
+        if key.is_object_like() {
+            return JsError::type_error("Cannot assign to property");
+        }
+        let pkey = self.to_prop_key(key);
+        self.failed_assignment_error(pkey)
+    }
+
+    /// ECMA-262 `Set(target, pkey, value, true)`: a property write that throws a `TypeError`
+    /// when `[[Set]]` fails.
+    pub fn set_prop_key_or_throw(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<()> {
+        if self.set_prop_key_invoker(invoker, target, pkey, value)? {
+            Ok(())
+        } else {
+            Err(self.failed_assignment_error(pkey))
+        }
+    }
+
     /// Named property write with monomorphic inline cache and accessor setter invocation.
     #[inline]
     pub fn set_property_ic_invoker(
@@ -1832,10 +1879,10 @@ impl Heap {
         key: StrId,
         value: JsValue,
         ic: &mut ShapeIc,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         if let Some(oid) = target.as_obj_id() {
             if self.set_object_prop_ic_fast(oid, value, ic) {
-                return Ok(());
+                return Ok(true);
             }
             return self.set_object_prop_invoker(
                 invoker,
@@ -1857,13 +1904,13 @@ impl Heap {
         key: StrId,
         value: JsValue,
         ic: &mut ShapeIc,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         self.set_property_ic_invoker(&mut NoopInvoker, target, key, value, ic)
     }
 
     /// Named property write without an inline cache.
     #[inline]
-    pub fn set_property(&mut self, target: JsValue, key: StrId, value: JsValue) -> JsResult<()> {
+    pub fn set_property(&mut self, target: JsValue, key: StrId, value: JsValue) -> JsResult<bool> {
         self.set_prop_key_invoker(&mut NoopInvoker, target, PropKey::Str(key), value)
     }
 
@@ -1875,7 +1922,7 @@ impl Heap {
         pkey: PropKey,
         value: JsValue,
         ic: Option<&mut ShapeIc>,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         if let PropKey::Str(key) = pkey {
             let obj = self.get_object(obj_id);
             if obj.is_fast_shape() {
@@ -1886,7 +1933,7 @@ impl Heap {
                         cache.shape_id = shape_id;
                         cache.slot = slot;
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 let first_proto = obj.prototype;
                 let mut cur = first_proto;
@@ -1905,24 +1952,24 @@ impl Heap {
                 {
                     match attrs.kind {
                         PropKind::Accessor { set, .. } => {
-                            if self.is_callable_val(set) {
-                                invoker.invoke(self, set, receiver, &[value])?;
+                            if !self.is_callable_val(set) {
+                                return Ok(false);
                             }
-                            return Ok(());
+                            invoker.invoke(self, set, receiver, &[value])?;
+                            return Ok(true);
                         }
                         PropKind::Data { writable: false } => {
-                            return Ok(());
+                            return Ok(false);
                         }
                         PropKind::Data { writable: true } => {}
                     }
                 }
                 self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
-                return Ok(());
+                return Ok(true);
             }
         }
         if self.is_proxy_obj(obj_id) {
-            self.proxy_set(invoker, obj_id, pkey, value, receiver)?;
-            return Ok(());
+            return self.proxy_set(invoker, obj_id, pkey, value, receiver);
         }
         if let PropKey::Str(key) = pkey
             && matches!(
@@ -1931,37 +1978,36 @@ impl Heap {
             )
             && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
         {
-            return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
+            self.typed_array_set_canonical_index(invoker, obj_id, num, value)?;
+            return Ok(true);
         }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
             match attrs.kind {
                 PropKind::Accessor { set, .. } => {
-                    if self.is_callable_val(set) {
-                        invoker.invoke(self, set, receiver, &[value])?;
+                    if !self.is_callable_val(set) {
+                        return Ok(false);
                     }
-                    return Ok(());
+                    invoker.invoke(self, set, receiver, &[value])?;
+                    return Ok(true);
                 }
                 PropKind::Data { writable: false } => {
                     let _ = owner;
-                    return Ok(());
+                    return Ok(false);
                 }
                 PropKind::Data { writable: true } => {}
             }
         }
-        match pkey {
+        Ok(match pkey {
             PropKey::Str(key) => {
                 if let Some(cache) = ic {
-                    self.set_object_prop_ic(obj_id, key, value, cache);
+                    self.try_set_object_prop_ic(obj_id, key, value, cache)
                 } else {
-                    self.set_object_prop(obj_id, key, value);
+                    self.try_set_object_prop(obj_id, key, value)
                 }
             }
-            PropKey::Sym(sym) => {
-                self.set_object_symbol_prop(obj_id, sym, value);
-            }
-        }
-        Ok(())
+            PropKey::Sym(sym) => self.set_object_symbol_prop(obj_id, sym, value),
+        })
     }
 
     /// Unified property write for string or symbol keys with accessor setter support.
@@ -1971,7 +2017,7 @@ impl Heap {
         target: JsValue,
         pkey: PropKey,
         value: JsValue,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         if let Some(oid) = target.as_obj_id() {
             return self.set_object_prop_invoker(invoker, oid, target, pkey, value, None);
         }
@@ -2001,13 +2047,19 @@ impl Heap {
         if let Some(aid) = target.as_arr_id() {
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
+                    // OrdinarySet rejects a non-writable `length` before it converts the
+                    // value. The conversion can run user code that makes `length`
+                    // non-writable; ArraySetLength then accepts only the current length.
                     let arr = self.get_array(aid);
                     if !arr.length_writable || arr.frozen {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let new_len = self.validate_array_length(invoker, value)?;
-                    let _ = self.set_array_length(aid, new_len);
-                    return Ok(());
+                    let arr = self.get_array(aid);
+                    if !arr.length_writable || arr.frozen {
+                        return Ok(new_len == arr.elements.len());
+                    }
+                    return Ok(self.set_array_length(aid, new_len));
                 }
                 if let Some(idx) =
                     crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
@@ -2017,45 +2069,50 @@ impl Heap {
                     {
                         match attrs.kind {
                             PropKind::Accessor { set, .. } => {
-                                if self.is_callable_val(set) {
-                                    invoker.invoke(self, set, target, &[value])?;
+                                if !self.is_callable_val(set) {
+                                    return Ok(false);
                                 }
-                                return Ok(());
+                                invoker.invoke(self, set, target, &[value])?;
+                                return Ok(true);
                             }
-                            PropKind::Data { writable: false } => return Ok(()),
+                            PropKind::Data { writable: false } => return Ok(false),
                             PropKind::Data { writable: true } => {
                                 if self.get_array(aid).frozen {
-                                    return Ok(());
+                                    return Ok(false);
                                 }
                                 self.force_set_own_raw_value(extra, pkey, value);
                             }
                         }
                     } else if self.get_array(aid).frozen {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let arr = self.get_array_mut(aid);
                     let grew = idx >= arr.elements.len();
+                    if !arr.extensible && (grew || arr.elements[idx].is_empty()) {
+                        return Ok(false);
+                    }
                     if grew {
-                        if !arr.length_writable || !arr.extensible {
-                            return Ok(());
+                        if !arr.length_writable {
+                            return Ok(false);
                         }
                         self.resize_array_elements(aid, idx.saturating_add(1))?;
                     }
                     self.get_array_mut(aid).elements[idx] = value;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             if let Some(extra) = self.get_array(aid).extra_props
                 && let Some(attrs) = self.get_own_prop_attrs(extra, pkey)
                 && let PropKind::Accessor { set, .. } = attrs.kind
             {
-                if self.is_callable_val(set) {
-                    invoker.invoke(self, set, target, &[value])?;
+                if !self.is_callable_val(set) {
+                    return Ok(false);
                 }
-                return Ok(());
+                invoker.invoke(self, set, target, &[value])?;
+                return Ok(true);
             }
             if self.get_array(aid).frozen {
-                return Ok(());
+                return Ok(false);
             }
             let extra = match self.get_array(aid).extra_props {
                 Some(id) => id,
@@ -2073,21 +2130,23 @@ impl Heap {
                 && self.is_builtin_closure_prototype(fid, key)
             {
                 if !self.get_closure(fid).prototype_writable {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if let Some(proto_id) = value.as_obj_id() {
                     self.get_closure_mut(fid).prototype = Some(proto_id);
                 }
-                return Ok(());
+                return Ok(true);
             }
             if let PropKey::Str(key) = pkey
                 && self.is_builtin_fn_prop(target, key)
             {
-                return Ok(());
+                return Ok(false);
             }
             let extra = self.get_closure(fid).extra_props;
-            if self.set_inherited_function_prop(invoker, extra, target, pkey, value)? {
-                return Ok(());
+            if let Some(done) =
+                self.set_inherited_function_prop(invoker, extra, target, pkey, value)?
+            {
+                return Ok(done);
             }
             let extra = match self.get_closure(fid).extra_props {
                 Some(id) => id,
@@ -2140,11 +2199,13 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && self.is_builtin_fn_prop(target, key)
             {
-                return Ok(());
+                return Ok(false);
             }
             let extra = self.native_fn(nid).extra_props;
-            if self.set_inherited_function_prop(invoker, extra, target, pkey, value)? {
-                return Ok(());
+            if let Some(done) =
+                self.set_inherited_function_prop(invoker, extra, target, pkey, value)?
+            {
+                return Ok(done);
             }
             let extra = match self.native_fn(nid).extra_props {
                 Some(id) => id,
@@ -2157,7 +2218,31 @@ impl Heap {
             return self.set_object_prop_invoker(invoker, extra, target, pkey, value, None);
         }
 
-        Ok(())
+        // A primitive base: OrdinarySet on its prototype with the primitive as the
+        // receiver. Only an inherited setter can handle the write, because a primitive
+        // cannot get own properties.
+        let proto = if let Some(sid) = target.as_str_id() {
+            if let PropKey::Str(key) = pkey
+                && (key == self.well_known.length
+                    || crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
+                        .is_some_and(|idx| idx < self.get_string(sid).utf16_len()))
+            {
+                // The `length` and index properties of a string are not writable.
+                return Ok(false);
+            }
+            self.protos.string_proto
+        } else if target.is_number() {
+            self.protos.number_proto
+        } else if target.is_bool() {
+            self.protos.boolean_proto
+        } else if target.is_bigint() {
+            self.protos.bigint_proto
+        } else if target.is_symbol() {
+            self.protos.symbol_proto
+        } else {
+            return Ok(false);
+        };
+        self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
     }
 
     /// Applies an inherited setter or non-writable data property for a write of `pkey`
@@ -2165,7 +2250,8 @@ impl Heap {
     /// in `extra`. The prototype of a function is `Function.prototype`, but `extra`
     /// inherits from `Object.prototype`, so `Function.prototype` is checked here.
     /// For example, after `delete f.name`, `f.name = "x"` must respect the
-    /// non-writable `Function.prototype.name`. Returns `true` when the write is done.
+    /// non-writable `Function.prototype.name`. Returns the result of the write when it is
+    /// done here, and `None` when the caller must write an own property.
     fn set_inherited_function_prop(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -2173,9 +2259,9 @@ impl Heap {
         receiver: JsValue,
         pkey: PropKey,
         value: JsValue,
-    ) -> JsResult<bool> {
+    ) -> JsResult<Option<bool>> {
         if extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some()) {
-            return Ok(false);
+            return Ok(None);
         }
         let function_proto = self.protos.function_proto;
         let mut cur = Some(function_proto);
@@ -2189,20 +2275,21 @@ impl Heap {
             cur = proto.prototype;
         }
         if !may_intercept {
-            return Ok(false);
+            return Ok(None);
         }
         let Some((_, attrs, _)) = self.lookup_prop_in_chain(function_proto, pkey) else {
-            return Ok(false);
+            return Ok(None);
         };
         match attrs.kind {
             PropKind::Accessor { set, .. } => {
-                if self.is_callable_val(set) {
-                    invoker.invoke(self, set, receiver, &[value])?;
+                if !self.is_callable_val(set) {
+                    return Ok(Some(false));
                 }
-                Ok(true)
+                invoker.invoke(self, set, receiver, &[value])?;
+                Ok(Some(true))
             }
-            PropKind::Data { writable: false } => Ok(true),
-            PropKind::Data { writable: true } => Ok(false),
+            PropKind::Data { writable: false } => Ok(Some(false)),
+            PropKind::Data { writable: true } => Ok(None),
         }
     }
 
@@ -2274,7 +2361,7 @@ impl Heap {
         target: JsValue,
         key: JsValue,
         value: JsValue,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         if let Some(aid) = target.as_arr_id()
             && let Some(idx) = key.as_i32()
             && idx >= 0
@@ -2283,15 +2370,18 @@ impl Heap {
             let i = idx as usize;
             let arr = self.get_array_mut(aid);
             if arr.frozen {
-                return Ok(());
+                return Ok(false);
             }
+            // An array without `extra_props` is extensible.
             if i < arr.elements.len() {
                 arr.elements[i] = value;
             } else if arr.length_writable {
                 self.resize_array_elements(aid, i + 1)?;
                 self.get_array_mut(aid).elements[i] = value;
+            } else {
+                return Ok(false);
             }
-            return Ok(());
+            return Ok(true);
         }
         if let Some(oid) = target.as_obj_id()
             && let Some(idx) = key.as_i32()
@@ -2301,7 +2391,8 @@ impl Heap {
                 Some(crate::exotic::ExoticObject::TypedArray(_))
             )
         {
-            return self.typed_array_set_elem(invoker, oid, idx as usize, value);
+            self.typed_array_set_elem(invoker, oid, idx as usize, value)?;
+            return Ok(true);
         }
         let pkey = self.to_prop_key(key);
         self.set_prop_key_invoker(invoker, target, pkey, value)
@@ -2309,7 +2400,7 @@ impl Heap {
 
     /// Indexed / computed property write (`target[key] = value`).
     #[inline]
-    pub fn set_element(&mut self, target: JsValue, key: JsValue, value: JsValue) -> JsResult<()> {
+    pub fn set_element(&mut self, target: JsValue, key: JsValue, value: JsValue) -> JsResult<bool> {
         self.set_element_invoker(&mut NoopInvoker, target, key, value)
     }
 

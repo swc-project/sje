@@ -104,7 +104,7 @@ fn install_math(heap: &mut Heap) {
     ];
     for (name, val) in consts {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, JsValue::from_f64(val));
+        heap.define_constant_prop(obj, key, JsValue::from_f64(val));
     }
 
     heap.install_methods(
@@ -163,7 +163,7 @@ fn install_number(heap: &mut Heap) {
     ];
     for (name, val) in consts {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, val);
+        heap.define_constant_prop(obj, key, val);
     }
     heap.install_methods(
         obj,
@@ -939,7 +939,7 @@ fn install_symbol(heap: &mut Heap) {
     ];
     for (name, sym) in well_known_entries {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, JsValue::from_sym_id(sym));
+        heap.define_constant_prop(obj, key, JsValue::from_sym_id(sym));
     }
     install_method_on_obj(heap, obj, "for", 1, symbol_for);
     install_method_on_obj(heap, obj, "keyFor", 1, symbol_key_for);
@@ -3497,7 +3497,7 @@ fn object_assign(
             let keys = heap.object_own_keys_mut(src_oid);
             for k in keys {
                 let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
-                heap.set_prop_key_invoker(invoker, target, PropKey::Str(k), v)?;
+                heap.set_prop_key_or_throw(invoker, target, PropKey::Str(k), v)?;
             }
             let syms = heap.object_own_symbols(src_oid);
             for s in syms {
@@ -3506,7 +3506,7 @@ fn object_assign(
                     .is_some_and(|a| a.enumerable);
                 if is_enum {
                     let v = heap.get_prop_key_invoker(invoker, src, PropKey::Sym(s))?;
-                    heap.set_prop_key_invoker(invoker, target, PropKey::Sym(s), v)?;
+                    heap.set_prop_key_or_throw(invoker, target, PropKey::Sym(s), v)?;
                 }
             }
         }
