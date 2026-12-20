@@ -1264,7 +1264,14 @@ pub struct JsClosure {
     /// State of the `length` own property.
     pub length_slot: FnNameSlot,
     pub arity: u16,
+    /// The `[[Prototype]]` of objects that `new` creates with this closure, or `None`
+    /// until the `prototype` object is lazily allocated.
     pub prototype: Option<ObjId>,
+    /// Value of the `prototype` own property when it is not an ordinary object, for
+    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
+    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
+    /// GetPrototypeFromConstructor).
+    pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
@@ -5480,6 +5487,29 @@ impl Heap {
         self.init_closure_prototype(func_id)
     }
 
+    /// Returns the value of the `prototype` own property of a JS closure.
+    pub(crate) fn closure_prototype_value(&mut self, func_id: FuncId) -> JsValue {
+        if let Some(value) = self.get_closure(func_id).prototype_value {
+            return value;
+        }
+        JsValue::from_obj_id(self.closure_prototype(func_id))
+    }
+
+    /// Stores `value` in the `prototype` own property of a JS closure.
+    pub(crate) fn set_closure_prototype_value(&mut self, func_id: FuncId, value: JsValue) {
+        let object_proto = self.protos.object_proto;
+        let closure = self.get_closure_mut(func_id);
+        if let Some(proto) = value.as_obj_id() {
+            closure.prototype = Some(proto);
+            closure.prototype_value = None;
+        } else {
+            // Objects can only inherit from ordinary objects, so `new` uses
+            // `%Object.prototype%` for any other value.
+            closure.prototype = Some(object_proto);
+            closure.prototype_value = Some(value);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
@@ -5871,6 +5901,9 @@ impl Heap {
                         marked.strs.insert(cl.name.0);
                         if let Some(proto) = cl.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
+                        }
+                        if let Some(proto) = cl.prototype_value {
+                            worklist.push(proto);
                         }
                         if let Some(bt) = cl.bound_this {
                             worklist.push(bt);

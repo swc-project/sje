@@ -295,6 +295,7 @@ mod tests {
             length_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this: None,
             is_arrow: false,

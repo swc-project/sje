@@ -1811,8 +1811,7 @@ impl Heap {
 
         if let Some(fid) = target.as_func_id() {
             if self.is_builtin_closure_prototype(fid, key) {
-                let proto = self.closure_prototype(fid);
-                return Ok(JsValue::from_obj_id(proto));
+                return Ok(self.closure_prototype_value(fid));
             }
             if self.is_builtin_fn_prop(target, key) {
                 return Ok(self.builtin_fn_prop_value(target, key));
@@ -2241,9 +2240,7 @@ impl Heap {
                 if !self.get_closure(fid).prototype_writable {
                     return Ok(false);
                 }
-                if let Some(proto_id) = value.as_obj_id() {
-                    self.get_closure_mut(fid).prototype = Some(proto_id);
-                }
+                self.set_closure_prototype_value(fid, value);
                 return Ok(true);
             }
             if let PropKey::Str(key) = pkey
@@ -3080,7 +3077,17 @@ impl Heap {
             rhs = bf.target;
         }
         let target_proto = if let Some(fid) = rhs.as_func_id() {
-            Some(self.closure_prototype(fid))
+            match self.get_closure(fid).prototype_value {
+                // OrdinaryHasInstance requires an object `prototype`.
+                Some(value) if !value.is_object_like() => {
+                    return Err(JsError::type_error(
+                        "Function has non-object prototype in instanceof check",
+                    ));
+                }
+                // No object can inherit from a `prototype` that is not an ordinary object.
+                Some(_) => return Ok(false),
+                None => Some(self.closure_prototype(fid)),
+            }
         } else {
             let p = self.get_property(rhs, self.well_known.prototype)?;
             p.as_obj_id()

@@ -782,6 +782,27 @@ mod tests {
             "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
         );
         assert_eq!(out, "2,length|name|prototype");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = 1; [F.prototype, Object.getOwnPropertyDescriptor(F, 'prototype').value].join(',');",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = 's'; Object.getPrototypeOf(new F()) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function F() {}\nObject.defineProperty(F, 'prototype', { value: null }); [F.prototype === null, Object.getPrototypeOf(new F()) === Object.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js("function F() {}\nF.prototype = 1; F.prototype = { a: 2 }; new F().a;");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("function F() {}\nF.prototype = 1; ({}) instanceof F;");
+        assert_eq!(out, "TypeError");
     }
 
     #[test]
@@ -8943,6 +8964,7 @@ mod tests {
                 length_slot: FnNameSlot::Builtin,
                 arity: 0,
                 prototype: None,
+                prototype_value: None,
                 prototype_writable: true,
                 bound_this: None,
                 is_arrow: false,

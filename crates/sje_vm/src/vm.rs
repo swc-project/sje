@@ -4784,6 +4784,7 @@ impl Vm {
                     length_slot: FnNameSlot::Builtin,
                     arity: child.length,
                     prototype: None,
+                    prototype_value: None,
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
