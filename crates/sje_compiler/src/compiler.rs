@@ -2682,8 +2682,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// `fn_idx` to a nested arrow function that is being compiled.
     ///
     /// The arrow function is created at the current position of the code of `fn_idx`, so
-    /// the cell is filled there. Each arrow function that captures the cell fills it again
-    /// at its own position, because an earlier one might not run.
+    /// the cell is filled there when it is still empty (`undefined`). Each arrow function
+    /// that captures the cell checks it at its own position, because an earlier one might
+    /// not run. A filled cell keeps its value, which an arrow function can reassign.
     fn arrow_arguments_storage(&mut self, fn_idx: usize) -> VarStorage {
         let fb = &mut self.fn_stack[fn_idx];
         let slot = match fb.arrow_arguments_cell {
@@ -2698,8 +2699,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         fb.uses_arguments = true;
         let save = fb.next_reg;
         let tmp = fb.alloc_reg();
+        fb.emit(Instr::GetLocalCell { dst: tmp, slot });
+        let filled = fb.emit(Instr::JumpIfNotNullish {
+            val: tmp,
+            target: 0,
+        });
         fb.emit(Instr::LoadArguments { dst: tmp });
         fb.emit(Instr::SetLocalCell { slot, src: tmp });
+        let after = fb.current_pc();
+        fb.patch_jump(filled, after);
         fb.next_reg = save;
         VarStorage::LocalCell(slot)
     }

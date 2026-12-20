@@ -9436,6 +9436,16 @@ mod tests {
 
         let out = run_js("(() => { arguments = 4; })();\narguments;");
         assert_eq!(out, "4");
+
+        let out = run_js(
+            "function f() { (() => { arguments = 5; })(); return (() => arguments)(); }\nf(1);",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "function f() { let n = 0; for (let i = 0; i < 3; i++) n += (() => arguments[i])(); return n; }\nf(1, 2, 3);",
+        );
+        assert_eq!(out, "6");
     }
 
     #[test]
