@@ -1368,6 +1368,21 @@ mod tests {
     }
 
     #[test]
+    fn decimal_number_strings() {
+        assert_eq!(run_js("Number('\\uFEFF1\\u3000')"), "1");
+
+        assert_eq!(run_js("Number('\\u{85}1')"), "NaN");
+
+        assert_eq!(run_js("Number('inf')"), "NaN");
+
+        assert_eq!(run_js("Number('-infinity')"), "NaN");
+
+        assert_eq!(run_js("Number('nan')"), "NaN");
+
+        assert_eq!(run_js("Number(' +.5e1 ')"), "5");
+    }
+
+    #[test]
     fn bigint_symbols_and_property_descriptors() {
         assert_eq!(
             run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),

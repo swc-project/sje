@@ -3168,7 +3168,7 @@ impl Heap {
 
 /// Parses a trimmed JavaScript numeric string per ECMA-262 `StringNumericLiteral`.
 pub fn parse_js_number_str(raw: &str) -> f64 {
-    let s = raw.trim();
+    let s = raw.trim_matches(crate::string_proto::is_js_whitespace);
     if s.is_empty() {
         return 0.0;
     }
@@ -3182,7 +3182,15 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
         [b'0', b'x' | b'X', ..] => 16,
         [b'0', b'b' | b'B', ..] => 2,
         [b'0', b'o' | b'O', ..] => 8,
-        _ => return s.parse::<f64>().unwrap_or(f64::NAN),
+        _ => {
+            // `str::parse` also accepts `inf`, `infinity`, and `nan`, which are not
+            // a `StrDecimalLiteral`.
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                return f64::NAN;
+            }
+            return s.parse::<f64>().unwrap_or(f64::NAN);
+        }
     };
     let digits = &s[2..];
     if !digits.chars().all(|c| c.is_digit(radix)) {
