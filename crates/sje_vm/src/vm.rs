@@ -6384,6 +6384,9 @@ impl JsInvoker for Vm {
                     Some(oid) == heap.shared_array_buffer_ctor,
                 );
             }
+            if new_target != target && Some(oid) == heap.data_view_ctor {
+                return heap.construct_data_view(self, args, Some(new_target));
+            }
             if Some(oid) == heap.iterator_ctor {
                 // `Iterator` is abstract: only a subclass `new.target` can construct it.
                 if new_target == target {

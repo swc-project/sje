@@ -3936,10 +3936,10 @@ mod tests {
         );
         assert_eq!(out, "TypeError");
 
-        let out = run_js(
-            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); a.subarray(0).length;",
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); a.subarray(0)",
         );
-        assert_eq!(out, "0");
+        assert_eq!(out, "TypeError");
 
         assert_eq!(run_js("new Uint8Array(0).slice().length"), "0");
 
@@ -4335,6 +4335,11 @@ mod tests {
         let out = run_js("let k = ''; for (const p in new Int8Array(1)) k += p + ';'; k");
         assert_eq!(out, "0;");
 
+        let out = run_typed_array_intrinsic(
+            "[TAP.toString === Array.prototype.toString, new Uint8Array([1, 2]).toString()].join('|')",
+        );
+        assert_eq!(out, "true|1,2");
+
         assert_eq!(run_js("new Uint8Array([1, 2]).toLocaleString()"), "1,2");
 
         assert_eq!(
@@ -4357,6 +4362,334 @@ mod tests {
         );
 
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
+    }
+
+    /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3, 4]` and `detach` to an
+    /// object whose `valueOf` and `toString` detach the buffer of `a` and return `v`.
+    fn run_typed_array_coercion(v: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const a = new Uint8Array([1, 2, 3, 4]); const detach = {{ valueOf() {{ a.buffer.transfer(); return {v}; }}, toString() {{ a.buffer.transfer(); return {v}; }} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_argument_coercion_order() {
+        assert_eq!(
+            run_typed_array_coercion("0", "a.indexOf(undefined, detach)"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "a.lastIndexOf(undefined, detach)"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "a.includes(undefined, detach)"),
+            "true"
+        );
+
+        assert_eq!(run_typed_array_coercion("','", "a.join(detach)"), ",,,");
+
+        assert_eq!(
+            run_typed_array_coercion(
+                "0",
+                "try { a.copyWithin(detach, 1); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "try { a.with(0, detach); } catch (e) { e.name; }"),
+            "RangeError"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array(0).indexOf(0, { valueOf() { throw 1; } })"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array(0).includes(0, { valueOf() { throw 1; } })"),
+            "false"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array([1, 2, 3]).with(undefined, 9).join()"),
+            "9,2,3"
+        );
+
+        assert_eq!(
+            run_js(
+                "let i = 0; const r = new Uint8Array([1, 2]).with({ valueOf() { i = 1; return 1; } }, { valueOf() { return i + 6; } }); r.join()"
+            ),
+            "1,7"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array([1, 2, 3, 4, 5]).copyWithin(1, 0, 3).join()"),
+            "1,1,2,3,5"
+        );
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const a = new Uint8Array(b); a.copyWithin(0, { valueOf() { b.resize(2); return 4; } }).length",
+        );
+        assert_eq!(out, "2");
+
+        assert_eq!(
+            run_js(
+                "const f = new Float64Array([NaN, 0]); new Uint8Array(f.buffer)[0] = 1; const b = new Uint8Array(f.copyWithin(1, 0).buffer); b[8]"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn binary_data_constructors_require_new() {
+        assert_eq!(run_js_err("Uint8Array(1)"), "TypeError");
+
+        assert_eq!(run_js_err("BigInt64Array()"), "TypeError");
+
+        assert_eq!(run_js_err("ArrayBuffer(1)"), "TypeError");
+
+        assert_eq!(run_js_err("SharedArrayBuffer(1)"), "TypeError");
+
+        assert_eq!(run_js_err("DataView(new ArrayBuffer(1))"), "TypeError");
+
+        let out = run_js(
+            "[Float32Array.name, Float32Array.length, Object.getPrototypeOf(Float32Array) === Object.getPrototypeOf(Int8Array), new Float32Array(2).length].join()",
+        );
+        assert_eq!(out, "Float32Array,3,true,2");
+
+        let out = run_js(
+            "function F() {} F.prototype = Object.create(Int16Array.prototype); const a = Reflect.construct(Int16Array, [3], F); [Object.getPrototypeOf(a) === F.prototype, a.length].join()",
+        );
+        assert_eq!(out, "true,3");
+
+        let out = run_js("Int8Array.from.call(Int16Array, [300]).join()");
+        assert_eq!(out, "300");
+    }
+
+    /// Runs `expr` with `b` bound to an 8-byte `ArrayBuffer` whose `constructor` has
+    /// `species` as its `Symbol.species`.
+    fn run_array_buffer_species(species: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const b = new ArrayBuffer(8); b.constructor = {{ [Symbol.species]: {species} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn array_buffer_transfer_length() {
+        let out = run_js(
+            "const p = ArrayBuffer.prototype; [p.transfer.length, p.transferToFixedLength.length].join()",
+        );
+        assert_eq!(out, "0,0");
+    }
+
+    #[test]
+    fn array_buffer_slice_species() {
+        let out = run_array_buffer_species(
+            "function (n) { return new ArrayBuffer(n + 2); }",
+            "b.slice(2, 6).byteLength",
+        );
+        assert_eq!(out, "6");
+
+        let out = run_array_buffer_species(
+            "function () { return b; }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species(
+            "function () { return new ArrayBuffer(2); }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species(
+            "function () { return {}; }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species("Object", "try { b.slice(); } catch (e) { e.name; }");
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_js_err("ArrayBuffer.prototype.slice.call(new SharedArrayBuffer(1))"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("SharedArrayBuffer.prototype.slice.call(new ArrayBuffer(1))"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("new SharedArrayBuffer(4).slice(1) instanceof SharedArrayBuffer"),
+            "true"
+        );
+    }
+
+    /// Runs `expr` and returns the name of the error it throws, or `none`.
+    fn run_error_name(expr: &str) -> String {
+        run_js(&format!(
+            "try {{ {expr}; 'none'; }} catch (e) {{ e.name; }}"
+        ))
+    }
+
+    #[test]
+    fn data_view_constructor_order() {
+        let out = run_error_name(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); new DataView(b, 0, { valueOf() { b.resize(8); return 8; } })",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "let n = 0; const b = new ArrayBuffer(4); b.transfer(); try { new DataView(b, { valueOf() { n++; return 0; } }); } catch (e) { [e.name, n].join(); }",
+        );
+        assert_eq!(out, "TypeError,1");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8); const nt = function () {}.bind(); Object.defineProperty(nt, 'prototype', { get() { b.transfer(); return DataView.prototype; } }); Reflect.construct(DataView, [b, 0], nt)",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(4, { maxByteLength: 4 }); const nt = function () {}.bind(); Object.defineProperty(nt, 'prototype', { get() { b.resize(2); return DataView.prototype; } }); Reflect.construct(DataView, [b, 1, 2], nt)",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "function F() {} F.prototype = Object.create(DataView.prototype); const d = Reflect.construct(DataView, [new ArrayBuffer(4), 1], F); [Object.getPrototypeOf(d) === F.prototype, d.byteLength].join()",
+        );
+        assert_eq!(out, "true,3");
+    }
+
+    #[test]
+    fn atomics_argument_validation() {
+        let poison = "{ valueOf() { throw new Error('coerced'); } }";
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.wait(new Float64Array(new SharedArrayBuffer(8)), {poison}, 0, 0)"
+            )),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.notify(new Int16Array(new SharedArrayBuffer(8)), {poison})"
+            )),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!("Atomics.wait(new Int32Array(4), {poison}, 0, 0)")),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.waitAsync(new Int32Array(4), {poison}, 0, 0)"
+            )),
+            "TypeError"
+        );
+
+        let out = run_js(
+            "const a = new Int32Array(1); [Atomics.store(a, 0, NaN), Object.is(Atomics.store(a, 0, -0), 0), Atomics.store(a, 0, 3.7)].join()",
+        );
+        assert_eq!(out, "0,true,3");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); Atomics.store(new Int32Array(b, 4, 1), 0, { valueOf() { b.resize(4); return 1; } })",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); Atomics.load(new Int32Array(b), { valueOf() { b.resize(4); return 1; } })",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn typed_array_compare_fn() {
+        assert_eq!(run_js_err("new Uint8Array(0).toSorted(null)"), "TypeError");
+
+        assert_eq!(
+            run_js("new Uint8Array([2, 1]).sort(undefined).join()"),
+            "1,2"
+        );
+
+        let out = run_js(
+            "let n = 0; const r = new Uint8Array([1, 2]).sort(() => ({ valueOf() { n++; return 1; } })); [r.join(), n].join('|')",
+        );
+        assert_eq!(out, "2,1|1");
+
+        let out = run_error_name(
+            "new Uint8Array([1, 2]).sort(() => ({ valueOf() { throw new RangeError(); } }))",
+        );
+        assert_eq!(out, "RangeError");
+    }
+
+    /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3]` whose `constructor` has
+    /// `species` as its `Symbol.species`.
+    fn run_typed_array_species(species: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const a = new Uint8Array([1, 2, 3]); a.constructor = {{ [Symbol.species]: {species} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_species_create() {
+        let out = run_typed_array_species(
+            "Int16Array",
+            "const r = a.map(x => x * 200); [r instanceof Int16Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|200,400,600");
+
+        let out = run_typed_array_species(
+            "Int16Array",
+            "const r = a.filter(x => x > 1); [r instanceof Int16Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|2,3");
+
+        let out = run_typed_array_species(
+            "Float64Array",
+            "const r = a.slice(1); [r instanceof Float64Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|2,3");
+
+        let out = run_typed_array_species(
+            "function (b, o, n) { return new Uint8Array(b, o, n); }",
+            "const r = a.subarray(1, 2); [r.buffer === a.buffer, r.byteOffset, r.length, r[0]].join()",
+        );
+        assert_eq!(out, "true,1,1,2");
+
+        let out = run_js(
+            "const a = new Uint8Array([10, 20, 30, 40, 50, 60]); a.constructor = { [Symbol.species]: function () { return new Uint8Array(a.buffer, 2); } }; a.slice(1, 4).join()",
+        );
+        assert_eq!(out, "20,20,20,60");
+
+        assert_eq!(
+            run_typed_array_species(
+                "BigInt64Array",
+                "try { a.map(x => x); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_species(
+                "function () { return new Uint8Array(1); }",
+                "try { a.slice(); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_species("Uint8Array", "try { a.map(1); } catch (e) { e.name; }"),
+            "TypeError"
+        );
     }
 
     #[test]
