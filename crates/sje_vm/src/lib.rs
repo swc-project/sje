@@ -2339,6 +2339,47 @@ mod tests {
     }
 
     #[test]
+    fn super_method_call_forms() {
+        let out = run_js(
+            "const o = { __proto__: { f(...a) { return a.length + this.k; } }, k: 10, m(...a) { return super.f(...a); } };\no.m(1, 2);",
+        );
+        assert_eq!(out, "12");
+
+        let out = run_js(
+            "const o = { __proto__: { f(a, b) { return a + b; } }, m(r) { return super['f'](1, ...r); } };\no.m([2]);",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "const o = { __proto__: { f() { return this.k; } }, k: 4, m() { return super.f?.(); } };\no.m();",
+        );
+        assert_eq!(out, "4");
+
+        let out = run_js("const o = { m() { return String(super.g?.()); } };\no.m();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 'xy' }, m() { return super.a?.length; } };\no.m();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "const o = { __proto__: { t(s, x) { return s[0] + x + this.k; } }, k: 'k', m() { return super.t`a${1}`; } };\no.m();",
+        );
+        assert_eq!(out, "a1k");
+
+        let out = run_js(
+            "class A {}\nclass B extends A { constructor() { super()?.x; } }\nnew B() instanceof A;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class C { #p(...a) { return a.length; } m(a) { return this.#p(...a); } }\nnew C().m([1, 2, 3]);",
+        );
+        assert_eq!(out, "3");
+    }
+
+    #[test]
     fn super_property_assignment() {
         let out = run_js(
             "const p = { set x(v) { this.y = v * 2; } };\nconst o = { __proto__: p, m() { super.x = 2; super.z = 3; return [this.y, this.z, p.z].join(); } };\no.m();",

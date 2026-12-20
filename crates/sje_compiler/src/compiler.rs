@@ -8933,6 +8933,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ParenthesizedExpression(p) => {
                 self.compile_chain_step(p.expression(self.ast), dst, short_jumps)
             }
+            // A super property cannot be optional, so it starts a chain like any other operand.
+            ExprData::MemberExpression(mem) if self.is_super_member(mem) => {
+                self.compile_member_get(mem, dst)
+            }
             ExprData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
                 let obj_reg = self.cur_mut().alloc_reg();
@@ -8971,6 +8975,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
+            // `super(...)` cannot be optional either.
+            ExprData::CallExpression(call)
+                if matches!(
+                    self.ast.expr_data(call.callee(self.ast)),
+                    ExprData::Super(_)
+                ) =>
+            {
+                self.compile_call(call, dst)
+            }
             ExprData::CallExpression(call) => {
                 let callee = call.callee(self.ast);
                 if self.is_fast()
@@ -8982,7 +8995,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let save = self.cur().next_reg;
                 let this_reg = self.cur_mut().alloc_reg();
                 let callee_reg = self.cur_mut().alloc_reg();
-                if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
+                if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee)
+                    && self.is_super_member(mem)
+                {
+                    self.compile_member_callee(mem, this_reg, callee_reg)?;
+                } else if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
                     self.compile_chain_step(mem.object(self.ast), this_reg, short_jumps)?;
                     if mem.optional(self.ast) {
                         let jp = self.cur_mut().emit(Instr::JumpIfNullish {
@@ -9104,27 +9121,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let callee_reg = self.cur_mut().alloc_reg();
 
         if let ExprData::MemberExpression(mem) = self.ast.expr_data(tag_expr) {
-            self.compile_expr_into(mem.object(self.ast), this_reg)?;
-            if !mem.computed(self.ast)
-                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-            {
-                let key_id = self.intern_cow(kname);
-                let ic = self.cur_mut().alloc_ic();
-                self.cur_mut().emit(Instr::GetProp {
-                    dst: callee_reg,
-                    obj: this_reg,
-                    key: key_id,
-                    ic,
-                });
-            } else {
-                let kreg = self.cur_mut().alloc_reg();
-                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                self.cur_mut().emit(Instr::GetElem {
-                    dst: callee_reg,
-                    obj: this_reg,
-                    key: kreg,
-                });
-            }
+            self.compile_member_callee(mem, this_reg, callee_reg)?;
         } else {
             self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
             self.compile_expr_into(tag_expr, callee_reg)?;
@@ -9164,6 +9161,62 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             argc,
         });
         self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    /// Evaluates the object of the method callee `mem` into `this_reg` and the method into
+    /// `callee_reg`. A super property (`super.m`, `super[k]`) uses the current `this` value.
+    fn compile_member_callee(
+        &mut self,
+        mem: MemberExpression<B>,
+        this_reg: u16,
+        callee_reg: u16,
+    ) -> CompileResult {
+        if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
+            self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+            if !mem.computed(self.ast)
+                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
+            {
+                let key_id = self.intern_cow(kname);
+                self.cur_mut().emit(Instr::GetSuperProp {
+                    dst: callee_reg,
+                    key: key_id,
+                });
+            } else {
+                let kreg = self.cur_mut().alloc_reg();
+                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
+                self.cur_mut().emit(Instr::GetSuperElem {
+                    dst: callee_reg,
+                    key: kreg,
+                });
+            }
+        } else {
+            self.compile_expr_into(mem.object(self.ast), this_reg)?;
+            if !mem.computed(self.ast)
+                && let Some(pname) = self.private_key_name(mem.property(self.ast))
+            {
+                self.emit_get_private(callee_reg, this_reg, pname)?;
+            } else if !mem.computed(self.ast)
+                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
+            {
+                let key_id = self.intern_cow(kname);
+                let ic = self.cur_mut().alloc_ic();
+                self.cur_mut().emit(Instr::GetProp {
+                    dst: callee_reg,
+                    obj: this_reg,
+                    key: key_id,
+                    ic,
+                });
+            } else {
+                let kreg = self.cur_mut().alloc_reg();
+                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
+                self.cur_mut().emit(Instr::GetElem {
+                    dst: callee_reg,
+                    obj: this_reg,
+                    key: kreg,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -9243,27 +9296,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let this_reg = self.cur_mut().alloc_reg();
             let callee_reg = self.cur_mut().alloc_reg();
             if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
-                self.compile_expr_into(mem.object(self.ast), this_reg)?;
-                if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: key_id,
-                        ic,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetElem {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: kreg,
-                    });
-                }
+                self.compile_member_callee(mem, this_reg, callee_reg)?;
             } else {
                 self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
                 self.compile_expr_into(callee, callee_reg)?;
@@ -9391,51 +9424,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let save = self.cur().next_reg;
             let this_reg = self.cur_mut().alloc_reg();
             let callee_reg = self.cur_mut().alloc_reg();
-            if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
-                self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
-                if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    self.cur_mut().emit(Instr::GetSuperProp {
-                        dst: callee_reg,
-                        key: key_id,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetSuperElem {
-                        dst: callee_reg,
-                        key: kreg,
-                    });
-                }
-            } else {
-                self.compile_expr_into(mem.object(self.ast), this_reg)?;
-                if !mem.computed(self.ast)
-                    && let Some(pname) = self.private_key_name(mem.property(self.ast))
-                {
-                    self.emit_get_private(callee_reg, this_reg, pname)?;
-                } else if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: key_id,
-                        ic,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetElem {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: kreg,
-                    });
-                }
-            }
+            self.compile_member_callee(mem, this_reg, callee_reg)?;
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
             for (i, id) in args.iter().enumerate() {
