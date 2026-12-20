@@ -4911,7 +4911,11 @@ impl Vm {
                         .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
                         .collect()
                 } else {
-                    Vec::new()
+                    heap.extra_props_enumerable_keys(target)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(JsValue::from_str_id)
+                        .collect()
                 };
                 let aid = heap.alloc_array(keys);
                 self.regs[base + dst as usize] = JsValue::from_arr_id(aid);

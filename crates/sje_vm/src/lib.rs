@@ -677,6 +677,31 @@ mod tests {
     }
 
     #[test]
+    fn enumerable_own_keys_of_functions_and_collections() {
+        let out = run_js("function f() {} f.x = 1; Object.keys(f).join();");
+        assert_eq!(out, "x");
+
+        let out = run_js("class C { static a = 1; static get = 2; } Object.keys(C).join();");
+        assert_eq!(out, "a,get");
+
+        let out = run_js(
+            "class C { static a = 1; } JSON.stringify([Object.values(C), Object.entries(C)]);",
+        );
+        assert_eq!(out, "[[1],[[\"a\",1]]]");
+
+        let out = run_js(
+            "function f() {} Object.defineProperty(f, 'h', { value: 1 }); f.v = 2; Object.keys(f).join();",
+        );
+        assert_eq!(out, "v");
+
+        let out = run_js("function f() {} f.x = 1; let s = ''; for (const k in f) s += k; s;");
+        assert_eq!(out, "x");
+
+        let out = run_js("const m = new Map(); m.q = 1; Object.keys(m).join();");
+        assert_eq!(out, "q");
+    }
+
+    #[test]
     fn arrays_objects_strings_and_builtins() {
         assert_eq!(
             run_js(

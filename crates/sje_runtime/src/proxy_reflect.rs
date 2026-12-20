@@ -1307,6 +1307,36 @@ impl Heap {
         Ok(keys)
     }
 
+    /// Returns the enumerable own string keys of a function or of another value
+    /// whose own properties live in an `extra_props` object (`Map`, `Set`, error),
+    /// in `[[OwnPropertyKeys]]` order.
+    ///
+    /// The built-in `length`, `name`, and `prototype` properties are not
+    /// enumerable, so only keys of the `extra_props` object can be enumerable.
+    pub fn extra_props_enumerable_keys(&mut self, target: JsValue) -> JsResult<Vec<StrId>> {
+        let extra = target
+            .as_func_id()
+            .and_then(|fid| self.get_closure(fid).extra_props)
+            .or_else(|| self.aux_extra_props(target));
+        let Some(extra) = extra else {
+            return Ok(Vec::new());
+        };
+        let keys = self.ordinary_own_keys(target)?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| match k {
+                PropKey::Str(s)
+                    if self
+                        .get_own_prop_attrs(extra, k)
+                        .is_some_and(|attrs| attrs.enumerable) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Dispatches `[[GetPrototypeOf]]` through a `Proxy` trap.
     pub fn proxy_get_prototype_of(
         &mut self,
