@@ -42,6 +42,20 @@ pub struct PropertyDescriptor {
     pub configurable: Option<bool>,
 }
 
+/// Fills the missing fields of `desc` with their defaults per ECMA-262
+/// `CompletePropertyDescriptor`.
+fn complete_property_descriptor(desc: &mut PropertyDescriptor) {
+    if desc.get.is_some() || desc.set.is_some() {
+        desc.get.get_or_insert(JsValue::UNDEFINED);
+        desc.set.get_or_insert(JsValue::UNDEFINED);
+    } else {
+        desc.value.get_or_insert(JsValue::UNDEFINED);
+        desc.writable.get_or_insert(false);
+    }
+    desc.enumerable.get_or_insert(false);
+    desc.configurable.get_or_insert(false);
+}
+
 pub(crate) fn parse_canonical_array_index(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1794,19 +1808,110 @@ impl Heap {
         self.push_temp_root(handler);
         self.push_temp_root(k);
         let res = (|| -> JsResult<JsValue> {
-            if let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")? {
-                let res = invoker.invoke(self, trap, handler, &[target, k])?;
-                if !res.is_undefined() && !res.is_object_like() {
+            let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
+            else {
+                return self.get_own_property_descriptor_val(invoker, target, key);
+            };
+            let trap_result = invoker.invoke(self, trap, handler, &[target, k])?;
+            if !trap_result.is_undefined() && !trap_result.is_object_like() {
+                return Err(JsError::type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                ));
+            }
+            self.push_temp_root(trap_result);
+            let target_desc = self.get_own_property_descriptor_val(invoker, target, key)?;
+            self.push_temp_root(target_desc);
+            let target_desc = if target_desc.is_undefined() {
+                None
+            } else {
+                let desc = self.to_property_descriptor(invoker, target_desc)?;
+                self.push_descriptor_roots(desc);
+                Some(desc)
+            };
+            if trap_result.is_undefined() {
+                let Some(target_desc) = target_desc else {
+                    return Ok(JsValue::UNDEFINED);
+                };
+                if target_desc.configurable == Some(false) {
                     return Err(JsError::type_error(
-                        "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
+                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for a non-configurable property",
                     ));
                 }
-                return Ok(res);
+                if !self.is_extensible_val(invoker, target)? {
+                    return Err(JsError::type_error(
+                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for an existing property of a non-extensible target",
+                    ));
+                }
+                return Ok(JsValue::UNDEFINED);
             }
-            self.get_own_property_descriptor_val(invoker, target, key)
+            let extensible = self.is_extensible_val(invoker, target)?;
+            let mut desc = self.to_property_descriptor(invoker, trap_result)?;
+            self.push_descriptor_roots(desc);
+            complete_property_descriptor(&mut desc);
+            if !self.is_compatible_property_descriptor(extensible, desc, target_desc) {
+                return Err(JsError::type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned a descriptor that is incompatible with the target property",
+                ));
+            }
+            if desc.configurable == Some(false) {
+                let Some(target_desc) = target_desc.filter(|d| d.configurable == Some(false))
+                else {
+                    return Err(JsError::type_error(
+                        "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for a configurable or missing property",
+                    ));
+                };
+                if desc.writable == Some(false) && target_desc.writable == Some(true) {
+                    return Err(JsError::type_error(
+                        "'getOwnPropertyDescriptor' on proxy: trap reported a non-writable property for a writable target property",
+                    ));
+                }
+            }
+            Ok(JsValue::from_obj_id(self.alloc_descriptor_obj(desc)))
         })();
         self.truncate_temp_roots(root_mark);
         res
+    }
+
+    /// Pushes the values of `desc` as temporary GC roots.
+    fn push_descriptor_roots(&mut self, desc: PropertyDescriptor) {
+        for v in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            self.push_temp_root(v);
+        }
+    }
+
+    /// Evaluates ECMA-262 `IsCompatiblePropertyDescriptor(extensible, desc,
+    /// current)` for a complete `desc`.
+    fn is_compatible_property_descriptor(
+        &self,
+        extensible: bool,
+        desc: PropertyDescriptor,
+        current: Option<PropertyDescriptor>,
+    ) -> bool {
+        let Some(current) = current else {
+            return extensible;
+        };
+        if current.configurable != Some(false) {
+            return true;
+        }
+        if desc.configurable == Some(true) || desc.enumerable != current.enumerable {
+            return false;
+        }
+        let desc_is_accessor = desc.get.is_some() || desc.set.is_some();
+        let current_is_accessor = current.get.is_some() || current.set.is_some();
+        if desc_is_accessor != current_is_accessor {
+            return false;
+        }
+        let same = |a: Option<JsValue>, b: Option<JsValue>| {
+            self.same_value(
+                a.unwrap_or(JsValue::UNDEFINED),
+                b.unwrap_or(JsValue::UNDEFINED),
+            )
+        };
+        if current_is_accessor {
+            return same(desc.get, current.get) && same(desc.set, current.set);
+        }
+        current.writable != Some(false)
+            || (desc.writable != Some(true) && same(desc.value, current.value))
     }
 
     /// Dispatches `[[DefineOwnProperty]]` through a `Proxy` trap.

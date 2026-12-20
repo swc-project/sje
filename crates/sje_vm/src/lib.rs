@@ -5226,6 +5226,21 @@ mod tests {
         );
         assert_eq!(out, "true,false,true,1");
 
+        let out = run_js(
+            "const r = { value: 1, configurable: true };\nconst d = Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { return r; } }), 'x');\n[d === r, d.writable, d.enumerable].join(',');",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js_err_name(
+            "const t = Object.defineProperty({}, 'y', { value: 1 });\nObject.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor() {} }), 'y');",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { return { value: 1 }; } }), 'z');",
+        );
+        assert_eq!(out, "TypeError");
+
         let out = run_js_err_name("Object.hasOwn(undefined, 'x');");
         assert_eq!(out, "TypeError");
     }
@@ -5963,7 +5978,7 @@ mod tests {
         assert_eq!(out, "2");
 
         let out = run_js_with_temp_root_gc(
-            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
+            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, configurable: true, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
         );
         assert_eq!(out, "3");
 
