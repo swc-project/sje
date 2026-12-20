@@ -2084,7 +2084,7 @@ impl Heap {
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let arr = self.get_array(aid);
-                    let elem = arr.elements.get(idx).copied();
+                    let elem = arr.elements.get(idx).copied().filter(|v| !v.is_empty());
                     let mutable = !arr.frozen;
                     return Ok(match elem {
                         Some(val) => JsValue::from_obj_id(

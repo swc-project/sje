@@ -5201,6 +5201,12 @@ mod tests {
 
     #[test]
     fn proxy_invariants() {
+        fn sparse_proxy(expr: &str) -> String {
+            run_js(&format!(
+                "const a = Array.prototype.map.call({{length:1}}, x => x);\n{expr}"
+            ))
+        }
+
         let result = run_js_err_name(
             "Reflect.getPrototypeOf(new Proxy(Object.freeze({}), {getPrototypeOf() { return null }}))",
         );
@@ -5218,6 +5224,30 @@ mod tests {
 
         let result =
             run_js_err_name("'x' in new Proxy(Object.freeze({x:1}), {has() { return false }})");
+        assert_eq!(result, "TypeError");
+
+        let result =
+            sparse_proxy("'0' in new Proxy(Object.preventExtensions(a), {has() { return false }})");
+        assert_eq!(result, "false");
+
+        let result = sparse_proxy(
+            "Reflect.deleteProperty(new Proxy(Object.freeze(a), {deleteProperty() { return true }}), '0')",
+        );
+        assert_eq!(result, "true");
+
+        let result = sparse_proxy(
+            "Reflect.getOwnPropertyDescriptor(new Proxy(Object.freeze(a), {getOwnPropertyDescriptor() {}}), '0')",
+        );
+        assert_eq!(result, "undefined");
+
+        let result = run_js_err_name(
+            "'0' in new Proxy(Object.freeze([undefined]), {has() { return false }})",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "'0' in new Proxy(Object.defineProperty([], '0', {get() {}}), {has() { return false }})",
+        );
         assert_eq!(result, "TypeError");
 
         let result = run_js_err_name(
