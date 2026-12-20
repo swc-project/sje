@@ -2205,42 +2205,43 @@ fn string_split(
 ) -> JsResult<JsValue> {
     let sep_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !sep_val.is_undefined() && !sep_val.is_null() {
-        let sym_split = heap.well_known_symbols.split;
-        let needs_symbol_lookup = !sep_val.is_string()
-            || heap.has_object_symbol_prop(heap.protos.string_proto, sym_split);
-        if needs_symbol_lookup {
-            let splitter = heap.get_prop_key_invoker(invoker, sep_val, PropKey::Sym(sym_split))?;
-            if heap.is_callable_val(splitter) {
-                return invoker.invoke(heap, splitter, sep_val, &[this_val, limit_val]);
-            }
-        }
-    }
     if this_val.is_nullish() {
         return Err(JsError::type_error(
             "String method called on null or undefined",
         ));
     }
-    let limit = if limit_val.is_undefined() {
-        usize::MAX
-    } else {
-        heap.to_uint32_val(limit_val) as usize
-    };
-    if limit == 0 {
-        return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+    if sep_val.is_object_like() {
+        let sym_split = heap.well_known_symbols.split;
+        if let Some(res) =
+            call_symbol_method(heap, invoker, sep_val, sym_split, &[this_val, limit_val])?
+        {
+            return Ok(res);
+        }
     }
-    if sep_val.is_undefined() {
-        let id = if let Some(hay_id) = this_val.as_str_id() {
-            hay_id
+    let mark = heap.push_gc_roots(&[sep_val, limit_val]);
+    let res = (|| -> JsResult<JsValue> {
+        let hay_id = heap.to_string_checked(invoker, this_val)?;
+        heap.temp_roots.push(JsValue::from_str_id(hay_id));
+        let limit = if limit_val.is_undefined() {
+            usize::MAX
         } else {
-            let s = heap.value_to_string(this_val);
-            heap.alloc_string(s)
+            let n = heap.to_number_checked(invoker, limit_val)?;
+            heap.to_uint32_val(JsValue::from_number(n)) as usize
         };
-        return Ok(JsValue::from_arr_id(
-            heap.alloc_array(vec![JsValue::from_str_id(id)]),
-        ));
-    }
-    if let (Some(hay_id), Some(sep_id)) = (this_val.as_str_id(), sep_val.as_str_id()) {
+        let sep_id = if sep_val.is_undefined() {
+            None
+        } else {
+            Some(heap.to_string_checked(invoker, sep_val)?)
+        };
+        if limit == 0 {
+            return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+        }
+        let Some(sep_id) = sep_id else {
+            return Ok(JsValue::from_arr_id(
+                heap.alloc_array(vec![JsValue::from_str_id(hay_id)]),
+            ));
+        };
+        heap.temp_roots.push(JsValue::from_str_id(sep_id));
         let sep_bytes = heap.get_string(sep_id).as_bytes();
         let parts = if sep_bytes.is_empty() {
             heap.split_string_chars(hay_id, limit)
@@ -2258,26 +2259,10 @@ fn string_split(
             let sep = heap.get_string(sep_id).as_str().to_owned();
             heap.split_string_by_str(hay_id, &sep, limit)
         };
-        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
-    }
-    let s = heap.value_to_string(this_val);
-    let sep = heap.value_to_string(sep_val);
-    let parts: Vec<JsValue> = if sep.is_empty() {
-        let mut buf = [0u8; 4];
-        s.chars()
-            .take(limit)
-            .map(|c| {
-                let ch = c.encode_utf8(&mut buf);
-                JsValue::from_str_id(heap.alloc_str_with_ascii(ch, c.is_ascii()))
-            })
-            .collect()
-    } else {
-        s.split(&sep)
-            .take(limit)
-            .map(|part| JsValue::from_str_id(heap.alloc_str(part)))
-            .collect()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
+        Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
+    })();
+    heap.truncate_gc_roots(mark);
+    res
 }
 
 fn string_repeat(
@@ -2308,38 +2293,20 @@ fn string_replace(
 ) -> JsResult<JsValue> {
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !search_val.is_undefined() && !search_val.is_null() {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
+    if search_val.is_object_like() {
         let sym_repl = heap.well_known_symbols.replace;
-        let replacer = heap.get_prop_key_invoker(invoker, search_val, PropKey::Sym(sym_repl))?;
-        if heap.is_callable_val(replacer) {
-            return invoker.invoke(heap, replacer, search_val, &[this_val, repl_val]);
+        if let Some(res) =
+            call_symbol_method(heap, invoker, search_val, sym_repl, &[this_val, repl_val])?
+        {
+            return Ok(res);
         }
     }
-    let s = require_string(heap, this_val)?;
-    let search = heap.value_to_string(search_val);
-    if let Some(pos) = s.find(&search) {
-        let replacement = if heap.is_callable_val(repl_val) {
-            let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
-            let s_val = JsValue::from_str_id(heap.alloc_string(s.clone()));
-            let r = invoker.invoke(
-                heap,
-                repl_val,
-                JsValue::UNDEFINED,
-                &[m_val, from_usize_len(pos), s_val],
-            )?;
-            let rsid = heap.to_string_checked(invoker, r)?;
-            heap.get_str(rsid).to_owned()
-        } else {
-            heap.value_to_string(repl_val)
-        };
-        let mut out = String::with_capacity(s.len() + replacement.len());
-        out.push_str(&s[..pos]);
-        out.push_str(&replacement);
-        out.push_str(&s[pos + search.len()..]);
-        Ok(JsValue::from_str_id(heap.alloc_string(out)))
-    } else {
-        Ok(JsValue::from_str_id(heap.alloc_string(s)))
-    }
+    string_replace_string(heap, invoker, this_val, search_val, repl_val, false)
 }
 
 fn string_replace_all(
@@ -2350,81 +2317,214 @@ fn string_replace_all(
 ) -> JsResult<JsValue> {
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(re) = heap.as_regexp(search_val)
-        && !re.flags.global
-    {
+    if this_val.is_nullish() {
         return Err(JsError::type_error(
-            "String.prototype.replaceAll called with a non-global RegExp argument",
+            "String method called on null or undefined",
         ));
     }
-    if !search_val.is_undefined() && !search_val.is_null() {
+    if search_val.is_object_like() {
+        require_global_flags(heap, invoker, search_val, "replaceAll")?;
         let sym_repl = heap.well_known_symbols.replace;
-        let replacer = heap.get_prop_key_invoker(invoker, search_val, PropKey::Sym(sym_repl))?;
-        if !replacer.is_undefined() && !replacer.is_null() {
-            if !heap.is_callable_val(replacer) {
-                return Err(JsError::type_error(
-                    "Symbol.replace property is not a function",
-                ));
-            }
-            return invoker.invoke(heap, replacer, search_val, &[this_val, repl_val]);
+        if let Some(res) =
+            call_symbol_method(heap, invoker, search_val, sym_repl, &[this_val, repl_val])?
+        {
+            return Ok(res);
         }
     }
-    let s = require_string(heap, this_val)?;
-    let search = heap.value_to_string(search_val);
-    if heap.is_callable_val(repl_val) {
-        let s_val = JsValue::from_str_id(heap.alloc_string(s.clone()));
-        let root_len = heap.temp_roots.len();
-        heap.temp_roots.push(s_val);
-        let res = (|| -> JsResult<JsValue> {
-            let mut out = String::with_capacity(s.len());
-            let mut last = 0usize;
-            if search.is_empty() {
-                for (i, ch) in s.char_indices() {
-                    let empty = JsValue::from_str_id(heap.well_known.empty);
-                    let r = invoker.invoke(
-                        heap,
-                        repl_val,
-                        JsValue::UNDEFINED,
-                        &[empty, from_usize_len(i), s_val],
-                    )?;
-                    let rsid = heap.to_string_checked(invoker, r)?;
-                    out.push_str(heap.get_str(rsid));
-                    out.push(ch);
+    string_replace_string(heap, invoker, this_val, search_val, repl_val, true)
+}
+
+/// The steps of `String.prototype.replace` and `replaceAll` after the
+/// `Symbol.replace` lookup: replaces the first or every occurrence of
+/// `ToString(search_val)` in `ToString(this_val)`.
+fn string_replace_string(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    search_val: JsValue,
+    repl_val: JsValue,
+    all: bool,
+) -> JsResult<JsValue> {
+    let mark = heap.push_gc_roots(&[this_val, search_val, repl_val]);
+    let res = (|| -> JsResult<JsValue> {
+        let s_id = heap.to_string_checked(invoker, this_val)?;
+        heap.temp_roots.push(JsValue::from_str_id(s_id));
+        let search_id = heap.to_string_checked(invoker, search_val)?;
+        heap.temp_roots.push(JsValue::from_str_id(search_id));
+        let template_id = if heap.is_callable_val(repl_val) {
+            None
+        } else {
+            let id = heap.to_string_checked(invoker, repl_val)?;
+            heap.temp_roots.push(JsValue::from_str_id(id));
+            Some(id)
+        };
+        // Without `$` patterns the template is the replacement, and a search in
+        // UTF-8 finds the same matches as a search in UTF-16 code units, except
+        // for the empty string, which `replaceAll` matches between surrogates.
+        if let Some(template_id) = template_id {
+            let template = heap.get_str(template_id);
+            let search = heap.get_str(search_id);
+            if !template.contains('$') && (!all || !search.is_empty()) {
+                let s = heap.get_str(s_id);
+                if !s.contains(search) {
+                    return Ok(JsValue::from_str_id(s_id));
                 }
-                let empty = JsValue::from_str_id(heap.well_known.empty);
-                let r = invoker.invoke(
-                    heap,
-                    repl_val,
-                    JsValue::UNDEFINED,
-                    &[empty, from_usize_len(s.len()), s_val],
-                )?;
-                let rsid = heap.to_string_checked(invoker, r)?;
-                out.push_str(heap.get_str(rsid));
-            } else {
-                while let Some(rel) = s[last..].find(&search) {
-                    let pos = last + rel;
-                    out.push_str(&s[last..pos]);
-                    let m_val = JsValue::from_str_id(heap.alloc_string(search.clone()));
-                    let r = invoker.invoke(
-                        heap,
-                        repl_val,
-                        JsValue::UNDEFINED,
-                        &[m_val, from_usize_len(pos), s_val],
-                    )?;
-                    let rsid = heap.to_string_checked(invoker, r)?;
-                    out.push_str(heap.get_str(rsid));
-                    last = pos + search.len();
-                }
-                out.push_str(&s[last..]);
+                let out = if all {
+                    s.replace(search, template)
+                } else {
+                    s.replacen(search, template, 1)
+                };
+                return Ok(JsValue::from_str_id(heap.alloc_string(out)));
             }
-            Ok(JsValue::from_str_id(heap.alloc_string(out)))
-        })();
-        heap.temp_roots.truncate(root_len);
-        return res;
+        }
+        let units: Vec<u16> = heap.get_str(s_id).encode_utf16().collect();
+        let search: Vec<u16> = heap.get_str(search_id).encode_utf16().collect();
+        let mut positions = Vec::new();
+        let mut from = 0;
+        while let Some(p) = find_units(&units, &search, from) {
+            positions.push(p);
+            if !all {
+                break;
+            }
+            from = p + search.len().max(1);
+        }
+        if positions.is_empty() {
+            return Ok(JsValue::from_str_id(s_id));
+        }
+        let template: Option<Vec<u16>> =
+            template_id.map(|id| heap.get_str(id).encode_utf16().collect());
+        let mut out = Vec::with_capacity(units.len());
+        let mut end_of_last = 0;
+        for p in positions {
+            out.extend_from_slice(&units[end_of_last..p]);
+            match &template {
+                Some(template) => out.extend(crate::regexp_protocol::get_substitution(
+                    heap,
+                    invoker,
+                    &search,
+                    &units,
+                    p,
+                    &[],
+                    JsValue::UNDEFINED,
+                    template,
+                )?),
+                None => {
+                    let args = [
+                        JsValue::from_str_id(search_id),
+                        JsValue::from_number(p as f64),
+                        JsValue::from_str_id(s_id),
+                    ];
+                    let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &args)?;
+                    let r_id = heap.to_string_checked(invoker, r)?;
+                    out.extend(heap.get_str(r_id).encode_utf16());
+                }
+            }
+            end_of_last = p + search.len();
+        }
+        out.extend_from_slice(&units[end_of_last..]);
+        Ok(JsValue::from_str_id(
+            heap.alloc_string(String::from_utf16_lossy(&out)),
+        ))
+    })();
+    heap.truncate_gc_roots(mark);
+    res
+}
+
+/// `StringIndexOf(string, search, from)` on UTF-16 code units.
+fn find_units(string: &[u16], search: &[u16], from: usize) -> Option<usize> {
+    if search.is_empty() {
+        return (from <= string.len()).then_some(from);
     }
-    let replacement = heap.value_to_string(repl_val);
-    let out = s.replace(&search, &replacement);
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    if from >= string.len() {
+        return None;
+    }
+    string[from..]
+        .windows(search.len())
+        .position(|w| w == search)
+        .map(|i| from + i)
+}
+
+/// Throws a `TypeError` if `IsRegExp(v)` is `true` and `ToString(Get(v, "flags"))`
+/// has no `g`, as `String.prototype.matchAll` and `replaceAll` require.
+fn require_global_flags(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    v: JsValue,
+    method: &str,
+) -> JsResult<()> {
+    if !crate::regexp_protocol::is_regexp(heap, invoker, v)? {
+        return Ok(());
+    }
+    let k_flags = heap.intern("flags");
+    let flags = heap.get_property_invoker(invoker, v, k_flags)?;
+    if flags.is_nullish() {
+        return Err(JsError::type_error(format!(
+            "String.prototype.{method} called with a RegExp whose flags are null or undefined"
+        )));
+    }
+    let sid = heap.to_string_checked(invoker, flags)?;
+    if !heap.get_str(sid).contains('g') {
+        return Err(JsError::type_error(format!(
+            "String.prototype.{method} called with a non-global RegExp argument"
+        )));
+    }
+    Ok(())
+}
+
+/// `GetMethod(v, key)` followed by a call with `this = v`. Returns `None` if
+/// the method is `undefined` or `null`.
+fn call_symbol_method(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    v: JsValue,
+    key: sje_value::SymId,
+    args: &[JsValue],
+) -> JsResult<Option<JsValue>> {
+    let method = heap.get_prop_key_invoker(invoker, v, PropKey::Sym(key))?;
+    if method.is_nullish() {
+        return Ok(None);
+    }
+    if !heap.is_callable_val(method) {
+        return Err(JsError::type_error("Symbol method is not a function"));
+    }
+    invoker.invoke(heap, method, v, args).map(Some)
+}
+
+/// The shared body of `String.prototype.match`, `matchAll`, and `search`.
+fn string_regexp_method(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    re_arg: JsValue,
+    key: sje_value::SymId,
+    flags: &str,
+) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String method called on null or undefined",
+        ));
+    }
+    if re_arg.is_object_like()
+        && let Some(res) = call_symbol_method(heap, invoker, re_arg, key, &[this_val])?
+    {
+        return Ok(res);
+    }
+    let s = heap.to_string_checked(invoker, this_val)?;
+    let mark = heap.push_gc_root(JsValue::from_str_id(s));
+    let res = (|| -> JsResult<JsValue> {
+        let pat = if re_arg.is_undefined() {
+            String::new()
+        } else {
+            let sid = heap.to_string_checked(invoker, re_arg)?;
+            heap.get_str(sid).to_owned()
+        };
+        let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, flags)?);
+        heap.temp_roots.push(rx);
+        let method = heap.get_prop_key_invoker(invoker, rx, PropKey::Sym(key))?;
+        invoker.invoke(heap, method, rx, &[JsValue::from_str_id(s)])
+    })();
+    heap.truncate_gc_roots(mark);
+    res
 }
 
 fn string_match(
@@ -2434,21 +2534,8 @@ fn string_match(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !re_arg.is_undefined() && !re_arg.is_null() {
-        let sym_m = heap.well_known_symbols.match_sym;
-        let matcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_m))?;
-        if heap.is_callable_val(matcher) {
-            return invoker.invoke(heap, matcher, re_arg, &[this_val]);
-        }
-    }
-    let pat = if re_arg.is_undefined() {
-        String::new()
-    } else {
-        let sid = heap.to_string_checked(invoker, re_arg)?;
-        heap.get_str(sid).to_owned()
-    };
-    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "")?);
-    crate::regexp::regexp_sym_match(heap, invoker, rx, &[this_val])
+    let key = heap.well_known_symbols.match_sym;
+    string_regexp_method(heap, invoker, this_val, re_arg, key, "")
 }
 
 fn string_match_all(
@@ -2458,33 +2545,14 @@ fn string_match_all(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(re) = heap.as_regexp(re_arg)
-        && !re.flags.global
-    {
+    if this_val.is_nullish() {
         return Err(JsError::type_error(
-            "String.prototype.matchAll called with a non-global RegExp argument",
+            "String method called on null or undefined",
         ));
     }
-    if !re_arg.is_undefined() && !re_arg.is_null() {
-        let sym_ma = heap.well_known_symbols.match_all;
-        let matcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_ma))?;
-        if !matcher.is_undefined() && !matcher.is_null() {
-            if !heap.is_callable_val(matcher) {
-                return Err(JsError::type_error(
-                    "Symbol.matchAll property is not a function",
-                ));
-            }
-            return invoker.invoke(heap, matcher, re_arg, &[this_val]);
-        }
-    }
-    let pat = if re_arg.is_undefined() {
-        String::new()
-    } else {
-        let sid = heap.to_string_checked(invoker, re_arg)?;
-        heap.get_str(sid).to_owned()
-    };
-    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "g")?);
-    crate::regexp::regexp_sym_match_all(heap, invoker, rx, &[this_val])
+    require_global_flags(heap, invoker, re_arg, "matchAll")?;
+    let key = heap.well_known_symbols.match_all;
+    string_regexp_method(heap, invoker, this_val, re_arg, key, "g")
 }
 
 fn string_search(
@@ -2494,21 +2562,8 @@ fn string_search(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let re_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !re_arg.is_undefined() && !re_arg.is_null() {
-        let sym_s = heap.well_known_symbols.search;
-        let searcher = heap.get_prop_key_invoker(invoker, re_arg, PropKey::Sym(sym_s))?;
-        if heap.is_callable_val(searcher) {
-            return invoker.invoke(heap, searcher, re_arg, &[this_val]);
-        }
-    }
-    let pat = if re_arg.is_undefined() {
-        String::new()
-    } else {
-        let sid = heap.to_string_checked(invoker, re_arg)?;
-        heap.get_str(sid).to_owned()
-    };
-    let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, "")?);
-    crate::regexp::regexp_sym_search(heap, invoker, rx, &[this_val])
+    let key = heap.well_known_symbols.search;
+    string_regexp_method(heap, invoker, this_val, re_arg, key, "")
 }
 
 fn string_concat(

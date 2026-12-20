@@ -650,3 +650,16 @@ pub(crate) fn step_iterator(
         (None, _) => Ok((JsValue::UNDEFINED, true)),
     }
 }
+
+/// `IsRegExp(argument)`.
+pub(crate) fn is_regexp(heap: &mut Heap, inv: &mut dyn JsInvoker, v: JsValue) -> JsResult<bool> {
+    if !v.is_object_like() {
+        return Ok(false);
+    }
+    let k_match = PropKey::Sym(heap.well_known_symbols.match_sym);
+    let matcher = heap.get_prop_key_invoker(inv, v, k_match)?;
+    if !matcher.is_undefined() {
+        return Ok(heap.to_boolean(matcher));
+    }
+    Ok(heap.as_regexp(v).is_some())
+}

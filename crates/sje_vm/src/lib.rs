@@ -7611,6 +7611,20 @@ mod tests {
         let out = run_js("'CAFÉ'.toLowerCase();");
         assert_eq!(out, "café");
 
+        let out = run_js("'abc'.replace('b', \"[$&$'$`$$]\");");
+        assert_eq!(out, "a[bca$]c");
+
+        let out = run_js("'\u{e9}\u{1F600}x\u{1F600}'.replaceAll('\u{1F600}', (m, p) => p);");
+        assert_eq!(out, "\u{e9}1x4");
+
+        let out = run_js("Number.prototype[Symbol.split] = () => 'custom'; 'a1b'.split(1).join();");
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "let log = ''; 'ab'.split({ toString() { log += 's'; return 'b'; } }, { valueOf() { log += 'l'; return 5; } }); log;",
+        );
+        assert_eq!(out, "ls");
+
         let (out, gcs) = run_js_gc(
             "const parts = []; for (let i = 0; i < 400; i++) parts.push('token-' + i);\nconst text = parts.join(',');\nconst upper = text.toUpperCase();\nlet found = 0;\nfor (let i = 0; i < 40; i++) if (text.indexOf('token-' + (i * 7)) >= 0) found++;\n[found, upper.toLowerCase().length, text.split(',').length].join(',');",
             64,

@@ -762,7 +762,7 @@ mod tests {
 
         assert!(call_string_split(&mut heap, JsValue::NULL, &[comma]).is_err());
 
-        // Custom String.prototype[Symbol.split] must still be honored for string separators.
+        // String.prototype[Symbol.split] is not looked up for string separators.
         fn custom_splitter(
             heap: &mut Heap,
             _: &mut dyn JsInvoker,
@@ -782,7 +782,7 @@ mod tests {
             JsValue::from_native_fn_id(custom_fn),
         );
         let custom_res = call_string_split(&mut heap, short, &[comma]).unwrap();
-        assert_eq!(strs_of(&heap, &custom_res), vec!["custom"]);
+        assert_eq!(strs_of(&heap, &custom_res), vec!["a", "b", "", "c", ""]);
         heap.delete_object_symbol_prop(heap.protos.string_proto, sym_split);
 
         let all_delims_id = heap.alloc_string(",".repeat(300));
