@@ -6591,6 +6591,17 @@ mod tests {
             "JSON.stringify(JSON.parse('{\"a\": 1, \"b\": 2}', function (k, v) { return k === 'a' ? undefined : v; }));",
         );
         assert_eq!(out, "{\"b\":2}");
+
+        let out = run_js("JSON.stringify(new Proxy([0, 1], {}));");
+        assert_eq!(out, "[0,1]");
+
+        let out = run_js("JSON.stringify({ a: 1, b: 2 }, new Proxy(['b'], {}));");
+        assert_eq!(out, "{\"b\":2}");
+
+        let out = run_js(
+            "JSON.stringify(new Proxy(Object.defineProperty({ a: 1 }, 'h', { value: 2 }), {}));",
+        );
+        assert_eq!(out, "{\"a\":1}");
     }
 
     #[test]

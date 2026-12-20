@@ -3259,11 +3259,11 @@ pub fn json_stringify_full(
 
     let replacer = if heap.is_callable_val(repl_arg) {
         JsonReplacer::Func(repl_arg)
-    } else if let Some(aid) = repl_arg.as_arr_id() {
+    } else if repl_arg.is_object_like() && crate::array_proto::is_array(heap, repl_arg)? {
         let mut list = Vec::new();
         // Read each entry when it is processed: the conversion of a wrapper entry
         // can run JavaScript code that changes later entries.
-        let len = heap.get_array(aid).elements.len();
+        let len = crate::array_proto::length_of_array_like(heap, invoker, repl_arg)?;
         for i in 0..len {
             let e = heap.get_element_invoker(invoker, repl_arg, JsValue::from_number(i as f64))?;
             let is_wrapper = heap
@@ -3410,12 +3410,12 @@ fn serialize_json_prop(
         }
         stack.push(raw_id);
 
-        let result = if let Some(aid) = val.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
+        let result = if crate::array_proto::is_array(heap, val)? {
+            let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
             if len == 0 {
                 Ok(Some("[]".to_owned()))
             } else {
-                let mut items = Vec::with_capacity(len);
+                let mut items = Vec::new();
                 for i in 0..len {
                     let raw_elem =
                         heap.get_element_invoker(invoker, val, JsValue::from_number(i as f64))?;
@@ -3457,13 +3457,21 @@ fn serialize_json_prop(
                 _ => {
                     heap.module_namespace_evaluate(invoker, oid, None)?;
                     let ks = if heap.is_proxy_obj(oid) {
-                        heap.proxy_own_keys(invoker, oid)?
-                            .into_iter()
-                            .filter_map(|k| match k {
-                                crate::heap::PropKey::Str(s) => Some(s),
-                                _ => None,
-                            })
-                            .collect()
+                        // EnumerableOwnProperties(val, key)
+                        let mut ks = Vec::new();
+                        for k in heap.proxy_own_keys(invoker, oid)? {
+                            let PropKey::Str(s) = k else {
+                                continue;
+                            };
+                            heap.push_gc_root(JsValue::from_str_id(s));
+                            if heap
+                                .get_own_prop_attrs_invoker(invoker, val, k)?
+                                .is_some_and(|a| a.enumerable)
+                            {
+                                ks.push(s);
+                            }
+                        }
+                        ks
                     } else {
                         heap.object_own_keys_mut(oid)
                     };
