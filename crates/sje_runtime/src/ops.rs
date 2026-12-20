@@ -3119,7 +3119,11 @@ impl Heap {
         if !lhs.is_object_like() {
             return Ok(false);
         }
-        let target_proto = if let Some(fid) = rhs.as_func_id() {
+        // A closure without a built-in `prototype` property (a method or an async
+        // function) can still have an ordinary `prototype` property.
+        let target_proto = if let Some(fid) = rhs.as_func_id()
+            && self.get_closure(fid).has_prototype
+        {
             match self.get_closure(fid).prototype_value {
                 // OrdinaryHasInstance requires an object `prototype`.
                 Some(value) if !value.is_object_like() => {
