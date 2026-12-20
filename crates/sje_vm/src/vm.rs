@@ -1457,12 +1457,28 @@ impl Vm {
     /// Returns whether the evaluated module `key` is not in a cycle whose first module is
     /// still evaluating (ECMA-262 IsModuleSCCEvaluated).
     fn is_cycle_evaluated(&self, key: &str) -> bool {
-        self.cycle_roots.get(key).is_none_or(|root| {
+        self.cycle_root_chain(key).iter().all(|root| {
             !matches!(
-                self.module_states.get(root),
+                self.module_states.get(*root),
                 Some(ModuleEvalState::Evaluating { .. })
             )
         })
+    }
+
+    /// Returns the cycle roots of the module `key`, then the cycle roots of that root, and
+    /// so on. Overlapping cycles can record a module whose own cycle is not complete as the
+    /// root of another cycle.
+    fn cycle_root_chain(&self, key: &str) -> Vec<&str> {
+        let mut chain: Vec<&str> = Vec::new();
+        let mut cur = key;
+        while let Some(root) = self.cycle_roots.get(cur) {
+            if root == key || chain.contains(&root.as_str()) {
+                break;
+            }
+            chain.push(root);
+            cur = root;
+        }
+        chain
     }
 
     /// ECMA-262 ReadyForSyncExecution: returns whether the module `key` and its dependencies
@@ -1552,10 +1568,10 @@ impl Vm {
                     continue;
                 }
                 self.evaluate_module_by_key(heap, dep_key)?;
-                if let Some(root) = self.cycle_roots.get(dep_key)
-                    && let Some(pos) = self.evaluation_stack.iter().position(|k| k == root)
-                {
-                    cycle_index = cycle_index.min(pos);
+                for root in self.cycle_root_chain(dep_key) {
+                    if let Some(pos) = self.evaluation_stack.iter().position(|k| k == root) {
+                        cycle_index = cycle_index.min(pos);
+                    }
                 }
             }
             if let Some(fid) = eval_fn.as_func_id() {

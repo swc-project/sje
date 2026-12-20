@@ -7268,6 +7268,15 @@ mod tests {
         assert_eq!(out, "TypeError,undefined");
 
         let out = run_esm(
+            "import './b.mjs'; import defer * as c from './c.mjs'; let r; try { c.x; } catch (e) { r = e.name; } export default r;",
+            &[
+                ("b.mjs", "import './c.mjs'; import './entry.mjs';"),
+                ("c.mjs", "import './b.mjs'; export const x = 1;"),
+            ],
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_esm(
             "import './b.mjs'; import defer * as c from './c.mjs'; let r; try { c.x; } catch (e) { r = e.name; } export default [r, String(globalThis.log)].join();",
             &[
                 (
