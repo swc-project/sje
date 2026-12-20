@@ -2354,6 +2354,57 @@ mod tests {
         assert_eq!(out, "true,false");
     }
 
+    #[test]
+    fn private_methods_and_accessors() {
+        let out = run_js(
+            "class C { #m() {} get() { return this.#m; } }\nnew C().get() === new C().get();",
+        );
+        assert_eq!(out, "true");
+
+        let out =
+            run_js("class C { get #a() { return 1; } get() { return this.#a; } }\nnew C().get();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "class A { m() { return 'A'; } }\nclass C extends A { #m() { return super.m(); } run(o) { return this.#m.call(o); } }\nnew C().run({});",
+        );
+        assert_eq!(out, "A");
+
+        let out = run_js(
+            "class A { get x() { return 'A'; } }\nclass C extends A { get #g() { return super.x; } run() { return this.#g; } }\nnew C().run();",
+        );
+        assert_eq!(out, "A");
+
+        let out = run_js(
+            "const cs = []; for (let i = 0; i < 2; i++) { cs.push(class { #m() { return i; } run() { return this.#m(); } }); }\n[new cs[0]().run(), new cs[1]().run()].join(',');",
+        );
+        assert_eq!(out, "0,1");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { get #a() {} set #a(v) {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #f = 1; }\nnew C(Object.preventExtensions({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nnew C(Object.freeze({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("class C { #f = (Object.preventExtensions(this), 1); }\nnew C();");
+        assert_eq!(out, "TypeError");
+    }
+
     /// Runs `src` after a `class` declaration `C` built from `body`, and returns the
     /// attributes of the own property `key` of `target` as
     /// `"<writable>,<enumerable>,<configurable>,<accessor parts>"`.
