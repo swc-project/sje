@@ -2096,7 +2096,10 @@ impl Heap {
             captured_output: None,
             timers: FxHashMap::default(),
             start_time: Instant::now(),
-            rng_state: 0x9E37_79B9_7F4A_7C15,
+            rng_state: std::hash::BuildHasher::hash_one(
+                &std::collections::hash_map::RandomState::new(),
+                (),
+            ),
             alloc_since_gc: 0,
             gc_threshold: 100_000,
             gc_collections: 0,
