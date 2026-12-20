@@ -2833,7 +2833,18 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
-        if key.is_object_like() && !target.is_nullish() {
+        if target.is_nullish() {
+            // ECMA-262 `delete`: ToObject(base) throws before the key is converted.
+            let base = if target.is_null() {
+                "null"
+            } else {
+                "undefined"
+            };
+            return Err(JsError::type_error(format!(
+                "Cannot delete properties of {base}"
+            )));
+        }
+        if key.is_object_like() {
             let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
             return self.delete_element_invoker(invoker, target, key);
         }
@@ -2943,6 +2954,10 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
+            if self.is_builtin_closure_prototype(fid, key_id) {
+                // The `prototype` property of a function is not configurable.
+                return false;
+            }
             if self.fn_prop_slot(target, key_id).is_some() {
                 if self.is_builtin_fn_prop(target, key_id) {
                     self.set_fn_prop_slot(target, key_id, FnNameSlot::Removed);
@@ -2981,6 +2996,12 @@ impl Heap {
                 return self.delete_object_prop(extra, key_id);
             }
             return true;
+        }
+        if let Some(sid) = target.as_str_id() {
+            // The `length` and index properties of a string are not configurable.
+            return key_id != self.well_known.length
+                && !crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
+                    .is_some_and(|idx| idx < self.get_string(sid).utf16_len());
         }
         true
     }

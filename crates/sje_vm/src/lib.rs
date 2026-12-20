@@ -7874,6 +7874,21 @@ mod tests {
     }
 
     #[test]
+    fn delete_operator() {
+        let out =
+            run_js("[delete Object.prototype, delete 'abc'.length, delete [].length].join();");
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js(
+            "function f() {}\n[delete f.prototype, delete 'abc'[1], delete 'abc'[5]].join();",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js_err_name("delete null.x");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn integrity_levels() {
         let out = run_js(
             "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
