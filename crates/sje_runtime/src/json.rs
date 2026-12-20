@@ -222,29 +222,32 @@ impl<'a> JsonParser<'a> {
         Err(JsError::syntax_error("Unterminated string in JSON"))
     }
 
+    fn parse_digits(&mut self) -> JsResult<()> {
+        let start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(JsError::syntax_error("Expected a digit in JSON number"));
+        }
+        Ok(())
+    }
+
     fn parse_number(&mut self) -> JsResult<JsValue> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut is_float = false;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+        } else {
+            self.parse_digits()?;
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.parse_digits()?;
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
@@ -252,13 +255,7 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.parse_digits()?;
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| JsError::syntax_error("Invalid number in JSON"))?;
