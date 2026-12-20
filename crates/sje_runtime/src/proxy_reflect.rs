@@ -3016,7 +3016,17 @@ pub fn install_proxy_and_reflect(heap: &mut Heap) {
     );
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let tag_v = JsValue::from_str_id(heap.intern("Reflect"));
-    heap.set_object_symbol_prop(reflect, sym_tag, tag_v);
+    heap.object_define_own_property(
+        reflect,
+        PropKey::Sym(sym_tag),
+        Some(tag_v),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in property can be defined");
     heap.set_global("Reflect", JsValue::from_obj_id(reflect));
 }
 

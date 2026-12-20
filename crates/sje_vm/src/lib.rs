@@ -8410,6 +8410,9 @@ mod tests {
         );
         assert_eq!(out, "4");
 
+        let out = run_js("Reflect.getOwnPropertyDescriptor(Reflect, Symbol.toStringTag).writable;");
+        assert_eq!(out, "false");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );
