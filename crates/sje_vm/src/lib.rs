@@ -8294,6 +8294,46 @@ mod tests {
         assert_eq!(out, "5");
 
         let out = run_js(
+            "const o = Object.assign('ab', { x: 1 }); [typeof o, o.valueOf(), o.x].join(',');",
+        );
+        assert_eq!(out, "object,ab,1");
+
+        let out =
+            run_js("JSON.stringify(Object.assign({}, 'ab', null, [7], new Proxy({ y: 2 }, {})));");
+        assert_eq!(out, "{\"0\":7,\"1\":\"b\",\"y\":2}");
+
+        let out = run_js_err_name("Object.assign('a', [1]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Object.keys('ab').join(',') + '|' + Object.values('ab').join(',');");
+        assert_eq!(out, "0,1|a,b");
+
+        let out = run_js_err_name("Object.entries(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.getPrototypeOf();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Object.getOwnPropertyDescriptor('ab', '0').value;");
+        assert_eq!(out, "a");
+
+        let out = run_js("Object.keys(Object.getOwnPropertyDescriptors('a')).join(',');");
+        assert_eq!(out, "0,length");
+
+        let out = run_js(
+            "const o = { get a() { delete this.b; return 1; }, b: 2 }; Object.values(o).join(',');",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "Object.hasOwn(Object.defineProperty({}, { toString() { return 'k'; } }, { value: 1 }), 'k');",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("Object.create.length;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
             "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
         );
         assert_eq!(out, "true,false,true");
@@ -8488,6 +8528,9 @@ mod tests {
             "const k = { toString() { return 'a'; } }; Reflect.getOwnPropertyDescriptor({ a: 4 }, k).value",
         );
         assert_eq!(out, "4");
+
+        let out = run_js("Reflect.getOwnPropertyDescriptor(Reflect, Symbol.toStringTag).writable;");
+        assert_eq!(out, "false");
 
         let out =
             run_js("Reflect.ownKeys(new Proxy(new Proxy({ a: 1, b: 2 }, {}), {})).join(',');");
@@ -10333,6 +10376,27 @@ mod tests {
 
     #[test]
     fn object_to_string_builtin_tags() {
+        let out = run_js("typeof Object.prototype.valueOf.call(1);");
+        assert_eq!(out, "object");
+
+        let out = run_js_err_name("Object.prototype.valueOf.call(undefined);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const s = Symbol(); ({ [s]: 1 }).propertyIsEnumerable({ [Symbol.toPrimitive]() { return s; } });",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "delete Map.prototype[Symbol.toStringTag]; Object.prototype.toString.call(new Map());",
+        );
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js(
+            "const r = Proxy.revocable([], { get() { r.revoke(); } }); Object.prototype.toString.call(r.proxy);",
+        );
+        assert_eq!(out, "[object Array]");
+
         let out = run_js("Object.prototype.toString.call(Math);");
         assert_eq!(out, "[object Math]");
 
