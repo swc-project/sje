@@ -2432,6 +2432,24 @@ fn install_extended_function_and_json(heap: &mut Heap) {
     let k_tostr = heap.intern("toString");
     heap.function_methods.insert(k_bind, f_bind);
     heap.function_methods.insert(k_tostr, f_tostr);
+    // `caller` and `arguments` (ECMA-262 §10.2.4 AddRestrictedFunctionProperties) share
+    // one getter and setter function.
+    let restricted = heap.register_native_fn("", 0, function_restricted_property);
+    let restricted = JsValue::from_native_fn_id(restricted);
+    for name in ["caller", "arguments"] {
+        let key = PropKey::Str(heap.intern(name));
+        heap.object_define_own_property(
+            fproto,
+            key,
+            None,
+            None,
+            Some(restricted),
+            Some(restricted),
+            Some(false),
+            Some(true),
+        )
+        .expect("Function.prototype accepts new properties");
+    }
 
     let k_json = heap.intern("JSON");
     if let Some(json_oid) = heap.get_global(k_json).and_then(JsValue::as_obj_id) {
@@ -2440,6 +2458,27 @@ fn install_extended_function_and_json(heap: &mut Heap) {
         install_method(heap, json_oid, "rawJSON", 1, json_raw_json);
         install_method(heap, json_oid, "isRawJSON", 1, json_is_raw_json);
     }
+}
+
+/// The getter and setter of `Function.prototype.caller` and
+/// `Function.prototype.arguments`. They throw a TypeError like `%ThrowTypeError%`,
+/// except for a non-arrow sloppy mode function: SJE does not track callers, so the
+/// getter returns `null` and the setter does nothing for such a function.
+fn function_restricted_property(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(fid) = this_val.as_func_id()
+        && !heap.get_closure(fid).is_arrow
+        && invoker.closure_is_strict(heap, fid) != Some(true)
+    {
+        return Ok(JsValue::NULL);
+    }
+    Err(JsError::type_error(
+        "'caller' and 'arguments' are restricted function properties and cannot be accessed in this context",
+    ))
 }
 
 fn function_bind(

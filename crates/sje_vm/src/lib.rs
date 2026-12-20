@@ -784,6 +784,30 @@ mod tests {
     }
 
     #[test]
+    fn function_restricted_properties() {
+        let result = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');\n[d.get === d.set, d.get === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').get, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(result, "true,true,false,true");
+
+        let result =
+            run_js("function f() {}\n[f.caller, f.arguments, f.hasOwnProperty('caller')].join()");
+        assert_eq!(result, ",,false");
+
+        let result = run_js_err_name("(function () { 'use strict'; }).caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(() => {}).arguments = 1");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(function () {}).bind().caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.caller");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let result = run_js("Object.getPrototypeOf(Function.prototype) === Object.prototype");
         assert_eq!(result, "true");
