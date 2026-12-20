@@ -10282,6 +10282,18 @@ mod tests {
         let out = run_js("class F extends Function {} new F() instanceof F");
         assert_eq!(out, "true");
 
+        let out = run_js("class A extends Array { *[Symbol.iterator](){yield 7} } [...new A()][0]");
+        assert_eq!(out, "7");
+
+        let out = run_js("class M extends Map { *[Symbol.iterator](){yield 8} } [...new M()][0]");
+        assert_eq!(out, "8");
+
+        let out = run_js("class S extends Set { *[Symbol.iterator](){yield 9} } [...new S()][0]");
+        assert_eq!(out, "9");
+
+        let out = run_js_err("[...Object.setPrototypeOf([], null)]");
+        assert_eq!(out, "TypeError");
+
         let out = run_js("class K extends Array {} Reflect.construct(Array, [], K) instanceof K");
         assert_eq!(out, "true");
 

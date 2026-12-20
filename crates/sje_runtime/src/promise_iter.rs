@@ -725,11 +725,7 @@ impl Heap {
         // has overridden `Symbol.iterator`.
         let sym_iter = self.well_known_symbols.iterator;
         if let Some(aid) = iterable.as_arr_id() {
-            let has_own = self
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| self.has_own_object_symbol_prop(e, sym_iter));
-            if !has_own
+            if !self.has_collection_iterator_override(self.get_array(aid).extra_props)
                 && self.is_builtin_proto_symbol_fn(
                     self.protos.array_proto,
                     sym_iter,
@@ -749,15 +745,18 @@ impl Heap {
                 return Ok(JsValue::from_obj_id(it));
             }
         } else if let Some(mid) = iterable.as_map_id() {
-            if self.is_builtin_proto_symbol_fn(
-                self.protos.map_proto,
-                sym_iter,
-                self.builtin_iter_fns.map_entries,
-            ) {
+            if !self.has_collection_iterator_override(self.get_map(mid).extra_props)
+                && self.is_builtin_proto_symbol_fn(
+                    self.protos.map_proto,
+                    sym_iter,
+                    self.builtin_iter_fns.map_entries,
+                )
+            {
                 let it = self.alloc_map_iterator(mid, IterKind::Entries);
                 return Ok(JsValue::from_obj_id(it));
             }
         } else if let Some(set_id) = iterable.as_set_id()
+            && !self.has_collection_iterator_override(self.get_set(set_id).extra_props)
             && self.is_builtin_proto_symbol_fn(
                 self.protos.set_proto,
                 sym_iter,
@@ -801,6 +800,14 @@ impl Heap {
             },
         );
         Ok(JsValue::from_obj_id(oid))
+    }
+
+    #[inline]
+    fn has_collection_iterator_override(&self, extra: Option<ObjId>) -> bool {
+        self.collection_proto_override(extra).is_some()
+            || extra.is_some_and(|id| {
+                self.has_own_object_symbol_prop(id, self.well_known_symbols.iterator)
+            })
     }
 
     #[inline]
