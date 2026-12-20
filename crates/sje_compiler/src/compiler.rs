@@ -1851,6 +1851,10 @@ struct ModuleCompiler<'a, 's, B> {
     /// Binding identifier nodes of the lexical declarations whose bindings are created
     /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
     tdz_bindings: FxHashSet<NodeId>,
+    /// Identifier nodes of the references to a parameter that run before the parameter is
+    /// initialized: references in the same parameter or an earlier one, outside nested
+    /// functions. Each one throws a `ReferenceError`.
+    param_tdz_refs: FxHashSet<NodeId>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1889,6 +1893,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            param_tdz_refs: FxHashSet::default(),
         }
     }
 
@@ -1943,6 +1948,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            param_tdz_refs: FxHashSet::default(),
         }
     }
 
@@ -3761,6 +3767,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         found
     }
 
+    /// Emits a throw of a `ReferenceError` when the reference `node` to `name` uses a
+    /// parameter before the parameter is initialized (see [`Self::collect_param_tdz_refs`]).
+    /// The code after the throw does not run.
+    fn emit_param_tdz_throw(&mut self, node: NodeId, name: &str) {
+        if self.param_tdz_refs.is_empty() || !self.param_tdz_refs.contains(&node) {
+            return;
+        }
+        let msg = self.intern_cow(Cow::Owned(format!(
+            "Cannot access '{name}' before initialization"
+        )));
+        self.cur_mut().emit(Instr::ThrowReferenceError { msg });
+    }
+
     /// Returns whether the reference at `node` can use a binding in its temporal dead zone.
     #[inline]
     fn needs_tdz_check(&self, node: NodeId) -> bool {
@@ -3777,6 +3796,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Emits a check that throws a `ReferenceError` if the binding that the reference `node`
     /// to `name` uses is in its temporal dead zone, when the reference can run there.
     fn emit_ref_tdz_check(&mut self, node: NodeId, name: &'a str) {
+        self.emit_param_tdz_throw(node, name);
         if !self.needs_tdz_check(node) {
             return;
         }
@@ -6713,10 +6733,157 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             })
             .unwrap_or(items.len());
         self.cur_mut().length = length as u16;
+        self.collect_param_tdz_refs(items, rest);
         self.cur_mut().in_formal_params = true;
         let res = self.bind_formal_params_inner(items, rest);
         self.cur_mut().in_formal_params = false;
         res
+    }
+
+    /// Records in [`Self::param_tdz_refs`] the references in the formal parameters `items` and
+    /// `rest` that use a parameter binding before it is initialized (ECMA-262
+    /// IteratorBindingInitialization of FormalParameters). The parameters bind their names in
+    /// source order, so such a reference is before the binding identifier, or in the
+    /// initializer of a pattern that contains the binding identifier. References in nested
+    /// functions can run later and are skipped.
+    fn collect_param_tdz_refs(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        // Only parameter initializers and patterns contain references.
+        let has_expressions = items.iter().any(|id| {
+            let item = self.ast.get_node_in_sub_range(id);
+            match self.ast.formal_parameter_item_data(item) {
+                FormalParameterItemData::FormalParameter(fp) => {
+                    fp.initializer(self.ast).is_some()
+                        || !matches!(
+                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
+                            FormalParameterPatternData::BindingIdentifier(_)
+                        )
+                }
+                _ => false,
+            }
+        }) || rest.is_some_and(|r| {
+            !matches!(
+                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
+                FormalParameterPatternData::BindingIdentifier(_)
+            )
+        });
+        if !has_expressions {
+            return;
+        }
+        let mut params: Vec<(FormalParameterPattern<B>, Option<Span>)> = Vec::new();
+        for id in items.iter() {
+            let item = self.ast.get_node_in_sub_range(id);
+            if let FormalParameterItemData::FormalParameter(fp) =
+                self.ast.formal_parameter_item_data(item)
+            {
+                let init = fp.initializer(self.ast).map(|e| self.ast.span(e.node_id()));
+                params.push((fp.pattern(self.ast), init));
+            }
+        }
+        if let Some(r) = rest {
+            params.push((r.argument(self.ast), None));
+        }
+        let mut bindings = Vec::new();
+        let mut initializers = Vec::new();
+        for (pat, init) in params {
+            bindings.clear();
+            initializers.clear();
+            initializers.extend(init);
+            // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
+            // `bind_formal_param_pattern`.
+            let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
+            self.collect_param_bindings(pat, &mut initializers, &mut bindings);
+            for (ident, ident_start, inits) in &bindings {
+                let Some(sym) = semantic.symbol_of(*ident) else {
+                    continue;
+                };
+                let decl_scope = semantic.scope_of_symbol(sym);
+                for &ref_id in semantic.uses(sym) {
+                    let reference = semantic.reference(ref_id);
+                    let start = raw_ast.span(reference.node).start;
+                    if start >= *ident_start
+                        && !inits
+                            .iter()
+                            .any(|span| span.start <= start && start < span.end)
+                    {
+                        continue;
+                    }
+                    let mut scope = reference.scope;
+                    let mut nested = false;
+                    while scope != decl_scope {
+                        let s = semantic.scope(scope);
+                        if matches!(
+                            s.kind,
+                            ScopeKind::Function | ScopeKind::Class | ScopeKind::StaticBlock
+                        ) {
+                            nested = true;
+                            break;
+                        }
+                        let Some(parent) = s.parent else {
+                            nested = true;
+                            break;
+                        };
+                        scope = parent;
+                    }
+                    if !nested {
+                        self.param_tdz_refs.insert(reference.node);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects the binding identifiers of the parameter pattern `pat` into `out`, each with
+    /// its start position and the spans of the initializers of the patterns that contain it.
+    /// `initializers` holds the initializer spans of the patterns around `pat`.
+    fn collect_param_bindings(
+        &self,
+        pat: BindingPattern<B>,
+        initializers: &mut Vec<Span>,
+        out: &mut Vec<(NodeId, u32, Vec<Span>)>,
+    ) {
+        match self.ast.binding_pattern_data(pat) {
+            BindingPatternData::BindingIdentifier(ident) => {
+                let node = ident.node_id().into_raw();
+                let start = self.ast.span(ident.node_id()).start;
+                out.push((node, start, initializers.clone()));
+            }
+            BindingPatternData::AssignmentPattern(ap) => {
+                initializers.push(self.ast.span(ap.right(self.ast).node_id()));
+                self.collect_param_bindings(ap.left(self.ast), initializers, out);
+                initializers.pop();
+            }
+            BindingPatternData::BindingRestElement(re) => {
+                self.collect_param_bindings(re.argument(self.ast), initializers, out);
+            }
+            BindingPatternData::ArrayPattern(ap) => {
+                for id in ap.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id) {
+                        self.collect_param_bindings(el, initializers, out);
+                    }
+                }
+            }
+            BindingPatternData::ObjectPattern(op) => {
+                for id in op.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    self.collect_param_bindings(prop.value(self.ast), initializers, out);
+                }
+                if let Some(rest) = op.rest(self.ast) {
+                    self.collect_param_bindings(rest.argument(self.ast), initializers, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn bind_formal_params_inner(
@@ -7728,6 +7895,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if name == "undefined" && self.resolve_variable("undefined").is_none() {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
+                    self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
                     self.emit_load_var(dst, name);
                     if self.needs_tdz_check(ident.node_id().into_raw()) {
                         self.emit_check_tdz(dst, name);
@@ -7867,6 +8035,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast));
+                            self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
                             if self.resolve_variable(name).is_none()
                                 && !self.imported_bindings.contains_key(name)
                                 && !(name == "arguments"
@@ -8187,6 +8356,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
+            self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
             // A `with` object inside the binding's scope can shadow the local.
             if self.cur().inner_with_count(name) == 0
                 && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
