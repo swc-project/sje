@@ -1501,22 +1501,24 @@ fn number_is_safe_integer(
 
 fn number_to_fixed(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let n = heap.this_number_value(this_val, "Number.prototype.toFixed")?;
-    let digits = args
-        .first()
-        .copied()
-        .map(|v| heap.to_int32_val(v))
-        .unwrap_or(0);
-    if !(0..=100).contains(&digits) {
+    let fd = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let digits = heap.to_number_checked(invoker, fd)?;
+    let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+    if !(0.0..=100.0).contains(&digits) {
         return Err(JsError::range_error(
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    let s = format!("{n:.*}", digits as usize);
+    if !n.is_finite() || n.abs() >= 1e21 {
+        let s = heap.value_to_string(JsValue::from_f64(n));
+        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
+    }
+    let s = crate::builtins_ext::format_js_fixed(n, digits as usize);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
