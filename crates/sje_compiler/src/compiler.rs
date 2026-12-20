@@ -7869,6 +7869,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast));
                             if self.resolve_variable(name).is_none()
+                                && !self.imported_bindings.contains_key(name)
                                 && !(name == "arguments"
                                     && !self.cur().is_arrow
                                     && !self.cur().is_top_level)

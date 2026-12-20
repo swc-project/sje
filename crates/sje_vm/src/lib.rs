@@ -6318,6 +6318,12 @@ mod tests {
         assert_eq!(out, "42,10,20,10,[object Module]");
 
         let out = run_esm(
+            "import { a } from './math.mjs'; export default typeof a;",
+            &[("math.mjs", "export const a = 10;")],
+        );
+        assert_eq!(out, "number");
+
+        let out = run_esm(
             "import f from './f.mjs'; import c from './c.mjs'; import a from './a.mjs'; export default [f.name, c.name, a.name].join(',');",
             &[
                 ("f.mjs", "export default function () {}"),
