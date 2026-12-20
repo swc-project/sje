@@ -422,7 +422,7 @@ impl Heap {
                     .is_none_or(|attrs| matches!(attrs.kind, crate::heap::PropKind::Data { .. }));
                 return if is_data { value.as_str_id() } else { None };
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
         }
         None
     }
@@ -444,12 +444,12 @@ impl Heap {
         if self.is_branded_error(oid) {
             return true;
         }
-        let mut cur = self.get_object(oid).prototype;
+        let mut cur = self.get_object(oid).prototype.as_obj_id();
         while let Some(p) = cur {
             if p == self.protos.error_proto {
                 return true;
             }
-            cur = self.get_object(p).prototype;
+            cur = self.get_object(p).prototype.as_obj_id();
         }
         false
     }
@@ -1455,7 +1455,10 @@ impl Heap {
             {
                 return Ok(val);
             }
-            cur = next;
+            if !next.is_null() && !next.is_object() {
+                return self.get_prop_key_with_receiver_invoker(invoker, next, pkey, receiver);
+            }
+            cur = next.as_obj_id();
             is_own = false;
         }
         Ok(JsValue::UNDEFINED)
@@ -2123,49 +2126,18 @@ impl Heap {
                     }
                     return Ok(true);
                 }
-                let first_proto = obj.prototype;
-                let mut cur = first_proto;
-                let mut proto_needs_check = false;
-                while let Some(pid) = cur {
-                    let p = self.get_object(pid);
-                    if p.may_intercept_proto_set_of(pkey) {
-                        proto_needs_check = true;
+                let mut cur = obj.prototype;
+                while let Some(pid) = cur.as_obj_id() {
+                    let proto = self.get_object(pid);
+                    if proto.may_intercept_proto_set_of(pkey) {
                         break;
                     }
-                    cur = p.prototype;
+                    cur = proto.prototype;
                 }
-                if proto_needs_check
-                    && let Some(pid) = first_proto
-                    && self.typed_array_index_in_chain(pid, key)
-                {
-                    return self.ordinary_set(
-                        invoker,
-                        JsValue::from_obj_id(pid),
-                        pkey,
-                        value,
-                        receiver,
-                    );
+                if cur.is_null() {
+                    self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
+                    return Ok(true);
                 }
-                if proto_needs_check
-                    && let Some(pid) = first_proto
-                    && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
-                {
-                    match attrs.kind {
-                        PropKind::Accessor { set, .. } => {
-                            if !self.is_callable_val(set) {
-                                return Ok(false);
-                            }
-                            invoker.invoke(self, set, receiver, &[value])?;
-                            return Ok(true);
-                        }
-                        PropKind::Data { writable: false } => {
-                            return Ok(false);
-                        }
-                        PropKind::Data { writable: true } => {}
-                    }
-                }
-                self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
-                return Ok(true);
             }
         }
         if self.is_proxy_obj(obj_id) {
@@ -2192,7 +2164,7 @@ impl Heap {
             return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
         if let PropKey::Str(key) = pkey
-            && let Some(pid) = self.get_object(obj_id).prototype
+            && let Some(pid) = self.get_object(obj_id).prototype.as_obj_id()
             && self.typed_array_index_in_chain(pid, key)
         {
             return self.ordinary_set(invoker, JsValue::from_obj_id(obj_id), pkey, value, receiver);
@@ -2212,6 +2184,14 @@ impl Heap {
                     return Ok(false);
                 }
                 PropKind::Data { writable: true } => {}
+            }
+        } else {
+            let mut proto = self.get_object(obj_id).prototype;
+            while let Some(pid) = proto.as_obj_id() {
+                proto = self.get_object(pid).prototype;
+            }
+            if !proto.is_null() {
+                return self.ordinary_set(invoker, proto, pkey, value, receiver);
             }
         }
         Ok(match pkey {
@@ -2236,7 +2216,7 @@ impl Heap {
             if matches!(p.exotic(), Some(crate::exotic::ExoticObject::TypedArray(_))) {
                 return crate::binary::canonical_numeric_index_string(self.get_str(key)).is_some();
             }
-            cur = p.prototype;
+            cur = p.prototype.as_obj_id();
         }
         false
     }
@@ -2529,7 +2509,18 @@ impl Heap {
                 may_intercept = true;
                 break;
             }
-            cur = proto.prototype;
+            if !proto.prototype.is_object() && !proto.prototype.is_null() {
+                return self
+                    .ordinary_set(
+                        invoker,
+                        JsValue::from_obj_id(function_proto),
+                        pkey,
+                        value,
+                        receiver,
+                    )
+                    .map(Some);
+            }
+            cur = proto.prototype.as_obj_id();
         }
         if !may_intercept {
             return Ok(None);
@@ -2743,7 +2734,7 @@ impl Heap {
         }
         if let Some(sym) = key.as_sym_id() {
             if let Some(oid) = target.as_obj_id() {
-                return Ok(self.has_object_symbol_prop(oid, sym));
+                return self.has_object_key(invoker, oid, PropKey::Sym(sym));
             }
             if let Some(aid) = target.as_arr_id() {
                 if let Some(extra) = self.get_array(aid).extra_props
@@ -2831,7 +2822,7 @@ impl Heap {
                 return Ok(crate::binary::valid_integer_index(num, len).is_some());
             }
             self.module_namespace_evaluate_chain(invoker, oid, key_id)?;
-            return Ok(self.has_object_prop(oid, key_id));
+            return self.has_object_key(invoker, oid, PropKey::Str(key_id));
         }
         if let Some(aid) = target.as_arr_id() {
             if key_id == self.well_known.length {
@@ -2928,6 +2919,31 @@ impl Heap {
             return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
         Ok(false)
+    }
+
+    fn has_object_key(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        mut oid: ObjId,
+        key: PropKey,
+    ) -> JsResult<bool> {
+        loop {
+            let found = match key {
+                PropKey::Str(s) => self.has_own_object_prop(oid, s),
+                PropKey::Sym(s) => self.has_own_object_symbol_prop(oid, s),
+            };
+            if found {
+                return Ok(true);
+            }
+            let proto = self.get_object(oid).prototype;
+            let Some(next) = proto.as_obj_id() else {
+                if proto.is_null() {
+                    return Ok(false);
+                }
+                return self.has_property_invoker(invoker, proto, self.prop_key_to_js(key));
+            };
+            oid = next;
+        }
     }
 
     /// Evaluates `key in proto` for `proto`, the `[[Prototype]]` override of a closure

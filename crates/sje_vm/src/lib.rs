@@ -1041,6 +1041,48 @@ mod tests {
     }
 
     #[test]
+    fn objects_with_function_prototypes() {
+        let out = run_js(
+            "function F() {} F.x = 1; const o = Object.create(F); F.x = 2; [Object.getPrototypeOf(o) === F, o.x, 'x' in o].join()",
+        );
+        assert_eq!(out, "true,2,true");
+
+        let out = run_js(
+            "class F { static get x() { return this.y; } } const o = Object.create(F, {y: {value: 3}}); o.x",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "class F { static set x(v) { this.y = v; } } const o = Object.create(F); o.x = 4; [o.y, F.y, Object.hasOwn(o, 'x')].join()",
+        );
+        assert_eq!(out, "4,,false");
+
+        let out = run_js(
+            "const o = {}; Object.setPrototypeOf(o, Math.max); [o.name, Reflect.getPrototypeOf(o) === Math.max].join()",
+        );
+        assert_eq!(out, "max,true");
+
+        let out =
+            run_js("function F() {} const o = { __proto__: F }; Reflect.setPrototypeOf(F, o)");
+        assert_eq!(out, "false");
+
+        let out = run_js(
+            "function F() {} const s = Symbol(); F[s] = 5; const o = Object.create(Object.create(F)); [s in o, o[s]].join()",
+        );
+        assert_eq!(out, "true,5");
+
+        let out = run_js(
+            "function F() {} F.x = 1; const keys = []; for (const k in Object.create(F)) keys.push(k); keys.join()",
+        );
+        assert_eq!(out, "x");
+
+        let out = run_js_with_gc(
+            "const o = Object.create(function F() {}); for (let i = 0; i < 500; i++) ({ i }); o.name",
+        );
+        assert_eq!(out, "F");
+    }
+
+    #[test]
     fn function_object_prototypes() {
         let out = run_js(
             "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.prototype.hasOwnProperty.call(B, 'm')].join();",

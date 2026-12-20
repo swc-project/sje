@@ -1619,12 +1619,10 @@ unsafe extern "C" fn sje_rt_for_in_has(
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
         let proto = v(proto);
-        if let Some(oid) = v(obj).as_obj_id() {
-            if let Some(pid) = proto.as_obj_id() {
-                (*ctx).heap().set_object_prototype(oid, Some(pid));
-            } else if proto.is_null() {
-                (*ctx).heap().set_object_prototype(oid, None);
-            }
+        if let Some(oid) = v(obj).as_obj_id()
+            && (proto.is_null() || proto.is_object_like())
+        {
+            (*ctx).heap().set_object_prototype_value(oid, proto);
         }
     }
 }

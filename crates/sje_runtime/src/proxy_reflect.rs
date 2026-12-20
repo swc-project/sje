@@ -125,7 +125,7 @@ impl Heap {
         Ok(Some(trap))
     }
 
-    fn prop_key_to_js(&self, key: PropKey) -> JsValue {
+    pub(crate) fn prop_key_to_js(&self, key: PropKey) -> JsValue {
         match key {
             PropKey::Str(s) => JsValue::from_str_id(s),
             PropKey::Sym(s) => JsValue::from_sym_id(s),
@@ -2124,50 +2124,18 @@ impl Heap {
                 "Object prototype may only be an Object or null",
             ));
         }
-        if target.is_callable() {
-            return self.function_set_prototype_of(invoker, target, proto);
-        }
-        let Some(oid) = target.as_obj_id() else {
-            return Ok(false);
-        };
-        if self.is_proxy_obj(oid) {
-            return self.proxy_set_prototype_of(invoker, oid, proto);
-        }
-        let new_proto = proto.as_obj_id();
-        let obj = self.get_object(oid);
-        if obj.prototype == new_proto {
-            return Ok(true);
-        }
-        // %Object.prototype% is an immutable prototype exotic object.
-        if oid == self.protos.object_proto {
-            return Ok(false);
-        }
-        if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
-            return Ok(false);
-        }
-        // Cycle check
-        let mut cur = new_proto;
-        while let Some(p) = cur {
-            if p == oid {
-                return Ok(false);
+        let oid = target.as_obj_id();
+        if let Some(oid) = oid {
+            if self.is_proxy_obj(oid) {
+                return self.proxy_set_prototype_of(invoker, oid, proto);
             }
-            cur = self.get_object(p).prototype;
+        } else if !target.is_callable() {
+            return Ok(false);
         }
-        self.set_object_prototype(oid, new_proto);
-        Ok(true)
-    }
-
-    /// Runs `OrdinarySetPrototypeOf` on the closure or native function `target`.
-    fn function_set_prototype_of(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        target: JsValue,
-        proto: JsValue,
-    ) -> JsResult<bool> {
         if self.ordinary_prototype_of(target) == proto {
             return Ok(true);
         }
-        if !self.is_extensible_val(invoker, target)? {
+        if oid == Some(self.protos.object_proto) || !self.is_extensible_val(invoker, target)? {
             return Ok(false);
         }
         // Reject a cycle. The walk stops at a Proxy, whose prototype is not known
@@ -2182,7 +2150,11 @@ impl Heap {
             }
             cur = self.ordinary_prototype_of(cur);
         }
-        self.set_function_proto(target, proto);
+        if let Some(oid) = oid {
+            self.set_object_prototype_value(oid, proto);
+        } else {
+            self.set_function_proto(target, proto);
+        }
         Ok(true)
     }
 

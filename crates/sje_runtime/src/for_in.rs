@@ -7,7 +7,7 @@ use sje_value::{ArrId, JsValue, ObjId, StrId};
 use crate::{
     error::JsResult,
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, NoopInvoker, PropKey},
+    heap::{Heap, JsInvoker, PropKey},
     proxy_reflect::parse_canonical_array_index,
 };
 
@@ -170,31 +170,18 @@ impl Heap {
 
     /// Returns `true` if an object on the prototype chain of the value `target` (a
     /// function, an array, or a primitive, for example) is a `Proxy`.
-    fn for_in_target_chain_has_proxy(&mut self, target: JsValue) -> bool {
-        if let Some(oid) = target.as_obj_id() {
-            return self.for_in_chain_has_proxy(oid);
-        }
-        // Only an object with an `ObjId` can be a `Proxy`, so reading the prototype of
-        // `target` runs no trap.
-        let proto = if target.is_object_like() {
-            self.get_prototype_of_val(&mut NoopInvoker, target).ok()
+    fn for_in_target_chain_has_proxy(&self, target: JsValue) -> bool {
+        let mut cur = if target.is_object_like() {
+            target
         } else {
             self.primitive_wrapper_proto(target)
-                .map(JsValue::from_obj_id)
+                .map_or(JsValue::NULL, JsValue::from_obj_id)
         };
-        proto
-            .and_then(|proto| proto.as_obj_id())
-            .is_some_and(|proto| self.for_in_chain_has_proxy(proto))
-    }
-
-    /// Returns `true` if `oid` or an object on its prototype chain is a `Proxy`.
-    fn for_in_chain_has_proxy(&self, oid: ObjId) -> bool {
-        let mut cur = Some(oid);
-        while let Some(oid) = cur {
-            if self.is_proxy_obj(oid) {
+        while !cur.is_null() {
+            if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.ordinary_prototype_of(cur);
         }
         false
     }
@@ -244,7 +231,11 @@ impl Heap {
                 if self.has_own_object_prop(oid, key) {
                     return Some(true);
                 }
-                cur = self.get_object(oid).prototype;
+                let proto = self.get_object(oid).prototype;
+                cur = proto.as_obj_id();
+                if cur.is_none() && !proto.is_null() {
+                    return None;
+                }
             }
             return Some(false);
         }
@@ -296,7 +287,7 @@ impl Heap {
             return Some((keys, self.for_in_version_state()));
         }
         let aid = target.as_arr_id()?;
-        if !self.for_in_chain_is_empty(Some(self.protos.array_proto)) {
+        if !self.for_in_chain_is_empty(JsValue::from_obj_id(self.protos.array_proto)) {
             return None;
         }
         let arr = self.get_array(aid);
@@ -345,8 +336,8 @@ impl Heap {
 
     /// Returns `true` if no object on the prototype chain that starts at `proto` has
     /// an enumerable string key and none of them is a `Proxy`.
-    fn for_in_chain_is_empty(&mut self, mut proto: Option<ObjId>) -> bool {
-        while let Some(oid) = proto {
+    fn for_in_chain_is_empty(&mut self, mut proto: JsValue) -> bool {
+        while let Some(oid) = proto.as_obj_id() {
             let obj = self.get_object(oid);
             let (shape_id, has_dict, next) = (obj.shape_id, obj.has_dict(), obj.prototype);
             // Adding a key changes the shape, and changing the attributes of a key
@@ -365,7 +356,7 @@ impl Heap {
             }
             proto = next;
         }
-        true
+        proto.is_null()
     }
 
     /// Returns `true` if `oid` has no enumerable string key and is not a `Proxy`.

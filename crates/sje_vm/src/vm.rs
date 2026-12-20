@@ -5708,12 +5708,10 @@ impl Vm {
             }
             Instr::SetProto { obj, proto } => {
                 let proto = self.regs[base + proto as usize];
-                if let Some(oid) = self.regs[base + obj as usize].as_obj_id() {
-                    if let Some(pid) = proto.as_obj_id() {
-                        heap.set_object_prototype(oid, Some(pid));
-                    } else if proto.is_null() {
-                        heap.set_object_prototype(oid, None);
-                    }
+                if let Some(oid) = self.regs[base + obj as usize].as_obj_id()
+                    && (proto.is_null() || proto.is_object_like())
+                {
+                    heap.set_object_prototype_value(oid, proto);
                 }
                 Ok(None)
             }
@@ -6747,14 +6745,7 @@ impl Vm {
             return Err(JsError::reference_error("super property outside method"));
         };
         Ok(match heap.get_closure(fid).home_object {
-            Some(h) if h.is_object() => Some(
-                heap.get_object(h.as_obj_id().unwrap())
-                    .prototype
-                    .map_or(JsValue::NULL, JsValue::from_obj_id),
-            ),
-            // The home object of a static method is the class constructor, whose
-            // `[[Prototype]]` is the superclass.
-            Some(h) if h.is_function() => Some(heap.ordinary_prototype_of(h)),
+            Some(h) if h.is_object() || h.is_function() => Some(heap.ordinary_prototype_of(h)),
             _ => None,
         })
     }
@@ -7442,7 +7433,9 @@ impl VmIc {
             && gc_epoch == heap.gc_collections
         {
             let obj = heap.get_object(oid);
-            if obj.shape_id == recv_shape && obj.prototype == Some(proto_oid) && obj.is_fast_shape()
+            if obj.shape_id == recv_shape
+                && obj.prototype == JsValue::from_obj_id(proto_oid)
+                && obj.is_fast_shape()
             {
                 let proto = heap.get_object(proto_oid);
                 if proto.shape_id == proto_shape
@@ -7485,7 +7478,7 @@ impl VmIc {
         if heap.shapes.lookup_slot(obj.shape_id, key_id).is_some() {
             return;
         }
-        if let Some(proto_oid) = obj.prototype {
+        if let Some(proto_oid) = obj.prototype.as_obj_id() {
             let proto = heap.get_object(proto_oid);
             let attrs_version = if proto.is_fast_shape() {
                 Some(0)
@@ -7589,7 +7582,7 @@ impl VmIc {
         let expected_proto = obj.prototype;
         let mut cur = expected_proto;
         let mut depth = 0usize;
-        while let Some(pid) = cur {
+        while let Some(pid) = cur.as_obj_id() {
             if depth >= 64 {
                 return;
             }
@@ -7600,9 +7593,12 @@ impl VmIc {
             }
             cur = proto.prototype;
         }
+        if !cur.is_null() {
+            return;
+        }
         *self = Self::TransitionStore {
             proto_set_version: heap.proto_set_version,
-            expected_proto,
+            expected_proto: expected_proto.as_obj_id(),
             from_shape,
             to_shape,
         };

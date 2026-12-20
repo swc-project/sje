@@ -244,7 +244,7 @@ impl Heap {
             if self.has_own_object_prop(oid, key) {
                 return Ok(());
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.get_object(oid).prototype.as_obj_id();
         }
         Ok(())
     }
