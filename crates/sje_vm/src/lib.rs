@@ -1607,6 +1607,11 @@ mod tests {
             "const o = { __proto__: { a: 5 }, m() { return super[{ toString() { return 'a'; } }]; } };\no.m();",
         );
         assert_eq!(out, "5");
+
+        let out = run_js(
+            "const o = { __proto__: { x: 1 }, m() { return super[{ toString() { Object.setPrototypeOf(o, { x: 2 }); return 'x'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]

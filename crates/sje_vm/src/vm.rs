@@ -5050,7 +5050,7 @@ impl Vm {
                 }),
             Instr::GetSuperProp { dst, key } => {
                 let key_id = self.prepared.str_ids[key as usize];
-                self.eval_super_get(heap, frame_idx, PropKey::Str(key_id))
+                self.eval_super_get(heap, frame_idx, JsValue::from_str_id(key_id))
                     .map(|v| {
                         self.regs[base + dst as usize] = v;
                         None
@@ -5058,12 +5058,10 @@ impl Vm {
             }
             Instr::GetSuperElem { dst, key } => {
                 let k_val = self.regs[base + key as usize];
-                heap.to_prop_key_invoker(self, k_val)
-                    .and_then(|pkey| self.eval_super_get(heap, frame_idx, pkey))
-                    .map(|v| {
-                        self.regs[base + dst as usize] = v;
-                        None
-                    })
+                self.eval_super_get(heap, frame_idx, k_val).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
             }
             Instr::GetSuperBase { dst } => self.super_base(heap, frame_idx).map(|b| {
                 self.regs[base + dst as usize] = b.unwrap_or(JsValue::UNDEFINED);
@@ -5830,13 +5828,15 @@ impl Vm {
         })
     }
 
+    /// Reads the super property with the unconverted property name `key`.
     fn eval_super_get(
         &mut self,
         heap: &mut Heap,
         frame_idx: usize,
-        pkey: PropKey,
+        key: JsValue,
     ) -> JsResult<JsValue> {
         let receiver = self.frames[frame_idx].this_val;
+        // ECMA-262 MakeSuperPropertyReference gets the base before GetValue converts the key.
         let Some(super_target) = self.super_base(heap, frame_idx)? else {
             return Ok(JsValue::UNDEFINED);
         };
@@ -5846,6 +5846,7 @@ impl Vm {
                 "Cannot read properties of null (reading a super property)",
             ));
         }
+        let pkey = heap.to_prop_key_invoker(self, key)?;
         heap.get_prop_key_with_receiver_invoker(self, super_target, pkey, receiver)
     }
 
