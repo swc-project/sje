@@ -2601,8 +2601,25 @@ fn function_to_string(
     } else {
         String::new()
     };
+    let name = native_function_name(&name);
     let s = format!("function {name}() {{ [native code] }}");
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// Returns the part of the function name `name` that the `NativeFunction` syntax
+/// (ECMA-262 §20.2.3.5) can hold: an optional `get` or `set` prefix and a
+/// property name. A name that is not a property name, such as the private name
+/// `#f`, is omitted.
+fn native_function_name(name: &str) -> &str {
+    let rest = name
+        .strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name);
+    let is_property_name = (rest.starts_with('[') && rest.ends_with(']'))
+        || rest
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if is_property_name { name } else { "" }
 }
 
 // --- Full JSON (reviver, replacer, toJSON, space, rawJSON/isRawJSON) ---

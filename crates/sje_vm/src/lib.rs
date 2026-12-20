@@ -750,6 +750,13 @@ mod tests {
 
         let result = run_js("typeof Math.abs.toString()");
         assert_eq!(result, "string");
+
+        let result =
+            run_js("class C { #f() {} static g() { return new C().#f.toString(); } }\nC.g()");
+        assert_eq!(result, "function () { [native code] }");
+
+        let result = run_js("({ get a() {} }).__lookupGetter__('a').toString()");
+        assert_eq!(result, "function get a() { [native code] }");
     }
 
     #[test]
