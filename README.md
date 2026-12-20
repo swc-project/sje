@@ -22,6 +22,9 @@ cargo run --release -p sje -- run script.js
 # Run an ES module (.mjs is auto-detected, or pass --module)
 cargo run --release -p sje -- run app.mjs
 
+# Run a TypeScript module
+cargo run --release -p sje -- run app.ts
+
 # Evaluate inline JavaScript
 cargo run --release -p sje -- -e "1 + 2 * 3"
 
@@ -37,6 +40,9 @@ cargo build --release -p sje -p sje_aot_launcher
 # Emit only the native object file
 ./target/release/sje build script.js -o script.o
 ```
+
+`sje run` treats `.ts` and `.mts` files as ES modules. SWC Next removes types without type checking.
+Use explicit extensions when you import TypeScript files. `compile` and `build` only accept scripts.
 
 Pass `--module` to run as an ES module and `--profile` to print compilation and execution timings.
 `sje build` links the object file with the `sje_aot_launcher` static library through the system C compiler (`$CC` or `cc`). It looks for the library next to the `sje` binary; pass `--runtime-lib` to use another path. Pass `--target <triple>` to generate code for another `x86_64` or `aarch64` target; a target with another architecture than the host needs `--features cross-target`. Linking executables is not supported on Windows yet.

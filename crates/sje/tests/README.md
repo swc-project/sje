@@ -1,6 +1,6 @@
 # Execution parity
 
-On Linux or macOS with a C compiler and `nm`, run the full suite from the
+On Linux or macOS with a C compiler, run the full suite from the
 repository root.
 
 ```sh
@@ -23,5 +23,5 @@ the linked executable. Nested functions such as closures and async functions
 can still use the VM. The eager GC runs set the collection threshold to one.
 The roots fixture must trigger a collection in both engines.
 
-Each script, compiler, linker driver and symbol check has a 30-second limit.
+Each script, compiler and linker driver has a 30-second limit.
 On failure, inspect the fixture directory under Cargo's `target/tmp`.

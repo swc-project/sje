@@ -42,6 +42,7 @@ swc_next_allocator     = "0.11.0"
 swc_next_ecma_ast      = "0.11.0"
 swc_next_ecma_parser   = "0.11.0"
 swc_next_ecma_semantic = "0.11.0"
+swc_next_ecma_transformer = "0.11.0"
 target-lexicon         = "0.13.6"
 unicode-normalization  = "0.1.26"
 
