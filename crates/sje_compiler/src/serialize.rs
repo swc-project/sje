@@ -38,6 +38,8 @@ const FUNC_HEADER_BYTES: usize = 21;
 const HAS_REST_BIT: u8 = 1;
 /// Bit of the function header byte 6 that holds `FunctionProto::strict`.
 const HAS_REST_STRICT_BIT: u8 = 2;
+/// Bit of the function header byte 6 that holds `FunctionProto::is_method`.
+const IS_METHOD_BIT: u8 = 4;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -579,7 +581,8 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
         | ((f.arity as u64) << 32)
         | (u64::from(
             if f.has_rest { HAS_REST_BIT } else { 0 }
-                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 }
+                | if f.is_method { IS_METHOD_BIT } else { 0 },
         ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
@@ -743,6 +746,7 @@ unsafe fn write_function_proto(
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
             strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
+            is_method: prefix[6] & IS_METHOD_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -879,7 +883,7 @@ macro_rules! dispatch_op_shape {
     ) => {
         #[allow(clippy::manual_range_patterns)]
         match $op {
-            73 | 92 | 120 => $empty,
+            73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 190 | 192 => $u16,
             45 | 96 | 180 | 195 => $u32,
@@ -890,14 +894,14 @@ macro_rules! dispatch_op_shape {
             | 116 | 118 | 193 | 210 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
-            50 | 51 | 52 => $u16x2_u32,
+            50 | 51 | 52 | 92 => $u16x2_u32,
             66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
-            110 => $u16_u32_u16,
+            93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
             _ => $invalid,
         }
     };
@@ -929,7 +933,7 @@ macro_rules! dispatch_le_decode_shape {
     ) => {{
         #[allow(clippy::manual_range_patterns)]
         match $op {
-            73 | 92 | 120 => $empty,
+            73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 190 | 192 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
@@ -938,13 +942,13 @@ macro_rules! dispatch_le_decode_shape {
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 193 | 210 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 | 220 | 230 => $payload8,
-            110 => $u16_u32_u16,
+            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
+            93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 93 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
             _ => $invalid,
         }
     }};
@@ -1380,16 +1384,18 @@ const _: () = {
             Instr::GetPrivate { .. } => check_rare(instr, 88),
             Instr::SetPrivate { .. } => check_rare(instr, 89),
             Instr::HasPrivate { .. } => check_rare(instr, 90),
-            Instr::PushWith { obj } => check_u16(&instr, 91, obj),
-            Instr::PopWith => check_empty(instr, 92),
+            Instr::EnterWith { obj } => check_u16(&instr, 91, obj),
+            Instr::GetWithBinding { dst, obj, name } => check_u16x2_u32(&instr, 92, dst, obj, name),
             Instr::CoerceThis => check_empty(instr, 120),
-            Instr::GetWithVar { .. } => check_rare(instr, 93),
-            Instr::SetWithVar {
-                handled,
+            Instr::SetWithBinding { obj, name, src } => {
+                check_u16_u32_u16(&instr, 93, obj, name, src)
+            }
+            Instr::ResolveWith {
+                dst,
                 name,
-                src,
-                limit,
-            } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
+                objs,
+                count,
+            } => check_u16_u32_u16x2(&instr, 94, dst, name, objs, count),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
@@ -1726,19 +1732,22 @@ const _: () = {
             brand: 0,
             slot_id: 0,
         },
-        Instr::PushWith { obj: 0 },
-        Instr::PopWith,
-        Instr::GetWithVar {
+        Instr::EnterWith { obj: 0 },
+        Instr::GetWithBinding {
             dst: 0,
+            obj: 0,
             name: 0,
-            limit: 0,
-            has_lexical: false,
         },
-        Instr::SetWithVar {
-            handled: 0,
+        Instr::SetWithBinding {
+            obj: 0,
             name: 0,
             src: 0,
-            limit: 0,
+        },
+        Instr::ResolveWith {
+            dst: 0,
+            name: 0,
+            objs: 0,
+            count: 0,
         },
         Instr::Dispose {
             reg: 0,
@@ -2177,16 +2186,6 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 write_le_u32(dst, 7, slot_id);
                 11
             }
-            Instr::GetWithVar {
-                dst: a,
-                name,
-                limit,
-                has_lexical,
-            } => {
-                write_le_u64(dst, 0, 93u64 | ((a as u64) << 8) | ((name as u64) << 24));
-                write_le_u32(dst, 7, (limit as u32) | (u32::from(has_lexical) << 16));
-                10
-            }
             Instr::Dispose { reg, is_async } => {
                 write_le_u64(
                     dst,
@@ -2481,15 +2480,6 @@ unsafe fn decode_rare_instr_into(
                 slot_id: read_u32_at(buf, 7),
             },
             nz!(11),
-        ),
-        93 => (
-            Instr::GetWithVar {
-                dst: read_u16_at(buf, 1),
-                name: read_u32_at(buf, 3),
-                limit: read_u16_at(buf, 7),
-                has_lexical: buf[9] != 0,
-            },
-            nz!(10),
         ),
         95 => (
             Instr::Dispose {
@@ -3260,6 +3250,7 @@ mod tests {
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
             assert_eq!(dec.strict, orig.strict);
+            assert_eq!(dec.is_method, orig.is_method);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3280,6 +3271,7 @@ mod tests {
             is_arrow: false,
             is_generator: true,
             is_async: true,
+            is_method: true,
             uses_arguments: true,
             strict: true,
             num_regs: 16,
@@ -3636,20 +3628,23 @@ mod tests {
                 brand: 3,
                 slot_id: 805,
             },
-            Instr::PushWith { obj: 1 },
-            Instr::PopWith,
-            Instr::CoerceThis,
-            Instr::GetWithVar {
+            Instr::EnterWith { obj: 1 },
+            Instr::GetWithBinding {
                 dst: 1,
+                obj: 2,
                 name: 806,
-                limit: 2,
-                has_lexical: true,
             },
-            Instr::SetWithVar {
-                handled: 1,
-                name: 807,
+            Instr::CoerceThis,
+            Instr::SetWithBinding {
+                obj: 1,
+                name: 808,
                 src: 2,
-                limit: 3,
+            },
+            Instr::ResolveWith {
+                dst: 1,
+                name: 807,
+                objs: 2,
+                count: 3,
             },
             Instr::Dispose {
                 reg: 1,
@@ -4482,11 +4477,15 @@ mod tests {
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-        let instr = Instr::PushWith { obj: 1 };
+        let instr = Instr::EnterWith { obj: 1 };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-        let instr = Instr::PopWith;
+        let instr = Instr::GetWithBinding {
+            dst: 1,
+            obj: 2,
+            name: 806,
+        };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
@@ -4494,20 +4493,19 @@ mod tests {
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-        let instr = Instr::GetWithVar {
-            dst: 1,
-            name: 806,
-            limit: 2,
-            has_lexical: true,
+        let instr = Instr::SetWithBinding {
+            obj: 1,
+            name: 808,
+            src: 2,
         };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
 
-        let instr = Instr::SetWithVar {
-            handled: 1,
+        let instr = Instr::ResolveWith {
+            dst: 1,
             name: 807,
-            src: 2,
-            limit: 3,
+            objs: 2,
+            count: 3,
         };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
@@ -4715,6 +4713,7 @@ mod tests {
             is_arrow: true,
             is_generator: false,
             is_async: false,
+            is_method: false,
             uses_arguments: false,
             strict: false,
             num_regs: 4,
@@ -4737,6 +4736,7 @@ mod tests {
             is_arrow: true,
             is_generator: false,
             is_async: true,
+            is_method: false,
             uses_arguments: true,
             strict: false,
             num_regs: 0x7788,
@@ -5041,16 +5041,11 @@ mod tests {
             vec![110, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde]
         );
 
-        let b10 = encode_single_instr(Instr::GetWithVar {
-            dst: 0x1234,
-            name: 0x5678_9abc,
-            limit: 0xdef0,
-            has_lexical: true,
+        let b10 = encode_single_instr(Instr::Dispose {
+            reg: 0x1234,
+            is_async: true,
         });
-        assert_eq!(
-            b10,
-            vec![93, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 0xf0, 0xde, 1]
-        );
+        assert_eq!(b10, vec![95, 0x34, 0x12, 1]);
 
         let b11_known = encode_single_instr(Instr::CallKnown {
             dst: 0x1234,
@@ -5219,11 +5214,9 @@ mod tests {
                 args_start: 0x9abc,
                 argc: 0xdef0,
             },
-            Instr::GetWithVar {
-                dst: 0x1234,
-                name: 0x5678_9abc,
-                limit: 0xdef0,
-                has_lexical: true,
+            Instr::Dispose {
+                reg: 0x1234,
+                is_async: true,
             },
             Instr::CallKnown {
                 dst: 0x1234,
@@ -5523,20 +5516,16 @@ mod tests {
 
         assert_truncations_eof(
             &[],
-            Instr::GetWithVar {
-                dst: 1,
-                name: 2,
-                limit: 3,
-                has_lexical: true,
+            Instr::Dispose {
+                reg: 1,
+                is_async: true,
             },
         );
         assert_truncations_eof(
             &prefix,
-            Instr::GetWithVar {
-                dst: 1,
-                name: 2,
-                limit: 3,
-                has_lexical: true,
+            Instr::Dispose {
+                reg: 1,
+                is_async: true,
             },
         );
 
@@ -6023,14 +6012,13 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes()); // handlers
         bytes.extend_from_slice(&0u32.to_le_bytes()); // return_handlers
         let rare_bool_code: Vec<u8> = [
-            vec![74, 1, 0, 2, 0, 3, 0, 0x05], // DefineAccessor is_setter=0x05
-            vec![93, 1, 0, 2, 0, 0, 0, 3, 0, 0xfe], // GetWithVar has_lexical=0xfe
-            vec![95, 4, 0, 0x02],             // Dispose is_async=0x02
-            vec![98, 5, 0, 6, 0, 0x77],       // GetIterator is_async=0x77
+            vec![74, 1, 0, 2, 0, 3, 0, 0x05],  // DefineAccessor is_setter=0x05
+            vec![95, 4, 0, 0x02],              // Dispose is_async=0x02
+            vec![98, 5, 0, 6, 0, 0x77],        // GetIterator is_async=0x77
             vec![104, 7, 0, 8, 0, 0, 0, 0xff], // ImportModule is_json=0xff
         ]
         .concat();
-        bytes.extend_from_slice(&5u32.to_le_bytes()); // code_len
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // code_len
         bytes.extend_from_slice(&rare_bool_code);
         bytes.extend_from_slice(&0u32.to_le_bytes()); // template_sites
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 module_dep
@@ -6059,12 +6047,6 @@ mod tests {
                     key: 2,
                     func: 3,
                     is_setter: true,
-                },
-                Instr::GetWithVar {
-                    dst: 1,
-                    name: 2,
-                    limit: 3,
-                    has_lexical: true,
                 },
                 Instr::Dispose {
                     reg: 4,
@@ -6262,7 +6244,7 @@ mod tests {
         // empty (1)
         assert_instr_boundaries(Instr::Nop);
 
-        assert_instr_boundaries(Instr::PopWith);
+        assert_instr_boundaries(Instr::CoerceThis);
 
         // u16 (3)
         assert_instr_boundaries(Instr::Return { val: 0x1234 });
@@ -6367,11 +6349,10 @@ mod tests {
             is_setter: true,
         });
 
-        assert_instr_boundaries(Instr::GetWithVar {
+        assert_instr_boundaries(Instr::GetWithBinding {
             dst: 0x1234,
-            name: 0x5678_9abc,
-            limit: 0xdef0,
-            has_lexical: true,
+            obj: 0x5678,
+            name: 0x9abc_def0,
         });
 
         assert_instr_boundaries(Instr::NewRegExp {

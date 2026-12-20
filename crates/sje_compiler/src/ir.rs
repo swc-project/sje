@@ -564,21 +564,33 @@ pub enum Instr {
         brand: u16,
         slot_id: u32,
     } = 90,
-    PushWith {
+    /// Replaces the value in `obj` with `ToObject(value)`, the binding object of the object
+    /// environment that a `with` statement creates (ECMA-262 14.11.2 step 2).
+    EnterWith {
         obj: u16,
     } = 91,
-    PopWith = 92,
-    GetWithVar {
+    /// Writes `GetBindingValue(name, S)` of the object environment with the binding object in
+    /// `obj` to `dst` (ECMA-262 9.1.1.2.6), where `S` is the strictness of the function.
+    GetWithBinding {
         dst: u16,
+        obj: u16,
         name: u32,
-        limit: u16,
-        has_lexical: bool,
-    } = 93,
-    SetWithVar {
-        handled: u16,
+    } = 92,
+    /// Performs `SetMutableBinding(name, src, S)` of the object environment with the binding
+    /// object in `obj` (ECMA-262 9.1.1.2.5), where `S` is the strictness of the function.
+    SetWithBinding {
+        obj: u16,
         name: u32,
         src: u16,
-        limit: u16,
+    } = 93,
+    /// Writes to `dst` the first of the `count` binding objects in the registers from `objs`
+    /// whose object environment has a binding for `name` (ECMA-262 9.1.1.2.1 `HasBinding`
+    /// with `withEnvironment` true), or `undefined` if none has one.
+    ResolveWith {
+        dst: u16,
+        name: u32,
+        objs: u16,
+        count: u16,
     } = 94,
     Dispose {
         reg: u16,
@@ -786,6 +798,10 @@ pub struct FunctionProto {
     pub is_generator: bool,
     /// Whether this function is async (`async function` / `async () =>`).
     pub is_async: bool,
+    /// Whether this function is a method, getter, or setter of a class or an object
+    /// literal. A method is not a constructor, and only a generator method has a
+    /// `prototype` property.
+    pub is_method: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
     /// Whether this function is strict mode code. A failed assignment in strict mode code
