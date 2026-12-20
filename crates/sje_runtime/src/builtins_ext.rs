@@ -1430,23 +1430,89 @@ fn throw_collection_ctor_requires_new(
     Err(JsError::type_error("Constructor requires 'new'"))
 }
 
+/// Defines a non-enumerable, configurable getter named `fn_name` for `key` on `obj`.
+fn define_builtin_getter(heap: &mut Heap, obj: ObjId, key: PropKey, fn_name: &str, func: NativeFn) {
+    let getter = JsValue::from_native_fn_id(heap.register_native_fn(fn_name, 0, func));
+    heap.object_define_own_property(
+        obj,
+        key,
+        None,
+        None,
+        Some(getter),
+        Some(JsValue::UNDEFINED),
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in accessor property definition");
+}
+
+/// Defines the `Symbol.species` getter on `ctor`, the `size` getter and the
+/// `Symbol.toStringTag` property on `proto` of `Map` or `Set`.
+fn install_collection_accessors(
+    heap: &mut Heap,
+    ctor: ObjId,
+    proto: ObjId,
+    tag: &str,
+    size_getter: NativeFn,
+) {
+    let species = PropKey::Sym(heap.well_known_symbols.species);
+    define_builtin_getter(
+        heap,
+        ctor,
+        species,
+        "get [Symbol.species]",
+        array_proto::species_getter,
+    );
+    let size = PropKey::Str(heap.intern("size"));
+    define_builtin_getter(heap, proto, size, "get size", size_getter);
+    crate::temporal::define_to_string_tag(heap, proto, tag);
+}
+
+fn map_size_getter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    match this_val.as_map_id() {
+        Some(mid) => Ok(JsValue::from_number(heap.get_map(mid).len as f64)),
+        None => Err(JsError::type_error("Map.prototype.size requires a Map")),
+    }
+}
+
+fn set_size_getter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    match this_val.as_set_id() {
+        Some(sid) => Ok(JsValue::from_number(heap.get_set(sid).len as f64)),
+        None => Err(JsError::type_error("Set.prototype.size requires a Set")),
+    }
+}
+
 fn install_extended_map_and_set(heap: &mut Heap) {
     let k_map = heap.intern("Map");
     if let Some(old_map) = heap.get_global(k_map) {
+        let proto = heap.protos.map_proto;
         let map_ctor = if let Some(oid) = old_map.as_obj_id() {
             oid
         } else {
-            let proto = heap.protos.map_proto;
             wrap_native_ctor(heap, "Map", old_map, proto)
         };
         install_method(heap, map_ctor, "groupBy", 2, map_group_by);
+        install_collection_accessors(heap, map_ctor, proto, "Map", map_size_getter);
     }
     let k_set = heap.intern("Set");
-    if let Some(old_set) = heap.get_global(k_set)
-        && old_set.as_obj_id().is_none()
-    {
+    if let Some(old_set) = heap.get_global(k_set) {
         let proto = heap.protos.set_proto;
-        wrap_native_ctor(heap, "Set", old_set, proto);
+        let set_ctor = if let Some(oid) = old_set.as_obj_id() {
+            oid
+        } else {
+            wrap_native_ctor(heap, "Set", old_set, proto)
+        };
+        install_collection_accessors(heap, set_ctor, proto, "Set", set_size_getter);
     }
     let mproto = heap.protos.map_proto;
     let m_goi = install_method(heap, mproto, "getOrInsert", 2, map_get_or_insert);

@@ -74,8 +74,7 @@ pub fn install_weak_builtins(heap: &mut Heap) {
             ("delete", 1, weak_map_delete),
         ],
     );
-    let wm_tag = JsValue::from_str_id(heap.intern("WeakMap"));
-    heap.set_object_symbol_prop(wm_proto, sym_tag, wm_tag);
+    crate::temporal::define_to_string_tag(heap, wm_proto, "WeakMap");
     let wm_ctor = heap.alloc_object();
     let wm_slots = NativeCallSlots {
         call: heap.register_native_fn("WeakMap", 0, throw_ctor_requires_new),
@@ -95,8 +94,7 @@ pub fn install_weak_builtins(heap: &mut Heap) {
             ("delete", 1, weak_set_delete),
         ],
     );
-    let ws_tag = JsValue::from_str_id(heap.intern("WeakSet"));
-    heap.set_object_symbol_prop(ws_proto, sym_tag, ws_tag);
+    crate::temporal::define_to_string_tag(heap, ws_proto, "WeakSet");
     let ws_ctor = heap.alloc_object();
     let ws_slots = NativeCallSlots {
         call: heap.register_native_fn("WeakSet", 0, throw_ctor_requires_new),

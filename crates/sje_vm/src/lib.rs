@@ -3224,6 +3224,27 @@ mod tests {
     }
 
     #[test]
+    fn map_and_set_builtin_properties() {
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Set.prototype, 'size'); [typeof d.get, d.get.name, d.get.call(new Set([1, 2]))].join();",
+        );
+        assert_eq!(out, "function,get size,2");
+
+        let out = run_js_err_name(
+            "Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(new Set());",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("[Map[Symbol.species] === Map, Set[Symbol.species] === Set].join();");
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(WeakMap.prototype, Symbol.toStringTag); [Set.prototype[Symbol.toStringTag], d.value, d.writable].join();",
+        );
+        assert_eq!(out, "Set,WeakMap,false");
+    }
+
+    #[test]
     fn map_and_set_constructors() {
         let out = run_js_err_name("Map();");
         assert_eq!(out, "TypeError");
@@ -5895,8 +5916,8 @@ mod tests {
         let out = run_js("[Array.length, Array.name, Date.length, Map.name, Proxy.length].join();");
         assert_eq!(out, "1,Array,7,Map,2");
 
-        let out = run_js("Reflect.ownKeys(Map).join();");
-        assert_eq!(out, "length,name,prototype,groupBy");
+        let out = run_js("Reflect.ownKeys(Map).map(String).join();");
+        assert_eq!(out, "length,name,prototype,groupBy,Symbol(Symbol.species)");
 
         let out = run_js("Object.getOwnPropertyNames(Proxy).join();");
         assert_eq!(out, "length,name,revocable");
