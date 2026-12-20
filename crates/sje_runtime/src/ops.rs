@@ -1046,6 +1046,34 @@ impl Heap {
         Ok(JsValue::from_f64(-n))
     }
 
+    /// Evaluates JavaScript `++` (`ToNumeric(val) + 1`) with `BigInt` support.
+    #[inline]
+    pub fn inc_checked(&mut self, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<JsValue> {
+        let num = self.to_numeric(invoker, val)?;
+        if let Some(bid) = num.as_bigint_id() {
+            let next = self.get_bigint(bid) + 1;
+            Ok(JsValue::from_bigint_id(self.alloc_bigint(next)))
+        } else {
+            Ok(JsValue::from_number(
+                num.as_number().unwrap_or(f64::NAN) + 1.0,
+            ))
+        }
+    }
+
+    /// Evaluates JavaScript `--` (`ToNumeric(val) - 1`) with `BigInt` support.
+    #[inline]
+    pub fn dec_checked(&mut self, invoker: &mut dyn JsInvoker, val: JsValue) -> JsResult<JsValue> {
+        let num = self.to_numeric(invoker, val)?;
+        if let Some(bid) = num.as_bigint_id() {
+            let next = self.get_bigint(bid) - 1;
+            Ok(JsValue::from_bigint_id(self.alloc_bigint(next)))
+        } else {
+            Ok(JsValue::from_number(
+                num.as_number().unwrap_or(f64::NAN) - 1.0,
+            ))
+        }
+    }
+
     /// Evaluates JavaScript unary `~` with `BigInt` support.
     #[inline]
     pub fn bit_not_checked(

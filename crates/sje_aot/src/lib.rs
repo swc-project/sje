@@ -2175,6 +2175,64 @@ mod tests {
         let (vm, aot) = run_both("let b = 1n; const r = b++; typeof r + r + b;");
         assert_eq!(vm, "bigint12");
         assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native("function f() { let x = Object(1n); void x++; return x === 2n; } f();");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) =
+            run_both_native("function f() { let x = Object(1n); void x--; return x === 0n; } f();");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = Object(1n); const y = (x++, 0); return y + ':' + (x === 2n); } f();",
+        );
+        assert_eq!(vm, "0:true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = Object(1n); for (x++; false; ) {} return x === 2n; } f();",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = Object(0n); for (; x < 3n; x++) {} return x === 3n; } f();",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = Object(1n); return (++x === 2n) + ':' + (--x === 1n); } f();",
+        );
+        assert_eq!(vm, "true:true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = { [Symbol.toPrimitive]() { return 1n; } }; void x++; return x === 2n; } f();",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f() { let x = { [Symbol.toPrimitive]() { return 1n; } }; void x--; return x === 0n; } f();",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(x) { void x++; } let r = 'ok'; try { f(Symbol()); } catch (e) { r = e.name; } r;",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function f(x) { void x++; } let r = 'ok'; try { f({ valueOf() { throw new RangeError('x'); } }); } catch (e) { r = e.name; } r;",
+        );
+        assert_eq!(vm, "RangeError");
+        assert_eq!(vm, aot);
     }
 
     #[test]

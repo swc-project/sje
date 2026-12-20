@@ -743,14 +743,7 @@ unsafe extern "C" fn sje_rt_inc(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let val = v(a);
-        let res = if let Some(bid) = val.as_bigint_id() {
-            let next = heap.get_bigint(bid) + 1;
-            Ok(JsValue::from_bigint_id(heap.alloc_bigint(next)))
-        } else {
-            heap.to_number_checked(vm, val)
-                .map(|n| JsValue::from_f64(n + 1.0))
-        };
+        let res = heap.inc_checked(vm, v(a));
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -761,14 +754,7 @@ unsafe extern "C" fn sje_rt_dec(ctx: *mut AotContext, a: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let val = v(a);
-        let res = if let Some(bid) = val.as_bigint_id() {
-            let next = heap.get_bigint(bid) - 1;
-            Ok(JsValue::from_bigint_id(heap.alloc_bigint(next)))
-        } else {
-            heap.to_number_checked(vm, val)
-                .map(|n| JsValue::from_f64(n - 1.0))
-        };
+        let res = heap.dec_checked(vm, v(a));
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
