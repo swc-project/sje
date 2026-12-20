@@ -365,6 +365,16 @@ mod tests {
         let result = run_js_err("var f = function g() { 'use strict'; g = 1 }; f()");
         assert_eq!(result, "TypeError");
 
+        let result = run_js("var f = function arguments() { return arguments[0] }; f(42)");
+        assert_eq!(result, "42");
+
+        let result = run_js("var f = function arguments(arguments) { return arguments }; f(42)");
+        assert_eq!(result, "42");
+
+        let result =
+            run_js("var f = function arguments() { let arguments = 42; return arguments }; f()");
+        assert_eq!(result, "42");
+
         let result = run_js("const f = function inner(inner) { return inner }; f(3)");
         assert_eq!(result, "3");
 

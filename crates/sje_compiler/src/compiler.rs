@@ -2465,7 +2465,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
         }
-        if fn_idx == 0 {
+        // An ordinary function supplies its own arguments object unless a
+        // parameter or local already shadowed it. The expression name is outer.
+        if fn_idx == 0 || (name == "arguments" && !self.cur().is_arrow) {
             return None;
         }
         self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s)
