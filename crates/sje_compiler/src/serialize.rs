@@ -34,6 +34,10 @@ const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
 const FAST_TAIL_MARGIN: usize = 11;
 const FUNC_HEADER_BYTES: usize = 21;
+/// Bit of the function header byte 6 that holds `FunctionProto::has_rest`.
+const HAS_REST_BIT: u8 = 1;
+/// Bit of the function header byte 6 that holds `FunctionProto::strict`.
+const HAS_REST_STRICT_BIT: u8 = 2;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -573,7 +577,10 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     let hdr0 = (f.name_str as u64)
         | ((f.arity as u64) << 32)
-        | (u64::from(f.has_rest) << 48)
+        | (u64::from(
+            if f.has_rest { HAS_REST_BIT } else { 0 }
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+        ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
         | (u64::from(f.is_async) << 8)
@@ -730,11 +737,12 @@ unsafe fn write_function_proto(
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
             length: u16::from_le_bytes([prefix[19], prefix[20]]),
-            has_rest: prefix[6] != 0,
+            has_rest: prefix[6] & HAS_REST_BIT != 0,
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
+            strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -795,20 +803,12 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-/// Opcodes are `0..LOW_OPCODE_COUNT` and `HIGH_OPCODE_START..HIGH_OPCODE_END`.
-const LOW_OPCODE_COUNT: usize = 122;
-const HIGH_OPCODE_START: usize = 210;
-const HIGH_OPCODE_END: usize = 214;
-const OPCODE_COUNT: usize = LOW_OPCODE_COUNT + (HIGH_OPCODE_END - HIGH_OPCODE_START);
-
-/// Returns the opcode at index `i` of the valid opcodes in ascending order.
-const fn opcode_at(i: usize) -> usize {
-    if i < LOW_OPCODE_COUNT {
-        i
-    } else {
-        HIGH_OPCODE_START + (i - LOW_OPCODE_COUNT)
-    }
-}
+/// Number of dense wire opcodes (`0..OPCODE_COUNT`).
+const OPCODE_COUNT: usize = 122;
+/// First wire opcode of the high range. Opcodes `OPCODE_COUNT..HIGH_OPCODE_BASE` are unassigned.
+const HIGH_OPCODE_BASE: usize = 190;
+/// Number of wire opcodes in the high range, which starts at `HIGH_OPCODE_BASE`.
+const HIGH_OPCODE_COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -834,8 +834,8 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=213` dispatch into a single dense jump table pointing directly at the 15
-/// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+/// entire `0..=121` and `190..=195` dispatch into a single dense jump table pointing directly at
+/// the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
         $op:expr,
@@ -860,17 +860,17 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 210 => $u16,
-            45 | 96 | 213 => $u32,
+            | 113 | 190 | 192 => $u16,
+            45 | 96 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 | 211 => $u16x3,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            | 116 | 118 | 193 => $u16x3,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 | 117 | 212 => $u16x4,
+            66 | 69 | 70 | 117 | 194 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -910,14 +910,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 210 => $u16,
+            | 113 | 190 | 192 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 213 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 195 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 211 => $payload6,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 | 212 => $payload8,
+            | 111 | 115 | 116 | 118 | 193 => $payload6,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1003,8 +1003,9 @@ const _: () = {
 
     let mut op = 0usize;
     while op < 256 {
-        let valid = op < LOW_OPCODE_COUNT || (op >= HIGH_OPCODE_START && op < HIGH_OPCODE_END);
-        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == valid);
+        let assigned = op < OPCODE_COUNT
+            || (op >= HIGH_OPCODE_BASE && op < HIGH_OPCODE_BASE + HIGH_OPCODE_COUNT);
+        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
         op += 1;
     }
 
@@ -1204,15 +1205,15 @@ const _: () = {
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
             Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
-            Instr::GetSuperBase { dst } => check_u16(&instr, 210, dst),
-            Instr::GetSuperRef { dst, base, key } => check_u16x3(&instr, 211, dst, base, key),
+            Instr::GetSuperBase { dst } => check_u16(&instr, 192, dst),
+            Instr::GetSuperRef { dst, base, key } => check_u16x3(&instr, 193, dst, base, key),
             Instr::SetSuperRef {
                 base,
                 key,
                 val,
                 strict,
-            } => check_u16x4(&instr, 212, base, key, val, strict),
-            Instr::ThrowReferenceError { msg } => check_u32(&instr, 213, msg),
+            } => check_u16x4(&instr, 194, base, key, val, strict),
+            Instr::ThrowReferenceError { msg } => check_u32(&instr, 195, msg),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1354,6 +1355,8 @@ const _: () = {
             } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
+            Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
             Instr::DirectEval { .. } => check_rare(instr, 119),
             Instr::GetIterator { .. } => check_rare(instr, 98),
@@ -1785,6 +1788,10 @@ const _: () = {
         },
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
+    ];
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [
+        Instr::LoadEmpty { dst: 0 },
+        Instr::CheckTdz { src: 0, name: 0 },
         Instr::GetSuperBase { dst: 0 },
         Instr::GetSuperRef {
             dst: 0,
@@ -1802,8 +1809,14 @@ const _: () = {
 
     let mut i = 0;
     while i < OPCODE_COUNT {
-        assert!(tag_of(&SAMPLES[i]) as usize == opcode_at(i));
+        assert!(tag_of(&SAMPLES[i]) == i as u8);
         verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < HIGH_OPCODE_COUNT {
+        assert!(tag_of(&HIGH_SAMPLES[i]) as usize == HIGH_OPCODE_BASE + i);
+        verify_variant(HIGH_SAMPLES[i]);
         i += 1;
     }
 };
@@ -3177,6 +3190,7 @@ mod tests {
             assert_eq!(dec.is_generator, orig.is_generator);
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
+            assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3198,6 +3212,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             uses_arguments: true,
+            strict: true,
             num_regs: 16,
             num_local_cells: 3,
             captured_params: vec![(0, 1), (2, 2)],
@@ -3566,6 +3581,8 @@ mod tests {
                 is_async: true,
             },
             Instr::ThrowTypeError { msg: 808 },
+            Instr::LoadEmpty { dst: 1 },
+            Instr::CheckTdz { src: 2, name: 809 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
@@ -4594,6 +4611,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 4,
             num_local_cells: 0,
             captured_params: Vec::new(),
@@ -4615,6 +4633,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             uses_arguments: true,
+            strict: false,
             num_regs: 0x7788,
             num_local_cells: 0x99aa,
             captured_params: vec![],
@@ -5887,7 +5906,8 @@ mod tests {
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
         bytes.extend_from_slice(&0u32.to_le_bytes()); // name_str
         bytes.extend_from_slice(&1u16.to_le_bytes()); // arity
-        bytes.extend_from_slice(&[0x02, 0x03, 0x7f, 0x80, 0xff]); // 5 non-canonical bool flags
+        // has_rest | strict, then 4 non-canonical bool flags
+        bytes.extend_from_slice(&[HAS_REST_BIT | HAS_REST_STRICT_BIT, 0x03, 0x7f, 0x80, 0xff]);
         bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
         bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
         bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
@@ -5918,6 +5938,7 @@ mod tests {
         );
         let f = &decoded.functions[0];
         assert!(f.has_rest && f.is_arrow && f.is_generator && f.is_async && f.uses_arguments);
+        assert!(f.strict);
         assert_eq!(
             f.upvalues,
             vec![UpvalueDesc {

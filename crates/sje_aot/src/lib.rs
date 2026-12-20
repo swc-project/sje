@@ -510,6 +510,33 @@ mod tests {
     }
 
     #[test]
+    fn relational_operands() {
+        let (error, unlinked) = run_native_aot_err("Symbol() < 2");
+        assert!(matches!(
+            error,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, native) = run_both_native("({valueOf: function() { return 1 }}) < 2");
+        assert_eq!(vm, "true");
+        assert_eq!(native, vm);
+
+        let (vm, native) = run_both("const obj = {valueOf() { return 2 }}; obj > 1 ? 42 : 0");
+        assert_eq!(vm, "42");
+        assert_eq!(native, vm);
+
+        let (vm, native) = run_both(
+            "let s = ''; const n = x => ({valueOf() { s += x; return x }}); n(2) >= n(1); s",
+        );
+        assert_eq!(vm, "21");
+        assert_eq!(native, vm);
+    }
+
+    #[test]
     fn vm_and_aot_parity() {
         let (vm, aot) = run_both(
             "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(20);",
@@ -4225,6 +4252,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 2,
             num_local_cells: 0,
             captured_params: Vec::new(),

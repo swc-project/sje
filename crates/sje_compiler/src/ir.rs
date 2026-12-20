@@ -64,8 +64,8 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121` and `210..=213`) and the `#[repr(C, u8)]`
-/// layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `190..=195`) and the
+/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -135,6 +135,17 @@ pub enum Instr {
     ReboxLocalCell {
         slot: u16,
     } = 77,
+    /// Stores the uninitialized sentinel in `dst`, so that a later `CheckTdz` on a
+    /// `let`, `const`, or `class` binding before its declaration runs throws.
+    LoadEmpty {
+        dst: u16,
+    } = 190,
+    /// Throws a `ReferenceError` for the binding named by string `name` if `src` holds
+    /// the uninitialized sentinel (the binding is in its temporal dead zone).
+    CheckTdz {
+        src: u16,
+        name: u32,
+    } = 191,
     LoadNewTarget {
         dst: u16,
     } = 78,
@@ -570,7 +581,7 @@ pub enum Instr {
     /// `null`, or `undefined` when the function has no [[HomeObject]].
     GetSuperBase {
         dst: u16,
-    } = 210,
+    } = 192,
     /// `GetValue` of a super property reference: `dst = base.[[Get]](ToPropertyKey(key),
     /// this)`, where `base` is a value that `GetSuperBase` returned.
     ///
@@ -579,7 +590,7 @@ pub enum Instr {
         dst: u16,
         base: u16,
         key: u16,
-    } = 211,
+    } = 193,
     /// `PutValue` of a super property reference: `base.[[Set]](ToPropertyKey(key), val,
     /// this)`, where `base` is a value that `GetSuperBase` returned.
     ///
@@ -590,12 +601,12 @@ pub enum Instr {
         key: u16,
         val: u16,
         strict: u16,
-    } = 212,
+    } = 194,
     /// Throws a `ReferenceError` with the message `msg`, an index into
     /// `CompiledModule::strings`.
     ThrowReferenceError {
         msg: u32,
-    } = 213,
+    } = 195,
     CallMethod {
         dst: u16,
         obj: u16,
@@ -710,6 +721,9 @@ pub struct FunctionProto {
     pub is_async: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
+    /// Whether this function is strict mode code. A failed assignment in strict mode code
+    /// throws (ECMA-262 PutValue).
+    pub strict: bool,
     /// Total registers in this function's frame.
     pub num_regs: u16,
     /// Number of heap upvalue cells allocated when entering this function.
