@@ -5147,20 +5147,30 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
-    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
+    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in the
+    /// order of ECMA-262 `OrdinaryOwnPropertyKeys`: array index keys in ascending
+    /// order, then the other keys in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
             return self.module_export_names(obj_id).to_vec();
         }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            order.clone()
-        } else {
-            self.shapes.get(obj.shape_id).keys.clone()
+            let mut keys = order.clone();
+            self.sort_index_keys_first(&mut keys);
+            return keys;
         }
+        let mut keys = self.shapes.get(obj.shape_id).keys.clone();
+        let is_index =
+            |k: StrId| crate::proxy_reflect::parse_canonical_array_index(self.get_str(k)).is_some();
+        if self.shapes.has_index_key(obj.shape_id, is_index) {
+            self.sort_index_keys_first(&mut keys);
+        }
+        keys
     }
 
-    /// Returns own enumerable string keys of `obj_id` in insertion order.
+    /// Returns own enumerable string keys of `obj_id` in the order of
+    /// [`Heap::object_own_all_keys`].
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
         if self.is_deferred_module_namespace(obj_id) {

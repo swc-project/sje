@@ -8203,6 +8203,18 @@ mod tests {
 
     #[test]
     fn object_own_property_reflection() {
+        let out =
+            run_js("const o = { z: 1, a: 2, 1: 3 }; o[0] = 4; o['-1'] = 5; Object.keys(o).join();");
+        assert_eq!(out, "0,1,z,a,-1");
+
+        let out = run_js("JSON.stringify({ b: 1, 4294967295: 2, 7: 3 });");
+        assert_eq!(out, "{\"7\":3,\"b\":1,\"4294967295\":2}");
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 80; i++) o['k' + i] = i; o[5] = 0; delete o.k0; Reflect.ownKeys(o)[0];",
+        );
+        assert_eq!(out, "5");
+
         let out = run_js(
             "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
         );

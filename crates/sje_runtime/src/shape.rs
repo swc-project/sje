@@ -1,5 +1,7 @@
 //! Hidden classes (Shapes) and monomorphic inline caches for O(1) object property access.
 
+use std::cell::Cell;
+
 use rustc_hash::FxHashMap;
 use sje_value::StrId;
 
@@ -51,6 +53,9 @@ impl ShapeIc {
 pub struct Shape {
     pub id: u32,
     pub keys: Vec<StrId>,
+    /// Whether `keys` holds an array index key, or `None` until a caller computes it.
+    /// `keys` never changes, so the answer stays valid.
+    has_index_key: Cell<Option<bool>>,
     key_to_slot: FxHashMap<StrId, u32>,
     inline_transitions: [(StrId, u32); INLINE_TRANSITIONS],
     inline_transitions_len: u8,
@@ -81,6 +86,7 @@ impl ShapeTable {
             shapes: vec![Shape {
                 id: 0,
                 keys: Vec::new(),
+                has_index_key: Cell::new(Some(false)),
                 key_to_slot: FxHashMap::default(),
                 inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
                 inline_transitions_len: 0,
@@ -121,6 +127,18 @@ impl ShapeTable {
         self.last_lit_keys = padded;
         self.last_lit_shape = shape_id;
         shape_id
+    }
+
+    /// Returns whether the shape `id` has a key for which `is_index` returns `true`,
+    /// and caches the answer in the shape.
+    pub fn has_index_key(&self, id: u32, is_index: impl Fn(StrId) -> bool) -> bool {
+        let shape = &self.shapes[id as usize];
+        if let Some(known) = shape.has_index_key.get() {
+            return known;
+        }
+        let found = shape.keys.iter().any(|&k| is_index(k));
+        shape.has_index_key.set(Some(found));
+        found
     }
 
     #[inline(always)]
@@ -224,6 +242,7 @@ impl ShapeTable {
         self.shapes.push(Shape {
             id: new_id,
             keys,
+            has_index_key: Cell::new(None),
             key_to_slot,
             inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
             inline_transitions_len: 0,
