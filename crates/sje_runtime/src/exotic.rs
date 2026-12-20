@@ -83,6 +83,34 @@ pub enum PromiseReaction {
     AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
 }
 
+impl PromiseReaction {
+    /// Calls `f` with every heap value that the reaction keeps alive.
+    pub fn for_each_value(&self, mut f: impl FnMut(JsValue)) {
+        match *self {
+            Self::Then {
+                on_fulfilled,
+                on_rejected,
+                target_promise,
+            } => {
+                on_fulfilled.into_iter().for_each(&mut f);
+                on_rejected.into_iter().for_each(&mut f);
+                f(JsValue::from_obj_id(target_promise));
+            }
+            Self::ResumeAsync {
+                gen_obj,
+                promise_id,
+            }
+            | Self::AsyncGenReturn {
+                gen_obj,
+                promise_id,
+            } => {
+                f(JsValue::from_obj_id(gen_obj));
+                f(JsValue::from_obj_id(promise_id));
+            }
+        }
+    }
+}
+
 /// Internal slots of an ECMAScript `Promise` object.
 #[derive(Clone, Debug)]
 pub struct PromiseState {
@@ -381,4 +409,28 @@ pub enum Microtask {
         this_val: JsValue,
         args: Vec<JsValue>,
     },
+}
+
+impl Microtask {
+    /// Calls `f` with every heap value that the job keeps alive.
+    pub fn for_each_value(&self, mut f: impl FnMut(JsValue)) {
+        match self {
+            Self::PromiseReaction {
+                promise_id,
+                reaction,
+            } => {
+                f(JsValue::from_obj_id(*promise_id));
+                reaction.for_each_value(f);
+            }
+            Self::Invoke {
+                callee,
+                this_val,
+                args,
+            } => {
+                f(*callee);
+                f(*this_val);
+                args.iter().copied().for_each(f);
+            }
+        }
+    }
 }

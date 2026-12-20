@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
+    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -5448,49 +5448,7 @@ impl Heap {
         }
 
         for mt in &self.microtasks {
-            match mt {
-                Microtask::PromiseReaction {
-                    promise_id,
-                    reaction,
-                } => {
-                    worklist.push(JsValue::from_obj_id(*promise_id));
-                    match reaction {
-                        PromiseReaction::Then {
-                            on_fulfilled,
-                            on_rejected,
-                            target_promise,
-                        } => {
-                            if let Some(f) = on_fulfilled {
-                                worklist.push(*f);
-                            }
-                            if let Some(f) = on_rejected {
-                                worklist.push(*f);
-                            }
-                            worklist.push(JsValue::from_obj_id(*target_promise));
-                        }
-                        PromiseReaction::ResumeAsync {
-                            gen_obj,
-                            promise_id: p,
-                        }
-                        | PromiseReaction::AsyncGenReturn {
-                            gen_obj,
-                            promise_id: p,
-                        } => {
-                            worklist.push(JsValue::from_obj_id(*gen_obj));
-                            worklist.push(JsValue::from_obj_id(*p));
-                        }
-                    }
-                }
-                Microtask::Invoke {
-                    callee,
-                    this_val,
-                    args,
-                } => {
-                    worklist.push(*callee);
-                    worklist.push(*this_val);
-                    worklist.extend(args.iter().copied());
-                }
-            }
+            mt.for_each_value(|v| worklist.push(v));
         }
 
         loop {
@@ -5580,35 +5538,7 @@ impl Heap {
                                             PromiseStatus::Pending => {}
                                         }
                                         for r in &p.reactions {
-                                            match r {
-                                                PromiseReaction::Then {
-                                                    on_fulfilled,
-                                                    on_rejected,
-                                                    target_promise,
-                                                } => {
-                                                    if let Some(f) = on_fulfilled {
-                                                        worklist.push(*f);
-                                                    }
-                                                    if let Some(f) = on_rejected {
-                                                        worklist.push(*f);
-                                                    }
-                                                    worklist.push(JsValue::from_obj_id(
-                                                        *target_promise,
-                                                    ));
-                                                }
-                                                PromiseReaction::ResumeAsync {
-                                                    gen_obj,
-                                                    promise_id,
-                                                }
-                                                | PromiseReaction::AsyncGenReturn {
-                                                    gen_obj,
-                                                    promise_id,
-                                                } => {
-                                                    worklist.push(JsValue::from_obj_id(*gen_obj));
-                                                    worklist
-                                                        .push(JsValue::from_obj_id(*promise_id));
-                                                }
-                                            }
+                                            r.for_each_value(|v| worklist.push(v));
                                         }
                                     }
                                     ExoticObject::ArrayIterator { target, .. } => {

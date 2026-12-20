@@ -449,52 +449,9 @@ impl Heap {
     }
 
     fn root_microtask(&mut self, task: &Microtask) -> usize {
-        match task {
-            Microtask::Invoke {
-                callee,
-                this_val,
-                args,
-            } => {
-                let mark = self.push_gc_roots(&[*callee, *this_val]);
-                self.push_gc_roots(args);
-                mark
-            }
-            Microtask::PromiseReaction {
-                promise_id,
-                reaction,
-            } => {
-                let mark = self.push_gc_root(JsValue::from_obj_id(*promise_id));
-                match reaction {
-                    PromiseReaction::Then {
-                        on_fulfilled,
-                        on_rejected,
-                        target_promise,
-                    } => {
-                        if let Some(f) = on_fulfilled {
-                            self.push_gc_root(*f);
-                        }
-                        if let Some(f) = on_rejected {
-                            self.push_gc_root(*f);
-                        }
-                        self.push_gc_root(JsValue::from_obj_id(*target_promise));
-                    }
-                    PromiseReaction::ResumeAsync {
-                        gen_obj,
-                        promise_id: target_promise,
-                    }
-                    | PromiseReaction::AsyncGenReturn {
-                        gen_obj,
-                        promise_id: target_promise,
-                    } => {
-                        self.push_gc_roots(&[
-                            JsValue::from_obj_id(*gen_obj),
-                            JsValue::from_obj_id(*target_promise),
-                        ]);
-                    }
-                }
-                mark
-            }
-        }
+        let mark = self.temp_roots_mark();
+        task.for_each_value(|v| self.push_temp_root(v));
+        mark
     }
 
     fn run_microtask(&mut self, invoker: &mut dyn JsInvoker, task: Microtask) -> JsResult<()> {
