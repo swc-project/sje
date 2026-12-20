@@ -3647,6 +3647,36 @@ fn builtin_json_stringify(
 
 // --- Map & Set ---
 
+/// Reads the adder method `name` (`set` or `add`) of the new collection `collection` from
+/// its prototype `proto` and checks that it is callable. Returns `None` when it is the
+/// built-in method, whose calls the constructor can skip.
+fn collection_adder(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    collection: JsValue,
+    proto: sje_value::ObjId,
+    name: &str,
+    builtin: Option<sje_value::NativeFnId>,
+) -> JsResult<Option<JsValue>> {
+    let key = PropKey::Str(heap.intern(name));
+    let adder = heap.get_prop_key_with_receiver_invoker(
+        invoker,
+        JsValue::from_obj_id(proto),
+        key,
+        collection,
+    )?;
+    if !heap.is_callable_val(adder) {
+        return Err(JsError::type_error(format!(
+            "'{name}' of the new collection is not a function"
+        )));
+    }
+    if adder.as_native_fn_id().is_some_and(|f| Some(f) == builtin) {
+        return Ok(None);
+    }
+    heap.push_temp_root(adder);
+    Ok(Some(adder))
+}
+
 fn builtin_map_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3654,12 +3684,20 @@ fn builtin_map_ctor(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mid = heap.alloc_map();
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let root_mark = heap.push_gc_root(JsValue::from_map_id(mid));
-        let res = heap.add_entries_from_iterable(invoker, src, &mut |heap, _, k, v| {
+    let map = JsValue::from_map_id(mid);
+    let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        return Ok(map);
+    };
+    let root_mark = heap.push_gc_root(map);
+    let res = (|| {
+        let k_set = heap.intern("set");
+        let builtin = heap.map_methods.get(&k_set).copied();
+        let proto = heap.protos.map_proto;
+        let adder = collection_adder(heap, invoker, map, proto, "set", builtin)?;
+        heap.add_entries_from_iterable(invoker, src, &mut |heap, invoker, k, v| {
+            if let Some(adder) = adder {
+                return invoker.invoke(heap, adder, map, &[k, v]).map(|_| ());
+            }
             let ck = heap.to_collection_key(k);
             let map = heap.get_map_mut(mid);
             if let Some(&slot) = map.index.get(&ck) {
@@ -3672,11 +3710,11 @@ fn builtin_map_ctor(
                 heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
             }
             Ok(())
-        });
-        heap.truncate_gc_roots(root_mark);
-        res?;
-    }
-    Ok(JsValue::from_map_id(mid))
+        })
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
+    Ok(map)
 }
 
 fn require_map(this_val: JsValue) -> JsResult<sje_value::MapId> {
@@ -3767,6 +3805,7 @@ fn map_clear(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let map = heap.get_map_mut(mid);
+    map.cleared_slots += map.entries.len();
     map.entries.clear();
     map.index.clear();
     map.len = 0;
@@ -3781,26 +3820,26 @@ fn map_for_each(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries: Vec<(JsValue, JsValue)> = heap
-        .get_map(mid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.temp_roots_mark();
-    for &(k, v) in &entries {
-        heap.push_temp_root(k);
-        heap.push_temp_root(v);
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Map.prototype.forEach callback is not a function",
+        ));
     }
-    let res = (|| -> JsResult<()> {
-        for (k, v) in entries {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, k, this_val])?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // `idx` is an index into the spec's `[[MapData]]` list, so entries that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let map = heap.get_map(mid);
+        let pos = idx.saturating_sub(map.cleared_slots);
+        let Some(&entry) = map.entries.get(pos) else {
+            break;
+        };
+        idx = map.cleared_slots + pos + 1;
+        if let Some((k, v)) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, k, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_temp_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -3866,27 +3905,55 @@ fn builtin_set_ctor(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let sid = heap.alloc_set();
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let root_mark = heap.push_gc_root(JsValue::from_set_id(sid));
-        let items_res = heap.collect_iterable(invoker, src);
-        heap.truncate_gc_roots(root_mark);
-        let items = items_res?;
-        for item in items {
-            let ck = heap.to_collection_key(item);
-            let set = heap.get_set_mut(sid);
-            if !set.index.contains_key(&ck) {
-                let slot = set.entries.len();
-                set.entries.push(Some(item));
-                set.index.insert(ck, slot);
-                set.len += 1;
-                heap.charge_heap(size_of::<Option<JsValue>>());
+    let set = JsValue::from_set_id(sid);
+    let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        return Ok(set);
+    };
+    let root_mark = heap.push_gc_root(set);
+    let res = (|| {
+        let k_add = heap.intern("add");
+        let builtin = heap.set_methods.get(&k_add).copied();
+        let proto = heap.protos.set_proto;
+        let Some(adder) = collection_adder(heap, invoker, set, proto, "add", builtin)? else {
+            // The built-in `add` runs no user code and the new set is not reachable from
+            // the iterator, so collecting the values first is not observable.
+            for item in heap.collect_iterable(invoker, src)? {
+                insert_set_value(heap, sid, item);
+            }
+            return Ok(());
+        };
+        let record = heap.get_iterator_record(invoker, src, false)?;
+        heap.push_temp_root(record.iterator);
+        if let Some(next) = record.next_method {
+            heap.push_temp_root(next);
+        }
+        while let (item, false) = heap.iterator_record_step(invoker, record)? {
+            let item_mark = heap.push_gc_root(item);
+            let added = invoker.invoke(heap, adder, set, &[item]);
+            heap.truncate_gc_roots(item_mark);
+            if let Err(err) = added {
+                heap.iterator_close_on_error(invoker, record.iterator, &err);
+                return Err(err);
             }
         }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
+    Ok(set)
+}
+
+/// Appends `item` to the set `sid` unless the set has it.
+fn insert_set_value(heap: &mut Heap, sid: sje_value::SetId, item: JsValue) {
+    let ck = heap.to_collection_key(item);
+    let set = heap.get_set_mut(sid);
+    if !set.index.contains_key(&ck) {
+        let slot = set.entries.len();
+        set.entries.push(Some(item));
+        set.index.insert(ck, slot);
+        set.len += 1;
+        heap.charge_heap(size_of::<Option<JsValue>>());
     }
-    Ok(JsValue::from_set_id(sid))
 }
 
 fn require_set(this_val: JsValue) -> JsResult<sje_value::SetId> {
@@ -3971,22 +4038,26 @@ fn set_for_each(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let items: Vec<JsValue> = heap
-        .get_set(sid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.push_gc_roots(&items);
-    let res = (|| -> JsResult<()> {
-        for v in items {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, v, this_val])?;
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Set.prototype.forEach callback is not a function",
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // `idx` is an index into the spec's `[[SetData]]` list, so elements that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let set = heap.get_set(sid);
+        let pos = idx.saturating_sub(set.cleared_slots);
+        let Some(&entry) = set.entries.get(pos) else {
+            break;
+        };
+        idx = set.cleared_slots + pos + 1;
+        if let Some(v) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, v, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 

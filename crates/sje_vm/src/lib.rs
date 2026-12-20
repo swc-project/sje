@@ -3545,6 +3545,85 @@ mod tests {
     }
 
     #[test]
+    fn map_and_set_builtin_properties() {
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Set.prototype, 'size'); [typeof d.get, d.get.name, d.get.call(new Set([1, 2]))].join();",
+        );
+        assert_eq!(out, "function,get size,2");
+
+        let out = run_js_err_name(
+            "Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(new Set());",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("[Map[Symbol.species] === Map, Set[Symbol.species] === Set].join();");
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(WeakMap.prototype, Symbol.toStringTag); [Set.prototype[Symbol.toStringTag], d.value, d.writable].join();",
+        );
+        assert_eq!(out, "Set,WeakMap,false");
+    }
+
+    #[test]
+    fn map_and_set_constructors() {
+        let out = run_js_err_name("Map();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("WeakSet();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let n = 0; const add = Set.prototype.add; Set.prototype.add = function (v) { n++; return add.call(this, v); }; new Set([1, 2]).size + ',' + n;",
+        );
+        assert_eq!(out, "2,2");
+
+        let out = run_js_err_name("Map.prototype.set = 1; new Map([]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let closed = 0; Set.prototype.add = function () { throw 1; }; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Set(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+    }
+
+    #[test]
+    fn map_and_set_for_each() {
+        let out = run_js(
+            "const s = new Set([1, 2]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.delete(2); s.add(3); s.add(2); } }); seen.join();",
+        );
+        assert_eq!(out, "1,3,2");
+
+        let out = run_js(
+            "const s = new Set([1]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.clear(); s.add(5); } }); seen.join();",
+        );
+        assert_eq!(out, "1,5");
+
+        let out = run_js(
+            "const m = new Map([[1, 'a'], [2, 'b']]); const seen = []; m.forEach((v, k) => { seen.push(k); if (k === 1) { m.delete(2); m.set(3, 'c'); } }); seen.join();",
+        );
+        assert_eq!(out, "1,3");
+
+        let out = run_js(
+            "const m = new Map([[1, 1], [2, 2]]); const seen = []; m.forEach((v, k) => { seen.push(k); if (k === 1) { m.clear(); m.set(2, 2); } }); seen.join();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const t = {}; let ok = false; new Map([[1, 1]]).forEach(function () { ok = this === t; }, t); ok;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new Set([1]).forEach(1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const s = new Set([1]); const it = s.values(); it.next(); it.next(); s.add(2); String(it.next().done);",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn regexp_proxy_reflect_and_weak_collections() {
         let out = run_js(
             "const re = /(?<year>\\d{4})-(?<month>\\d{2})/d; const m = re.exec('date: 2026-12!'); [m[0], m.groups.year, m.groups.month, m.index, m.indices[1].join('-')].join(',');",
@@ -6432,8 +6511,8 @@ mod tests {
         let out = run_js("[Array.length, Array.name, Date.length, Map.name, Proxy.length].join();");
         assert_eq!(out, "1,Array,7,Map,2");
 
-        let out = run_js("Reflect.ownKeys(Map).join();");
-        assert_eq!(out, "length,name,prototype,groupBy");
+        let out = run_js("Reflect.ownKeys(Map).map(String).join();");
+        assert_eq!(out, "length,name,prototype,groupBy,Symbol(Symbol.species)");
 
         let out = run_js("Object.getOwnPropertyNames(Proxy).join();");
         assert_eq!(out, "length,name,revocable");
