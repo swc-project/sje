@@ -593,12 +593,14 @@ fn builtin_function_ctor(
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
+        // ToString runs in argument order and can call user code.
         let mut p = Vec::with_capacity(args.len() - 1);
         for &a in &args[..args.len() - 1] {
-            p.push(heap.value_to_string(a));
+            let sid = heap.to_string_checked(invoker, a)?;
+            p.push(heap.get_str(sid).to_owned());
         }
-        let b = heap.value_to_string(*args.last().unwrap());
-        (p.join(","), b)
+        let sid = heap.to_string_checked(invoker, *args.last().unwrap())?;
+        (p.join(","), heap.get_str(sid).to_owned())
     };
     let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     invoker.eval_source(heap, &src)

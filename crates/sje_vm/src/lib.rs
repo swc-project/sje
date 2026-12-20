@@ -773,6 +773,17 @@ mod tests {
     }
 
     #[test]
+    fn function_constructor_arguments() {
+        let result = run_js(
+            "let i = 0; const p = { toString() { return 'a' + ++i; } };\nFunction(p, p, 'return a1 + a2;')(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js_err_name("Function({ toString() { throw new RangeError(); } }, '')");
+        assert_eq!(result, "RangeError");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let result = run_js("Object.getPrototypeOf(Function.prototype) === Object.prototype");
         assert_eq!(result, "true");
