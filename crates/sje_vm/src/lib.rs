@@ -8177,6 +8177,23 @@ mod tests {
         );
         assert_eq!(out, "4");
 
+        let out =
+            run_js("Reflect.ownKeys(new Proxy(new Proxy({ a: 1, b: 2 }, {}), {})).join(',');");
+        assert_eq!(out, "a,b");
+
+        let out = run_js("Object.getOwnPropertyNames(new Proxy({ a: 1 }, {})).join(',');");
+        assert_eq!(out, "a");
+
+        let out =
+            run_js("Object.getOwnPropertySymbols(new Proxy({ [Symbol.iterator]: 1 }, {})).length;");
+        assert_eq!(out, "1");
+
+        let out = run_js("Object.getOwnPropertyNames('ab').join(',');");
+        assert_eq!(out, "0,1,length");
+
+        let out = run_js_err_name("Object.getOwnPropertyNames(null);");
+        assert_eq!(out, "TypeError");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );
