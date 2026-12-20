@@ -210,7 +210,7 @@ impl Heap {
                 && self.is_builtin_closure_prototype(fid, s)
                 && !self.get_closure(fid).prototype_writable
             {
-                let proto = JsValue::from_obj_id(self.closure_prototype(fid));
+                let proto = self.closure_prototype_value(fid);
                 if !self.same_value(trap_result, proto) {
                     return Err(JsError::type_error(
                         "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
@@ -1080,9 +1080,7 @@ impl Heap {
                     if !self.get_closure(fid).prototype_writable {
                         return Ok(false);
                     }
-                    if let Some(pid) = val.as_obj_id() {
-                        self.get_closure_mut(fid).prototype = Some(pid);
-                    }
+                    self.set_closure_prototype_value(fid, val);
                     return Ok(true);
                 }
                 if self.is_builtin_fn_prop(receiver, s) {
@@ -2220,14 +2218,11 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             if let PropKey::Str(s) = key {
                 if self.is_builtin_closure_prototype(fid, s) {
-                    let proto = self.closure_prototype(fid);
+                    let proto = self.closure_prototype_value(fid);
                     let writable = self.get_closure(fid).prototype_writable;
-                    return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
-                        JsValue::from_obj_id(proto),
-                        writable,
-                        false,
-                        false,
-                    )));
+                    return Ok(JsValue::from_obj_id(
+                        self.alloc_data_descriptor_obj(proto, writable, false, false),
+                    ));
                 }
                 if self.is_builtin_fn_prop(target, s) {
                     let value = self.builtin_fn_prop_value(target, s);
@@ -2742,17 +2737,15 @@ impl Heap {
                                 return Ok(false);
                             }
                             if let Some(v) = value {
-                                let cur = JsValue::from_obj_id(self.closure_prototype(fid));
+                                let cur = self.closure_prototype_value(fid);
                                 if !self.same_value(v, cur) {
                                     return Ok(false);
                                 }
                             }
                             return Ok(true);
                         }
-                        if let Some(v) = value
-                            && let Some(pid) = v.as_obj_id()
-                        {
-                            self.get_closure_mut(fid).prototype = Some(pid);
+                        if let Some(v) = value {
+                            self.set_closure_prototype_value(fid, v);
                         }
                         if writable == Some(false) {
                             self.get_closure_mut(fid).prototype_writable = false;

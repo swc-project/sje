@@ -3458,7 +3458,7 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
-            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4);\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[p1 instanceof Point, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.getPrototypeOf(p2)].join(',');",
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4); const inst = p1 instanceof Point;\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[inst, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.prototype].join(',');",
         );
         assert_eq!(vm, "false,n,true,5,6,true");
         assert_eq!(vm, aot);

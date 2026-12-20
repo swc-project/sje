@@ -1555,6 +1555,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             length_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this,
             is_arrow,
