@@ -212,6 +212,18 @@ impl Context {
         self.finish_execution(result)
     }
 
+    /// Imports a JavaScript or TypeScript module from the file system.
+    /// Relative entry paths start at the process working directory. Imports
+    /// inside the module resolve relative to that file. The context caches the
+    /// module and returns its namespace. Read exports with [`Self::get`].
+    pub fn import_module(&mut self, path: &str) -> Result<Value> {
+        let result = self
+            .vm
+            .import_module(&mut self.heap, path)
+            .map(JsValue::from_obj_id);
+        self.finish_execution(result)
+    }
+
     /// Calls a function with an undefined receiver.
     pub fn call(&mut self, function: &Value, args: &[Value]) -> Result<Value> {
         self.call_with_this(function, None, args)
@@ -272,6 +284,24 @@ mod tests {
 
     fn context() -> Context {
         Engine::new().context()
+    }
+
+    #[test]
+    fn modules() -> Result<()> {
+        let mut cx = context();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/app.config.ts");
+        let module = cx.import_module(path)?;
+        let config = cx.get(&module, "default")?;
+        let port = cx.get(&config, "port")?;
+        assert_eq!(cx.read::<i32>(&port)?, 8080);
+
+        cx.collect_garbage();
+        let again = cx.import_module(path)?;
+        assert_eq!(module.raw(&cx.heap)?, again.raw(&cx.heap)?);
+
+        let result = cx.import_module(&format!("{path}.missing"));
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]

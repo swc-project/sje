@@ -44,3 +44,11 @@ Run the host example and tests from the workspace root.
 cargo run -p sje_embed --example host
 cargo test -p sje_embed --all-features
 ```
+
+Use `Context::import_module` to load a JavaScript or TypeScript module and
+read its exports. This example reads the port from a TypeScript configuration
+file and its relative import. It needs no Node.js installation.
+
+```sh
+cargo run -p sje_embed --example config -- crates/sje_embed/examples/app.config.ts
+```

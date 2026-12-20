@@ -1705,6 +1705,13 @@ impl Vm {
         Ok(())
     }
 
+    /// Loads a source module through this VM's loader and returns its namespace.
+    /// Repeated imports share the module cache. The caller drives microtasks.
+    pub fn import_module(&mut self, heap: &mut Heap, spec: &str) -> JsResult<ObjId> {
+        heap.check_execution()?;
+        self.load_module(heap, spec, false)
+    }
+
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
         let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
         self.evaluate_module_by_key(heap, &key)?;
