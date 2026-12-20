@@ -1688,51 +1688,78 @@ fn number_to_fixed(
 
 fn number_to_string(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let n = heap.this_number_value(this_val, "Number.prototype.toString")?;
-    let this_val = JsValue::from_number(n);
-    let radix = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| heap.to_int32_val(v))
-        .unwrap_or(10);
+    let radix = match args.first().copied() {
+        Some(v) if !v.is_undefined() => heap.to_number_checked(invoker, v)?.trunc() as u32,
+        _ => 10,
+    };
     if !(2..=36).contains(&radix) {
         return Err(JsError::range_error(
             "toString() radix must be between 2 and 36",
         ));
     }
-    if radix == 10 {
-        let s = heap.value_to_string(this_val);
-        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
-    }
-    let i = n as i64;
-    let s = format_i64_radix(i, radix as u32);
+    let s = if radix == 10 || !n.is_finite() || n == 0.0 {
+        heap.value_to_string(JsValue::from_number(n))
+    } else {
+        format_radix(n, radix)
+    };
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
-fn format_i64_radix(mut n: i64, radix: u32) -> String {
-    if n == 0 {
-        return "0".to_owned();
+fn format_radix(n: f64, radix: u32) -> String {
+    let magnitude = n.abs();
+    let mut digits = BigInt::from_f64(magnitude).unwrap();
+    let mut places = 0;
+    if magnitude.fract() != 0.0 {
+        // Scale the exact binary fraction until a radix digit sequence rounds
+        // back to the input. At a power of two the lower gap can be smaller.
+        let bits = magnitude.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let shift = 1075 - exponent.max(1);
+        let significand = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        let unit = BigInt::from(1) << (shift + 2);
+        let mut remainder = (BigInt::from(significand) << 2usize) % &unit;
+        let mut lower = BigInt::from(if exponent > 1 && significand == 1 << 52 {
+            1
+        } else {
+            2
+        });
+        let mut upper = BigInt::from(2);
+        let even = bits & 1 == 0;
+        loop {
+            places += 1;
+            remainder *= radix;
+            lower *= radix;
+            upper *= radix;
+            digits *= radix;
+            digits += &remainder / &unit;
+            remainder %= &unit;
+            let gap = &unit - &remainder;
+            let down = remainder < lower || (even && remainder == lower);
+            let up = gap < upper || (even && gap == upper);
+            if up || down {
+                if up && (!down || gap < remainder || (gap == remainder && digits.bit(0))) {
+                    digits += 1;
+                }
+                break;
+            }
+        }
     }
-    let neg = n < 0;
-    let mut u = n.unsigned_abs();
-    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut buf = Vec::new();
-    while u > 0 {
-        buf.push(digits[(u % (radix as u64)) as usize]);
-        u /= radix as u64;
+    let mut result = digits.to_str_radix(radix);
+    if places > 0 {
+        if result.len() <= places {
+            result.insert_str(0, &"0".repeat(places + 1 - result.len()));
+        }
+        result.insert(result.len() - places, '.');
     }
-    if neg {
-        buf.push(b'-');
+    if n.is_sign_negative() {
+        result.insert(0, '-');
     }
-    buf.reverse();
-    n = buf.len() as i64;
-    let _ = n;
-    String::from_utf8(buf).unwrap()
+    result
 }
 
 // --- String ---

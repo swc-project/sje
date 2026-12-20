@@ -810,6 +810,27 @@ mod tests {
     }
 
     #[test]
+    fn number_radix_formatting() {
+        let result = run_js("(10.5).toString(2)");
+        assert_eq!(result, "1010.1");
+
+        let result = run_js("(-0.125).toString(16)");
+        assert_eq!(result, "-0.2");
+
+        let result = run_js("(0.5).toString(3)");
+        assert_eq!(result, "0.1111111111111111111111111111111112");
+
+        let result = run_js("(2 ** 80).toString(16)");
+        assert_eq!(result, "100000000000000000000");
+
+        let result = run_js("Number.MIN_VALUE.toString(2).length");
+        assert_eq!(result, "1076");
+
+        let result = run_js("Infinity.toString(2)");
+        assert_eq!(result, "Infinity");
+    }
+
+    #[test]
     fn primitive_wrapper_objects() {
         assert_eq!(
             run_js("[typeof new Number(1), typeof new String('a'), typeof new Boolean(0)].join();"),
