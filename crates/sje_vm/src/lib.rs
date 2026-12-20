@@ -9230,15 +9230,29 @@ mod tests {
 
     #[test]
     fn number_fixed_and_exponential_format() {
-        let out = run_js(
-            "[(0.5).toFixed(0), (2.5).toFixed(0), (1.25).toFixed(1), (1.005).toFixed(2)].join();",
-        );
-        assert_eq!(out, "1,3,1.3,1.00");
+        let out = run_js("(0.5).toFixed(0);");
+        assert_eq!(out, "1");
 
-        let out = run_js(
-            "[(-0).toFixed(1), (-1.5).toFixed(0), (1e21).toFixed(2), NaN.toFixed(1)].join();",
-        );
-        assert_eq!(out, "0.0,-2,1e+21,NaN");
+        let out = run_js("(2.5).toFixed(0);");
+        assert_eq!(out, "3");
+
+        let out = run_js("(1.25).toFixed(1);");
+        assert_eq!(out, "1.3");
+
+        let out = run_js("(1.005).toFixed(2);");
+        assert_eq!(out, "1.00");
+
+        let out = run_js("(-0).toFixed(1);");
+        assert_eq!(out, "0.0");
+
+        let out = run_js("(-1.5).toFixed(0);");
+        assert_eq!(out, "-2");
+
+        let out = run_js("(1e21).toFixed(2);");
+        assert_eq!(out, "1e+21");
+
+        let out = run_js("NaN.toFixed(1);");
+        assert_eq!(out, "NaN");
 
         let out = run_js_err_name("NaN.toFixed(Infinity);");
         assert_eq!(out, "RangeError");
@@ -9246,10 +9260,17 @@ mod tests {
         let out = run_js_err_name("(1).toFixed(Symbol());");
         assert_eq!(out, "TypeError");
 
-        let out = run_js(
-            "[(25).toExponential(0), (-0).toExponential(), (-0).toExponential(1), (0.00015).toExponential(1)].join();",
-        );
-        assert_eq!(out, "3e+1,0e+0,0.0e+0,1.5e-4");
+        let out = run_js("(25).toExponential(0);");
+        assert_eq!(out, "3e+1");
+
+        let out = run_js("(-0).toExponential();");
+        assert_eq!(out, "0e+0");
+
+        let out = run_js("(-0).toExponential(1);");
+        assert_eq!(out, "0.0e+0");
+
+        let out = run_js("(0.00015).toExponential(1);");
+        assert_eq!(out, "1.5e-4");
 
         let out = run_js_err_name("NaN.toExponential({ valueOf() { throw new SyntaxError(); } });");
         assert_eq!(out, "SyntaxError");
