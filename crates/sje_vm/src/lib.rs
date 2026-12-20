@@ -1909,6 +1909,11 @@ mod tests {
             "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
         );
         assert_eq!(out, "outer-fin,caught:err");
+
+        let out = run_js(
+            "function f() { let x = 1; try { let x = 2; return x; } finally { log = x; } }\nvar log; f(); log;",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]
@@ -2615,6 +2620,118 @@ mod tests {
             "const Custom = { [Symbol.hasInstance](x) { return x && x.magic === 7; } }; [{ magic: 7 } instanceof Custom, { magic: 1 } instanceof Custom].join(',');",
         );
         assert_eq!(out, "true,false");
+    }
+
+    #[test]
+    fn with_statement_object_environments() {
+        let out = run_js(
+            "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "var x = 'outer'; var o = { x: 1 }; var f; with (o) { f = () => x; }\ndelete o.x; f();",
+        );
+        assert_eq!(out, "outer");
+
+        let out = run_js(
+            "var fs = []; for (var i = 0; i < 2; i++) with ({ i }) { fs.push(() => i); }\nfs[0]() + ',' + fs[1]();",
+        );
+        assert_eq!(out, "0,1");
+
+        let out =
+            run_js("var o = { f() { return this; } }; var r; with (o) { r = f(); }\nr === o;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var o = { f() { return this; } }; var r; with (o) { r = (() => f())(); }\nr === o;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var x = 0; var s = { get x() { delete this.x; return 2; } }; with (s) { x *= 3; }\n[s.x, x].join(',');",
+        );
+        assert_eq!(out, "6,0");
+
+        let out = run_js(
+            "var x = 0; var s = { get x() { delete this.x; return 2; } }; with (s) { x = (delete s.x, 5); }\n[s.x, x].join(',');",
+        );
+        assert_eq!(out, "5,0");
+
+        let out = run_js(
+            "var s = { get y() { delete this.y; return 1; } }; var r; with (s) { r = (function () { 'use strict'; try { y += 1; } catch (e) { return e.name; } })(); }\nr;",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "function f() { try { with ({}) { x = 1; } } catch (e) { return e.name; } let x; }\nf();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("var o = { n: 1 }; with (o) { n++; ++n; }\no.n;");
+        assert_eq!(out, "3");
+
+        let out = run_js("var o = { v: 1 }; with (o) { var v = 2; }\n[o.v, v].join(',');");
+        assert_eq!(out, "2,");
+
+        let out =
+            run_js("var o = { d: 1 }; var r; with (o) { r = delete d; }\n[r, 'd' in o].join(',');");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("var r; with ({}) { r = typeof undeclared; }\nr;");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("var r; with ('abc') { r = length; }\nr;");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "var log = []; var p = new Proxy({ x: 1 }, { has(t, k) { log.push('has:' + String(k)); return k in t; } }); with (p) { x; }\nlog.join(',');",
+        );
+        assert_eq!(out, "has:x,has:x");
+
+        let out = run_js_err_name(
+            "var p = new Proxy({}, { has() { throw new RangeError(); } }); with (p) { x; }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out =
+            run_js("var g; with ({ v: 7 }) { g = function* () { yield v; }; }\ng().next().value;");
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "var x = 1, f; function g() { try { with ({ x: 2 }) { return; } } finally { f = () => x; } }\ng(); f();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var x = 1, r; L: { try { with ({ x: 2 }) { break L; } } finally { r = x; } }\nr;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var x = 1, r; function g() { with ({ x: 2 }) { try { return; } finally { r = x; } } }\ng(); r;",
+        );
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("var o = { f() { return this; } }; var r; with (o) { r = f?.(); }\nr === o;");
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("with ({}) { (function (a = (b = 1), b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("with ({}) { (function (a = b(), b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("with ({}) { (function (a = b``, b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("function f() { const k = 1; with ({}) { k = 2; } }\nf();");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("with ({}) { (function () { 'use strict'; undeclared = 1; })(); }");
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]
