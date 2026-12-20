@@ -2972,12 +2972,11 @@ impl Heap {
             return true;
         }
         if let Some(fid) = target.as_func_id() {
-            if self.get_closure(fid).is_constructor
-                && self.is_builtin_closure_prototype(fid, key_id)
-            {
-                // The `prototype` property of a constructor is not configurable. Async
-                // functions have no `prototype` property, and a closure does not record
-                // whether it is a generator, so their deletion still succeeds.
+            if self.is_builtin_closure_prototype(fid, key_id) {
+                // The built-in `prototype` property of a constructor or a generator
+                // function is not configurable. Methods, async functions, and arrow
+                // functions have no such property, so `prototype` is an ordinary
+                // property on them.
                 return false;
             }
             if self.fn_prop_slot(target, key_id).is_some() {
