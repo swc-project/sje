@@ -4150,6 +4150,16 @@ mod tests {
     }
 
     #[test]
+    fn global_object_bindings() {
+        assert_eq!(
+            run_js(
+                "const d = Object.getOwnPropertyDescriptor(globalThis, 'NaN'); `${d.writable},${d.enumerable},${d.configurable}`"
+            ),
+            "false,false,false"
+        );
+    }
+
+    #[test]
     fn direct_eval_early_errors() {
         fn error_name(src: &str) -> String {
             run_js(&format!("try {{ {src} 'none'; }} catch (e) {{ e.name; }}"))

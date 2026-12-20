@@ -60,6 +60,22 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::annex_b::install_annex_b_builtins(heap);
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
+    // ECMA-262 19.1: the value properties of the global object are read-only.
+    let global = heap.global_obj;
+    for name in ["undefined", "NaN", "Infinity"] {
+        let key = heap.intern(name);
+        heap.object_define_own_property(
+            global,
+            PropKey::Str(key),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .expect("the global object is extensible");
+    }
 }
 
 #[inline(always)]
