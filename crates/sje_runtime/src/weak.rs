@@ -72,6 +72,8 @@ pub fn install_weak_builtins(heap: &mut Heap) {
             ("set", 2, weak_map_set),
             ("has", 1, weak_map_has),
             ("delete", 1, weak_map_delete),
+            ("getOrInsert", 2, weak_map_get_or_insert),
+            ("getOrInsertComputed", 2, weak_map_get_or_insert_computed),
         ],
     );
     crate::temporal::define_to_string_tag(heap, wm_proto, "WeakMap");
@@ -303,6 +305,66 @@ fn weak_map_delete(
     Ok(JsValue::from_bool(
         wm.entries.remove(&key.raw_bits()).is_some(),
     ))
+}
+
+/// Returns the entries of the `WeakMap` `this_val`, or a `TypeError` that names `method`.
+fn weak_map_entries_mut<'h>(
+    heap: &'h mut Heap,
+    this_val: JsValue,
+    method: &str,
+) -> JsResult<&'h mut FxHashMap<u64, JsValue>> {
+    match this_val
+        .as_obj_id()
+        .and_then(|oid| heap.get_object_mut(oid).exotic_mut())
+    {
+        Some(ExoticObject::WeakMap(wm)) => Ok(&mut wm.entries),
+        _ => Err(JsError::type_error(format!(
+            "WeakMap.prototype.{method} requires a WeakMap"
+        ))),
+    }
+}
+
+fn weak_map_get_or_insert(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    weak_map_entries_mut(heap, this_val, "getOrInsert")?;
+    if !heap.can_be_held_weakly(key) {
+        return Err(JsError::type_error("Invalid value used as weak map key"));
+    }
+    let entries = weak_map_entries_mut(heap, this_val, "getOrInsert")?;
+    Ok(*entries.entry(key.raw_bits()).or_insert(val))
+}
+
+fn weak_map_get_or_insert_computed(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    const NAME: &str = "getOrInsertComputed";
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    weak_map_entries_mut(heap, this_val, NAME)?;
+    if !heap.can_be_held_weakly(key) {
+        return Err(JsError::type_error("Invalid value used as weak map key"));
+    }
+    if !heap.is_callable_val(callback) {
+        return Err(JsError::type_error(
+            "WeakMap.prototype.getOrInsertComputed callback is not a function",
+        ));
+    }
+    if let Some(&existing) = weak_map_entries_mut(heap, this_val, NAME)?.get(&key.raw_bits()) {
+        return Ok(existing);
+    }
+    let value = invoker.invoke(heap, callback, JsValue::UNDEFINED, &[key])?;
+    // The callback may have added the key; its value is overwritten.
+    weak_map_entries_mut(heap, this_val, NAME)?.insert(key.raw_bits(), value);
+    Ok(value)
 }
 
 // --- WeakSet methods ---

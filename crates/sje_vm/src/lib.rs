@@ -5768,6 +5768,30 @@ mod tests {
         assert_eq!(out, "2,4|def|30");
 
         let out = run_js(
+            "const m = new Map(); const k = m.getOrInsertComputed(-0, k => Object.is(k, -0)); [k, Object.is([...m.keys()][0], -0), m.getOrInsert(-0, 1)].join();",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js(
+            "const w = new WeakMap(); const k = {}; [w.getOrInsert(k, 1), w.getOrInsert(k, 2), w.get(k)].join();",
+        );
+        assert_eq!(out, "1,1,1");
+
+        let out = run_js(
+            "const w = new WeakMap(); const k = {}; [w.getOrInsertComputed(k, () => { w.set(k, 'inner'); return 'outer'; }), w.get(k), w.getOrInsertComputed(k, () => 'unused')].join();",
+        );
+        assert_eq!(out, "outer,outer,outer");
+
+        let out = run_js_err_name("new WeakMap().getOrInsert(1, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new WeakMap().getOrInsertComputed({}, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("WeakMap.prototype.getOrInsert.call(new Map(), {}, 1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
             "const a = new Set([1, 2, 3]); const b = new Set([2, 3, 4]); [[...a.union(b)].join(','), [...a.intersection(b)].join(','), [...a.difference(b)].join(','), [...a.symmetricDifference(b)].join(','), new Set([1, 2]).isSubsetOf(a), a.isSupersetOf(new Set([2, 3])), a.isDisjointFrom(new Set([5, 6]))].join('|');",
         );
         assert_eq!(out, "1,2,3,4|2,3|1|1,4|true|true|true");
