@@ -1558,6 +1558,9 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             args_arr: val,
             ..
         } => reg == obj || reg == key || reg == val,
+        Instr::ConstructSpread {
+            callee, args_arr, ..
+        } => reg == callee || reg == args_arr,
 
         Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
             reg == spec || (opts != u16::MAX && reg == opts)
@@ -1689,6 +1692,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::CallKnown { dst, .. }
         | Instr::CallSpread { dst, .. }
         | Instr::Construct { dst, .. }
+        | Instr::ConstructSpread { dst, .. }
         | Instr::GetIterator { dst, .. }
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }
@@ -2049,6 +2053,9 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             args_arr: val,
             ..
         } => Some(reg_bit(obj, num_regs)? | reg_bit(key, num_regs)? | reg_bit(val, num_regs)?),
+        Instr::ConstructSpread {
+            callee, args_arr, ..
+        } => Some(reg_bit(callee, num_regs)? | reg_bit(args_arr, num_regs)?),
 
         Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
             let mut m = reg_bit(spec, num_regs)?;
@@ -2195,6 +2202,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::CallKnown { dst, .. }
         | Instr::CallSpread { dst, .. }
         | Instr::Construct { dst, .. }
+        | Instr::ConstructSpread { dst, .. }
         | Instr::GetIterator { dst, .. }
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }

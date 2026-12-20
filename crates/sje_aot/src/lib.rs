@@ -1096,6 +1096,25 @@ mod tests {
     }
 
     #[test]
+    fn construct_spread_parity() {
+        let (vm, aot) = run_both_native(
+            "function C(a, b, c) { this.s = [a, b, c].join(); }\nfunction f(xs) { return new C(0, ...xs).s; }\nf([1, 2]);",
+        );
+        assert_eq!(vm, "0,1,2");
+        assert_eq!(vm, aot);
+
+        let err =
+            run_native_aot("function f(xs) { return new Math.max(...xs); }\nf([]);").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn array_spread_propagates_iterable_errors() {
         let err = run_native_aot("const x = { [Symbol.iterator]() { throw 42; } }; [...x].length;")
             .unwrap_err();
