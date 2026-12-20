@@ -3709,6 +3709,14 @@ mod tests {
     }
 
     #[test]
+    fn date_conversions() {
+        let result = run_js(
+            "Date.prototype.toJSON.call({ valueOf() { return 1; }, toISOString() { return 'iso'; } })",
+        );
+        assert_eq!(result, "iso");
+    }
+
+    #[test]
     fn date_setters() {
         let result = run_js(
             "const log = []; const arg = (n) => ({ valueOf() { log.push(n); return 0; } });\nconst r = new Date(NaN).setHours(arg('h'), arg('m'), arg('s'), arg('ms'));\n[r, log.join()].join('|')",

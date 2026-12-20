@@ -788,19 +788,34 @@ fn date_to_utc_string(
     let s = format_utc_string(ms);
     Ok(JsValue::from_str_id(h.alloc_string(s)))
 }
+/// `Date.prototype.toJSON(key)` (ECMA-262 §21.4.4.37). It is generic: it calls
+/// `toISOString` of any object whose time value primitive is finite.
 fn date_to_json(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (_, ms) = require_date(h, t)?;
-    if !ms.is_finite() {
-        return Ok(JsValue::NULL);
-    }
-    date_to_iso_string(h, inv, t, &[])
+    let o = h.to_object(t)?;
+    let root_mark = h.temp_roots_mark();
+    h.push_temp_root(o);
+    let result = (|| {
+        let tv = h.to_primitive(inv, o, PrimitiveHint::Number)?;
+        if let Some(n) = tv.as_number()
+            && !n.is_finite()
+        {
+            return Ok(JsValue::NULL);
+        }
+        let key = h.intern("toISOString");
+        let func = h.get_property_invoker(inv, o, key)?;
+        if !h.is_callable_val(func) {
+            return Err(JsError::type_error("toISOString is not a function"));
+        }
+        inv.invoke(h, func, o, &[])
+    })();
+    h.truncate_temp_roots(root_mark);
+    result
 }
-
 // ============================================================================
 // Extended Math (Hyperbolic, expm1, log1p, ES2025 f16round, ES2026 sumPrecise)
 // ============================================================================
