@@ -2276,6 +2276,64 @@ mod tests {
         assert_eq!(out, "second,first|true");
 
         let out = run_js(
+            "const ds = new DisposableStack(); [Object.keys(ds).length, typeof Object.getOwnPropertyDescriptor(DisposableStack.prototype, 'disposed').get].join();",
+        );
+        assert_eq!(out, "0,function");
+
+        let out = run_js_err_name("DisposableStack();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("DisposableStack.prototype.use.call({}, null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("new DisposableStack().use(1);");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("const ds = new DisposableStack(); ds.dispose(); ds.defer(() => {});");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "const ds = new DisposableStack(); ds.defer(() => { throw 'a'; }); ds.defer(() => { throw 'b'; }); try { ds.dispose(); } catch (e) { [e.name, e.error, e.suppressed].join(); }",
+        );
+        assert_eq!(out, "SuppressedError,a,b");
+
+        let out = run_js(
+            "const log = []; const ds = new DisposableStack(); ds.adopt(1, v => log.push(v)); const moved = ds.move(); ds.dispose(); moved.dispose(); [ds.disposed, log.join()].join();",
+        );
+        assert_eq!(out, "true,1");
+
+        let out = run_js_err_name(
+            "AsyncDisposableStack.prototype.use.call(new DisposableStack(), null);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const log = []; const s = new AsyncDisposableStack(); s.use({ [Symbol.dispose]() { log.push('sync'); return Promise.reject(); } }); s.defer(async () => { log.push('async'); }); s.disposeAsync().then(() => console.log(log.join())); log.push('started');",
+        );
+        assert_eq!(out, "async,started,sync");
+
+        let out = run_js(
+            "AsyncDisposableStack.prototype.disposeAsync.call({}).catch(e => console.log(e.name));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const s = new AsyncDisposableStack(); s.defer(() => { throw 'x'; }); s.disposeAsync().catch(e => console.log(e));",
+        );
+        assert_eq!(out, "x");
+
+        let out = run_js_with_gc(
+            "const log = []; const s = new DisposableStack(); for (let i = 0; i < 4; i++) s.adopt({ i }, v => { for (let j = 0; j < 64; j++) [{ j }]; log.push(v.i); }); for (let j = 0; j < 64; j++) [{ j }]; s.dispose(); log.join();",
+        );
+        assert_eq!(out, "3,2,1,0");
+
+        let out = run_js_with_gc(
+            "const log = []; const s = new AsyncDisposableStack(); for (let i = 0; i < 4; i++) s.use({ i, async [Symbol.asyncDispose]() { for (let j = 0; j < 64; j++) [{ j }]; log.push(this.i); } }); s.disposeAsync().then(() => console.log(log.join()));",
+        );
+        assert_eq!(out, "3,2,1,0");
+
+        let out = run_js(
             "const Custom = { [Symbol.hasInstance](x) { return x && x.magic === 7; } }; [{ magic: 7 } instanceof Custom, { magic: 1 } instanceof Custom].join(',');",
         );
         assert_eq!(out, "true,false");

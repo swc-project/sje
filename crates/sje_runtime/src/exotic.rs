@@ -407,6 +407,9 @@ pub enum ExoticObject {
     WeakRef(Box<crate::weak::WeakRefState>),
     /// ECMAScript `FinalizationRegistry` cleanup registry.
     FinalizationRegistry(Box<crate::weak::FinalizationRegistryState>),
+    /// `[[DisposableState]]` and `[[DisposeCapability]]` of a `DisposableStack`, or
+    /// `[[AsyncDisposableState]]` and `[[DisposeCapability]]` of an `AsyncDisposableStack`.
+    DisposableStack(Box<crate::disposable::DisposableStackState>),
     /// ECMAScript `ArrayBuffer` or `SharedArrayBuffer`.
     ArrayBuffer(Box<crate::binary::ArrayBufferState>),
     /// ECMAScript `DataView`.
