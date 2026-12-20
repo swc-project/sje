@@ -1403,15 +1403,31 @@ fn number_to_precision(
 // ============================================================================
 
 /// Replaces the native function `ctor` of the global `name` with a built-in
-/// function object, which can have static methods.
+/// function object, which can have static methods. The object runs `ctor` for `new`
+/// and throws a `TypeError` for a call without `new`.
 fn wrap_native_ctor(heap: &mut Heap, name: &str, ctor: JsValue, proto: ObjId) -> ObjId {
-    let call_fn = ctor
+    let construct = ctor
         .as_native_fn_id()
         .expect("a built-in constructor is a native function");
+    let arity = heap.native_fn(construct).arity;
+    let slots = NativeCallSlots {
+        call: heap.register_native_fn(name, arity, throw_collection_ctor_requires_new),
+        construct: Some(construct),
+        is_constructor: true,
+    };
     let obj = heap.alloc_object();
-    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global(name, JsValue::from_obj_id(obj));
     obj
+}
+
+fn throw_collection_ctor_requires_new(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Constructor requires 'new'"))
 }
 
 fn install_extended_map_and_set(heap: &mut Heap) {

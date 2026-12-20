@@ -3224,6 +3224,28 @@ mod tests {
     }
 
     #[test]
+    fn map_and_set_constructors() {
+        let out = run_js_err_name("Map();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("WeakSet();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let n = 0; const add = Set.prototype.add; Set.prototype.add = function (v) { n++; return add.call(this, v); }; new Set([1, 2]).size + ',' + n;",
+        );
+        assert_eq!(out, "2,2");
+
+        let out = run_js_err_name("Map.prototype.set = 1; new Map([]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "let closed = 0; Set.prototype.add = function () { throw 1; }; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Set(it); } catch (e) {} closed;",
+        );
+        assert_eq!(out, "1");
+    }
+
+    #[test]
     fn map_and_set_for_each() {
         let out = run_js(
             "const s = new Set([1, 2]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.delete(2); s.add(3); s.add(2); } }); seen.join();",
