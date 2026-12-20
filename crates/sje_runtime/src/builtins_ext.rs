@@ -2257,6 +2257,65 @@ fn error_proto_to_string(
     res
 }
 
+/// `get Error.prototype.stack`: an empty string for an object with an
+/// `[[ErrorData]]` internal slot, because the engine does not capture stack
+/// frames, and `undefined` for other objects.
+fn error_proto_get_stack(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack getter called on non-object",
+        ));
+    }
+    let has_error_data = this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid));
+    Ok(if has_error_data {
+        JsValue::from_str_id(heap.well_known.empty)
+    } else {
+        JsValue::UNDEFINED
+    })
+}
+
+/// `set Error.prototype.stack`: defines or sets an own `stack` property on the
+/// receiver (`SetterThatIgnoresPrototypeProperties`).
+fn error_proto_set_stack(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack setter called on non-object",
+        ));
+    }
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !value.is_string() {
+        return Err(JsError::type_error("Error stack must be a string"));
+    }
+    if this_val == JsValue::from_obj_id(heap.protos.error_proto) {
+        return Err(JsError::type_error(
+            "Cannot assign to stack of Error.prototype",
+        ));
+    }
+    let key = PropKey::Str(heap.well_known.stack);
+    let desc = heap.get_own_property_descriptor_val(invoker, this_val, key)?;
+    if desc.is_undefined() {
+        heap.create_data_property(invoker, this_val, key, value)?;
+    } else if !heap.set_prop_key_invoker(invoker, this_val, key, value)? {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'stack'",
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
 /// Defines a data property with explicit attributes on a built-in object during setup.
 fn define_builtin_prop(
     heap: &mut Heap,
@@ -2343,6 +2402,20 @@ fn install_error_constructors(heap: &mut Heap) {
     let to_string = install_method(heap, err_proto, "toString", 0, error_proto_to_string);
     let to_string = JsValue::from_native_fn_id(to_string);
     define_builtin_prop(heap, err_proto, "toString", to_string, true, false);
+    let get_stack = heap.register_native_fn("get stack", 0, error_proto_get_stack);
+    let set_stack = heap.register_native_fn("set stack", 1, error_proto_set_stack);
+    let k_stack = PropKey::Str(heap.well_known.stack);
+    heap.object_define_own_property(
+        err_proto,
+        k_stack,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(get_stack)),
+        Some(JsValue::from_native_fn_id(set_stack)),
+        Some(false),
+        Some(true),
+    )
+    .expect("Error.prototype accepts new properties");
     let is_error = install_method(heap, error, "isError", 1, error_is_error);
     let is_error = JsValue::from_native_fn_id(is_error);
     define_builtin_prop(heap, error, "isError", is_error, true, false);

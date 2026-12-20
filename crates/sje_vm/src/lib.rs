@@ -5673,6 +5673,30 @@ mod tests {
     }
 
     #[test]
+    fn error_stack_accessor() {
+        let out = run_js(
+            "const e = new RangeError('m'); [typeof e.stack, e.hasOwnProperty('stack')].join();",
+        );
+        assert_eq!(out, "string,false");
+
+        let out = run_js("Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get.call({});");
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "const e = new Error(); e.stack = 's'; [e.stack, Object.keys(e).join()].join();",
+        );
+        assert_eq!(out, "s,stack");
+
+        let out = run_error_name("Error.prototype.stack = 's';");
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set.call(new Error(), 1);",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn native_errors_thrown_by_engine() {
         let out = run_js(
             "try { null.x; } catch (e) { Object.getPrototypeOf(e) === TypeError.prototype; }",
