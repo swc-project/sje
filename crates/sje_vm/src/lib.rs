@@ -5499,9 +5499,26 @@ mod tests {
         assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(0); r.push(dv.byteLength, dv.byteOffset); r.join()",
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(1); r.push(dv.byteLength, dv.byteOffset); r.join()",
         );
-        assert_eq!(out, "true,3,1,0,0");
+        assert_eq!(out, "true,3,1,0,1");
+
+        fn view_error(expr: &str) -> String {
+            run_js_err(&format!(
+                "const b = new ArrayBuffer(4, {{maxByteLength: 8}}); const v = new DataView(b, 1, 3); {expr}"
+            ))
+        }
+        let out = view_error("b.resize(2); v.byteLength");
+        assert_eq!(out, "TypeError");
+
+        let out = view_error("b.resize(2); v.byteOffset");
+        assert_eq!(out, "TypeError");
+
+        let out = view_error("b.transfer(); v.byteLength");
+        assert_eq!(out, "TypeError");
+
+        let out = view_error("b.transfer(); v.byteOffset");
+        assert_eq!(out, "TypeError");
 
         let out = run_js_err("DataView.prototype.byteOffset");
         assert_eq!(out, "TypeError");
