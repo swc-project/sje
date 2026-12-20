@@ -28,7 +28,7 @@ const cases = {
   rxjs: { result: [[4], true] },
   zod: {
     result: [{ id: 'a', count: 3 }, [[['id'], 'invalid_type'], [['count'], 'too_small']]],
-    known: 'ReferenceError: _parse2 is not defined',
+    known: 'ReferenceError: memo is not defined',
   },
 }
 
