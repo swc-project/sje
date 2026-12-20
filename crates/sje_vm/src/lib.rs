@@ -7539,6 +7539,25 @@ mod tests {
 
     #[test]
     fn builtin_function_constructors() {
+        let out = run_js(
+            "const f = async () => 1; [f.constructor.name, f.constructor === Function, f[Symbol.toStringTag]].join()",
+        );
+        assert_eq!(out, "AsyncFunction,false,AsyncFunction");
+
+        let out = run_js("Object.prototype.toString.call(function*(){})");
+        assert_eq!(out, "[object GeneratorFunction]");
+
+        let out = run_js("Object.prototype.toString.call({async *m(){}}.m)");
+        assert_eq!(out, "[object AsyncGeneratorFunction]");
+
+        let out = run_js("const G = (function*(){}).constructor; new G('yield 42')().next().value");
+        assert_eq!(out, "42");
+
+        let out = run_js(
+            "const f = async function(){}; Object.getPrototypeOf(f) === f.constructor.prototype",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js("try { new Math.max(); } catch (e) { e instanceof TypeError; }");
         assert_eq!(out, "true");
 

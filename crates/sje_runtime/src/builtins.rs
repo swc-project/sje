@@ -545,6 +545,69 @@ fn install_function_methods(heap: &mut Heap) {
         Some(proto),
     );
     heap.set_global("Function", JsValue::from_obj_id(fn_ctor_obj));
+
+    let kinds: [(&str, _, _, NativeFn); 3] = [
+        (
+            "AsyncFunction",
+            heap.protos.async_function_proto,
+            None,
+            |h, inv, _, args| dynamic_function(h, inv, args, "async function"),
+        ),
+        (
+            "GeneratorFunction",
+            heap.protos.generator_function_proto,
+            Some(heap.protos.generator_proto),
+            |h, inv, _, args| dynamic_function(h, inv, args, "function*"),
+        ),
+        (
+            "AsyncGeneratorFunction",
+            heap.protos.async_generator_function_proto,
+            Some(heap.protos.async_generator_proto),
+            |h, inv, _, args| dynamic_function(h, inv, args, "async function*"),
+        ),
+    ];
+    for (name, proto, iterator, create) in kinds {
+        let ctor = heap.alloc_object();
+        let call = heap.register_native_fn(name, 1, create);
+        heap.init_builtin_function(ctor, NativeCallSlots::constructor(call), Some(proto));
+        heap.set_object_prototype(ctor, Some(fn_ctor_obj));
+        heap.object_define_own_property(
+            proto,
+            PropKey::Str(heap.well_known.constructor),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("intrinsic constructor");
+        crate::temporal::define_to_string_tag(heap, proto, name);
+        if let Some(iterator) = iterator {
+            heap.object_define_own_property(
+                proto,
+                PropKey::Str(heap.well_known.prototype),
+                Some(JsValue::from_obj_id(iterator)),
+                Some(false),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            )
+            .expect("generator prototype");
+            heap.object_define_own_property(
+                iterator,
+                PropKey::Str(heap.well_known.constructor),
+                Some(JsValue::from_obj_id(proto)),
+                Some(false),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            )
+            .expect("generator constructor");
+        }
+    }
 }
 
 fn global_eval(
@@ -567,6 +630,15 @@ fn builtin_function_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    dynamic_function(heap, invoker, args, "function")
+}
+
+fn dynamic_function(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    prefix: &str,
+) -> JsResult<JsValue> {
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
@@ -579,7 +651,7 @@ fn builtin_function_ctor(
         let sid = heap.to_string_checked(invoker, *args.last().unwrap())?;
         (p.join(","), heap.get_str(sid).to_owned())
     };
-    let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    let src = format!("({prefix} anonymous({params}\n) {{\n{body}\n}})");
     invoker.eval_source(heap, &src)
 }
 

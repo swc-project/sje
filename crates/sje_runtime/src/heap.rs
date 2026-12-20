@@ -1494,6 +1494,9 @@ pub struct BuiltinPrototypes {
     pub bigint_proto: ObjId,
     pub symbol_proto: ObjId,
     pub function_proto: ObjId,
+    pub async_function_proto: ObjId,
+    pub generator_function_proto: ObjId,
+    pub async_generator_function_proto: ObjId,
     pub map_proto: ObjId,
     pub set_proto: ObjId,
     pub error_proto: ObjId,
@@ -1906,6 +1909,9 @@ impl Heap {
         let bigint_proto = alloc_proto(Some(object_proto));
         let symbol_proto = alloc_proto(Some(object_proto));
         let function_proto = alloc_proto(Some(object_proto));
+        let async_function_proto = alloc_proto(Some(function_proto));
+        let generator_function_proto = alloc_proto(Some(function_proto));
+        let async_generator_function_proto = alloc_proto(Some(function_proto));
         let map_proto = alloc_proto(Some(object_proto));
         let set_proto = alloc_proto(Some(object_proto));
         let error_proto = alloc_proto(Some(object_proto));
@@ -2027,6 +2033,9 @@ impl Heap {
                 bigint_proto,
                 symbol_proto,
                 function_proto,
+                async_function_proto,
+                generator_function_proto,
+                async_generator_function_proto,
                 map_proto,
                 set_proto,
                 error_proto,
@@ -3851,6 +3860,21 @@ impl Heap {
             return self.native_fns[nid.index()].proto_override;
         }
         None
+    }
+
+    /// Select the intrinsic prototype for a function declaration or expression.
+    pub fn intrinsic_function_proto(
+        &self,
+        generator: GeneratorKind,
+        is_async: bool,
+    ) -> Option<JsValue> {
+        let proto = match generator {
+            GeneratorKind::Sync => self.protos.generator_function_proto,
+            GeneratorKind::Async => self.protos.async_generator_function_proto,
+            GeneratorKind::None if is_async => self.protos.async_function_proto,
+            GeneratorKind::None => return None,
+        };
+        Some(JsValue::from_obj_id(proto))
     }
 
     /// Sets the `[[Prototype]]` of the closure or native function `func` to `proto`,
@@ -6065,6 +6089,11 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.bigint_proto));
         worklist.push(JsValue::from_obj_id(self.protos.symbol_proto));
         worklist.push(JsValue::from_obj_id(self.protos.function_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.async_function_proto));
+        worklist.push(JsValue::from_obj_id(self.protos.generator_function_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_generator_function_proto,
+        ));
         worklist.push(JsValue::from_obj_id(self.protos.map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.error_proto));
