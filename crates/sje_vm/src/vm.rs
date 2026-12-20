@@ -1406,7 +1406,8 @@ impl Vm {
         Ok(())
     }
 
-    /// Returns whether the module body function `eval_fn` contains a top-level `await`.
+    /// Returns whether the module body function `eval_fn` contains a top-level `await`,
+    /// including the asynchronous disposal of an `await using` declaration.
     fn has_top_level_await(&self, heap: &Heap, eval_fn: JsValue) -> bool {
         let Some(fid) = eval_fn.as_func_id() else {
             return false;
@@ -1415,7 +1416,12 @@ impl Vm {
         self.prepared.module.functions[proto_id]
             .code
             .iter()
-            .any(|instr| matches!(instr, Instr::Await { .. }))
+            .any(|instr| {
+                matches!(
+                    instr,
+                    Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
+                )
+            })
     }
 
     /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out`, in post order,
