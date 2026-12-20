@@ -1936,6 +1936,19 @@ mod tests {
     }
 
     #[test]
+    fn pure_i32_loop_headers() {
+        let (vm, aot) = run_both_pure_i32(
+            "function f(i, n) { while (i < n) i++; return i; } [f(0, 5), f(3, 10), f(7, 2)].join()",
+        );
+        assert_eq!(vm, "5,10,7");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both_pure_i32("function f(i) { while (i < 5) i++; return i; } f(0)");
+        assert_eq!(vm, "5");
+        assert_eq!(aot, vm);
+    }
+
+    #[test]
     fn pure_i32_wrapper_deopt_parity() {
         let (vm, aot) = run_both_pure_i32(
             "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(5.5);",
