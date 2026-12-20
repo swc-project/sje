@@ -575,48 +575,105 @@ pub fn count_byte(haystack: &[u8], needle: u8) -> usize {
 #[inline(always)]
 fn count_byte_simd<S: Simd>(simd: S, haystack: &[u8], needle: u8) -> usize {
     let lanes = S::u8s::LEN;
-    let quad = lanes * 4;
     let target = S::u8s::splat(simd, needle);
-    let zero = S::u8s::splat(simd, 0);
     let mut count = 0usize;
 
-    // Each u8 lane of acc0..acc3 accumulates at most 255 matches per block.
-    // Pairwise widening into u16 yields <= 510 per lane; summing all 4 gives
-    // <= 2040 per lane, so even 32 u16 lanes (512-bit SIMD) sum to <= 65_280 <= u16::MAX.
-    let quad_bytes = haystack.len() - (haystack.len() % quad);
-    let (quad_part, tail) = haystack.split_at(quad_bytes);
-    for block in quad_part.chunks(quad * 255) {
-        let mut acc0 = zero;
-        let mut acc1 = zero;
-        let mut acc2 = zero;
-        let mut acc3 = zero;
-        for chunk in block.chunks_exact(quad) {
-            let v0 = S::u8s::from_slice(simd, &chunk[..lanes]);
-            let v1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]);
-            let v2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]);
-            let v3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]);
-            acc0 -= v0.simd_eq(target).to_vector().cast_unsigned();
-            acc1 -= v1.simd_eq(target).to_vector().cast_unsigned();
-            acc2 -= v2.simd_eq(target).to_vector().cast_unsigned();
-            acc3 -= v3.simd_eq(target).to_vector().cast_unsigned();
+    if lanes == 64 {
+        let quad = lanes * 4;
+        let mut quads = haystack.chunks_exact(quad);
+        for chunk in &mut quads {
+            let m0 = S::u8s::from_slice(simd, &chunk[..lanes]).simd_eq(target);
+            let m1 = S::u8s::from_slice(simd, &chunk[lanes..lanes * 2]).simd_eq(target);
+            let m2 = S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3]).simd_eq(target);
+            let m3 = S::u8s::from_slice(simd, &chunk[lanes * 3..]).simd_eq(target);
+            count += m0.to_bitmask().count_ones() as usize
+                + m1.to_bitmask().count_ones() as usize
+                + m2.to_bitmask().count_ones() as usize
+                + m3.to_bitmask().count_ones() as usize;
         }
-        let sum16 = (acc0.pairwise_widening_add() + acc1.pairwise_widening_add())
-            + (acc2.pairwise_widening_add() + acc3.pairwise_widening_add());
-        count += sum16.reduce_sum() as usize;
+        let mut chunks = quads.remainder().chunks_exact(lanes);
+        for chunk in &mut chunks {
+            let m = S::u8s::from_slice(simd, chunk).simd_eq(target);
+            count += m.to_bitmask().count_ones() as usize;
+        }
+        count += chunks.remainder().iter().filter(|&&b| b == needle).count();
+        return count;
     }
 
-    // Remaining < 4 single vectors plus scalar tail.
-    let mut chunks = tail.chunks_exact(lanes);
-    if tail.len() >= lanes {
-        let mut acc = zero;
-        for chunk in &mut chunks {
-            let v = S::u8s::from_slice(simd, chunk);
-            acc -= v.simd_eq(target).to_vector().cast_unsigned();
+    let zero = S::u8s::splat(simd, 0);
+    if lanes <= 32 {
+        // Each u8 lane of acc0..acc7 accumulates at most 255 matches per block.
+        // Pairwise widening into u16 yields <= 510 per lane; summing all 8 gives
+        // <= 4080 per lane, so up to 16 u16 lanes (256-bit SIMD) sum to
+        // <= 65_280 <= u16::MAX.
+        let oct = lanes * 8;
+        let oct_bytes = haystack.len() - (haystack.len() % oct);
+        let (oct_part, tail) = haystack.split_at(oct_bytes);
+        for block in oct_part.chunks(oct * 255) {
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+            let mut acc4 = zero;
+            let mut acc5 = zero;
+            let mut acc6 = zero;
+            let mut acc7 = zero;
+            for chunk in block.chunks_exact(oct) {
+                acc0 -= S::u8s::from_slice(simd, &chunk[..lanes])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc1 -= S::u8s::from_slice(simd, &chunk[lanes..lanes * 2])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc2 -= S::u8s::from_slice(simd, &chunk[lanes * 2..lanes * 3])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc3 -= S::u8s::from_slice(simd, &chunk[lanes * 3..lanes * 4])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc4 -= S::u8s::from_slice(simd, &chunk[lanes * 4..lanes * 5])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc5 -= S::u8s::from_slice(simd, &chunk[lanes * 5..lanes * 6])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc6 -= S::u8s::from_slice(simd, &chunk[lanes * 6..lanes * 7])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+                acc7 -= S::u8s::from_slice(simd, &chunk[lanes * 7..])
+                    .simd_eq(target)
+                    .to_vector()
+                    .cast_unsigned();
+            }
+            let lo16 = (acc0.pairwise_widening_add() + acc1.pairwise_widening_add())
+                + (acc2.pairwise_widening_add() + acc3.pairwise_widening_add());
+            let hi16 = (acc4.pairwise_widening_add() + acc5.pairwise_widening_add())
+                + (acc6.pairwise_widening_add() + acc7.pairwise_widening_add());
+            count += (lo16 + hi16).reduce_sum() as usize;
         }
-        count += acc.pairwise_widening_add().reduce_sum() as usize;
+
+        // Remaining < 8 single vectors plus scalar tail.
+        let mut chunks = tail.chunks_exact(lanes);
+        if tail.len() >= lanes {
+            let mut acc = zero;
+            for chunk in &mut chunks {
+                let v = S::u8s::from_slice(simd, chunk);
+                acc -= v.simd_eq(target).to_vector().cast_unsigned();
+            }
+            count += acc.pairwise_widening_add().reduce_sum() as usize;
+        }
+        count += chunks.remainder().iter().filter(|&&b| b == needle).count();
+        return count;
     }
-    count += chunks.remainder().iter().filter(|&&b| b == needle).count();
-    count
+
+    haystack.iter().filter(|&&b| b == needle).count()
 }
 
 /// Calls `f` with the byte index of each occurrence of `needle` in `haystack`,

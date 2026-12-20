@@ -862,6 +862,9 @@ mod tests {
         let res = simd_str::count_byte(b"", b'a');
         assert_eq!(res, 0);
 
+        let res = simd_str::count_byte(b"a", b'a');
+        assert_eq!(res, 1);
+
         let res = simd_str::count_byte(b"ababa", b'a');
         assert_eq!(res, 3);
 
@@ -871,11 +874,17 @@ mod tests {
         let res = count_uniform(16);
         assert_eq!(res, (16, 0));
 
+        let res = count_uniform(17);
+        assert_eq!(res, (17, 0));
+
         let res = count_uniform(31);
         assert_eq!(res, (31, 0));
 
         let res = count_uniform(32);
         assert_eq!(res, (32, 0));
+
+        let res = count_uniform(33);
+        assert_eq!(res, (33, 0));
 
         let res = count_uniform(48);
         assert_eq!(res, (48, 0));
@@ -886,17 +895,50 @@ mod tests {
         let res = count_uniform(64);
         assert_eq!(res, (64, 0));
 
+        let res = count_uniform(65);
+        assert_eq!(res, (65, 0));
+
         let res = count_uniform(127);
         assert_eq!(res, (127, 0));
 
         let res = count_uniform(128);
         assert_eq!(res, (128, 0));
 
+        let res = count_uniform(129);
+        assert_eq!(res, (129, 0));
+
+        let res = count_uniform(144);
+        assert_eq!(res, (144, 0));
+
+        let res = count_uniform(240);
+        assert_eq!(res, (240, 0));
+
         let res = count_uniform(255);
         assert_eq!(res, (255, 0));
 
         let res = count_uniform(256);
         assert_eq!(res, (256, 0));
+
+        let res = count_uniform(257);
+        assert_eq!(res, (257, 0));
+
+        let res = count_uniform(383);
+        assert_eq!(res, (383, 0));
+
+        let res = count_uniform(384);
+        assert_eq!(res, (384, 0));
+
+        let res = count_uniform(385);
+        assert_eq!(res, (385, 0));
+
+        let res = count_uniform(511);
+        assert_eq!(res, (511, 0));
+
+        let res = count_uniform(512);
+        assert_eq!(res, (512, 0));
+
+        let res = count_uniform(513);
+        assert_eq!(res, (513, 0));
 
         let res = count_uniform(4_032);
         assert_eq!(res, (4_032, 0));
@@ -928,6 +970,9 @@ mod tests {
         let res = count_uniform(32_641);
         assert_eq!(res, (32_641, 0));
 
+        let res = count_uniform(32_768);
+        assert_eq!(res, (32_768, 0));
+
         let res = count_uniform(65_279);
         assert_eq!(res, (65_279, 0));
 
@@ -946,11 +991,47 @@ mod tests {
         let res = count_uniform(65_537);
         assert_eq!(res, (65_537, 0));
 
+        let res = count_uniform(97_919);
+        assert_eq!(res, (97_919, 0));
+
+        let res = count_uniform(97_920);
+        assert_eq!(res, (97_920, 0));
+
+        let res = count_uniform(97_921);
+        assert_eq!(res, (97_921, 0));
+
+        let res = count_uniform(130_559);
+        assert_eq!(res, (130_559, 0));
+
+        let res = count_uniform(130_560);
+        assert_eq!(res, (130_560, 0));
+
+        let res = count_uniform(130_561);
+        assert_eq!(res, (130_561, 0));
+
+        let res = count_uniform(131_072);
+        assert_eq!(res, (131_072, 0));
+
+        let res = count_uniform(131_073);
+        assert_eq!(res, (131_073, 0));
+
+        let res = count_uniform(200_000);
+        assert_eq!(res, (200_000, 0));
+
         let res = first_single_byte_count_mismatch(129);
+        assert_eq!(res, None);
+
+        let res = first_single_byte_count_mismatch(273);
         assert_eq!(res, None);
 
         let res = count_every_nth(70_000, 3);
         assert_eq!(res, 23_334);
+
+        let res = count_every_nth(140_000, 3);
+        assert_eq!(res, 46_667);
+
+        let res = count_every_nth(140_000, 7);
+        assert_eq!(res, 20_000);
     }
 
     #[test]
