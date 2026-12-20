@@ -4647,9 +4647,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             DeclData::Class(cls) => {
                 let save = self.cur().next_reg;
+                let locals_len = self.cur().locals.len();
                 let dst = self.cur_mut().alloc_reg();
                 self.compile_class_into(cls, dst, true, None)?;
-                self.cur_mut().next_reg = save;
+                // The declaration can bind the class name to a register after `dst`.
+                // Keep that register allocated so that later code does not reuse it.
+                let binding_end = self.cur().locals[locals_len..]
+                    .iter()
+                    .filter_map(|b| match b.storage {
+                        VarStorage::LocalReg(reg) => Some(reg + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(save);
+                self.cur_mut().next_reg = save.max(binding_end);
                 Ok(())
             }
             _ => Ok(()),
@@ -6818,6 +6829,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let super_reg = self.cur_mut().alloc_reg();
             self.compile_expr_into(super_cls, super_reg)?;
             let super_proto_reg = self.cur_mut().alloc_reg();
+            // `extends null` gives the class prototype a null `[[Prototype]]` without
+            // reading `null.prototype`.
+            self.cur_mut().emit(Instr::LoadNull {
+                dst: super_proto_reg,
+            });
+            let is_null_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_null_reg,
+                lhs: super_reg,
+                rhs: super_proto_reg,
+            });
+            let skip_get = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_null_reg,
+                target: 0,
+            });
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst: super_proto_reg,
@@ -6825,6 +6851,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 key: proto_key,
                 ic,
             });
+            let after_get = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip_get, after_get);
+            self.cur_mut().next_reg = super_proto_reg + 1;
             Some((super_reg, super_proto_reg))
         } else {
             None
