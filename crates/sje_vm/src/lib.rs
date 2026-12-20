@@ -8186,6 +8186,31 @@ mod tests {
         let out = run_js_err_name("Object.assign('a', [1]);");
         assert_eq!(out, "TypeError");
 
+        let out = run_js("Object.keys('ab').join(',') + '|' + Object.values('ab').join(',');");
+        assert_eq!(out, "0,1|a,b");
+
+        let out = run_js_err_name("Object.entries(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.getPrototypeOf();");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Object.getOwnPropertyDescriptor('ab', '0').value;");
+        assert_eq!(out, "a");
+
+        let out = run_js("Object.keys(Object.getOwnPropertyDescriptors('a')).join(',');");
+        assert_eq!(out, "0,length");
+
+        let out = run_js(
+            "const o = { get a() { delete this.b; return 1; }, b: 2 }; Object.values(o).join(',');",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "Object.hasOwn(Object.defineProperty({}, { toString() { return 'k'; } }, { value: 1 }), 'k');",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js(
             "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
         );
