@@ -5855,6 +5855,7 @@ impl Vm {
 
 fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
     let obj = heap.alloc_object();
+    heap.mark_arguments_object(obj);
     for (i, &v) in args.iter().enumerate() {
         let k = heap.intern(&i.to_string());
         heap.set_object_prop(obj, k, v);

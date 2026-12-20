@@ -4282,6 +4282,11 @@ pub(crate) fn object_proto_to_string(
     };
     let tag = if array_proto::is_array(heap, this_val)? {
         "[object Array]"
+    } else if this_val
+        .as_obj_id()
+        .is_some_and(|oid| heap.get_object(oid).is_arguments)
+    {
+        "[object Arguments]"
     } else if this_val.is_string() {
         "[object String]"
     } else if this_val.is_number() {

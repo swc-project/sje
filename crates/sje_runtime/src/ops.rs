@@ -421,6 +421,11 @@ impl Heap {
         self.get_object(oid).is_error
     }
 
+    /// Marks `oid` as an arguments object.
+    pub fn mark_arguments_object(&mut self, oid: sje_value::ObjId) {
+        self.get_object_mut(oid).is_arguments = true;
+    }
+
     /// Returns `true` if `oid` is an error object (with `[[ErrorData]]` or
     /// inheriting from `Error.prototype`).
     pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {

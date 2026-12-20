@@ -916,6 +916,9 @@ pub struct JsObject {
     inline_cap: u8,
     flags: u8,
     pub is_error: bool,
+    /// `true` for an arguments object, which has the `Arguments` built-in tag
+    /// in `Object.prototype.toString`.
+    pub is_arguments: bool,
 }
 
 const _: () = {
@@ -953,6 +956,7 @@ impl JsObject {
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -977,6 +981,7 @@ impl JsObject {
             inline_cap: 0,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 

@@ -6589,6 +6589,12 @@ mod tests {
             "const d = Object.getOwnPropertyDescriptor(Math, Symbol.toStringTag); [d.writable, d.enumerable, d.configurable].join();",
         );
         assert_eq!(out, "false,false,true");
+
+        let out = run_js("Object.prototype.toString.call((function () { return arguments; })(1));");
+        assert_eq!(out, "[object Arguments]");
+
+        let out = run_js("Object.prototype.toString.call({ length: 0 });");
+        assert_eq!(out, "[object Object]");
     }
 
     #[test]
