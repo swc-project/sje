@@ -9,12 +9,13 @@ use std::{
 };
 
 use crate::ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep,
+    ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
     UpvalueDesc,
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -33,12 +34,21 @@ const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
 const FAST_TAIL_MARGIN: usize = 11;
 const FUNC_HEADER_BYTES: usize = 21;
+/// Bit of the function header byte 6 that holds `FunctionProto::has_rest`.
+const HAS_REST_BIT: u8 = 1;
+/// Bit of the function header byte 6 that holds `FunctionProto::strict`.
+const HAS_REST_STRICT_BIT: u8 = 2;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
 const HANDLER_BYTES: usize = 14;
 const TEMPLATE_SITE_MIN_BYTES: usize = 8;
 const MODULE_DEP_BYTES: usize = 5;
+const MODULE_RECORD_COUNT_BYTES: usize = 4 * 4;
+const MODULE_IMPORT_BYTES: usize = 8;
+const MODULE_LOCAL_EXPORT_BYTES: usize = 8;
+const MODULE_INDIRECT_EXPORT_BYTES: usize = 12;
+const MODULE_STAR_EXPORT_BYTES: usize = 4;
 
 /// Serializes a compiled module into the `.sjec` binary format.
 pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
@@ -81,7 +91,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
             encode_function(&mut w, func);
         }
 
-        // Tagged template sites & static ES module dependencies
+        // Tagged template sites, static ES module dependencies, and the module record
         if (module.template_sites.len() | module.module_deps.len()) == 0 {
             w.write_packed_u64(0, 8);
         } else {
@@ -104,6 +114,9 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                     MODULE_DEP_BYTES,
                 );
             }
+        }
+        if !module.module_record.is_empty() {
+            encode_module_record(&mut w, &module.module_record);
         }
 
         w.written()
@@ -155,7 +168,45 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
     }
 
     len = add(len, mul(module.module_deps.len(), MODULE_DEP_BYTES));
+    let record = &module.module_record;
+    len = add(len, MODULE_RECORD_COUNT_BYTES);
+    len = add(len, mul(record.imports.len(), MODULE_IMPORT_BYTES));
+    len = add(
+        len,
+        mul(record.local_exports.len(), MODULE_LOCAL_EXPORT_BYTES),
+    );
+    len = add(
+        len,
+        mul(record.indirect_exports.len(), MODULE_INDIRECT_EXPORT_BYTES),
+    );
+    len = add(
+        len,
+        mul(record.star_exports.len(), MODULE_STAR_EXPORT_BYTES),
+    );
     len
+}
+
+fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
+    w.write_u32(record.imports.len() as u32);
+    for entry in &record.imports {
+        w.write_u32(entry.request);
+        w.write_u32(entry.import_name);
+    }
+    w.write_u32(record.local_exports.len() as u32);
+    for entry in &record.local_exports {
+        w.write_u32(entry.export_name);
+        w.write_u32(entry.local_name);
+    }
+    w.write_u32(record.indirect_exports.len() as u32);
+    for entry in &record.indirect_exports {
+        w.write_u32(entry.export_name);
+        w.write_u32(entry.request);
+        w.write_u32(entry.import_name);
+    }
+    w.write_u32(record.star_exports.len() as u32);
+    for &request in &record.star_exports {
+        w.write_u32(request);
+    }
 }
 
 /// Deserializes a `.sjec` binary artifact back into a `CompiledModule`.
@@ -260,12 +311,20 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
         && u64::from_ne_bytes(*counts) == 0
     {
+        cur.read_bytes(8)?;
         (Vec::new(), Vec::new())
     } else {
         decode_template_sites_and_deps(&mut cur)?
     };
+    // A module record follows only when the module has one.
+    let module_record = if cur.rest.is_empty() {
+        ModuleRecord::default()
+    } else {
+        decode_module_record(&mut cur)?
+    };
 
     Ok(CompiledModule {
+        module_record,
         strings,
         constants,
         functions,
@@ -489,10 +548,39 @@ fn decode_template_sites_and_deps(cur: &mut Reader<'_>) -> Result<TemplateSitesA
     Ok((template_sites, module_deps))
 }
 
+#[inline(never)]
+fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr> {
+    let word = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let imports = decode_table::<MODULE_IMPORT_BYTES, _>(cur, |b| ModuleImportEntry {
+        request: word(b, 0),
+        import_name: word(b, 4),
+    })?;
+    let local_exports = decode_table::<MODULE_LOCAL_EXPORT_BYTES, _>(cur, |b| ModuleLocalExport {
+        export_name: word(b, 0),
+        local_name: word(b, 4),
+    })?;
+    let indirect_exports =
+        decode_table::<MODULE_INDIRECT_EXPORT_BYTES, _>(cur, |b| ModuleIndirectExport {
+            export_name: word(b, 0),
+            request: word(b, 4),
+            import_name: word(b, 8),
+        })?;
+    let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
+    Ok(ModuleRecord {
+        imports,
+        local_exports,
+        indirect_exports,
+        star_exports,
+    })
+}
+
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     let hdr0 = (f.name_str as u64)
         | ((f.arity as u64) << 32)
-        | (u64::from(f.has_rest) << 48)
+        | (u64::from(
+            if f.has_rest { HAS_REST_BIT } else { 0 }
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+        ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
         | (u64::from(f.is_async) << 8)
@@ -649,11 +737,12 @@ unsafe fn write_function_proto(
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
             length: u16::from_le_bytes([prefix[19], prefix[20]]),
-            has_rest: prefix[6] != 0,
+            has_rest: prefix[6] & HAS_REST_BIT != 0,
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
+            strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -714,9 +803,14 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
+/// Number of dense wire opcodes (`0..OPCODE_COUNT`).
 const OPCODE_COUNT: usize = 122;
+/// First wire opcode of the high range. Opcodes `OPCODE_COUNT..HIGH_OPCODE_BASE` are unassigned.
+const HIGH_OPCODE_BASE: usize = 190;
+/// Number of wire opcodes in the high range, which starts at `HIGH_OPCODE_BASE`.
+const HIGH_OPCODE_COUNT: usize = 2;
 
-/// Wire opcodes outside the dense `0..OPCODE_COUNT` range.
+/// Wire opcodes above the high range.
 const EXT_OPCODES: [u8; 1] = [200];
 
 /// Returns `true` if `op` is one of [`EXT_OPCODES`].
@@ -755,8 +849,8 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` (and `200`) dispatch into a jump table pointing directly at the 15
-/// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+/// entire `0..=121`, `190..=191`, and `200` dispatch into a single jump table pointing directly
+/// at the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
         $op:expr,
@@ -781,14 +875,14 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 190 => $u16,
             45 | 96 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 => $u16x3,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
             66 | 69 | 70 | 117 => $u16x4,
@@ -831,13 +925,13 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 190 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
@@ -923,13 +1017,11 @@ const _: () = {
     assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
-    while op < OPCODE_COUNT {
-        assert!(shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8);
-        op += 1;
-    }
     while op < 256 {
-        let valid = shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8;
-        assert!(valid == is_ext_opcode(op));
+        let assigned = op < OPCODE_COUNT
+            || (op >= HIGH_OPCODE_BASE && op < HIGH_OPCODE_BASE + HIGH_OPCODE_COUNT)
+            || is_ext_opcode(op);
+        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
         op += 1;
     }
 
@@ -1270,6 +1362,8 @@ const _: () = {
             } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
+            Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
             Instr::DirectEval { .. } => check_rare(instr, 119),
             Instr::GetIterator { .. } => check_rare(instr, 98),
@@ -1703,11 +1797,21 @@ const _: () = {
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [
+        Instr::LoadEmpty { dst: 0 },
+        Instr::CheckTdz { src: 0, name: 0 },
+    ];
 
     let mut i = 0;
     while i < OPCODE_COUNT {
         assert!(tag_of(&SAMPLES[i]) == i as u8);
         verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < HIGH_OPCODE_COUNT {
+        assert!(tag_of(&HIGH_SAMPLES[i]) as usize == HIGH_OPCODE_BASE + i);
+        verify_variant(HIGH_SAMPLES[i]);
         i += 1;
     }
 
@@ -3078,6 +3182,7 @@ mod tests {
         assert_eq!(decoded.constants, module.constants);
         assert_eq!(decoded.template_sites, module.template_sites);
         assert_eq!(decoded.module_deps, module.module_deps);
+        assert_eq!(decoded.module_record, module.module_record);
         assert_eq!(decoded.functions.len(), module.functions.len());
         for (dec, orig) in decoded.functions.iter().zip(&module.functions) {
             assert_eq!(dec.name_str, orig.name_str);
@@ -3088,6 +3193,7 @@ mod tests {
             assert_eq!(dec.is_generator, orig.is_generator);
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
+            assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3109,6 +3215,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             uses_arguments: true,
+            strict: true,
             num_regs: 16,
             num_local_cells: 3,
             captured_params: vec![(0, 1), (2, 2)],
@@ -3464,6 +3571,8 @@ mod tests {
                 is_async: true,
             },
             Instr::ThrowTypeError { msg: 808 },
+            Instr::LoadEmpty { dst: 1 },
+            Instr::CheckTdz { src: 2, name: 809 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
@@ -3636,6 +3745,7 @@ mod tests {
             ic: 0x9abc_def0,
         });
         let module = CompiledModule {
+            module_record: Default::default(),
             strings: vec!["".to_owned(), "fn".to_owned(), "utf8-日本語".to_owned()],
             constants: vec![
                 ConstValue::Int(-123),
@@ -3671,6 +3781,7 @@ mod tests {
             ic: 6,
         };
         let tail_module = CompiledModule {
+            module_record: Default::default(),
             strings: vec![],
             constants: vec![],
             functions: vec![minimal_function(vec![tail_call_method])],
@@ -4491,6 +4602,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 4,
             num_local_cells: 0,
             captured_params: Vec::new(),
@@ -4512,6 +4624,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             uses_arguments: true,
+            strict: false,
             num_regs: 0x7788,
             num_local_cells: 0x99aa,
             captured_params: vec![],
@@ -4553,6 +4666,7 @@ mod tests {
 
     fn module_with_function(func: FunctionProto) -> CompiledModule {
         CompiledModule {
+            module_record: Default::default(),
             strings: vec![],
             constants: vec![],
             functions: vec![func],
@@ -4608,6 +4722,7 @@ mod tests {
         }
 
         let empty_module = CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: Vec::new(),
@@ -4617,6 +4732,7 @@ mod tests {
         assert_module_roundtrip(&empty_module);
 
         let ascii_and_utf8_module = CompiledModule {
+            module_record: Default::default(),
             strings: vec![
                 String::new(),
                 "a".to_owned(),
@@ -4637,6 +4753,7 @@ mod tests {
         let mut only_captured = empty_tables_function(vec![Instr::Return { val: 0 }]);
         only_captured.captured_params = vec![(0, 1)];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_captured],
@@ -4650,6 +4767,7 @@ mod tests {
             index: 3,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_upvalues],
@@ -4665,6 +4783,7 @@ mod tests {
             catch_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_handlers],
@@ -4680,6 +4799,7 @@ mod tests {
             ret_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_return_handlers],
@@ -4688,6 +4808,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: vec!["a".to_owned()],
             constants: Vec::new(),
             functions: vec![short_func.clone()],
@@ -4696,6 +4817,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: vec!["./dep.js".to_owned()],
             constants: Vec::new(),
             functions: vec![short_func],
@@ -5082,12 +5204,39 @@ mod tests {
         with_templates_only.template_sites = vec![(vec![1, 2], vec![3, 4])];
         assert_module_roundtrip(&with_templates_only);
 
-        let mut with_deps_only = module_with_function(minimal_function(payload_code));
+        let mut with_deps_only = module_with_function(minimal_function(payload_code.clone()));
         with_deps_only.module_deps = vec![ModuleDep {
             spec: 0x1234_5678,
             is_json: true,
         }];
         assert_module_roundtrip(&with_deps_only);
+
+        let mut with_local_exports_only =
+            module_with_function(minimal_function(payload_code.clone()));
+        with_local_exports_only.module_record.local_exports = vec![ModuleLocalExport {
+            export_name: 1,
+            local_name: 2,
+        }];
+        assert_module_roundtrip(&with_local_exports_only);
+
+        let mut with_record = with_deps_only.clone();
+        with_record.module_record = ModuleRecord {
+            imports: vec![ModuleImportEntry {
+                request: 0x1234_5678,
+                import_name: crate::ir::MODULE_NAME_ALL,
+            }],
+            local_exports: vec![ModuleLocalExport {
+                export_name: 3,
+                local_name: 4,
+            }],
+            indirect_exports: vec![ModuleIndirectExport {
+                export_name: 5,
+                request: 0x1234_5678,
+                import_name: 6,
+            }],
+            star_exports: vec![0x1234_5678],
+        };
+        assert_module_roundtrip(&with_record);
     }
 
     #[test]
@@ -5098,8 +5247,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x03\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(3)), true));
+        let res = decode_rejection(b"SJEC\x04\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(4)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5376,6 +5525,7 @@ mod tests {
 
     fn module_with_strings(strings: Vec<String>) -> CompiledModule {
         CompiledModule {
+            module_record: Default::default(),
             strings,
             constants: vec![ConstValue::Int(42), ConstValue::Str(0)],
             functions: vec![empty_tables_function(vec![Instr::Return { val: 0 }])],
@@ -5704,6 +5854,7 @@ mod tests {
 
         // Every prefix truncation of a rich multi-function module returns EOF cleanly
         let rich = CompiledModule {
+            module_record: Default::default(),
             strings: vec![
                 "a".to_owned(),
                 "short_ident".to_owned(),
@@ -5746,7 +5897,8 @@ mod tests {
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
         bytes.extend_from_slice(&0u32.to_le_bytes()); // name_str
         bytes.extend_from_slice(&1u16.to_le_bytes()); // arity
-        bytes.extend_from_slice(&[0x02, 0x03, 0x7f, 0x80, 0xff]); // 5 non-canonical bool flags
+        // has_rest | strict, then 4 non-canonical bool flags
+        bytes.extend_from_slice(&[HAS_REST_BIT | HAS_REST_STRICT_BIT, 0x03, 0x7f, 0x80, 0xff]);
         bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
         bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
         bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
@@ -5777,6 +5929,7 @@ mod tests {
         );
         let f = &decoded.functions[0];
         assert!(f.has_rest && f.is_arrow && f.is_generator && f.is_async && f.uses_arguments);
+        assert!(f.strict);
         assert_eq!(
             f.upvalues,
             vec![UpvalueDesc {

@@ -282,7 +282,7 @@ impl Heap {
     }
 
     fn validate_ordinary_get_invariant(
-        &self,
+        &mut self,
         oid: ObjId,
         key: PropKey,
         trap_result: JsValue,
@@ -296,7 +296,8 @@ impl Heap {
         match attrs.kind {
             PropKind::Data { writable: false } => {
                 let target_val = self
-                    .get_own_raw_value(oid, key)
+                    .string_wrapper_index_value(oid, key)
+                    .or_else(|| self.get_own_raw_value(oid, key))
                     .unwrap_or(JsValue::UNDEFINED);
                 if !self.same_value(trap_result, target_val) {
                     return Err(JsError::type_error(
@@ -1307,6 +1308,45 @@ impl Heap {
         Ok(keys)
     }
 
+    /// Returns the own string keys of a function or of another value whose own properties
+    /// live in an `extra_props` object (`Map`, `Set`, error), in `[[OwnPropertyKeys]]`
+    /// order: array indices in ascending order, then the other keys in creation order.
+    ///
+    /// Returns no keys when the value has no `extra_props` object, because the built-in
+    /// `length`, `name`, and `prototype` properties are not enumerable.
+    pub fn extra_props_own_str_keys(&mut self, target: JsValue) -> JsResult<Vec<StrId>> {
+        if self.extra_props_of(target).is_none() {
+            return Ok(Vec::new());
+        }
+        let mut keys: Vec<StrId> = self
+            .ordinary_own_keys(target)?
+            .into_iter()
+            .filter_map(|k| match k {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect();
+        keys.sort_by_key(|&s| parse_canonical_array_index(self.get_str(s)).unwrap_or(usize::MAX));
+        Ok(keys)
+    }
+
+    /// Returns `true` if `key` is an enumerable own property in the `extra_props` object of
+    /// `target`. Only keys of that object can be enumerable.
+    pub fn extra_prop_is_enumerable(&self, target: JsValue, key: StrId) -> bool {
+        self.extra_props_of(target).is_some_and(|extra| {
+            self.get_own_prop_attrs(extra, PropKey::Str(key))
+                .is_some_and(|attrs| attrs.enumerable)
+        })
+    }
+
+    /// Returns the enumerable own string keys of a value that
+    /// [`Heap::extra_props_own_str_keys`] accepts, in `[[OwnPropertyKeys]]` order.
+    pub fn extra_props_enumerable_keys(&mut self, target: JsValue) -> JsResult<Vec<StrId>> {
+        let mut keys = self.extra_props_own_str_keys(target)?;
+        keys.retain(|&k| self.extra_prop_is_enumerable(target, k));
+        Ok(keys)
+    }
+
     /// Dispatches `[[GetPrototypeOf]]` through a `Proxy` trap.
     pub fn proxy_get_prototype_of(
         &mut self,
@@ -2042,7 +2082,8 @@ impl Heap {
         match attrs.kind {
             PropKind::Data { writable } => {
                 let raw = self
-                    .get_own_raw_value(oid, key)
+                    .string_wrapper_index_value(oid, key)
+                    .or_else(|| self.get_own_raw_value(oid, key))
                     .unwrap_or(JsValue::UNDEFINED);
                 let k_val = self.intern("value");
                 let k_w = self.intern("writable");

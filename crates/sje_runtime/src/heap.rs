@@ -3318,17 +3318,22 @@ impl Heap {
     }
 
     /// Returns the `this` value that ECMA-262 OrdinaryCallBindThis binds for a call of a
-    /// non-strict function with `this_val`: `undefined` and `null` become the global object.
+    /// non-strict function with `this_val`: `undefined` and `null` become the global object,
+    /// and other primitive values become new wrapper objects (ToObject).
     ///
-    /// Other primitive values stay unchanged: the runtime has no primitive wrapper objects
-    /// for ToObject yet. Native code (`sje_rt_coerce_this`) does not root the result, so a
-    /// result that is a new object must get a GC root there.
+    /// The caller must root a new wrapper object: native code keeps it in the
+    /// function's root frame (`sje_rt_coerce_this`).
     #[inline]
-    pub fn coerce_sloppy_this(&self, this_val: JsValue) -> JsValue {
+    pub fn coerce_sloppy_this(&mut self, this_val: JsValue) -> JsValue {
         if this_val.is_nullish() {
-            JsValue::from_obj_id(self.global_obj)
-        } else {
-            this_val
+            return JsValue::from_obj_id(self.global_obj);
+        }
+        if this_val.is_object_like() {
+            return this_val;
+        }
+        match self.primitive_wrapper_proto(this_val) {
+            Some(proto) => JsValue::from_obj_id(self.alloc_primitive_wrapper(this_val, proto)),
+            None => this_val,
         }
     }
 
@@ -3489,6 +3494,22 @@ impl Heap {
             },
         );
         self.sync_object_view(obj);
+    }
+
+    /// Defines an own non-writable, non-enumerable, non-configurable data property, such as
+    /// a value property of a built-in object like `Math.PI`.
+    pub(crate) fn define_constant_prop(&mut self, obj: ObjId, key: StrId, value: JsValue) {
+        self.object_define_own_property(
+            obj,
+            PropKey::Str(key),
+            Some(value),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("defining a built-in constant property succeeds");
     }
 
     /// Allocates a unique `Symbol`.
@@ -3807,6 +3828,9 @@ impl Heap {
 
     /// Returns property attributes for an own property on `obj_id`, if present.
     pub fn get_own_prop_attrs(&self, obj_id: ObjId, key: PropKey) -> Option<PropAttrs> {
+        if self.string_wrapper_index(obj_id, key).is_some() {
+            return Some(Self::string_index_attrs());
+        }
         let has = match key {
             PropKey::Str(s) => self.has_own_object_prop(obj_id, s),
             PropKey::Sym(s) => self.has_own_object_symbol_prop(obj_id, s),
@@ -3832,6 +3856,9 @@ impl Heap {
 
     /// Looks up a property descriptor along the prototype chain, returning
     /// `(owner_obj, attrs, raw_data_value)` if found.
+    ///
+    /// For an index property of a String exotic object, the returned value is
+    /// `undefined`; use [`Self::string_wrapper_index_value`] to read it.
     pub fn lookup_prop_in_chain(
         &self,
         obj_id: ObjId,
@@ -3839,6 +3866,9 @@ impl Heap {
     ) -> Option<(ObjId, PropAttrs, JsValue)> {
         let mut cur = Some(obj_id);
         while let Some(oid) = cur {
+            if self.string_wrapper_index(oid, key).is_some() {
+                return Some((oid, Self::string_index_attrs(), JsValue::UNDEFINED));
+            }
             let obj = self.get_object(oid);
             let found_val = match key {
                 PropKey::Str(s) => {
@@ -4219,6 +4249,22 @@ impl Heap {
             ));
         }
 
+        if let Some(cur_v) = self.string_wrapper_index_value(obj_id, key) {
+            // A String index property is non-configurable and non-writable, so only a
+            // compatible descriptor with the same value is valid (ECMA-262 10.4.3.2).
+            let compatible = configurable != Some(true)
+                && enumerable != Some(false)
+                && !is_accessor_desc
+                && writable != Some(true)
+                && value.is_none_or(|v| self.same_value(cur_v, v));
+            if compatible {
+                return Ok(());
+            }
+            return Err(crate::error::JsError::type_error(
+                "Cannot redefine non-configurable property",
+            ));
+        }
+
         let current = self.get_own_prop_attrs(obj_id, key);
         if let Some(cur) = current {
             if !cur.configurable {
@@ -4570,6 +4616,13 @@ impl Heap {
                 .typed_array_len_checked(obj_id)
                 .is_some_and(|len| crate::binary::valid_integer_index(num, len).is_some());
         }
+        if obj.has_exotic()
+            && self
+                .string_wrapper_index(obj_id, PropKey::Str(key))
+                .is_some()
+        {
+            return true;
+        }
         let has_local = if let Some(dict) = obj.dict() {
             dict.contains_key(&key)
         } else {
@@ -4603,18 +4656,40 @@ impl Heap {
         value: JsValue,
         ic: &mut ShapeIc,
     ) {
+        self.try_set_object_prop_ic(obj_id, key, value, ic);
+    }
+
+    /// Writes an own property on `obj_id` using a monomorphic inline cache. Returns
+    /// `false` when the write fails: the property is not writable, or it is new and the
+    /// object is not extensible.
+    #[inline(always)]
+    pub fn try_set_object_prop_ic(
+        &mut self,
+        obj_id: ObjId,
+        key: StrId,
+        value: JsValue,
+        ic: &mut ShapeIc,
+    ) -> bool {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
             obj.set_slot(ic.slot as usize, value);
-            return;
+            return true;
         }
-        self.set_object_prop_slow(obj_id, key, value, Some(ic));
+        self.set_object_prop_slow(obj_id, key, value, Some(ic))
     }
 
     /// Writes an own property on `obj_id`, transitioning its hidden class if needed.
     #[inline]
     pub fn set_object_prop(&mut self, obj_id: ObjId, key: StrId, value: JsValue) {
         self.set_object_prop_slow(obj_id, key, value, None);
+    }
+
+    /// Writes an own property on `obj_id` like [`Self::set_object_prop`]. Returns `false`
+    /// when the write fails: the property is not writable, or it is new and the object is
+    /// not extensible.
+    #[inline]
+    pub fn try_set_object_prop(&mut self, obj_id: ObjId, key: StrId, value: JsValue) -> bool {
+        self.set_object_prop_slow(obj_id, key, value, None)
     }
 
     /// Appends a new string property to a verified fast-shape object whose `shape_id`
@@ -4659,7 +4734,7 @@ impl Heap {
         key: StrId,
         value: JsValue,
         ic: Option<&mut ShapeIc>,
-    ) {
+    ) -> bool {
         let obj = self.get_object(obj_id);
         if obj.is_fast_shape() {
             let shape_id = obj.shape_id;
@@ -4669,13 +4744,13 @@ impl Heap {
                     cache.shape_id = shape_id;
                     cache.slot = slot;
                 }
-                return;
+                return true;
             }
             self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
-            return;
+            return true;
         }
         if obj.is_frozen() {
-            return;
+            return false;
         }
         let shape_id = obj.shape_id;
         let is_dict = obj.has_dict();
@@ -4691,13 +4766,13 @@ impl Heap {
             existing_slot.is_some() || (obj.has_exotic() && self.has_own_object_prop(obj_id, key))
         };
         if !exists && (!obj.is_extensible() || obj.is_sealed()) {
-            return;
+            return false;
         }
         if exists
             && let Some(attrs) = obj.attrs().and_then(|a| a.get(&PropKey::Str(key)))
             && !matches!(attrs.kind, PropKind::Data { writable: true })
         {
-            return;
+            return false;
         }
 
         if is_dict {
@@ -4707,31 +4782,38 @@ impl Heap {
             if inserted && let Some(order) = &mut rare.dict_order {
                 order.push(key);
             }
-            return;
+            return true;
         }
 
         if let Some(slot) = existing_slot {
             self.get_object_mut(obj_id).set_slot(slot as usize, value);
-            return;
+            return true;
         }
 
         if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
             self.get_object_mut(obj_id).shape_id = new_shape;
             self.push_object_slot(obj_id, value);
             self.sync_object_view(obj_id);
-            return;
+            return true;
         }
 
         self.convert_object_to_dict(obj_id);
         let rare = self.get_object_mut(obj_id).rare_mut();
         rare.dict.as_mut().unwrap().insert(key, value);
         rare.dict_order.as_mut().unwrap().push(key);
+        true
     }
 
     /// Deletes an own property on `obj_id`, converting to dictionary mode if needed.
     pub fn delete_object_prop(&mut self, obj_id: ObjId, key: StrId) -> bool {
         if !self.has_own_object_prop(obj_id, key) {
             return true;
+        }
+        if self
+            .string_wrapper_index(obj_id, PropKey::Str(key))
+            .is_some()
+        {
+            return false;
         }
         let obj = self.get_object(obj_id);
         if obj.is_frozen() || obj.is_sealed() {
@@ -4803,8 +4885,12 @@ impl Heap {
     }
 
     /// Returns all own string keys of `obj_id` (enumerable and non-enumerable),
-    /// prepending integer indices `"0"..len` for `TypedArray` objects.
+    /// prepending integer indices `"0"..len` for `TypedArray` and `String` objects.
     pub fn object_own_all_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        if self.string_wrapper_data(obj_id).is_some() {
+            let ordinary = self.object_own_all_keys(obj_id);
+            return self.string_wrapper_own_keys(obj_id, ordinary);
+        }
         let ta_len = if matches!(
             self.get_object(obj_id).exotic(),
             Some(crate::exotic::ExoticObject::TypedArray(_))
@@ -4836,8 +4922,12 @@ impl Heap {
     }
 
     /// Returns own enumerable string keys of `obj_id`, prepending integer
-    /// indices `"0"..len` for `TypedArray` objects.
+    /// indices `"0"..len` for `TypedArray` and `String` objects.
     pub fn object_own_keys_mut(&mut self, obj_id: ObjId) -> Vec<StrId> {
+        if self.string_wrapper_data(obj_id).is_some() {
+            let ordinary = self.object_own_keys(obj_id);
+            return self.string_wrapper_own_keys(obj_id, ordinary);
+        }
         let ta_len = if matches!(
             self.get_object(obj_id).exotic(),
             Some(crate::exotic::ExoticObject::TypedArray(_))
@@ -5678,6 +5768,9 @@ impl Heap {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
                                     ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
+                                    ExoticObject::PrimitiveWrapper(prim) => {
+                                        worklist.push(*prim);
+                                    }
                                     ExoticObject::ModuleNamespace(ns) => {
                                         for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
                                             worklist.push(JsValue::from_str_id(exp_name));

@@ -141,24 +141,54 @@ fn weak_map_ctor(
 ) -> JsResult<JsValue> {
     let proto = heap.protos.weak_map_proto;
     let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::WeakMap(Box::default()));
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let root_mark = heap.push_gc_root(JsValue::from_obj_id(oid));
-        let res = heap.add_entries_from_iterable(invoker, src, &mut |heap, _, k, v| {
-            if !heap.can_be_held_weakly(k) {
-                return Err(JsError::type_error("Invalid value used as weak map key"));
+    initialize_weak_collection(heap, invoker, oid, args, "set")
+}
+
+fn initialize_weak_collection(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    oid: ObjId,
+    args: &[JsValue],
+    method: &str,
+) -> JsResult<JsValue> {
+    let collection = JsValue::from_obj_id(oid);
+    let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        return Ok(collection);
+    };
+    let mark = heap.push_gc_root(collection);
+    let result = (|| {
+        let key = heap.intern(method);
+        let adder = heap.get_property_invoker(invoker, collection, key)?;
+        if !heap.is_callable_val(adder) {
+            return Err(JsError::type_error(
+                "Weak collection adder must be callable",
+            ));
+        }
+        heap.push_gc_root(adder);
+        if method == "set" {
+            heap.add_entries_from_iterable(invoker, src, &mut |heap, invoker, k, v| {
+                invoker.invoke(heap, adder, collection, &[k, v]).map(|_| ())
+            })?;
+        } else {
+            let record = heap.get_iterator_record(invoker, src, false)?;
+            heap.push_gc_root(record.iterator);
+            if let Some(next) = record.next_method {
+                heap.push_gc_root(next);
             }
-            if let Some(ExoticObject::WeakMap(wm)) = heap.get_object_mut(oid).exotic_mut() {
-                wm.entries.insert(k.raw_bits(), v);
+            while let (item, false) = heap.iterator_record_step(invoker, record)? {
+                let item_mark = heap.push_gc_root(item);
+                let added = invoker.invoke(heap, adder, collection, &[item]);
+                heap.truncate_gc_roots(item_mark);
+                if let Err(err) = added {
+                    heap.iterator_close_on_error(invoker, record.iterator, &err);
+                    return Err(err);
+                }
             }
-            Ok(())
-        });
-        heap.truncate_gc_roots(root_mark);
-        res?;
-    }
-    Ok(JsValue::from_obj_id(oid))
+        }
+        Ok(collection)
+    })();
+    heap.truncate_gc_roots(mark);
+    result
 }
 
 fn weak_map_get(
@@ -270,21 +300,7 @@ fn weak_set_ctor(
 ) -> JsResult<JsValue> {
     let proto = heap.protos.weak_set_proto;
     let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::WeakSet(Box::default()));
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let items = heap.collect_iterable(invoker, src)?;
-        for item in items {
-            if !heap.can_be_held_weakly(item) {
-                return Err(JsError::type_error("Invalid value used in weak set"));
-            }
-            if let Some(ExoticObject::WeakSet(ws)) = heap.get_object_mut(oid).exotic_mut() {
-                ws.entries.insert(item.raw_bits());
-            }
-        }
-    }
-    Ok(JsValue::from_obj_id(oid))
+    initialize_weak_collection(heap, invoker, oid, args, "add")
 }
 
 fn weak_set_add(
