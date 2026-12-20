@@ -855,6 +855,32 @@ mod tests {
             "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
         );
         assert_eq!(out, "2,length|name|prototype");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = 1; [F.prototype, Object.getOwnPropertyDescriptor(F, 'prototype').value].join(',');",
+        );
+        assert_eq!(out, "1,1");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = 's'; Object.getPrototypeOf(new F()) === Object.prototype;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function F() {}\nObject.defineProperty(F, 'prototype', { value: null }); [F.prototype === null, Object.getPrototypeOf(new F()) === Object.prototype].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js("function F() {}\nF.prototype = 1; F.prototype = { a: 2 }; new F().a;");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("function F() {}\nF.prototype = 1; ({}) instanceof F;");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = function P() {}; function g() {} Object.setPrototypeOf(g, F.prototype); [g instanceof F, (() => {}) instanceof F].join();",
+        );
+        assert_eq!(out, "true,false");
     }
 
     #[test]
@@ -1179,6 +1205,39 @@ mod tests {
             run_js("new Number(1) == 1 && new String('a') < 'b';"),
             "true"
         );
+    }
+
+    #[test]
+    fn primitive_method_overrides() {
+        let out = run_js(
+            "Number.prototype.toString = function () { return 'n' + this; };\n(5).toString();",
+        );
+        assert_eq!(out, "n5");
+
+        let out = run_js(
+            "Number.prototype.toLocaleString = function () { return 'l'; };\n[1, 2].toLocaleString();",
+        );
+        assert_eq!(out, "l,l");
+
+        let out = run_js("String.prototype.trim = function () { return 't'; };\n' a '.trim();");
+        assert_eq!(out, "t");
+
+        let out =
+            run_js("Boolean.prototype.toString = function () { return 'b'; };\ntrue.toString();");
+        assert_eq!(out, "b");
+
+        let out = run_js(
+            "Symbol.prototype.toString = function () { return 's'; };\nSymbol().toString();",
+        );
+        assert_eq!(out, "s");
+
+        let out = run_js(
+            "Function.prototype.call = function () { return 'c'; };\n(function () {}).call();",
+        );
+        assert_eq!(out, "c");
+
+        let out = run_js("delete Number.prototype.toFixed;\ntypeof (1).toFixed;");
+        assert_eq!(out, "undefined");
     }
 
     #[test]
@@ -1822,6 +1881,45 @@ mod tests {
         let out =
             run_js("function f() { var a = 1; with ({ a: [2] }) { return a.join(); } }\nf();");
         assert_eq!(out, "2");
+
+        let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f(x = y, y) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var x = 0; class C { m(x = x) {} }\nC.prototype.m()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f({ a = typeof y }, y) {}\nf({})");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var y = 0; function f(x = (y = 1), y) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("var x = 0; function f(x = x) { return x; }\nf(3);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f(a, b = a + 1, c = () => b) { return c(); }\nf(1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f({ a = 1, b = a } = {}) { return b; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f([a, b = a]) { return b; }\nf([3]);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f([[a = 1, b = a] = []]) { return b; }\nf([]);");
+        assert_eq!(out, "1");
+
+        let out = run_js_err("var a = 0; function f([[a] = [a]]) {}\nf([])");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var a = 0; function f({ a } = { a }) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var b = 0; function f({ [b]: a, b }) {}\nf({})");
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]
@@ -2449,6 +2547,57 @@ mod tests {
             "var x = 1, r; function g() { with ({ x: 2 }) { try { return; } finally { r = x; } } }\ng(); r;",
         );
         assert_eq!(out, "2");
+    }
+
+    #[test]
+    fn private_methods_and_accessors() {
+        let out = run_js(
+            "class C { #m() {} get() { return this.#m; } }\nnew C().get() === new C().get();",
+        );
+        assert_eq!(out, "true");
+
+        let out =
+            run_js("class C { get #a() { return 1; } get() { return this.#a; } }\nnew C().get();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "class A { m() { return 'A'; } }\nclass C extends A { #m() { return super.m(); } run(o) { return this.#m.call(o); } }\nnew C().run({});",
+        );
+        assert_eq!(out, "A");
+
+        let out = run_js(
+            "class A { get x() { return 'A'; } }\nclass C extends A { get #g() { return super.x; } run() { return this.#g; } }\nnew C().run();",
+        );
+        assert_eq!(out, "A");
+
+        let out = run_js(
+            "const cs = []; for (let i = 0; i < 2; i++) { cs.push(class { #m() { return i; } run() { return this.#m(); } }); }\n[new cs[0]().run(), new cs[1]().run()].join(',');",
+        );
+        assert_eq!(out, "0,1");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { get #a() {} set #a(v) {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #f = 1; }\nnew C(Object.preventExtensions({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nnew C(Object.freeze({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("class C { #f = (Object.preventExtensions(this), 1); }\nnew C();");
+        assert_eq!(out, "TypeError");
     }
 
     /// Runs `src` after a `class` declaration `C` built from `body`, and returns the
@@ -8295,6 +8444,29 @@ mod tests {
     }
 
     #[test]
+    fn spread_arguments() {
+        let out = run_js("function C(...a) { this.a = a; }\nnew C(...[1, 2]).a.join();");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function C(...a) { this.a = a; }\nnew C(0, ...'ab', 3).a.join();");
+        assert_eq!(out, "0,a,b,3");
+
+        let out = run_js(
+            "class B { constructor(...a) { this.a = a; } }\nclass D extends B {}\nconst d = new D(...[4, 5]); [d.a.join(), d instanceof D].join();",
+        );
+        assert_eq!(out, "4,5,true");
+
+        let out = run_js("new Date(...[2020, 0, 2]).getDate();");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("new (() => {})(...[]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("let n = 0; try { new 1(...[n++]); } catch {}\nn;");
+        assert_eq!(out, "1");
+    }
+
+    #[test]
     fn integrity_levels() {
         let out = run_js(
             "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
@@ -9457,6 +9629,7 @@ mod tests {
                 length_slot: FnNameSlot::Builtin,
                 arity: 0,
                 prototype: None,
+                prototype_value: None,
                 prototype_writable: true,
                 bound_this: None,
                 is_arrow: false,

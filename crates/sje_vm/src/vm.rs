@@ -4837,6 +4837,7 @@ impl Vm {
                     length_slot: FnNameSlot::Builtin,
                     arity: child.length,
                     prototype: None,
+                    prototype_value: None,
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
@@ -5457,6 +5458,21 @@ impl Vm {
                     None => Vec::new(),
                 };
                 self.invoke(heap, callee_val, recv, &args).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::ConstructSpread {
+                dst,
+                callee,
+                args_arr,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                let args = match self.regs[base + args_arr as usize].as_arr_id() {
+                    Some(aid) => heap.get_array(aid).elements.clone(),
+                    None => Vec::new(),
+                };
+                self.construct_value(heap, callee_val, &args).map(|v| {
                     self.regs[base + dst as usize] = v;
                     None
                 })

@@ -671,6 +671,13 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
     } = 70,
+    /// `new callee(...args)`: constructs `callee` with the elements of the array in
+    /// `args_arr` as the arguments. A `new` expression with a spread argument emits it.
+    ConstructSpread {
+        dst: u16,
+        callee: u16,
+        args_arr: u16,
+    } = 250,
     Return {
         val: u16,
     } = 71,
