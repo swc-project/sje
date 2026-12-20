@@ -104,7 +104,7 @@ fn install_math(heap: &mut Heap) {
     ];
     for (name, val) in consts {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, JsValue::from_f64(val));
+        heap.define_constant_prop(obj, key, JsValue::from_f64(val));
     }
 
     heap.install_methods(
@@ -163,7 +163,7 @@ fn install_number(heap: &mut Heap) {
     ];
     for (name, val) in consts {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, val);
+        heap.define_constant_prop(obj, key, val);
     }
     heap.install_methods(
         obj,
@@ -914,7 +914,7 @@ fn install_symbol(heap: &mut Heap) {
     ];
     for (name, sym) in well_known_entries {
         let key = heap.intern(name);
-        heap.set_object_prop(obj, key, JsValue::from_sym_id(sym));
+        heap.define_constant_prop(obj, key, JsValue::from_sym_id(sym));
     }
     install_method_on_obj(heap, obj, "for", 1, symbol_for);
     install_method_on_obj(heap, obj, "keyFor", 1, symbol_key_for);

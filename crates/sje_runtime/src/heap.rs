@@ -3491,6 +3491,22 @@ impl Heap {
         self.sync_object_view(obj);
     }
 
+    /// Defines an own non-writable, non-enumerable, non-configurable data property, such as
+    /// a value property of a built-in object like `Math.PI`.
+    pub(crate) fn define_constant_prop(&mut self, obj: ObjId, key: StrId, value: JsValue) {
+        self.object_define_own_property(
+            obj,
+            PropKey::Str(key),
+            Some(value),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("defining a built-in constant property succeeds");
+    }
+
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
         self.charge_heap(size_of::<JsSymbol>());

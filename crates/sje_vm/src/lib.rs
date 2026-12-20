@@ -5950,6 +5950,19 @@ mod tests {
         let out = run_js_err("Object.assign(Object.freeze({ x: 1 }), { x: 2 })");
         assert_eq!(out, "TypeError");
 
+        let out = run_strict_err("Math.PI = 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Number, 'MAX_VALUE');\n[d.writable, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Symbol, 'iterator');\n[d.writable, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(out, "false,false,false");
+
         let out = run_js(
             "'use strict'; let v; Object.defineProperty(Number.prototype, 'x', { set(n) { v = typeof this; } }); (1).x = 2; v",
         );
