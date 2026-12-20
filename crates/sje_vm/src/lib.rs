@@ -1188,6 +1188,11 @@ mod tests {
             "function* g() {}\ng.prototype = [5, 6]; const it = g(); [Object.getPrototypeOf(it) === g.prototype, it[1]].join();",
         );
         assert_eq!(out, "true,6");
+
+        let out = run_js(
+            "function f() {}\nfunction g() {}\nObject.setPrototypeOf(f, g); Object.getPrototypeOf(f.bind()) === g;",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]

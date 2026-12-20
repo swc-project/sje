@@ -17,7 +17,7 @@ use crate::{
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
     exotic::{BoundFunctionState, ExoticObject, IteratorRecord},
-    heap::{Heap, JsInvoker, JsSet, NativeCallSlots, NativeFn, PropKey},
+    heap::{Heap, JsInvoker, JsSet, NativeCallSlots, NativeFn, ObjProto, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
     ops::PrimitiveHint,
 };
@@ -2991,19 +2991,9 @@ fn function_bind(
     heap.push_gc_roots(&bound_args);
     let result = (|| -> JsResult<JsValue> {
         // BoundFunctionCreate: the bound function inherits from the prototype of its
-        // target. A bound function object cannot inherit from a function value, so
-        // that case keeps `%Function.prototype%`.
+        // target.
         let target_proto = heap.get_prototype_of_val(invoker, this_val)?;
         heap.push_gc_root(target_proto);
-        let bound_proto = if target_proto.is_null() {
-            None
-        } else {
-            Some(
-                target_proto
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.function_proto),
-            )
-        };
         let len_key = heap.well_known.length;
         let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
             let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
@@ -3033,13 +3023,14 @@ fn function_bind(
         let bound_name = format!("bound {target_name}");
 
         let bound_obj = heap.alloc_exotic_object(
-            bound_proto,
+            None,
             ExoticObject::BoundFunction(Box::new(BoundFunctionState {
                 target: this_val,
                 bound_this,
                 bound_args,
             })),
         );
+        heap.set_object_proto(bound_obj, ObjProto::from_value(target_proto));
         heap.object_define_own_property(
             bound_obj,
             crate::heap::PropKey::Str(len_key),
