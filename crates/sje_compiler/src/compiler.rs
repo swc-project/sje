@@ -6530,6 +6530,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.collect_pat_idents(el, out);
                     }
                 }
+                if let Some(rest) = ap.rest(self.ast) {
+                    self.collect_pat_idents(rest.argument(self.ast), out);
+                }
             }
             BindingPatternData::ObjectPattern(op) => {
                 for id in op.properties(self.ast).iter() {

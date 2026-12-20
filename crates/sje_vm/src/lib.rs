@@ -4948,6 +4948,11 @@ mod tests {
         assert_eq!(run_scripts(&["const x = 1;", "x = 2;"]), "TypeError");
 
         assert_eq!(
+            run_scripts(&["let [...x] = [1, 2];", "var x;"]),
+            "SyntaxError"
+        );
+
+        assert_eq!(
             run_js("var x; Object.getOwnPropertyDescriptor(globalThis, 'x').configurable"),
             "false"
         );
