@@ -5450,7 +5450,7 @@ impl Vm {
                     generator,
                     extra_props: None,
                     home_object,
-                    proto_override: None,
+                    proto_override: heap.intrinsic_function_proto(generator, child.is_async),
                     is_derived: false,
                     field_init: None,
                     module_exports,

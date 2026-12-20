@@ -1710,6 +1710,9 @@ unsafe extern "C" fn sje_rt_make_closure(
             child.is_method,
         );
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
+        let proto_override = (*ctx)
+            .heap()
+            .intrinsic_function_proto(generator, child.is_async);
         let fid = (*ctx).heap().alloc_closure(JsClosure {
             proto_id,
             upvalues: Default::default(),
@@ -1727,7 +1730,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             generator,
             extra_props: None,
             home_object: None,
-            proto_override: None,
+            proto_override,
             is_derived: false,
             field_init: None,
             module_exports: None,
