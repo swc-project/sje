@@ -96,7 +96,7 @@ pub fn compile_direct_eval_source(
     if ctx.strict {
         // The parser has no option for strict scripts, so add a directive. It goes on an
         // existing line to keep line numbers, after a hashbang comment that must stay first.
-        // Directives do not change the completion value of the script.
+        // The compiler skips this directive when it finds the completion value of the script.
         const DIRECTIVE: &str = "'use strict';";
         let strict_source = if source.starts_with("#!") {
             match source.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -1900,6 +1900,10 @@ struct ModuleCompiler<'a, 's, B> {
     hoisted_block_fns: FxHashSet<NodeId>,
     /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
     is_eval: bool,
+    /// Whether the first directive of the source is the `'use strict'` directive that
+    /// [`compile_direct_eval_source`] adds for strict eval code. That directive is not
+    /// part of the eval code, so it does not give the completion value of the script.
+    added_strict_directive: bool,
     /// Whether this compilation unit is eval code that keeps its `var` and function bindings
     /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
     /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
@@ -1981,6 +1985,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
             is_eval: false,
+            added_strict_directive: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
             eval_top_scope: false,
@@ -2043,6 +2048,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
             is_eval: false,
+            added_strict_directive: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
             eval_top_scope: false,
@@ -2390,6 +2396,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// or of an indirect eval call when it is the default context.
     fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
         self.is_eval = eval_ctx.is_some();
+        self.added_strict_directive = eval_ctx.is_some_and(|ctx| ctx.strict);
         self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
     }
 
@@ -2458,6 +2465,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .map(|p| (p.name.as_str(), p.slot_id))
                 .collect();
             self.private_scopes.push((brand_var, names));
+        }
+        if !is_module {
+            self.compile_directive_completion(program.directives(self.ast), comp_reg);
         }
 
         // Pre-scan module exports so live updates know which local names are exported.
@@ -4658,7 +4668,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The `finally` block is lexically outside the scopes that the jump leaves, so
             // its names must not resolve to their bindings or `with` objects.
             let hidden = self.hide_scopes_inside(entry.scope_depth);
-            let res = self.compile_block_body(entry.stmts);
+            let res = self.compile_finally_body(entry.stmts);
             self.restore_hidden_scopes(hidden);
             res?;
             let fin_end = self.cur().current_pc();
@@ -5124,6 +5134,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             StmtData::Declaration(decl) => self.compile_decl(decl),
             StmtData::IfStatement(if_stmt) => {
+                self.reset_completion();
                 let save = self.cur().next_reg;
                 let cond_reg = self.cur_mut().alloc_reg();
                 self.compile_expr_into(if_stmt.test(self.ast), cond_reg)?;
@@ -5968,6 +5979,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_while(&mut self, w: WhileStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -6006,6 +6018,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         dw: DoWhileStatement<B>,
         label: Option<&'a str>,
     ) -> CompileResult {
+        self.reset_completion();
         let loop_start = self.cur().current_pc();
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -6038,6 +6051,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for(&mut self, f: ForStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         self.enter_scope();
         let mut rebox_cells: Vec<u16> = Vec::new();
         if let Some(init) = f.init(self.ast) {
@@ -6119,6 +6133,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for_of(&mut self, fof: ForOfStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let is_await = fof.r#await(self.ast);
         let outer_scope_depth = self.cur().scope_depth;
         self.enter_scope();
@@ -6323,6 +6338,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_for_in(&mut self, fin: ForInStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         self.enter_scope();
         let obj_reg = self.cur_mut().alloc_reg();
         let keys_reg = self.cur_mut().alloc_reg();
@@ -6485,6 +6501,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_switch(&mut self, sw: SwitchStatement<B>, label: Option<&'a str>) -> CompileResult {
+        self.reset_completion();
         let save = self.cur().next_reg;
         let disc_reg = self.cur_mut().alloc_reg();
         self.compile_expr_into(sw.discriminant(self.ast), disc_reg)?;
@@ -6578,6 +6595,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn compile_try(&mut self, try_stmt: TryStatement<B>) -> CompileResult {
+        self.reset_completion();
         let handler = try_stmt.handler(self.ast);
         let finalizer = try_stmt.finalizer(self.ast);
         let fin_stmts: Option<SubRange<Stmt<B>>> = finalizer.map(|fin| fin.body(self.ast));
@@ -6625,6 +6643,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 &catch_exclusions,
             );
 
+            // The completion value of the `try` block is discarded when the `catch` block runs.
+            self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
                 self.bind_pattern(param, catch_reg, false, true)?;
@@ -6648,7 +6668,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             };
 
             // Normal completion path: execute finally, then jump past exception-rethrow finally.
-            self.compile_block_body(stmts)?;
+            self.compile_finally_body(stmts)?;
             let jump_done = self.cur_mut().emit(Instr::Jump { target: 0 });
 
             // Abrupt exception path: catch any uncaught throw from try/catch, run finally, then rethrow.
@@ -6661,6 +6681,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exc_reg,
                 &exclusions,
             );
+            // On this path the `try` statement completes with the exception, or with the
+            // abrupt completion of the `finally` block, whose value starts as `undefined`.
+            self.reset_completion();
             self.compile_block_body(stmts)?;
             self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
@@ -6976,6 +6999,55 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().finish_this_binding();
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
+        Ok(())
+    }
+
+    /// Stores the value of the last directive of a script in `comp_reg`. A directive is an
+    /// expression statement, so it gives the completion value of the script unless a later
+    /// statement gives one.
+    fn compile_directive_completion(&mut self, directives: SubRange<Directive<B>>, comp_reg: u16) {
+        let skip = usize::from(self.added_strict_directive);
+        let Some(id) = directives.iter().skip(skip).last() else {
+            return;
+        };
+        let directive = self.ast.get_node_in_sub_range(id);
+        let literal = directive.expression(self.ast);
+        let text = self.ast.get_wtf8(literal.value(self.ast)).to_string_lossy();
+        let str_id = self.intern_cow(text);
+        let idx = self.add_const(ConstValue::Str(str_id));
+        self.cur_mut().emit(Instr::LoadConst { dst: comp_reg, idx });
+    }
+
+    /// Sets the completion value to `undefined` before a statement whose completion value is
+    /// `undefined` when its body gives no value (ECMA-262 UpdateEmpty(_, undefined)): `if`,
+    /// loop, `switch`, and `try` statements. Only code with an observable completion value
+    /// (scripts and eval code) has a completion register.
+    fn reset_completion(&mut self) {
+        if let Some(comp_reg) = self.cur().completion_reg {
+            self.cur_mut().emit(Instr::LoadUndef { dst: comp_reg });
+        }
+    }
+
+    /// Compiles the statements of a `finally` block. The completion value of the block is
+    /// discarded when the block completes normally (ECMA-262 TryStatement evaluation), so
+    /// the completion value from before the block is restored after it.
+    fn compile_finally_body(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        let Some(comp_reg) = self.cur().completion_reg else {
+            return self.compile_block_body(stmts);
+        };
+        let save = self.cur().next_reg;
+        let saved = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::Move {
+            dst: saved,
+            src: comp_reg,
+        });
+        self.cur_mut().emit(Instr::LoadUndef { dst: comp_reg });
+        self.compile_block_body(stmts)?;
+        self.cur_mut().emit(Instr::Move {
+            dst: comp_reg,
+            src: saved,
+        });
+        self.cur_mut().next_reg = save;
         Ok(())
     }
 

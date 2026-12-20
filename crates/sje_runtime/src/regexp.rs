@@ -254,6 +254,11 @@ pub struct RegExpMatch {
 #[derive(Clone, Debug)]
 pub struct RegExpState {
     pub compiled: Arc<CompiledRegExp>,
+    /// `[[LegacyFeaturesEnabled]]`: `true` if `%RegExp%` itself was the
+    /// `new.target` that created the object. A match by an object without
+    /// legacy features invalidates the legacy static properties of `RegExp`,
+    /// and `RegExp.prototype.compile` rejects the object.
+    pub legacy_features: bool,
 }
 
 #[derive(Debug)]
@@ -785,6 +790,13 @@ struct Parser {
     /// Whether the pattern has a named capturing group.
     has_named_groups: bool,
     named_groups: Vec<(String, Vec<usize>)>,
+    /// The alternatives that contain the cursor, from the outermost
+    /// disjunction: `(disjunction id, alternative index)` pairs.
+    alt_path: Vec<(usize, usize)>,
+    /// The number of disjunctions that the parser has started.
+    alt_count: usize,
+    /// The name and the `alt_path` of each named capturing group.
+    named_group_paths: Vec<(String, Vec<(usize, usize)>)>,
 }
 
 impl Parser {
@@ -808,6 +820,9 @@ impl Parser {
             total_captures,
             has_named_groups,
             named_groups: Vec::new(),
+            alt_path: Vec::new(),
+            alt_count: 0,
+            named_group_paths: Vec::new(),
         }
     }
 
@@ -835,10 +850,22 @@ impl Parser {
     }
 
     fn parse_alt(&mut self) -> JsResult<Node> {
+        // Only the check of duplicate group names reads `alt_path`.
+        let track = self.has_named_groups;
+        if track {
+            self.alt_path.push((self.alt_count, 0));
+            self.alt_count += 1;
+        }
         let mut branches = vec![self.parse_seq()?];
         while self.peek_is('|') {
             self.pos += 1;
+            if track && let Some(last) = self.alt_path.last_mut() {
+                last.1 += 1;
+            }
             branches.push(self.parse_seq()?);
+        }
+        if track {
+            self.alt_path.pop();
         }
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
@@ -1031,13 +1058,7 @@ impl Parser {
                             let name = self.parse_group_name()?;
                             self.capture_count += 1;
                             let idx = self.capture_count;
-                            if let Some(entry) =
-                                self.named_groups.iter_mut().find(|(n, _)| n == &name)
-                            {
-                                entry.1.push(idx);
-                            } else {
-                                self.named_groups.push((name, vec![idx]));
-                            }
+                            self.add_named_group(name, idx)?;
                             let body = self.parse_alt()?;
                             self.expect_char(')')?;
                             return Ok(Node::Group {
@@ -1187,9 +1208,7 @@ impl Parser {
                 let name = self.parse_group_name()?;
                 Ok(Node::NamedBackref(name))
             }
-            Some('1'..='9') if !self.is_unicode() => {
-                // Annex B: a decimal escape is a backreference only when it does not
-                // exceed the number of groups; otherwise it is a legacy octal or identity escape.
+            Some('1'..='9') => {
                 let start = self.pos - 1;
                 let mut end = self.pos;
                 while self
@@ -1204,26 +1223,47 @@ impl Parser {
                     self.pos = end;
                     return Ok(Node::Backref(n));
                 }
-                Ok(Node::Literal(self.decode_char_escape(u, false)?))
-            }
-            Some(c @ '1'..='9') => {
-                let mut n = (c as u32 - '0' as u32) as usize;
-                while let Some(d) = self.peek().and_then(char::from_u32) {
-                    if !d.is_ascii_digit() {
-                        break;
-                    }
-                    let next_n = n * 10 + (d as u32 - '0' as u32) as usize;
-                    if next_n <= self.capture_count.max(99) {
-                        self.pos += 1;
-                        n = next_n;
-                    } else {
-                        break;
-                    }
+                if self.is_unicode() {
+                    return Err(JsError::syntax_error(
+                        "Backreference to a nonexistent capturing group",
+                    ));
                 }
-                Ok(Node::Backref(n))
+                // Annex B: a decimal escape that exceeds the number of groups
+                // is a legacy octal or identity escape.
+                Ok(Node::Literal(self.decode_char_escape(u, false)?))
             }
             _ => Ok(Node::Literal(self.decode_char_escape(u, false)?)),
         }
+    }
+
+    /// Records the named capturing group `name` with index `idx`. Two groups
+    /// can have the same name only when they are in different alternatives
+    /// of one disjunction, so that at most one of them can participate in a
+    /// match.
+    fn add_named_group(&mut self, name: String, idx: usize) -> JsResult<()> {
+        let path = self.alt_path.clone();
+        // Two paths are exclusive when they first differ in the alternative
+        // of one disjunction.
+        let exclusive = |other: &[(usize, usize)]| {
+            path.iter()
+                .zip(other)
+                .find(|(a, b)| a != b)
+                .is_some_and(|((id_a, _), (id_b, _))| id_a == id_b)
+        };
+        if self
+            .named_group_paths
+            .iter()
+            .any(|(n, other)| *n == name && !exclusive(other))
+        {
+            return Err(JsError::syntax_error("Duplicate capture group name"));
+        }
+        if let Some(entry) = self.named_groups.iter_mut().find(|(n, _)| *n == name) {
+            entry.1.push(idx);
+        } else {
+            self.named_groups.push((name.clone(), vec![idx]));
+        }
+        self.named_group_paths.push((name, path));
+        Ok(())
     }
 
     fn is_unicode(&self) -> bool {
@@ -1406,25 +1446,39 @@ impl Parser {
                 return Ok(Node::Class { negated, atoms });
             }
             let atom = self.parse_class_atom()?;
-            if let CharClassAtom::Single(lo) = atom
-                && self.peek_is('-')
+            let is_range = self.peek_is('-')
                 && self
                     .units
                     .get(self.pos + 1)
-                    .is_some_and(|&nu| nu != ']' as u32)
-            {
-                self.pos += 1;
-                if let CharClassAtom::Single(hi) = self.parse_class_atom()? {
+                    .is_some_and(|&nu| nu != ']' as u32);
+            if !is_range {
+                atoms.push(atom);
+                continue;
+            }
+            self.pos += 1;
+            let hi_atom = self.parse_class_atom()?;
+            match (atom, hi_atom) {
+                (CharClassAtom::Single(lo), CharClassAtom::Single(hi)) => {
                     if hi < lo {
                         return Err(JsError::syntax_error(
                             "Range out of order in character class",
                         ));
                     }
                     atoms.push(CharClassAtom::Range(lo, hi));
-                    continue;
+                }
+                _ if self.is_unicode() => {
+                    return Err(JsError::syntax_error(
+                        "Invalid character class range with a class escape",
+                    ));
+                }
+                // Annex B `CharacterRangeOrUnion`: a range with a class escape
+                // at either end is the union of both ends and `-`.
+                (lo_atom, hi_atom) => {
+                    atoms.push(lo_atom);
+                    atoms.push(CharClassAtom::Single('-' as u32));
+                    atoms.push(hi_atom);
                 }
             }
-            atoms.push(atom);
         }
         Err(JsError::syntax_error("Unterminated character class"))
     }
@@ -3385,6 +3439,7 @@ impl Heap {
             Some(proto),
             ExoticObject::RegExp(Box::new(RegExpState {
                 compiled: compiled.clone(),
+                legacy_features: true,
             })),
         );
         // `lastIndex` is the only own property; the flags and `source` are accessors
@@ -3410,6 +3465,24 @@ impl Heap {
             self.regexp_pristine.instance_shape = Some((shape, slot as usize));
         }
         obj
+    }
+
+    /// Clears `[[LegacyFeaturesEnabled]]` of `oid` if it is a RegExp object.
+    /// The constructor calls this when `new.target` is not `%RegExp%`, for
+    /// example for a subclass instance.
+    pub fn disable_regexp_legacy_features(&mut self, oid: ObjId) {
+        if let Some(ExoticObject::RegExp(state)) = self.get_object_mut(oid).exotic_mut() {
+            state.legacy_features = false;
+        }
+    }
+
+    /// Returns `[[LegacyFeaturesEnabled]]` of `val`, or `None` if `val` is not
+    /// a RegExp object.
+    pub(crate) fn regexp_legacy_features(&self, val: JsValue) -> Option<bool> {
+        match self.get_object(val.as_obj_id()?).exotic() {
+            Some(ExoticObject::RegExp(r)) => Some(r.legacy_features),
+            _ => None,
+        }
     }
 
     /// Returns the compiled RegExp if `val` is a `RegExp` exotic object.
@@ -3445,16 +3518,171 @@ pub(crate) struct RegExpPristine {
     /// `RegExp.prototype` do not change: a change to the kind or the accessor
     /// functions of a property bumps the version.
     accessors_cache: Cell<Option<((u64, u32), PristineAccessors)>>,
+    /// The values of the legacy static properties of `%RegExp%`.
+    pub(crate) legacy: RegExpLegacyStatics,
 }
 
 impl RegExpPristine {
-    /// Returns the recorded built-ins. The collector treats them as roots,
-    /// because user code can remove every other reference to them, for example
-    /// by overwriting the global `RegExp` and `RegExp.prototype.constructor`.
+    /// Returns the recorded built-ins and the strings of the legacy static
+    /// properties. The collector treats them as roots, because user code can
+    /// remove every other reference to them, for example by overwriting the
+    /// global `RegExp` and `RegExp.prototype.constructor`.
     pub(crate) fn gc_roots(&self) -> impl Iterator<Item = JsValue> + '_ {
         [self.exec.1, self.constructor.1, self.species_getter]
             .into_iter()
             .chain(self.flag_getters.iter().map(|&(_, getter)| getter))
+            .chain(
+                [self.legacy.input, self.legacy.last_input]
+                    .into_iter()
+                    .flatten()
+                    .map(JsValue::from_str_id),
+            )
+    }
+}
+
+/// The internal slots of `%RegExp%` behind the legacy static properties
+/// `RegExp.input`, `RegExp.lastMatch`, `RegExp.$1`, and the others, from the
+/// RegExp Legacy Features proposal.
+///
+/// A match records only its input and capture offsets, so that a match stays
+/// cheap. The getters create the strings when they are read.
+#[derive(Debug, Default)]
+pub(crate) struct RegExpLegacyStatics {
+    /// `[[RegExpInput]]`. `None` is the value ~empty~ that a match by a
+    /// RegExp object without legacy features stores.
+    input: Option<StrId>,
+    /// The input of the last match. The other slots are substrings of it.
+    /// `None` is the value ~empty~.
+    last_input: Option<StrId>,
+    /// The UTF-16 offsets of the last match (index 0) and of its captures.
+    captures: Vec<Option<(usize, usize)>>,
+}
+
+/// A legacy static property of `%RegExp%` that holds a part of the last match.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LegacyStatic {
+    /// `RegExp.lastMatch` and `RegExp.$&`.
+    LastMatch,
+    /// `RegExp.lastParen` and `RegExp.$+`.
+    LastParen,
+    /// `RegExp.leftContext` and ``RegExp.$` ``.
+    LeftContext,
+    /// `RegExp.rightContext` and `RegExp.$'`.
+    RightContext,
+    /// `RegExp.$1` to `RegExp.$9`.
+    Paren(usize),
+}
+
+impl Heap {
+    /// Sets the legacy static properties to their initial value, the empty
+    /// String.
+    fn init_regexp_legacy_statics(&mut self) {
+        let empty = self.well_known.empty;
+        let legacy = &mut self.regexp_pristine.legacy;
+        legacy.input = Some(empty);
+        legacy.last_input = Some(empty);
+        legacy.captures.clear();
+        legacy.captures.push(Some((0, 0)));
+    }
+
+    /// The legacy static property step of `RegExpBuiltinExec(R, S)` after a
+    /// match: `UpdateLegacyRegExpStaticProperties` if `R` has legacy
+    /// features, and `InvalidateLegacyRegExpStaticProperties` otherwise. The
+    /// engine has one realm, so the realm check of the proposal always passes.
+    #[inline]
+    fn record_regexp_legacy_match(&mut self, re_oid: ObjId, input_sid: StrId, m: &RegExpMatch) {
+        let enabled = matches!(
+            self.get_object(re_oid).exotic(),
+            Some(ExoticObject::RegExp(state)) if state.legacy_features
+        );
+        let legacy = &mut self.regexp_pristine.legacy;
+        if enabled {
+            legacy.record(input_sid, m);
+        } else {
+            legacy.input = None;
+            legacy.last_input = None;
+        }
+    }
+
+    /// `GetLegacyRegExpStaticProperty(%RegExp%, thisValue, [[RegExpInput]])`.
+    pub(crate) fn regexp_legacy_input(&self, this_val: JsValue) -> JsResult<JsValue> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        self.regexp_pristine
+            .legacy
+            .input
+            .map(JsValue::from_str_id)
+            .ok_or_else(legacy_statics_invalid)
+    }
+
+    /// `GetLegacyRegExpStaticProperty(%RegExp%, thisValue, slot)` for a slot
+    /// that holds a part of the last match.
+    pub(crate) fn regexp_legacy_match_part(
+        &mut self,
+        this_val: JsValue,
+        which: LegacyStatic,
+    ) -> JsResult<JsValue> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        let legacy = &self.regexp_pristine.legacy;
+        let input_sid = legacy.last_input.ok_or_else(legacy_statics_invalid)?;
+        let captures = &legacy.captures;
+        let (start, end) = captures[0].unwrap_or((0, 0));
+        let range = match which {
+            LegacyStatic::LastMatch => Some((start, end)),
+            LegacyStatic::LastParen => captures[1..].last().copied().flatten(),
+            LegacyStatic::LeftContext => Some((0, start)),
+            LegacyStatic::RightContext => Some((end, usize::MAX)),
+            LegacyStatic::Paren(i) => captures.get(i).copied().flatten(),
+        };
+        let Some((start, end)) = range else {
+            return Ok(JsValue::from_str_id(self.well_known.empty));
+        };
+        ensure_heap_input_cache(self, input_sid, false);
+        let end = end.min(borrow_heap_input(self, input_sid, false).len());
+        let sid = alloc_heap_input_slice(self, input_sid, false, start, end);
+        Ok(JsValue::from_str_id(sid))
+    }
+
+    /// `SetLegacyRegExpStaticProperty(%RegExp%, thisValue, [[RegExpInput]], val)`.
+    pub(crate) fn set_regexp_legacy_input(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        this_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        let sid = self.to_string_checked(invoker, val)?;
+        self.regexp_pristine.legacy.input = Some(sid);
+        Ok(())
+    }
+
+    /// Throws a `TypeError` unless `this_val` is `%RegExp%`, as
+    /// `GetLegacyRegExpStaticProperty` and `SetLegacyRegExpStaticProperty` do.
+    fn check_regexp_legacy_receiver(&self, this_val: JsValue) -> JsResult<()> {
+        if self.regexp_pristine_constructor() == Some(this_val) {
+            return Ok(());
+        }
+        Err(JsError::type_error(
+            "The legacy RegExp static properties are accessible only on RegExp",
+        ))
+    }
+}
+
+/// The `TypeError` for a read of a legacy static property whose value is ~empty~.
+#[cold]
+fn legacy_statics_invalid() -> JsError {
+    JsError::type_error("The legacy RegExp static properties are not available")
+}
+
+impl RegExpLegacyStatics {
+    /// `UpdateLegacyRegExpStaticProperties(%RegExp%, S, ...)` for the match `m`
+    /// on `input_sid`. It reuses the capture buffer, so it does not allocate
+    /// after the first match.
+    #[inline]
+    fn record(&mut self, input_sid: StrId, m: &RegExpMatch) {
+        self.input = Some(input_sid);
+        self.last_input = Some(input_sid);
+        self.captures.clear();
+        self.captures.extend_from_slice(&m.captures);
     }
 }
 
@@ -3571,6 +3799,21 @@ impl Heap {
         ctor.is_object_like().then_some(ctor)
     }
 
+    /// Returns `true` if `IsRegExp(re)` for the RegExp object `re` cannot call
+    /// user code, so that the fast paths can skip `Construct(%RegExp%, « re,
+    /// flags »)`: `re` has no own `@@match`, and `RegExp.prototype[@@match]`
+    /// is a data property.
+    pub(crate) fn regexp_is_regexp_is_pure(&self, re: JsValue) -> bool {
+        let Some(oid) = re.as_obj_id() else {
+            return false;
+        };
+        let sym = self.well_known_symbols.match_sym;
+        !self.has_own_object_symbol_prop(oid, sym)
+            && self
+                .get_own_prop_attrs(self.protos.regexp_proto, PropKey::Sym(sym))
+                .is_some_and(|a| matches!(a.kind, PropKind::Data { .. }))
+    }
+
     /// Returns `true` if `SpeciesConstructor` of a pristine RegExp object returns
     /// `%RegExp%` without calling user code.
     pub(crate) fn regexp_species_is_pristine(&self) -> bool {
@@ -3627,7 +3870,6 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     let sym_replace = heap.well_known_symbols.replace;
     let sym_search = heap.well_known_symbols.search;
     let sym_split = heap.well_known_symbols.split;
-    let sym_tag = heap.well_known_symbols.to_string_tag;
 
     let fn_match = heap.register_native_fn("[Symbol.match]", 1, regexp_sym_match);
     let fn_match_all = heap.register_native_fn("[Symbol.matchAll]", 1, regexp_sym_match_all);
@@ -3644,8 +3886,6 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, sym_replace, JsValue::from_native_fn_id(fn_replace));
     heap.set_object_symbol_prop(proto, sym_search, JsValue::from_native_fn_id(fn_search));
     heap.set_object_symbol_prop(proto, sym_split, JsValue::from_native_fn_id(fn_split));
-    let tag_v = JsValue::from_str_id(heap.intern("RegExp"));
-    heap.set_object_symbol_prop(proto, sym_tag, tag_v);
 
     let getters: &[(&str, &str, crate::heap::NativeFn)] = &[
         ("dotAll", "get dotAll", regexp_get_dot_all),
@@ -3665,8 +3905,12 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     }
 
     let ctor = heap.alloc_object();
-    let ctor_fn = heap.register_native_fn("RegExp", 2, regexp_ctor);
-    heap.init_builtin_function(ctor, NativeCallSlots::constructor(ctor_fn), Some(proto));
+    let slots = NativeCallSlots {
+        call: heap.register_native_fn("RegExp", 2, regexp_call),
+        construct: Some(heap.register_native_fn("RegExp", 2, regexp_construct)),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(ctor, slots, Some(proto));
     install_method(heap, ctor, "escape", 1, regexp_escape);
     let species_key = PropKey::Sym(heap.well_known_symbols.species);
     define_getter(
@@ -3717,6 +3961,7 @@ fn record_pristine_builtins(heap: &mut Heap, proto: ObjId, ctor: ObjId) {
     pristine.constructor = (k_ctor, JsValue::from_obj_id(ctor));
     pristine.flag_getters = flag_getters;
     pristine.species_getter = species_getter;
+    heap.init_regexp_legacy_statics();
 }
 
 /// Defines a non-enumerable, configurable built-in getter named `fn_name`.
@@ -3898,39 +4143,97 @@ fn install_method(
     heap.install_method(obj, name, arity, func);
 }
 
-fn regexp_ctor(
+/// `RegExp(pattern, flags)` called as a function.
+fn regexp_call(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    regexp_ctor(heap, invoker, args, false)
+}
+
+/// `new RegExp(pattern, flags)`. The caller sets the prototype from
+/// `new.target`.
+fn regexp_construct(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    regexp_ctor(heap, invoker, args, true)
+}
+
+/// `RegExp(pattern, flags)`. `is_construct` tells whether `NewTarget` is
+/// defined.
+fn regexp_ctor(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
     let p_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let f_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let (pattern, flags) = if let Some(re) = heap.as_regexp(p_arg) {
-        let fl = if f_arg.is_undefined() {
-            re.flags.canonical_string()
-        } else {
+    let mark = heap.temp_roots_mark();
+    let res = (|| -> JsResult<JsValue> {
+        let pattern_is_regexp = regexp_protocol::is_regexp(heap, invoker, p_arg)?;
+        if !is_construct && pattern_is_regexp && f_arg.is_undefined() {
+            let k_ctor = heap.well_known.constructor;
+            let pattern_ctor = heap.get_property_invoker(invoker, p_arg, k_ctor)?;
+            if heap.regexp_pristine_constructor() == Some(pattern_ctor) {
+                return Ok(p_arg);
+            }
+        }
+        // `IsRegExp` and `Get(pattern, "constructor")` can call
+        // `RegExp.prototype.compile`, so read the source after them.
+        let (p, f) = if let Some(re) = heap.as_regexp(p_arg) {
+            if f_arg.is_undefined() {
+                let flags = re.flags.canonical_string();
+                return alloc_regexp_value(heap, &re.source, &flags);
+            }
+            let source = re.source.clone();
             let sid = heap.to_string_checked(invoker, f_arg)?;
-            heap.get_str(sid).to_owned()
-        };
-        (re.source.clone(), fl)
-    } else {
-        let pat = if p_arg.is_undefined() {
-            String::new()
+            let flags = heap.get_str(sid).to_owned();
+            return alloc_regexp_value(heap, &source, &flags);
+        } else if pattern_is_regexp {
+            let k_source = heap.intern("source");
+            let p = heap.get_property_invoker(invoker, p_arg, k_source)?;
+            heap.push_temp_root(p);
+            let f = if f_arg.is_undefined() {
+                let k_flags = heap.intern("flags");
+                heap.get_property_invoker(invoker, p_arg, k_flags)?
+            } else {
+                f_arg
+            };
+            heap.push_temp_root(f);
+            (p, f)
         } else {
-            let sid = heap.to_string_checked(invoker, p_arg)?;
-            heap.get_str(sid).to_owned()
+            (p_arg, f_arg)
         };
-        let fl = if f_arg.is_undefined() {
-            String::new()
-        } else {
-            let sid = heap.to_string_checked(invoker, f_arg)?;
-            heap.get_str(sid).to_owned()
-        };
-        (pat, fl)
-    };
-    let oid = heap.alloc_regexp(&pattern, &flags)?;
-    Ok(JsValue::from_obj_id(oid))
+        let pattern = to_string_or_empty(heap, invoker, p)?;
+        let flags = to_string_or_empty(heap, invoker, f)?;
+        alloc_regexp_value(heap, &pattern, &flags)
+    })();
+    heap.truncate_temp_roots(mark);
+    res
+}
+
+/// `ToString(v)`, or the empty string if `v` is `undefined`.
+fn to_string_or_empty(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    v: JsValue,
+) -> JsResult<String> {
+    if v.is_undefined() {
+        return Ok(String::new());
+    }
+    let sid = heap.to_string_checked(invoker, v)?;
+    Ok(heap.get_str(sid).to_owned())
+}
+
+/// Allocates a RegExp object and returns it as a value.
+fn alloc_regexp_value(heap: &mut Heap, pattern: &str, flags: &str) -> JsResult<JsValue> {
+    Ok(JsValue::from_obj_id(heap.alloc_regexp(pattern, flags)?))
 }
 
 /// ES2025 `RegExp.escape(S)` escaping regex syntax characters and initial ASCII alphanumerics.
@@ -4096,7 +4399,9 @@ pub(crate) fn to_length(n: f64) -> u64 {
 }
 
 /// `RegExpBuiltinExec(R, S)` up to the match result: reads `lastIndex`, runs
-/// the matcher, and updates `lastIndex`.
+/// the matcher, and updates `lastIndex`. The caller updates the legacy static
+/// properties with [`Heap::record_regexp_legacy_match`]. A caller that runs
+/// several matches without user code between them records only the last.
 fn regexp_exec_match(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4129,7 +4434,8 @@ fn read_last_index(
     Ok(to_length(num_res?))
 }
 
-/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`.
+/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`, except the update of
+/// the legacy static properties.
 fn regexp_exec_match_at(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4204,7 +4510,10 @@ pub(crate) fn regexp_exec(
         .as_regexp(this_val)
         .expect("a RegExp object stays a RegExp object");
     match regexp_exec_match_at(heap, invoker, re_oid, &compiled, input_sid, last_index)? {
-        Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
+        Some(m) => {
+            heap.record_regexp_legacy_match(re_oid, input_sid, &m);
+            Ok(build_match_array(heap, &compiled, input_sid, &m))
+        }
         None => Ok(JsValue::NULL),
     }
 }
@@ -4223,8 +4532,11 @@ pub(crate) fn regexp_test(
         return res;
     };
     let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
-    let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?.is_some();
-    Ok(JsValue::from_bool(matched))
+    let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?;
+    if let Some(m) = &matched {
+        heap.record_regexp_legacy_match(re_oid, input_sid, m);
+    }
+    Ok(JsValue::from_bool(matched.is_some()))
 }
 
 /// Checks that the receiver of `RegExp.prototype.<name>` is an object and
@@ -4262,6 +4574,7 @@ pub(crate) fn match_all_step_builtin(
     let Some(m) = regexp_exec_match(heap, invoker, matcher, compiled, s)? else {
         return Ok((None, true));
     };
+    heap.record_regexp_legacy_match(matcher, s, &m);
     let arr = build_match_array(heap, compiled, s, &m);
     if !global {
         return Ok((Some(arr), true));
@@ -4339,7 +4652,10 @@ fn sym_match_fast(
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     if !compiled.flags.global {
         return match regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
-            Some(m) => Ok(build_match_array(heap, compiled, input_sid, &m)),
+            Some(m) => {
+                heap.record_regexp_legacy_match(re_oid, input_sid, &m);
+                Ok(build_match_array(heap, compiled, input_sid, &m))
+            }
             None => Ok(JsValue::NULL),
         };
     }
@@ -4347,8 +4663,10 @@ fn sym_match_fast(
     set_last_index(heap, invoker, re_oid, JsValue::from_i32(0))?;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut results = Vec::new();
+    let mut last_match = None;
     while let Some(m) = regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
         let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        last_match = Some(m);
         let matched = JsValue::from_str_id(alloc_heap_input_slice(
             heap,
             input_sid,
@@ -4365,6 +4683,11 @@ fn sym_match_fast(
             };
             set_last_index(heap, invoker, re_oid, JsValue::from_number(next as f64))?;
         }
+    }
+    // No user code runs between the matches, so only the last one is
+    // observable in the legacy static properties.
+    if let Some(m) = &last_match {
+        heap.record_regexp_legacy_match(re_oid, input_sid, m);
     }
     if results.is_empty() {
         Ok(JsValue::NULL)
@@ -4384,7 +4707,9 @@ pub fn regexp_sym_match_all(
     let res = (|| -> JsResult<JsValue> {
         let (matcher, global, full_unicode) = match heap.pristine_regexp(this_val) {
             // `Construct(%RegExp%, « R, flags »)` copies the matcher of `R`.
-            Some(compiled) if heap.regexp_species_is_pristine() => {
+            Some(compiled)
+                if heap.regexp_species_is_pristine() && heap.regexp_is_regexp_is_pure(this_val) =>
+            {
                 let k_last = heap.regexp_pristine.last_index;
                 let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
                 let last_index = heap.to_number(heap.get_object_prop(re_oid, k_last));
@@ -4431,9 +4756,14 @@ pub fn regexp_sym_search(
     };
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
-    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-    match compiled.exec_at_input(&u16_input, 0) {
+    let matched = {
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        compiled.exec_at_input(&u16_input, 0)
+    };
+    match matched {
         Some(m) => {
+            let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
+            heap.record_regexp_legacy_match(re_oid, input_sid, &m);
             let su = m.captures[0].map(|(s, _)| s).unwrap_or(0);
             Ok(JsValue::from_number(su as f64))
         }
@@ -4520,9 +4850,12 @@ fn sym_replace_fast(
         }
     }
 
-    if matches.is_empty() {
+    // No user code runs between the matches, so only the last one is
+    // observable in the legacy static properties, also to the replacer.
+    let Some(last_match) = matches.last() else {
         return Ok(JsValue::from_str_id(input_sid));
-    }
+    };
+    heap.record_regexp_legacy_match(re_oid, input_sid, last_match);
 
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut out = {
@@ -4695,7 +5028,9 @@ pub fn regexp_sym_split(
         let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.split]")?;
         heap.temp_roots.push(JsValue::from_str_id(input_sid));
         match heap.pristine_regexp(this_val) {
-            Some(compiled) if heap.regexp_species_is_pristine() => {
+            Some(compiled)
+                if heap.regexp_species_is_pristine() && heap.regexp_is_regexp_is_pure(this_val) =>
+            {
                 // The splitter is a copy of `this_val` with the `y` flag, so
                 // later changes to `this_val` do not affect it. It is created
                 // only when needed: user code cannot observe it before then.
@@ -4754,12 +5089,17 @@ fn sym_split_fast(
         Cow::Borrowed(compiled)
     };
 
+    // The splitter is a new `%RegExp%` object, so each of its matches updates
+    // the legacy static properties.
     if input_len == 0 {
         let matched = {
             let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-            non_sticky.exec_at_input(&u16_input, 0).is_some()
+            non_sticky.exec_at_input(&u16_input, 0)
         };
-        let parts = if matched {
+        if let Some(m) = &matched {
+            heap.regexp_pristine.legacy.record(input_sid, m);
+        }
+        let parts = if matched.is_some() {
             Vec::new()
         } else {
             vec![JsValue::from_str_id(heap.well_known.empty)]
@@ -4782,6 +5122,7 @@ fn sym_split_fast(
         if su == input_len && eu == input_len {
             break;
         }
+        heap.regexp_pristine.legacy.record(input_sid, &m);
         if su == eu && eu == last_end {
             // Advance by one code unit / code point to avoid empty split at `last_end`.
             let u16_input = borrow_heap_input(heap, input_sid, full_unicode);

@@ -1985,6 +1985,62 @@ mod tests {
     }
 
     #[test]
+    fn statement_completion_values() {
+        assert_eq!(run_js("'a'; 'b';"), "b");
+
+        assert_eq!(run_js("'a'; var x;"), "a");
+
+        assert_eq!(run_js("1; if (true) {}"), "undefined");
+
+        assert_eq!(run_js("1; if (false) 2;"), "undefined");
+
+        assert_eq!(run_js("1; while (false) 2;"), "undefined");
+
+        assert_eq!(
+            run_js("1; do { 2; if (true) break; } while (false);"),
+            "undefined"
+        );
+
+        assert_eq!(run_js("1; do { 2; break; } while (false);"), "2");
+
+        assert_eq!(
+            run_js("1; for (var i = 0; i < 2; i++) { if (i) continue; 3; }"),
+            "undefined"
+        );
+
+        assert_eq!(run_js("1; for (var k in {}) 2;"), "undefined");
+
+        assert_eq!(run_js("1; for (var v of [2, 3]) v;"), "3");
+
+        assert_eq!(run_js("1; switch (0) { case 0: }"), "undefined");
+
+        assert_eq!(run_js("1; l: { 2; break l; }"), "2");
+
+        assert_eq!(run_js("1; try { 2; } finally { 3; }"), "2");
+
+        assert_eq!(run_js("1; try { 2; throw 0; } catch (e) {}"), "undefined");
+
+        assert_eq!(
+            run_js("1; do { try { 2; } finally { 3; break; } } while (false);"),
+            "3"
+        );
+
+        assert_eq!(
+            run_js("1; do { try { 2; } finally { break; } } while (false);"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("1; do { try { 2; break; } finally { 3; } } while (false);"),
+            "2"
+        );
+
+        assert_eq!(run_js("'use strict'; eval('');"), "undefined");
+
+        assert_eq!(run_js("'use strict'; eval(\"'a'\");"), "a");
+    }
+
+    #[test]
     fn default_parameter_values() {
         let out = run_js("function f(a, b = 23) { return b; }\nf(1);");
         assert_eq!(out, "23");
@@ -4125,6 +4181,16 @@ mod tests {
         assert_eq!(run_js("RegExp[Symbol.species] === RegExp"), "true");
 
         assert_eq!(
+            run_js("Object.prototype.toString.call(/a/)"),
+            "[object RegExp]"
+        );
+
+        assert_eq!(
+            run_js("Object.prototype.toString.call(RegExp.prototype)"),
+            "[object Object]"
+        );
+
+        assert_eq!(
             run_js(
                 "const d = Object.getOwnPropertyDescriptor(/a/, 'lastIndex'); [d.writable, d.enumerable, d.configurable].join()"
             ),
@@ -4202,6 +4268,133 @@ mod tests {
                 "const it = 'a'.matchAll(/a/g); const exec = RegExp.prototype.exec; RegExp.prototype.exec = () => { throw new Error('x'); }; try { it.next(); } catch (e) {}\nRegExp.prototype.exec = exec; const r = it.next(); [r.value[0], r.done].join()"
             ),
             "a,false"
+        );
+    }
+
+    #[test]
+    fn regexp_legacy_static_properties() {
+        assert_eq!(
+            run_js("[RegExp.$1, RegExp.input, RegExp.lastMatch].join('|')"),
+            "||"
+        );
+
+        assert_eq!(
+            run_js(
+                "/(b)(\\d)?c/.exec('abcd'); [RegExp.$1, RegExp.$2, RegExp.lastMatch, RegExp.lastParen].join('|')"
+            ),
+            "b||bc|"
+        );
+
+        assert_eq!(
+            run_js(
+                "/b/.test('abcd'); [RegExp.input, RegExp.leftContext, RegExp.rightContext].join('|')"
+            ),
+            "abcd|a|cd"
+        );
+
+        assert_eq!(
+            run_js(
+                "/(x)/.exec('x'); [RegExp['$_'], RegExp['$&'], RegExp['$+'], RegExp['$`'], RegExp[\"$'\"]].join('|')"
+            ),
+            "x|x|x||"
+        );
+
+        assert_eq!(run_js("'a-b-c'.split(/-/); RegExp.leftContext"), "a-b");
+
+        assert_eq!(run_js("'abc'.search(/b/); RegExp.rightContext"), "c");
+
+        assert_eq!(
+            run_js("'aXbX'.replace(/(X)/g, ''); RegExp.leftContext"),
+            "aXb"
+        );
+
+        assert_eq!(
+            run_js("/a/.exec('a'); /z/.exec('a'); RegExp.lastMatch"),
+            "a"
+        );
+
+        assert_eq!(
+            run_js("/a/.exec('ab'); RegExp.input = 1; [RegExp.input, RegExp.lastMatch].join('|')"),
+            "1|a"
+        );
+
+        assert_eq!(
+            run_js_err("Object.getOwnPropertyDescriptor(RegExp, '$1').get.call({})"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("class R extends RegExp {} R.lastMatch"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("class R extends RegExp {} new R('a').exec('a'); RegExp.$1"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("class R extends RegExp {} new R('a').compile('b')"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const d = Object.getOwnPropertyDescriptor(RegExp, 'lastMatch'); [typeof d.get, d.set, d.enumerable, d.configurable].join()"
+            ),
+            "function,,false,true"
+        );
+
+        assert_eq!(
+            run_js_with_temp_root_gc(
+                "/b+/.exec('a' + 'bb' + 'c'); for (let i = 0; i < 200; i++) ({ i }); RegExp.leftContext + RegExp.lastMatch"
+            ),
+            "abb"
+        );
+    }
+
+    #[test]
+    fn regexp_constructor_pattern() {
+        assert_eq!(run_js("const re = /a/; RegExp(re) === re"), "true");
+
+        assert_eq!(run_js("const re = /a/; new RegExp(re) === re"), "false");
+
+        assert_eq!(run_js("const re = /a/; RegExp(re, 'g') === re"), "false");
+
+        assert_eq!(
+            run_js("const o = { constructor: RegExp, [Symbol.match]: true }; RegExp(o) === o"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("String(new RegExp({ [Symbol.match]: true, source: 'b', flags: 'i' }))"),
+            "/b/i"
+        );
+
+        assert_eq!(
+            run_js("String(new RegExp({ [Symbol.match]: true, source: 'b', flags: 'i' }, 'g'))"),
+            "/b/g"
+        );
+
+        assert_eq!(
+            run_js_err(
+                "RegExp({ [Symbol.match]: true, get constructor() { throw new TypeError(); } })"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, Symbol.match, { get() { re.compile('b'); } }); new RegExp(re).source"
+            ),
+            "b"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, Symbol.match, { get() { re.compile('b'); } }); 'abba'.split(re).join()"
+            ),
+            "a,,a"
         );
     }
 
