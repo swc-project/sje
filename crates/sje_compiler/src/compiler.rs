@@ -1197,6 +1197,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             Instr::LoadThis { .. }
                 | Instr::GetSuperProp { .. }
                 | Instr::GetSuperElem { .. }
+                | Instr::GetSuperBase { .. }
                 | Instr::DirectEval { .. }
         ) {
             self.uses_this = true;
@@ -7348,6 +7349,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
+            SimpleAssignmentTargetData::MemberExpression(mem) if self.is_super_member(mem) => {
+                let save = self.cur().next_reg;
+                let (base_reg, key_reg) = self.compile_super_reference(mem, true)?;
+                let val_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::GetSuperRef {
+                    dst: val_reg,
+                    base: base_reg,
+                    key: key_reg,
+                });
+                if !prefix {
+                    self.emit_postfix_old_value(dst, val_reg, result_used);
+                }
+                self.cur_mut().emit(if is_inc {
+                    Instr::Inc { reg: val_reg }
+                } else {
+                    Instr::Dec { reg: val_reg }
+                });
+                self.emit_set_super_ref(base_reg, key_reg, val_reg);
+                if prefix {
+                    self.cur_mut().emit(Instr::Move { dst, src: val_reg });
+                }
+                self.cur_mut().next_reg = save;
+                Ok(())
+            }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
                 let obj_reg = self.cur_mut().alloc_reg();
@@ -7450,6 +7475,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             _ => None,
         };
+
+        if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+            self.ast.assignment_target_data(left)
+            && let SimpleAssignmentTargetData::MemberExpression(mem) =
+                self.ast.simple_assignment_target_data(simple)
+            && self.is_super_member(mem)
+        {
+            return self.compile_super_assignment(op, mem, right, dst);
+        }
 
         if op == AssignmentOperator::Assign {
             self.compile_named_expr_into(right, dst, fn_name)?;
@@ -7710,6 +7744,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.emit_store_var(name, val_reg)?;
                 Ok(())
             }
+            SimpleAssignmentTargetData::MemberExpression(mem) if self.is_super_member(mem) => {
+                let save = self.cur().next_reg;
+                let (base_reg, key_reg) = self.compile_super_reference(mem, false)?;
+                self.emit_set_super_ref(base_reg, key_reg, val_reg);
+                self.cur_mut().next_reg = save;
+                Ok(())
+            }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
                 let obj_reg = self.compile_operand(mem.object(self.ast))?;
@@ -7720,6 +7761,94 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             _ => Err(CompileFailure::error("Unsupported assignment target")),
         }
+    }
+
+    /// Returns `true` if `mem` is a super property (`super.x` or `super[x]`).
+    fn is_super_member(&self, mem: MemberExpression<B>) -> bool {
+        matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_))
+    }
+
+    /// Evaluates the super property reference `mem` (ECMA-262 `MakeSuperPropertyReference`)
+    /// into two newly allocated registers and returns them as `(base, key)`.
+    ///
+    /// The key stays unconverted, so that `GetSuperRef` and `SetSuperRef` perform
+    /// `ToPropertyKey` after `GetSuperBase`. When `to_key` is `true`, the key is converted
+    /// at once instead, for a reference that is read and then written, which converts the
+    /// key only once.
+    fn compile_super_reference(
+        &mut self,
+        mem: MemberExpression<B>,
+        to_key: bool,
+    ) -> CompileResult<(u16, u16)> {
+        let key_reg = self.cur_mut().alloc_reg();
+        let base_reg = self.cur_mut().alloc_reg();
+        if !mem.computed(self.ast)
+            && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
+        {
+            let sid = self.intern_cow(key_name);
+            let cid = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst {
+                dst: key_reg,
+                idx: cid,
+            });
+            self.cur_mut().emit(Instr::GetSuperBase { dst: base_reg });
+        } else {
+            self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+            self.cur_mut().emit(Instr::GetSuperBase { dst: base_reg });
+            if to_key {
+                self.cur_mut().emit(Instr::ToPropKey {
+                    dst: key_reg,
+                    src: key_reg,
+                });
+            }
+        }
+        Ok((base_reg, key_reg))
+    }
+
+    fn emit_set_super_ref(&mut self, base: u16, key: u16, val: u16) {
+        let strict = u16::from(self.cur().strict);
+        self.cur_mut().emit(Instr::SetSuperRef {
+            base,
+            key,
+            val,
+            strict,
+        });
+    }
+
+    /// Compiles the assignment `super.x op right` or `super[x] op right` into `dst`.
+    fn compile_super_assignment(
+        &mut self,
+        op: AssignmentOperator,
+        mem: MemberExpression<B>,
+        right: Expr<B>,
+        dst: u16,
+    ) -> CompileResult {
+        let save = self.cur().next_reg;
+        if op == AssignmentOperator::Assign {
+            let (base_reg, key_reg) = self.compile_super_reference(mem, false)?;
+            self.compile_expr_into(right, dst)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
+        let (base_reg, key_reg) = self.compile_super_reference(mem, true)?;
+        let cur_reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::GetSuperRef {
+            dst: cur_reg,
+            base: base_reg,
+            key: key_reg,
+        });
+        if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
+            self.compile_expr_into(right, dst)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+            let after = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, after);
+        } else {
+            self.emit_compound_op(op, dst, cur_reg, right)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+        }
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     /// Evaluates the property part of the member assignment target `mem`. A computed key is
@@ -8698,7 +8827,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
-                    // that reads a `super` property observes its [[HomeObject]].
+                    // that uses a `super` property observes its [[HomeObject]].
                     if (p.method(self.ast) || kind != PropertyKind::Init)
                         && self.closure_uses_super_property(val_reg)
                     {
@@ -8756,7 +8885,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    /// Returns `true` if the closure that the current function last created in `reg` reads a
+    /// Returns `true` if the closure that the current function last created in `reg` uses a
     /// `super` property, directly or through a nested arrow function.
     fn closure_uses_super_property(&self, reg: u16) -> bool {
         fn uses_super(functions: &[FunctionProto], proto_id: u32) -> bool {
@@ -8764,7 +8893,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .code
                 .iter()
                 .any(|instr| match *instr {
-                    Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+                    Instr::GetSuperProp { .. }
+                    | Instr::GetSuperElem { .. }
+                    | Instr::GetSuperBase { .. } => true,
                     Instr::MakeClosure { proto_id, .. } => {
                         functions[proto_id as usize].is_arrow && uses_super(functions, proto_id)
                     }

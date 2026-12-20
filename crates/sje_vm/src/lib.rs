@@ -1605,6 +1605,61 @@ mod tests {
     }
 
     #[test]
+    fn super_property_assignment() {
+        let out = run_js(
+            "const p = { set x(v) { this.y = v * 2; } };\nconst o = { __proto__: p, m() { super.x = 2; super.z = 3; return [this.y, this.z, p.z].join(); } };\no.m();",
+        );
+        assert_eq!(out, "4,3,");
+
+        let out = run_js("class A { static s() { super.k = 1; return A.k; } }\nA.s();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 1 }, m() { super.a += 2; return this.a; } };\no.m();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 1 }, m() { return [super['a']++, ++super.a, this.a].join(); } };\no.m();",
+        );
+        assert_eq!(out, "1,2,2");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 0 }, m() { return [super.a ||= 5, super.b ??= 6, this.a, this.b].join(); } };\no.m();",
+        );
+        assert_eq!(out, "5,6,5,6");
+
+        let out = run_js(
+            "const o = { m() { [super.a, { b: super.b }] = [1, { b: 2 }]; return this.a + this.b; } };\no.m();",
+        );
+        assert_eq!(out, "3");
+
+        let out =
+            run_js("const o = { m() { (() => { super.k = 4; })(); return this.k; } };\no.m();");
+        assert_eq!(out, "4");
+
+        let out = run_js(
+            "const p1 = { p: 1 };\nconst p2 = { p: -1 };\nconst key = { toString() { Object.setPrototypeOf(o, p2); return 'p'; } };\nconst o = { __proto__: p1, m() { return super[key] += 1; } };\no.m();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name(
+            "class C { m() { Object.freeze(C.prototype); super.x = 1; } }\nC.prototype.m();",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const o = { m() { Object.freeze(o); super.x = 1; return this.x; } };\nString(o.m());",
+        );
+        assert_eq!(out, "undefined");
+
+        let out = run_js_err_name(
+            "const o = { m() { super.x = 1; } };\nObject.setPrototypeOf(o, null);\no.m();",
+        );
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn class_element_descriptors() {
         let out = class_element_attrs("m() {}", "C.prototype", "'m'");
         assert_eq!(out, "true,false,true,undefined,undefined");

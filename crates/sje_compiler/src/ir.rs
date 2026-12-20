@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `210..=212`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -565,6 +565,32 @@ pub enum Instr {
         dst: u16,
         src: u16,
     } = 121,
+    /// `dst` = the base of a super property reference: the [[Prototype]] of the
+    /// [[HomeObject]] of the running function (ECMA-262 `GetSuperBase`). The value can be
+    /// `null`, or `undefined` when the function has no [[HomeObject]].
+    GetSuperBase {
+        dst: u16,
+    } = 210,
+    /// `GetValue` of a super property reference: `dst = base.[[Get]](ToPropertyKey(key),
+    /// this)`, where `base` is a value that `GetSuperBase` returned.
+    ///
+    /// Throws a `TypeError` when `base` is `null` or `undefined`.
+    GetSuperRef {
+        dst: u16,
+        base: u16,
+        key: u16,
+    } = 211,
+    /// `PutValue` of a super property reference: `base.[[Set]](ToPropertyKey(key), val,
+    /// this)`, where `base` is a value that `GetSuperBase` returned.
+    ///
+    /// Throws a `TypeError` when `base` is `null` or `undefined`, or when the assignment
+    /// fails and `strict` is not zero.
+    SetSuperRef {
+        base: u16,
+        key: u16,
+        val: u16,
+        strict: u16,
+    } = 212,
     CallMethod {
         dst: u16,
         obj: u16,

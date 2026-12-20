@@ -714,7 +714,20 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
-const OPCODE_COUNT: usize = 122;
+/// Opcodes are `0..LOW_OPCODE_COUNT` and `HIGH_OPCODE_START..HIGH_OPCODE_END`.
+const LOW_OPCODE_COUNT: usize = 122;
+const HIGH_OPCODE_START: usize = 210;
+const HIGH_OPCODE_END: usize = 213;
+const OPCODE_COUNT: usize = LOW_OPCODE_COUNT + (HIGH_OPCODE_END - HIGH_OPCODE_START);
+
+/// Returns the opcode at index `i` of the valid opcodes in ascending order.
+const fn opcode_at(i: usize) -> usize {
+    if i < LOW_OPCODE_COUNT {
+        i
+    } else {
+        HIGH_OPCODE_START + (i - LOW_OPCODE_COUNT)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -740,7 +753,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=212` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -766,17 +779,17 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 210 => $u16,
             45 | 96 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 => $u16x3,
+            | 116 | 118 | 211 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 | 117 => $u16x4,
+            66 | 69 | 70 | 117 | 212 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -816,14 +829,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 210 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 => $payload6,
+            | 111 | 115 | 116 | 118 | 211 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 | 212 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -908,12 +921,9 @@ const _: () = {
     assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
-    while op < OPCODE_COUNT {
-        assert!(shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8);
-        op += 1;
-    }
     while op < 256 {
-        assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
+        let valid = op < LOW_OPCODE_COUNT || (op >= HIGH_OPCODE_START && op < HIGH_OPCODE_END);
+        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == valid);
         op += 1;
     }
 
@@ -1113,6 +1123,14 @@ const _: () = {
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
             Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
+            Instr::GetSuperBase { dst } => check_u16(&instr, 210, dst),
+            Instr::GetSuperRef { dst, base, key } => check_u16x3(&instr, 211, dst, base, key),
+            Instr::SetSuperRef {
+                base,
+                key,
+                val,
+                strict,
+            } => check_u16x4(&instr, 212, base, key, val, strict),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1685,11 +1703,23 @@ const _: () = {
         },
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
+        Instr::GetSuperBase { dst: 0 },
+        Instr::GetSuperRef {
+            dst: 0,
+            base: 0,
+            key: 0,
+        },
+        Instr::SetSuperRef {
+            base: 0,
+            key: 0,
+            val: 0,
+            strict: 0,
+        },
     ];
 
     let mut i = 0;
     while i < OPCODE_COUNT {
-        assert!(tag_of(&SAMPLES[i]) == i as u8);
+        assert!(tag_of(&SAMPLES[i]) as usize == opcode_at(i));
         verify_variant(SAMPLES[i]);
         i += 1;
     }
@@ -3394,6 +3424,18 @@ mod tests {
             },
             Instr::GetSuperProp { dst: 1, key: 801 },
             Instr::GetSuperElem { dst: 1, key: 2 },
+            Instr::GetSuperBase { dst: 1 },
+            Instr::GetSuperRef {
+                dst: 1,
+                base: 2,
+                key: 3,
+            },
+            Instr::SetSuperRef {
+                base: 1,
+                key: 2,
+                val: 3,
+                strict: 1,
+            },
             Instr::DefinePrivate {
                 obj: 1,
                 brand: 2,

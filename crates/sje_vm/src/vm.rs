@@ -5064,6 +5064,34 @@ impl Vm {
                     None
                 })
             }
+            Instr::GetSuperBase { dst } => self.super_base(heap, frame_idx).map(|b| {
+                self.regs[base + dst as usize] = b.unwrap_or(JsValue::UNDEFINED);
+                None
+            }),
+            Instr::GetSuperRef {
+                dst,
+                base: base_reg,
+                key,
+            } => {
+                let b = self.regs[base + base_reg as usize];
+                let k = self.regs[base + key as usize];
+                self.eval_super_ref(heap, frame_idx, b, k, None).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
+            Instr::SetSuperRef {
+                base: base_reg,
+                key,
+                val,
+                strict,
+            } => {
+                let b = self.regs[base + base_reg as usize];
+                let k = self.regs[base + key as usize];
+                let v = self.regs[base + val as usize];
+                self.eval_super_ref(heap, frame_idx, b, k, Some((v, strict != 0)))
+                    .map(|_| None)
+            }
             Instr::AllocPrivateBrand { dst } => {
                 let brand = heap.alloc_private_brand();
                 self.regs[base + dst as usize] = JsValue::from_i32(brand as i32);
@@ -5776,39 +5804,82 @@ impl Vm {
         Ok(effective_this)
     }
 
-    fn eval_super_get(
-        &mut self,
-        heap: &mut Heap,
-        frame_idx: usize,
-        pkey: PropKey,
-    ) -> JsResult<JsValue> {
+    /// Returns the base of a super property reference in the running function (ECMA-262
+    /// `GetSuperBase`), or `None` when the function has no [[HomeObject]].
+    fn super_base(&self, heap: &Heap, frame_idx: usize) -> JsResult<Option<JsValue>> {
         let Some(fid) = self.frames[frame_idx].closure_id() else {
             return Err(JsError::reference_error("super property outside method"));
         };
-        let home = heap.get_closure(fid).home_object;
-        let receiver = self.frames[frame_idx].this_val;
-        let super_obj = match home {
-            Some(h) if h.is_object() => {
-                let proto = heap.get_object(h.as_obj_id().unwrap()).prototype;
-                // ECMA-262 MakeSuperPropertyReference: RequireObjectCoercible(GetSuperBase()).
-                let Some(proto) = proto else {
-                    return Err(JsError::type_error(
-                        "Cannot read properties of null (reading a super property)",
-                    ));
-                };
-                Some(JsValue::from_obj_id(proto))
-            }
+        Ok(match heap.get_closure(fid).home_object {
+            Some(h) if h.is_object() => Some(
+                heap.get_object(h.as_obj_id().unwrap())
+                    .prototype
+                    .map_or(JsValue::NULL, JsValue::from_obj_id),
+            ),
             Some(h) if h.is_function() => Some(
                 heap.get_closure(h.as_func_id().unwrap())
                     .super_ctor
                     .unwrap_or(JsValue::from_obj_id(heap.protos.function_proto)),
             ),
             _ => None,
-        };
-        let Some(super_target) = super_obj else {
+        })
+    }
+
+    fn eval_super_get(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        pkey: PropKey,
+    ) -> JsResult<JsValue> {
+        let receiver = self.frames[frame_idx].this_val;
+        let Some(super_target) = self.super_base(heap, frame_idx)? else {
             return Ok(JsValue::UNDEFINED);
         };
+        // ECMA-262 GetValue: ToObject(base) throws for a `null` base.
+        if super_target.is_null() {
+            return Err(JsError::type_error(
+                "Cannot read properties of null (reading a super property)",
+            ));
+        }
         heap.get_prop_key_with_receiver_invoker(self, super_target, pkey, receiver)
+    }
+
+    /// Performs `GetValue` (`set` is `None`) or `PutValue` (`set` is the value and the
+    /// strictness of the code) of a super property reference with the base `base` and the
+    /// unconverted property name `key`.
+    fn eval_super_ref(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        base: JsValue,
+        key: JsValue,
+        set: Option<(JsValue, bool)>,
+    ) -> JsResult<JsValue> {
+        // ECMA-262 GetValue and PutValue: ToObject(base), then ToPropertyKey(name).
+        if base.is_nullish() {
+            return Err(JsError::type_error(format!(
+                "Cannot {} properties of {} (a super property)",
+                if set.is_some() { "set" } else { "read" },
+                if base.is_null() { "null" } else { "undefined" },
+            )));
+        }
+        let pkey = heap.to_prop_key_invoker(self, key)?;
+        let receiver = self.frames[frame_idx].this_val;
+        let Some((val, strict)) = set else {
+            return heap.get_prop_key_with_receiver_invoker(self, base, pkey, receiver);
+        };
+        let root_mark = heap.temp_roots_mark();
+        if let PropKey::Str(s) = pkey {
+            heap.push_temp_root(JsValue::from_str_id(s));
+        }
+        let res = heap.ordinary_set(self, base, pkey, val, receiver);
+        heap.truncate_temp_roots(root_mark);
+        if !res? && strict {
+            return Err(JsError::type_error(
+                "Cannot assign to a read-only super property",
+            ));
+        }
+        Ok(val)
     }
 }
 
