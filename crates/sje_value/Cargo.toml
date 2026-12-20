@@ -11,3 +11,4 @@ version = "0.0.0"
 
 [dependencies]
 fearless_simd = { workspace = true }
+zmij_ecma = "1.0.23"

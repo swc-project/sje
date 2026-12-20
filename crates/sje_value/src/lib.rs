@@ -56,6 +56,17 @@ mod tests {
 
     #[test]
     fn numeric_ops_and_equality() {
+        assert_eq!(format_js_number(2_f64.powi(-25)), "2.9802322387695312e-8");
+
+        assert_eq!(
+            format_js_number(584_305_154_719_744.0 + 0.25),
+            "584305154719744.2"
+        );
+
+        assert_eq!(format_js_number(-0.0), "0");
+
+        assert_eq!(format_js_number(1e21), "1e+21");
+
         let sum = JsValue::from_i32(i32::MAX).add_numbers(JsValue::from_i32(1));
         assert!(sum.is_f64() && sum.as_number() == Some(2_147_483_648.0));
 
