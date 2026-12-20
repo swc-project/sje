@@ -1428,6 +1428,7 @@ impl Heap {
         let Some(src_oid) = src_val.as_obj_id() else {
             return Ok(());
         };
+        self.module_namespace_evaluate(invoker, src_oid, None)?;
         let keys = self.object_own_all_keys_mut(src_oid);
         let syms = self.object_own_symbols(src_oid);
         let root_len = self.temp_roots.len();
