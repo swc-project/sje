@@ -33,8 +33,7 @@ pub fn install_builtins(heap: &mut Heap) {
     ]);
     let eval_key = heap.intern("eval");
     heap.eval_fn = heap.get_global(eval_key).and_then(JsValue::as_native_fn_id);
-    let boolean = heap.register_global_fn("Boolean", 1, builtin_boolean);
-    heap.native_fn_mut(boolean).is_constructor = true;
+    install_boolean(heap);
 
     install_symbol(heap);
     install_bigint(heap);
@@ -60,6 +59,7 @@ pub fn install_builtins(heap: &mut Heap) {
     crate::annex_b::install_annex_b_builtins(heap);
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
+    crate::wrapper::install_primitive_wrappers(heap);
 }
 
 #[inline(always)]
@@ -186,7 +186,13 @@ fn install_number(heap: &mut Heap) {
     heap.number_methods.insert(k_to_string, to_string);
 
     let call_fn = heap.register_native_fn("Number", 1, builtin_number_call);
-    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
+    let construct_fn = heap.register_native_fn("Number", 1, crate::wrapper::number_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("Number", JsValue::from_obj_id(obj));
 }
 
@@ -232,7 +238,13 @@ fn install_string(heap: &mut Heap) {
     }
 
     let call_fn = heap.register_native_fn("String", 1, builtin_string_call);
-    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
+    let construct_fn = heap.register_native_fn("String", 1, crate::wrapper::string_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global("String", JsValue::from_obj_id(obj));
 }
 
@@ -892,6 +904,19 @@ fn builtin_boolean(
     Ok(JsValue::from_bool(b))
 }
 
+fn install_boolean(heap: &mut Heap) {
+    let obj = heap.alloc_object();
+    let call_fn = heap.register_native_fn("Boolean", 1, builtin_boolean);
+    let construct_fn = heap.register_native_fn("Boolean", 1, crate::wrapper::boolean_construct);
+    let slots = NativeCallSlots {
+        call: call_fn,
+        construct: Some(construct_fn),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(obj, slots, Some(heap.protos.boolean_proto));
+    heap.set_global("Boolean", JsValue::from_obj_id(obj));
+}
+
 fn install_symbol(heap: &mut Heap) {
     let obj = heap.alloc_object();
     let wks = heap.well_known_symbols;
@@ -1016,10 +1041,11 @@ fn symbol_to_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sym) = this_val.as_sym_id() else {
-        return Err(JsError::type_error(
-            "Symbol.prototype.toString requires a Symbol",
-        ));
+    let Some(sym) = heap
+        .this_symbol_value(this_val, "Symbol.prototype.toString")?
+        .as_sym_id()
+    else {
+        unreachable!("thisSymbolValue returns a Symbol");
     };
     let desc = heap
         .get_symbol(sym)
@@ -1031,17 +1057,12 @@ fn symbol_to_string(
 }
 
 fn symbol_value_of(
-    _: &mut Heap,
+    heap: &mut Heap,
     _: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    if !this_val.is_symbol() {
-        return Err(JsError::type_error(
-            "Symbol.prototype.valueOf requires a Symbol",
-        ));
-    }
-    Ok(this_val)
+    heap.this_symbol_value(this_val, "Symbol.prototype.valueOf")
 }
 
 fn builtin_bigint_call(
@@ -1209,10 +1230,11 @@ fn bigint_to_string(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(bid) = this_val.as_bigint_id() else {
-        return Err(JsError::type_error(
-            "BigInt.prototype.toString requires a BigInt",
-        ));
+    let Some(bid) = heap
+        .this_bigint_value(this_val, "BigInt.prototype.toString")?
+        .as_bigint_id()
+    else {
+        unreachable!("thisBigIntValue returns a BigInt");
     };
     let radix = match args.first().copied() {
         None => 10u32,
@@ -1239,27 +1261,23 @@ fn bigint_to_locale_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(bid) = this_val.as_bigint_id() else {
-        return Err(JsError::type_error(
-            "BigInt.prototype.toLocaleString requires a BigInt",
-        ));
+    let Some(bid) = heap
+        .this_bigint_value(this_val, "BigInt.prototype.toLocaleString")?
+        .as_bigint_id()
+    else {
+        unreachable!("thisBigIntValue returns a BigInt");
     };
     let s = heap.get_bigint(bid).to_str_radix(10);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
 fn bigint_value_of(
-    _: &mut Heap,
+    heap: &mut Heap,
     _: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    if !this_val.is_bigint() {
-        return Err(JsError::type_error(
-            "BigInt.prototype.valueOf requires a BigInt",
-        ));
-    }
-    Ok(this_val)
+    heap.this_bigint_value(this_val, "BigInt.prototype.valueOf")
 }
 
 fn builtin_symbol(
@@ -1583,14 +1601,11 @@ fn math_random(
 
 fn builtin_number_call(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    if args.is_empty() {
-        return Ok(JsValue::ZERO);
-    }
-    Ok(JsValue::from_number(heap.to_number(args[0])))
+    crate::wrapper::number_ctor_value(heap, invoker, args)
 }
 
 fn number_is_integer(
@@ -1655,9 +1670,7 @@ fn number_to_fixed(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = this_val
-        .as_number()
-        .ok_or_else(|| JsError::type_error("Number.prototype.toFixed requires a number"))?;
+    let n = heap.this_number_value(this_val, "Number.prototype.toFixed")?;
     let digits = args
         .first()
         .copied()
@@ -1678,9 +1691,8 @@ fn number_to_string(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = this_val
-        .as_number()
-        .ok_or_else(|| JsError::type_error("Number.prototype.toString requires a number"))?;
+    let n = heap.this_number_value(this_val, "Number.prototype.toString")?;
+    let this_val = JsValue::from_number(n);
     let radix = args
         .first()
         .copied()
@@ -2593,8 +2605,10 @@ fn string_to_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = require_string(heap, this_val)?;
-    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+    Ok(JsValue::from_str_id(heap.this_string_value(
+        this_val,
+        "String.prototype.toString",
+    )?))
 }
 
 // --- Array ---
@@ -3200,12 +3214,10 @@ fn builtin_object_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    if let Some(&v) = args.first()
-        && v.is_object_like()
-    {
-        return Ok(v);
+    match args.first() {
+        Some(&v) if !v.is_nullish() => heap.to_object(v),
+        _ => Ok(JsValue::from_obj_id(heap.alloc_object())),
     }
-    Ok(JsValue::from_obj_id(heap.alloc_object()))
 }
 
 fn proxy_is_key_enumerable(
@@ -3695,7 +3707,8 @@ fn build_descriptor_obj(heap: &mut Heap, oid: sje_value::ObjId, pkey: PropKey) -
     match attrs.kind {
         PropKind::Data { writable } => {
             let val = heap
-                .get_own_raw_value(oid, pkey)
+                .string_wrapper_index_value(oid, pkey)
+                .or_else(|| heap.get_own_raw_value(oid, pkey))
                 .unwrap_or(JsValue::UNDEFINED);
             let k_value = heap.intern("value");
             let k_writable = heap.intern("writable");
@@ -4068,7 +4081,23 @@ fn object_proto_has_own(
         None if is_function_value(this_val) => {
             heap.get_own_prop_attrs_val(this_val, pkey).is_some()
         }
-        None => false,
+        None => match (this_val.as_arr_id(), pkey) {
+            (Some(aid), PropKey::Str(s)) => {
+                let arr = heap.get_array(aid);
+                s == heap.well_known.length
+                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
+                        .and_then(|i| arr.elements.get(i))
+                        .is_some_and(|v| !v.is_empty())
+                    || arr
+                        .extra_props
+                        .is_some_and(|e| heap.has_own_object_prop(e, s))
+            }
+            (Some(aid), PropKey::Sym(sym)) => heap
+                .get_array(aid)
+                .extra_props
+                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
+            (None, _) => false,
+        },
     };
     Ok(JsValue::from_bool(has))
 }
@@ -4159,6 +4188,11 @@ pub(crate) fn object_proto_to_string(
         let s = format!("[object {}]", heap.get_str(sid));
         return Ok(JsValue::from_str_id(heap.alloc_string(s)));
     }
+    let wrapped = heap.primitive_wrapper_value(this_val);
+    let this_val = match wrapped {
+        Some(prim) if prim.is_string() || prim.is_number() || prim.is_bool() => prim,
+        _ => this_val,
+    };
     let tag = if array_proto::is_array(heap, this_val)? {
         "[object Array]"
     } else if this_val.is_string() {

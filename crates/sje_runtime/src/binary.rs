@@ -476,37 +476,13 @@ impl Heap {
         Ok(())
     }
 
-    /// Reads dynamic exotic properties (`byteLength`, `length`, `buffer`, `byteOffset`, etc.)
-    /// on `ArrayBuffer`, `DataView`, and `TypedArray` objects.
+    /// Reads dynamic exotic properties (`byteLength`, `length`, `buffer`, `byteOffset`,
+    /// and canonical numeric indices) on `TypedArray` objects.
+    ///
+    /// `ArrayBuffer`, `SharedArrayBuffer`, and `DataView` have no such own properties:
+    /// their accessors live on the prototypes.
     pub fn binary_get_prop(&mut self, oid: ObjId, key_str: &str) -> Option<JsValue> {
         match self.get_object(oid).exotic() {
-            Some(ExoticObject::ArrayBuffer(ab)) => match key_str {
-                "byteLength" => Some(JsValue::from_number(if ab.detached {
-                    0.0
-                } else {
-                    ab.data.len() as f64
-                })),
-                "maxByteLength" => Some(JsValue::from_number(if ab.detached {
-                    0.0
-                } else {
-                    ab.max_byte_length.unwrap_or(ab.data.len()) as f64
-                })),
-                "resizable" if !ab.shared => Some(JsValue::from_bool(ab.max_byte_length.is_some())),
-                "growable" if ab.shared => Some(JsValue::from_bool(ab.max_byte_length.is_some())),
-                "detached" if !ab.shared => Some(JsValue::from_bool(ab.detached)),
-                _ => None,
-            },
-            Some(ExoticObject::DataView(dv)) => {
-                let (buf, off) = (dv.buffer, dv.byte_offset);
-                match key_str {
-                    "buffer" => Some(JsValue::from_obj_id(buf)),
-                    "byteOffset" => Some(JsValue::from_number(off as f64)),
-                    "byteLength" => Some(JsValue::from_number(
-                        self.data_view_byte_len(oid).unwrap_or(0) as f64,
-                    )),
-                    _ => None,
-                }
-            }
             Some(ExoticObject::TypedArray(ta)) => {
                 let (kind, buf) = (ta.kind, ta.buffer);
                 match key_str {
@@ -703,21 +679,43 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ("transferToFixedLength", 1, ab_transfer_fixed),
         ],
     );
-    let ab_tag = JsValue::from_str_id(heap.intern("ArrayBuffer"));
-    heap.set_object_symbol_prop(ab_proto, sym_tag, ab_tag);
+    define_getters(
+        heap,
+        ab_proto,
+        &[
+            ("byteLength", "get byteLength", ab_get_byte_length),
+            ("maxByteLength", "get maxByteLength", ab_get_max_byte_length),
+            ("resizable", "get resizable", ab_get_resizable),
+            ("detached", "get detached", ab_get_detached),
+        ],
+    );
+    define_to_string_tag(heap, ab_proto, "ArrayBuffer");
     let ab_ctor = heap.alloc_object();
     heap.array_buffer_ctor = Some(ab_ctor);
     let ab_fn = heap.register_native_fn("ArrayBuffer", 1, ab_ctor_fn);
     heap.init_builtin_function(ab_ctor, NativeCallSlots::constructor(ab_fn), Some(ab_proto));
     install_method(heap, ab_ctor, "isView", 1, ab_is_view);
+    define_species_getter(heap, ab_ctor);
     heap.set_global("ArrayBuffer", JsValue::from_obj_id(ab_ctor));
 
     // --- SharedArrayBuffer ---
     let sab_proto = heap.protos.shared_array_buffer_proto;
     install_method(heap, sab_proto, "slice", 2, ab_slice);
     install_method(heap, sab_proto, "grow", 1, sab_grow);
-    let sab_tag = JsValue::from_str_id(heap.intern("SharedArrayBuffer"));
-    heap.set_object_symbol_prop(sab_proto, sym_tag, sab_tag);
+    define_getters(
+        heap,
+        sab_proto,
+        &[
+            ("byteLength", "get byteLength", sab_get_byte_length),
+            (
+                "maxByteLength",
+                "get maxByteLength",
+                sab_get_max_byte_length,
+            ),
+            ("growable", "get growable", sab_get_growable),
+        ],
+    );
+    define_to_string_tag(heap, sab_proto, "SharedArrayBuffer");
     let sab_ctor = heap.alloc_object();
     heap.shared_array_buffer_ctor = Some(sab_ctor);
     let sab_fn = heap.register_native_fn("SharedArrayBuffer", 1, sab_ctor_fn);
@@ -726,6 +724,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         NativeCallSlots::constructor(sab_fn),
         Some(sab_proto),
     );
+    define_species_getter(heap, sab_ctor);
     heap.set_global("SharedArrayBuffer", JsValue::from_obj_id(sab_ctor));
 
     // --- DataView ---
@@ -755,8 +754,16 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ("setBigUint64", 2, dv_set_bu64),
     ];
     heap.install_methods(dv_proto, dv_methods);
-    let dv_tag = JsValue::from_str_id(heap.intern("DataView"));
-    heap.set_object_symbol_prop(dv_proto, sym_tag, dv_tag);
+    define_getters(
+        heap,
+        dv_proto,
+        &[
+            ("buffer", "get buffer", dv_get_buffer),
+            ("byteLength", "get byteLength", dv_get_byte_length),
+            ("byteOffset", "get byteOffset", dv_get_byte_offset),
+        ],
+    );
+    define_to_string_tag(heap, dv_proto, "DataView");
     let dv_ctor = heap.alloc_object();
     let dv_fn = heap.register_native_fn("DataView", 1, dv_ctor_fn);
     heap.init_builtin_function(dv_ctor, NativeCallSlots::constructor(dv_fn), Some(dv_proto));
@@ -801,16 +808,16 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     let k_values = heap.intern("values");
     let ta_val_fn = heap.get_object_prop(ta_base, k_values);
     define_hidden_data(heap, ta_base, PropKey::Sym(sym_iter), ta_val_fn, true, true);
-    let ta_getters: &[(&str, &str, crate::heap::NativeFn)] = &[
-        ("buffer", "get buffer", ta_get_buffer),
-        ("byteLength", "get byteLength", ta_get_byte_length),
-        ("byteOffset", "get byteOffset", ta_get_byte_offset),
-        ("length", "get length", ta_get_length),
-    ];
-    for &(name, fn_name, func) in ta_getters {
-        let key = PropKey::Str(heap.intern(name));
-        define_getter(heap, ta_base, key, fn_name, func);
-    }
+    define_getters(
+        heap,
+        ta_base,
+        &[
+            ("buffer", "get buffer", ta_get_buffer),
+            ("byteLength", "get byteLength", ta_get_byte_length),
+            ("byteOffset", "get byteOffset", ta_get_byte_offset),
+            ("length", "get length", ta_get_length),
+        ],
+    );
     define_getter(
         heap,
         ta_base,
@@ -843,14 +850,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         ta_abstract,
         &[("from", 1, ta_static_from), ("of", 0, ta_static_of)],
     );
-    let sym_species = heap.well_known_symbols.species;
-    define_getter(
-        heap,
-        ta_abstract,
-        PropKey::Sym(sym_species),
-        "get [Symbol.species]",
-        ta_get_species,
-    );
+    define_species_getter(heap, ta_abstract);
     let k_ctor = heap.well_known.constructor;
     define_hidden_data(
         heap,
@@ -958,8 +958,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ("pause", 0, atomics_pause),
         ],
     );
-    let at_tag = JsValue::from_str_id(heap.intern("Atomics"));
-    heap.set_object_symbol_prop(atomics, sym_tag, at_tag);
+    define_to_string_tag(heap, atomics, "Atomics");
     heap.set_global("Atomics", JsValue::from_obj_id(atomics));
 }
 
@@ -1020,6 +1019,27 @@ fn define_getter(
         Some(true),
     )
     .expect("built-in accessor property definition");
+}
+
+/// Defines non-enumerable, configurable built-in getters as `(key, fn_name, func)`.
+fn define_getters(heap: &mut Heap, obj: ObjId, getters: &[(&str, &str, crate::heap::NativeFn)]) {
+    for &(name, fn_name, func) in getters {
+        let key = PropKey::Str(heap.intern(name));
+        define_getter(heap, obj, key, fn_name, func);
+    }
+}
+
+/// Defines the `get [Symbol.species]` accessor, which returns the `this` value.
+fn define_species_getter(heap: &mut Heap, ctor: ObjId) {
+    let key = PropKey::Sym(heap.well_known_symbols.species);
+    define_getter(heap, ctor, key, "get [Symbol.species]", get_species);
+}
+
+/// Defines a non-writable, non-enumerable, configurable `@@toStringTag` property.
+fn define_to_string_tag(heap: &mut Heap, obj: ObjId, tag: &str) {
+    let key = PropKey::Sym(heap.well_known_symbols.to_string_tag);
+    let tag = JsValue::from_str_id(heap.intern(tag));
+    define_hidden_data(heap, obj, key, tag, false, true);
 }
 
 /// Installs native methods as writable, non-enumerable, configurable properties.
@@ -1173,6 +1193,111 @@ fn ab_is_view(
         )
     });
     Ok(JsValue::from_bool(ok))
+}
+
+/// Returns the `ArrayBufferState` of the receiver of an `ArrayBuffer.prototype`
+/// (`shared == false`) or `SharedArrayBuffer.prototype` (`shared == true`) getter,
+/// or a `TypeError` for any other receiver.
+fn buffer_getter_receiver(
+    heap: &Heap,
+    this_val: JsValue,
+    shared: bool,
+) -> JsResult<&ArrayBufferState> {
+    if let Some(oid) = this_val.as_obj_id()
+        && let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object(oid).exotic()
+        && ab.shared == shared
+    {
+        return Ok(ab);
+    }
+    Err(JsError::type_error(if shared {
+        "SharedArrayBuffer getter requires a SharedArrayBuffer receiver"
+    } else {
+        "ArrayBuffer getter requires an ArrayBuffer receiver"
+    }))
+}
+
+/// ECMA-262 25.1.6.2 `get ArrayBuffer.prototype.byteLength`.
+fn ab_get_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, false)?;
+    let len = if ab.detached { 0 } else { ab.data.len() };
+    Ok(JsValue::from_number(len as f64))
+}
+
+/// ECMA-262 25.1.6.5 `get ArrayBuffer.prototype.maxByteLength`.
+fn ab_get_max_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, false)?;
+    let len = if ab.detached {
+        0
+    } else {
+        ab.max_byte_length.unwrap_or(ab.data.len())
+    };
+    Ok(JsValue::from_number(len as f64))
+}
+
+/// ECMA-262 25.1.6.6 `get ArrayBuffer.prototype.resizable`.
+fn ab_get_resizable(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, false)?;
+    Ok(JsValue::from_bool(ab.max_byte_length.is_some()))
+}
+
+/// ECMA-262 25.1.6.3 `get ArrayBuffer.prototype.detached`.
+fn ab_get_detached(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, false)?;
+    Ok(JsValue::from_bool(ab.detached))
+}
+
+/// ECMA-262 25.2.5.1 `get SharedArrayBuffer.prototype.byteLength`.
+fn sab_get_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, true)?;
+    Ok(JsValue::from_number(ab.data.len() as f64))
+}
+
+/// ECMA-262 25.2.5.5 `get SharedArrayBuffer.prototype.maxByteLength`.
+fn sab_get_max_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, true)?;
+    let len = ab.max_byte_length.unwrap_or(ab.data.len());
+    Ok(JsValue::from_number(len as f64))
+}
+
+/// ECMA-262 25.2.5.4 `get SharedArrayBuffer.prototype.growable`.
+fn sab_get_growable(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, true)?;
+    Ok(JsValue::from_bool(ab.max_byte_length.is_some()))
 }
 
 fn clamp_slice_index(n: f64, len: usize) -> usize {
@@ -1474,6 +1599,51 @@ fn require_data_view(heap: &Heap, this_val: JsValue) -> JsResult<ObjId> {
 }
 
 #[inline(never)]
+/// ECMA-262 25.3.4.1 `get DataView.prototype.buffer`.
+fn dv_get_buffer(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_data_view(h, t)?;
+    let Some(ExoticObject::DataView(dv)) = h.get_object(oid).exotic() else {
+        unreachable!()
+    };
+    Ok(JsValue::from_obj_id(dv.buffer))
+}
+
+/// ECMA-262 25.3.4.2 `get DataView.prototype.byteLength`, which returns 0 when the
+/// view is out of bounds.
+fn dv_get_byte_length(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_data_view(h, t)?;
+    let len = h.data_view_byte_len(oid).unwrap_or(0);
+    Ok(JsValue::from_number(len as f64))
+}
+
+/// ECMA-262 25.3.4.3 `get DataView.prototype.byteOffset`, which returns 0 when the
+/// view is out of bounds.
+fn dv_get_byte_offset(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let oid = require_data_view(h, t)?;
+    if h.data_view_byte_len(oid).is_none() {
+        return Ok(JsValue::from_number(0.0));
+    }
+    let Some(ExoticObject::DataView(dv)) = h.get_object(oid).exotic() else {
+        unreachable!()
+    };
+    Ok(JsValue::from_number(dv.byte_offset as f64))
+}
+
 fn dv_checked_buf_offset(
     heap: &Heap,
     oid: ObjId,
@@ -2298,8 +2468,9 @@ fn ta_get_to_string_tag(
     Ok(JsValue::from_str_id(h.intern(ta.kind.name())))
 }
 
-/// ECMA-262 23.2.2.4 `get %TypedArray%[@@species]`.
-fn ta_get_species(
+/// ECMA-262 `get ArrayBuffer[@@species]`, `get SharedArrayBuffer[@@species]`, and
+/// `get %TypedArray%[@@species]`.
+fn get_species(
     _: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
