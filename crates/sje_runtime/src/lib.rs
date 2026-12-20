@@ -1565,6 +1565,19 @@ mod tests {
     }
 
     #[test]
+    fn regexp_duplicate_named_groups() {
+        assert!(regexp_rejects(r"(?<x>a)(?<x>b)", ""));
+
+        assert!(regexp_rejects(r"((?<x>a)|(?<x>b))(?<x>c)", ""));
+
+        assert!(regexp_rejects(r"(?<x>(?<x>a)|b)|c", ""));
+
+        assert!(regexp_matches(r"^(?<x>a)|(?<x>b)$", "", "b"));
+
+        assert!(regexp_matches(r"^(?:(?<x>a)|(?<x>b))|(?<x>c)$", "", "c"));
+    }
+
+    #[test]
     fn regexp_original_builtins_survive_gc() {
         let mut heap = Heap::new();
         let k_ctor = heap.well_known.constructor;

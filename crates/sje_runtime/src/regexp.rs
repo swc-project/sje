@@ -790,6 +790,13 @@ struct Parser {
     /// Whether the pattern has a named capturing group.
     has_named_groups: bool,
     named_groups: Vec<(String, Vec<usize>)>,
+    /// The alternatives that contain the cursor, from the outermost
+    /// disjunction: `(disjunction id, alternative index)` pairs.
+    alt_path: Vec<(usize, usize)>,
+    /// The number of disjunctions that the parser has started.
+    alt_count: usize,
+    /// The name and the `alt_path` of each named capturing group.
+    named_group_paths: Vec<(String, Vec<(usize, usize)>)>,
 }
 
 impl Parser {
@@ -813,6 +820,9 @@ impl Parser {
             total_captures,
             has_named_groups,
             named_groups: Vec::new(),
+            alt_path: Vec::new(),
+            alt_count: 0,
+            named_group_paths: Vec::new(),
         }
     }
 
@@ -840,10 +850,22 @@ impl Parser {
     }
 
     fn parse_alt(&mut self) -> JsResult<Node> {
+        // Only the check of duplicate group names reads `alt_path`.
+        let track = self.has_named_groups;
+        if track {
+            self.alt_path.push((self.alt_count, 0));
+            self.alt_count += 1;
+        }
         let mut branches = vec![self.parse_seq()?];
         while self.peek_is('|') {
             self.pos += 1;
+            if track && let Some(last) = self.alt_path.last_mut() {
+                last.1 += 1;
+            }
             branches.push(self.parse_seq()?);
+        }
+        if track {
+            self.alt_path.pop();
         }
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
@@ -1036,13 +1058,7 @@ impl Parser {
                             let name = self.parse_group_name()?;
                             self.capture_count += 1;
                             let idx = self.capture_count;
-                            if let Some(entry) =
-                                self.named_groups.iter_mut().find(|(n, _)| n == &name)
-                            {
-                                entry.1.push(idx);
-                            } else {
-                                self.named_groups.push((name, vec![idx]));
-                            }
+                            self.add_named_group(name, idx)?;
                             let body = self.parse_alt()?;
                             self.expect_char(')')?;
                             return Ok(Node::Group {
@@ -1218,6 +1234,36 @@ impl Parser {
             }
             _ => Ok(Node::Literal(self.decode_char_escape(u, false)?)),
         }
+    }
+
+    /// Records the named capturing group `name` with index `idx`. Two groups
+    /// can have the same name only when they are in different alternatives
+    /// of one disjunction, so that at most one of them can participate in a
+    /// match.
+    fn add_named_group(&mut self, name: String, idx: usize) -> JsResult<()> {
+        let path = self.alt_path.clone();
+        // Two paths are exclusive when they first differ in the alternative
+        // of one disjunction.
+        let exclusive = |other: &[(usize, usize)]| {
+            path.iter()
+                .zip(other)
+                .find(|(a, b)| a != b)
+                .is_some_and(|((id_a, _), (id_b, _))| id_a == id_b)
+        };
+        if self
+            .named_group_paths
+            .iter()
+            .any(|(n, other)| *n == name && !exclusive(other))
+        {
+            return Err(JsError::syntax_error("Duplicate capture group name"));
+        }
+        if let Some(entry) = self.named_groups.iter_mut().find(|(n, _)| *n == name) {
+            entry.1.push(idx);
+        } else {
+            self.named_groups.push((name.clone(), vec![idx]));
+        }
+        self.named_group_paths.push((name, path));
+        Ok(())
     }
 
     fn is_unicode(&self) -> bool {
