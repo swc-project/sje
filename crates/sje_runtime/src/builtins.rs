@@ -1574,19 +1574,31 @@ fn math_sign(
 
 fn math_hypot(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut sum = 0.0f64;
-    for &a in args {
-        let n = heap.to_number(a);
+    let mut norm = 0.0_f64;
+    let mut has_infinity = false;
+    let mut has_nan = false;
+    for &arg in args {
+        let n = heap.to_number_checked(invoker, arg)?;
         if n.is_infinite() {
-            return Ok(JsValue::from_f64(f64::INFINITY));
+            has_infinity = true;
+        } else if n.is_nan() {
+            has_nan = true;
+        } else {
+            norm = norm.hypot(n);
         }
-        sum += n * n;
     }
-    Ok(JsValue::from_number(sum.sqrt()))
+    // Only an infinite argument takes precedence over NaN. The norm itself can overflow.
+    Ok(JsValue::from_number(if has_infinity {
+        f64::INFINITY
+    } else if has_nan {
+        f64::NAN
+    } else {
+        norm
+    }))
 }
 
 fn math_random(

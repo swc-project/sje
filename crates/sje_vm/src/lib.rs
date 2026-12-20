@@ -307,6 +307,30 @@ mod tests {
     }
 
     #[test]
+    fn math_hypot() {
+        let result = run_js("Math.abs(Math.hypot(1e308, 1e308) / 1e308 - Math.SQRT2) < 1e-15");
+        assert_eq!(result, "true");
+
+        let result = run_js("Math.abs(Math.hypot(3e-300, 4e-300) / 1e-300 - 5) < 1e-14");
+        assert_eq!(result, "true");
+
+        let result = run_js("Math.hypot(1.3e308, 1.3e308, NaN)");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Math.hypot(-Infinity, NaN)");
+        assert_eq!(result, "Infinity");
+
+        let result = run_js("Math.hypot(NaN, Infinity)");
+        assert_eq!(result, "Infinity");
+
+        let result = run_js_err_name("Math.hypot(Infinity, Symbol())");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js("Math.hypot(3, 4)");
+        assert_eq!(result, "5");
+    }
+
+    #[test]
     fn arithmetic_control_flow_and_recursion() {
         assert_eq!(run_js("1 + 2 * 3 - 4 / 2"), "5");
 
