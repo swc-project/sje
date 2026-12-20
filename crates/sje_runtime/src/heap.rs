@@ -1616,6 +1616,9 @@ pub struct Heap {
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
+    pub data_view_ctor: Option<ObjId>,
+    /// The 12 concrete TypedArray constructors, indexed by `TypedArrayKind`.
+    pub typed_array_ctors: [Option<ObjId>; 12],
     /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
@@ -1909,6 +1912,8 @@ impl Heap {
             promise_then_fn: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
+            data_view_ctor: None,
+            typed_array_ctors: [None; 12],
             array_ctor: None,
             array_species_getter: None,
             eval_fn: None,
@@ -5593,9 +5598,14 @@ impl Heap {
         for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
-        for oid in [self.array_buffer_ctor, self.shared_array_buffer_ctor]
-            .into_iter()
-            .flatten()
+        for oid in [
+            self.array_buffer_ctor,
+            self.shared_array_buffer_ctor,
+            self.data_view_ctor,
+        ]
+        .into_iter()
+        .chain(self.typed_array_ctors)
+        .flatten()
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
