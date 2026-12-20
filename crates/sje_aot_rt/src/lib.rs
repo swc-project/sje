@@ -2228,8 +2228,8 @@ unsafe extern "C" fn sje_rt_direct_eval(
         let callee_val = v(callee);
         if !(*(*ctx).heap).is_intrinsic_eval(callee_val) {
             // `argc` counts the private brands after the arguments of the call.
-            let brands = (*ctx).vm().direct_eval_brand_count(&*(*ctx).heap, eval_ctx);
-            return sje_rt_call(ctx, callee, args_ptr, argc - brands as u32);
+            let extra = (*ctx).vm().direct_eval_extra_args(&*(*ctx).heap, eval_ctx);
+            return sje_rt_call(ctx, callee, args_ptr, argc - extra as u32);
         }
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();

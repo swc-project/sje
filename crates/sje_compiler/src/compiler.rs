@@ -426,6 +426,10 @@ fn compile_with_source_type(
             if let Some(eval_ctx) = eval_ctx {
                 ctx.eval_private_names = &eval_ctx.private_names;
             }
+            if ast.node_kinds().raw.contains(&NodeKind::MetaProperty) || ctx.references_name("eval")
+            {
+                ctx.lexical_new_target_fns = LexicalNewTargetFinder::find(ast);
+            }
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -1932,6 +1936,13 @@ struct ModuleCompiler<'a, 's, B> {
     /// Set while the explicit constructor of a derived class is being compiled, to its
     /// [`FunctionBuilder::derived_ctor_fn_var`]. The constructor's builder takes it.
     pending_derived_ctor: Option<Option<String>>,
+    /// Nodes of the functions (and the program, for direct eval code) whose arrow functions
+    /// use `new.target` or call `eval` (see [`LexicalNewTargetFinder`]). Such a function keeps
+    /// its `new.target` value in the `<new.target>` binding for its arrow functions.
+    lexical_new_target_fns: FxHashSet<NodeId>,
+    /// Set while a function of [`Self::lexical_new_target_fns`] is being compiled. Its
+    /// builder takes it.
+    pending_lexical_new_target: bool,
     /// Whether this is direct eval code whose top level can contain `new.target`
     /// ([`DirectEvalContext::new_target`]).
     eval_new_target: bool,
@@ -1980,6 +1991,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
             pending_derived_ctor: None,
+            lexical_new_target_fns: FxHashSet::default(),
+            pending_lexical_new_target: false,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2040,6 +2053,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
             pending_derived_ctor: None,
+            lexical_new_target_fns: FxHashSet::default(),
+            pending_lexical_new_target: false,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2423,6 +2438,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
+        if self.eval_new_target
+            && self
+                .lexical_new_target_fns
+                .contains(&program.node_id().into_raw())
+        {
+            self.declare_lexical_new_target();
+        }
         for brand in 0..eval_brands {
             let brand_var = format!("<eval_priv_brand:{brand}>");
             let storage =
@@ -2881,6 +2903,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             debug_assert!(self.cur().upvalues.is_empty());
             let _ = self.resolve_variable("<this>");
         }
+    }
+
+    /// Binds `<new.target>` to the `new.target` value of the current non-arrow function, for
+    /// its arrow functions, unless the function already binds it.
+    fn declare_lexical_new_target(&mut self) {
+        if self.cur().lookup_local("<new.target>").is_some() {
+            return;
+        }
+        let tmp = self.cur_mut().alloc_reg();
+        let cell = self
+            .cur_mut()
+            .declare_local(Cow::Borrowed("<new.target>"), true);
+        self.cur_mut().emit(Instr::LoadNewTarget { dst: tmp });
+        self.emit_store_storage(cell, tmp);
+        self.cur_mut().next_reg = tmp;
+    }
+
+    /// Returns whether the current function is an arrow function whose enclosing non-arrow
+    /// function binds `<new.target>`, so that the arrow function reads its lexical
+    /// `new.target` from there.
+    fn has_lexical_new_target(&self) -> bool {
+        self.cur().is_arrow
+            && self
+                .fn_stack
+                .iter()
+                .rev()
+                .find(|b| !b.is_arrow)
+                .is_some_and(|b| b.lookup_local("<new.target>").is_some())
     }
 
     /// Returns whether `stmt` is the expression statement `super(...)`.
@@ -6647,6 +6697,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let params = func.params(self.ast);
         let is_generator = func.generator(self.ast);
         let is_async = func.r#async(self.ast);
+        self.pending_lexical_new_target = !is_arrow
+            && !self.lexical_new_target_fns.is_empty()
+            && self
+                .lexical_new_target_fns
+                .contains(&func.node_id().into_raw());
         self.compile_callable_body(
             proto_id,
             name_str,
@@ -6793,6 +6848,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         if !is_arrow && let Some(fn_var) = self.pending_derived_ctor.take() {
             self.begin_derived_ctor(fn_var);
+        }
+        if std::mem::take(&mut self.pending_lexical_new_target) {
+            self.declare_lexical_new_target();
         }
         self.capture_derived_ctor_this();
 
@@ -8764,7 +8822,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let m = self.ast.get_utf8(meta.meta(self.ast).name(self.ast));
                 let p = self.ast.get_utf8(meta.property(self.ast).name(self.ast));
                 if m == "new" && p == "target" {
-                    self.cur_mut().emit(Instr::LoadNewTarget { dst });
+                    if self.has_lexical_new_target() {
+                        self.emit_load_lexical_var(dst, "<new.target>");
+                    } else {
+                        self.cur_mut().emit(Instr::LoadNewTarget { dst });
+                    }
                     Ok(())
                 } else if m == "import" && p == "meta" {
                     self.cur_mut().emit(Instr::LoadImportMeta { dst });
@@ -10544,12 +10606,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                 }
             }
+            // An arrow function has no `new.target` of its own, so it passes the value of its
+            // enclosing function after the brands.
+            eval_ctx.new_target_arg = self.has_lexical_new_target();
             let ctx = self.intern_cow(Cow::Owned(eval_ctx.encode()));
+            let extra = eval_ctx.extra_arg_count();
             let save = self.cur().next_reg;
             let callee_reg = self.cur_mut().alloc_reg();
             self.compile_expr_into(callee, callee_reg)?;
             let argc = args.len() as u16;
-            let args_start = self.cur_mut().alloc_regs(argc + brand_vars.len() as u16);
+            let args_start = self.cur_mut().alloc_regs(argc + extra);
             for (i, id) in args.iter().enumerate() {
                 let arg = self.ast.get_node_in_sub_range(id);
                 if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
@@ -10559,11 +10625,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for (i, brand_var) in brand_vars.iter().enumerate() {
                 self.emit_load_lexical_var(args_start + argc + i as u16, brand_var);
             }
+            if eval_ctx.new_target_arg {
+                self.emit_load_lexical_var(args_start + argc + extra - 1, "<new.target>");
+            }
             self.cur_mut().emit(Instr::DirectEval {
                 dst,
                 callee: callee_reg,
                 args_start,
-                argc: argc + brand_vars.len() as u16,
+                argc: argc + extra,
                 ctx,
             });
             self.cur_mut().next_reg = save;
@@ -11177,6 +11246,90 @@ fn runs_before(
         && unsafe { Function::from_node_id_unchecked(node) }.function_type(ast)
             == FunctionType::FunctionDeclaration
         && ast.span(semantic.scope(parent).node).start < pos
+}
+
+/// Finds the functions whose arrow functions use `new.target` or call `eval`, outside nested
+/// non-arrow functions. An arrow function has no `new.target` of its own, so it uses the value
+/// of such a function. The program counts as a function for direct eval code. Class field
+/// initializers and static blocks have no such function: their `new.target` is `undefined`.
+struct LexicalNewTargetFinder<'a, B> {
+    ast: &'a Ast<'a, B>,
+    /// The innermost non-arrow function (`None` in a class body) and the arrow nesting depth
+    /// in it.
+    stack: Vec<(Option<NodeId>, u32)>,
+    found: FxHashSet<NodeId>,
+}
+
+impl<'a, B: Copy> LexicalNewTargetFinder<'a, B> {
+    fn find(ast: &'a Ast<'a, B>) -> FxHashSet<NodeId> {
+        let program = ast.root_program();
+        let mut finder = Self {
+            ast,
+            stack: vec![(Some(program.node_id().into_raw()), 0)],
+            found: FxHashSet::default(),
+        };
+        <Program<B> as VisitWith<'a, Self, B>>::visit_children_with(program, &mut finder);
+        finder.found
+    }
+
+    fn mark(&mut self) {
+        if let Some(&(Some(func), depth)) = self.stack.last()
+            && depth > 0
+        {
+            self.found.insert(func);
+        }
+    }
+
+    fn with_context(&mut self, func: Option<NodeId>, visit: impl FnOnce(&mut Self)) {
+        self.stack.push((func, 0));
+        visit(self);
+        self.stack.pop();
+    }
+}
+
+impl<'a, B: Copy> Visit<'a, B> for LexicalNewTargetFinder<'a, B> {
+    const VISIT_TS_TYPES: bool = false;
+
+    fn ast(&self) -> &Ast<'a, B> {
+        self.ast
+    }
+
+    fn visit_function(&mut self, node: Function<B>) {
+        self.with_context(Some(node.node_id().into_raw()), |this| {
+            <Function<B> as VisitWith<'a, Self, B>>::visit_children_with(node, this);
+        });
+    }
+
+    fn visit_class(&mut self, node: Class<B>) {
+        self.with_context(None, |this| {
+            <Class<B> as VisitWith<'a, Self, B>>::visit_children_with(node, this);
+        });
+    }
+
+    fn visit_arrow_function_expression(&mut self, node: ArrowFunctionExpression<B>) {
+        if let Some(top) = self.stack.last_mut() {
+            top.1 += 1;
+        }
+        <ArrowFunctionExpression<B> as VisitWith<'a, Self, B>>::visit_children_with(node, self);
+        if let Some(top) = self.stack.last_mut() {
+            top.1 -= 1;
+        }
+    }
+
+    fn visit_meta_property(&mut self, node: MetaProperty<B>) {
+        if self.ast.get_utf8(node.meta(self.ast).name(self.ast)) == "new" {
+            self.mark();
+        }
+    }
+
+    fn visit_call_expression(&mut self, node: CallExpression<B>) {
+        if let ExprData::IdentifierReference(ident) = self.ast.expr_data(node.callee(self.ast))
+            && self.ast.get_utf8(ident.name(self.ast)) == "eval"
+        {
+            self.mark();
+        }
+        <CallExpression<B> as VisitWith<'a, Self, B>>::visit_children_with(node, self);
+    }
 }
 
 /// Finds a `super(...)` call in an arrow function of a class constructor, outside nested

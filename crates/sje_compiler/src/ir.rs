@@ -1014,6 +1014,10 @@ pub struct DirectEvalContext {
     /// Whether the call is in a function that is not an arrow function, or in an arrow
     /// function nested in one, so that the eval code can contain `new.target`.
     pub new_target: bool,
+    /// Whether the call site passes the `new.target` value of the call as the last extra
+    /// argument, after the private brands. An arrow function does this with the `new.target`
+    /// of its enclosing function, because its own frame has none.
+    pub new_target_arg: bool,
     /// Whether the function that contains the call has a [[HomeObject]], so that the eval
     /// code can contain a super property (ECMA-262 PerformEval step 6.b). The runtime sets
     /// this, and [`Self::encode`] does not encode it.
@@ -1051,6 +1055,7 @@ impl DirectEvalContext {
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
     const FUNCTION_VAR_ENV: u8 = 4;
     const NEW_TARGET: u8 = 8;
+    const NEW_TARGET_ARG: u8 = 16;
 
     /// Returns the number of private brands that the call site passes after the arguments of
     /// the call.
@@ -1062,11 +1067,19 @@ impl DirectEvalContext {
             .unwrap_or(0)
     }
 
-    /// Returns [`Self::private_brand_count`] of the context encoded as `encoded`, without
+    /// Returns the number of values that the call site passes after the arguments of the
+    /// call: the private brands, then the `new.target` value if [`Self::new_target_arg`].
+    pub fn extra_arg_count(&self) -> u16 {
+        self.private_brand_count() + u16::from(self.new_target_arg)
+    }
+
+    /// Returns [`Self::extra_arg_count`] of the context encoded as `encoded`, without
     /// decoding the names.
-    pub fn encoded_private_brand_count(encoded: &str) -> u16 {
+    pub fn encoded_extra_arg_count(encoded: &str) -> u16 {
         let head = encoded.split(' ').next().unwrap_or("");
-        head.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0)
+        let flags = head.bytes().next().map_or(0, |b| b.wrapping_sub(b'0'));
+        let brands: u16 = head.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0);
+        brands + u16::from(flags & Self::NEW_TARGET_ARG != 0)
     }
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
@@ -1083,6 +1096,9 @@ impl DirectEvalContext {
         }
         if self.function_var_env {
             flags |= Self::FUNCTION_VAR_ENV;
+        }
+        if self.new_target_arg {
+            flags |= Self::NEW_TARGET_ARG;
         }
         let mut out = String::from(char::from(b'0' + flags));
         let brands = self.private_brand_count();
@@ -1130,6 +1146,7 @@ impl DirectEvalContext {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
             new_target: flags & Self::NEW_TARGET != 0,
+            new_target_arg: flags & Self::NEW_TARGET_ARG != 0,
             super_property: false,
             function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
             lexical_names,

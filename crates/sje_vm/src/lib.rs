@@ -6950,6 +6950,27 @@ mod tests {
         let out = run_js("function F() { return eval(\"eval('new.target')\"); }\nnew F() === F;");
         assert_eq!(out, "true");
 
+        let out =
+            run_js("function F() { return (() => new.target)(); }\n[new F() === F, F()].join();");
+        assert_eq!(out, "true,");
+
+        let out = run_js("function F() { return () => () => new.target; }\nnew F()()() === F;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function F() { return (() => eval('new.target'))(); }\nnew F() === F;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function F() { return eval('(() => new.target)()'); }\nnew F() === F;");
+        assert_eq!(out, "true");
+
+        let out = run_js("class C { x = (() => new.target)(); }\nnew C().x;");
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "class A {}\nclass B extends A { constructor() { const f = () => new.target; super(); this.t = f(); } }\nnew B().t === B;",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js(
             "const o = { m() { super.y; return eval('super.x'); } };\nObject.setPrototypeOf(o, { x: 1 }); o.m();",
         );
