@@ -692,8 +692,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     define_to_string_tag(heap, ab_proto, "ArrayBuffer");
     let ab_ctor = heap.alloc_object();
     heap.array_buffer_ctor = Some(ab_ctor);
-    let ab_fn = heap.register_native_fn("ArrayBuffer", 1, ab_ctor_fn);
-    heap.init_builtin_function(ab_ctor, NativeCallSlots::constructor(ab_fn), Some(ab_proto));
+    let ab_slots = new_only_ctor_slots(heap, "ArrayBuffer", 1, ab_ctor_fn);
+    heap.init_builtin_function(ab_ctor, ab_slots, Some(ab_proto));
     install_method(heap, ab_ctor, "isView", 1, ab_is_view);
     define_species_getter(heap, ab_ctor);
     heap.set_global("ArrayBuffer", JsValue::from_obj_id(ab_ctor));
@@ -718,12 +718,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     define_to_string_tag(heap, sab_proto, "SharedArrayBuffer");
     let sab_ctor = heap.alloc_object();
     heap.shared_array_buffer_ctor = Some(sab_ctor);
-    let sab_fn = heap.register_native_fn("SharedArrayBuffer", 1, sab_ctor_fn);
-    heap.init_builtin_function(
-        sab_ctor,
-        NativeCallSlots::constructor(sab_fn),
-        Some(sab_proto),
-    );
+    let sab_slots = new_only_ctor_slots(heap, "SharedArrayBuffer", 1, sab_ctor_fn);
+    heap.init_builtin_function(sab_ctor, sab_slots, Some(sab_proto));
     define_species_getter(heap, sab_ctor);
     heap.set_global("SharedArrayBuffer", JsValue::from_obj_id(sab_ctor));
 
@@ -765,8 +761,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
     );
     define_to_string_tag(heap, dv_proto, "DataView");
     let dv_ctor = heap.alloc_object();
-    let dv_fn = heap.register_native_fn("DataView", 1, dv_ctor_fn);
-    heap.init_builtin_function(dv_ctor, NativeCallSlots::constructor(dv_fn), Some(dv_proto));
+    let dv_slots = new_only_ctor_slots(heap, "DataView", 1, dv_ctor_fn);
+    heap.init_builtin_function(dv_ctor, dv_slots, Some(dv_proto));
     heap.set_global("DataView", JsValue::from_obj_id(dv_ctor));
 
     // --- %TypedArray%.prototype (shared base prototype) ---
@@ -877,40 +873,17 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         TypedArrayKind::BigUint64,
     ];
     let k_bpe = heap.intern("BYTES_PER_ELEMENT");
-    let k_kind = heap.intern(TA_KIND_KEY);
     for kind in kinds {
         let proto = heap.typed_array_proto(kind);
         let bpe = JsValue::from_i32(kind.elem_size() as i32);
         define_hidden_data(heap, proto, PropKey::Str(k_bpe), bpe, false, false);
 
-        let ctor_state = heap.alloc_object();
-        heap.set_object_prop(ctor_state, k_kind, JsValue::from_i32(kind as i32));
-        let ctor = heap.alloc_exotic_object(
-            Some(ta_abstract),
-            ExoticObject::BoundNative {
-                func: ta_ctor_dispatch,
-                state: ctor_state,
-                is_constructor: true,
-            },
-        );
-        define_function_name_and_length(heap, ctor, kind.name(), 3);
-        define_hidden_data(
-            heap,
-            ctor,
-            PropKey::Str(proto_key),
-            JsValue::from_obj_id(proto),
-            false,
-            false,
-        );
+        let ctor = heap.alloc_object();
+        let slots = new_only_ctor_slots(heap, kind.name(), 3, ta_ctor_fn(kind));
+        heap.init_builtin_function(ctor, slots, Some(proto));
+        heap.set_object_prototype(ctor, Some(ta_abstract));
+        heap.typed_array_ctors[kind as usize] = Some(ctor);
         define_hidden_data(heap, ctor, PropKey::Str(k_bpe), bpe, false, false);
-        define_hidden_data(
-            heap,
-            proto,
-            PropKey::Str(k_ctor),
-            JsValue::from_obj_id(ctor),
-            true,
-            true,
-        );
 
         // ES2025 Uint8Array base64/hex methods
         if kind == TypedArrayKind::Uint8 {
@@ -973,9 +946,29 @@ fn install_method(
     heap.install_method(obj, name, arity, func);
 }
 
-/// Internal key on a concrete TypedArray constructor's state object that holds its
-/// [`TypedArrayKind`].
-const TA_KIND_KEY: &str = "__ta_kind__";
+/// Returns the slots of a built-in constructor named `name` that runs `construct`
+/// for `new` and throws a `TypeError` for a call without `new`.
+fn new_only_ctor_slots(
+    heap: &mut Heap,
+    name: &str,
+    arity: u16,
+    construct: crate::heap::NativeFn,
+) -> NativeCallSlots {
+    NativeCallSlots {
+        call: heap.register_native_fn(name, arity, throw_ctor_requires_new),
+        construct: Some(heap.register_native_fn(name, arity, construct)),
+        is_constructor: true,
+    }
+}
+
+fn throw_ctor_requires_new(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Constructor requires 'new'"))
+}
 
 /// Defines a non-enumerable built-in data property.
 fn define_hidden_data(
@@ -2138,18 +2131,42 @@ fn length_of_array_like(
     })
 }
 
-fn ta_ctor_dispatch(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(soid) = state_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid TypedArray constructor"));
+/// Defines one `[[Construct]]` native function per TypedArray kind and
+/// `ta_ctor_fn`, which maps a kind to its function.
+macro_rules! ta_ctor_fns {
+    ($($kind:ident => $name:ident),* $(,)?) => {
+        $(
+            fn $name(
+                heap: &mut Heap,
+                invoker: &mut dyn JsInvoker,
+                _: JsValue,
+                args: &[JsValue],
+            ) -> JsResult<JsValue> {
+                ta_construct(heap, invoker, TypedArrayKind::$kind, args)
+            }
+        )*
+
+        fn ta_ctor_fn(kind: TypedArrayKind) -> crate::heap::NativeFn {
+            match kind {
+                $(TypedArrayKind::$kind => $name,)*
+            }
+        }
     };
-    let k_kind = heap.intern(TA_KIND_KEY);
-    let kind = kind_from_i32(heap.get_object_prop(soid, k_kind).as_i32().unwrap_or(0));
-    ta_construct(heap, invoker, kind, args)
+}
+
+ta_ctor_fns! {
+    Int8 => ta_ctor_int8,
+    Uint8 => ta_ctor_uint8,
+    Uint8Clamped => ta_ctor_uint8_clamped,
+    Int16 => ta_ctor_int16,
+    Uint16 => ta_ctor_uint16,
+    Int32 => ta_ctor_int32,
+    Uint32 => ta_ctor_uint32,
+    Float16 => ta_ctor_float16,
+    Float32 => ta_ctor_float32,
+    Float64 => ta_ctor_float64,
+    BigInt64 => ta_ctor_bigint64,
+    BigUint64 => ta_ctor_biguint64,
 }
 
 /// Runs the intrinsic constructor of `kind` with `args` and the intrinsic
@@ -2318,24 +2335,13 @@ fn ta_abstract_ctor(
 
 /// Returns the element kind of `val` if it is one of the 12 concrete TypedArray
 /// constructors.
-fn concrete_ta_kind(heap: &mut Heap, val: JsValue) -> Option<TypedArrayKind> {
+fn concrete_ta_kind(heap: &Heap, val: JsValue) -> Option<TypedArrayKind> {
     let oid = val.as_obj_id()?;
-    let Some(ExoticObject::BoundNative {
-        state,
-        is_constructor: true,
-        ..
-    }) = heap.get_object(oid).exotic()
-    else {
-        return None;
-    };
-    let state = *state;
-    let k_kind = heap.intern(TA_KIND_KEY);
-    if !heap.has_own_object_prop(state, k_kind) {
-        return None;
-    }
-    heap.get_object_prop(state, k_kind)
-        .as_i32()
-        .map(kind_from_i32)
+    let idx = heap
+        .typed_array_ctors
+        .iter()
+        .position(|&c| c == Some(oid))?;
+    Some(kind_from_i32(idx as i32))
 }
 
 /// Throws a `TypeError` unless `ctor`, the receiver of `%TypedArray%.from` or

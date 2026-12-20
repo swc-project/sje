@@ -4189,6 +4189,32 @@ mod tests {
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
     }
 
+    #[test]
+    fn binary_data_constructors_require_new() {
+        assert_eq!(run_js_err("Uint8Array(1)"), "TypeError");
+
+        assert_eq!(run_js_err("BigInt64Array()"), "TypeError");
+
+        assert_eq!(run_js_err("ArrayBuffer(1)"), "TypeError");
+
+        assert_eq!(run_js_err("SharedArrayBuffer(1)"), "TypeError");
+
+        assert_eq!(run_js_err("DataView(new ArrayBuffer(1))"), "TypeError");
+
+        let out = run_js(
+            "[Float32Array.name, Float32Array.length, Object.getPrototypeOf(Float32Array) === Object.getPrototypeOf(Int8Array), new Float32Array(2).length].join()",
+        );
+        assert_eq!(out, "Float32Array,3,true,2");
+
+        let out = run_js(
+            "function F() {} F.prototype = Object.create(Int16Array.prototype); const a = Reflect.construct(Int16Array, [3], F); [Object.getPrototypeOf(a) === F.prototype, a.length].join()",
+        );
+        assert_eq!(out, "true,3");
+
+        let out = run_js("Int8Array.from.call(Int16Array, [300]).join()");
+        assert_eq!(out, "300");
+    }
+
     /// Runs `expr` with `b` bound to an 8-byte `ArrayBuffer` whose `constructor` has
     /// `species` as its `Symbol.species`.
     fn run_array_buffer_species(species: &str, expr: &str) -> String {
