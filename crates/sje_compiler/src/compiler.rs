@@ -2772,6 +2772,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().next_reg = tmp;
     }
 
+    /// In an arrow function of a constructor that keeps `this` in its `<this>` binding,
+    /// captures that binding as upvalue 0 of the arrow function. Such an arrow function
+    /// can be created before `super()`, and the VM reads the receiver of a super property
+    /// from that upvalue while the `this` that the arrow function captured is uninitialized.
+    fn capture_derived_ctor_this(&mut self) {
+        if self.cur().is_arrow
+            && self
+                .enclosing_derived_ctor()
+                .is_some_and(|b| b.derived_ctor_fn_var.is_some())
+        {
+            debug_assert!(self.cur().upvalues.is_empty());
+            let _ = self.resolve_variable("<this>");
+        }
+    }
+
     /// Returns whether `stmt` is the expression statement `super(...)`.
     fn is_super_call_stmt(&self, stmt: Stmt<B>) -> bool {
         let StmtData::ExpressionStatement(es) = self.ast.stmt_data(stmt) else {
@@ -6435,6 +6450,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !is_arrow && let Some(fn_var) = self.pending_derived_ctor.take() {
             self.begin_derived_ctor(fn_var);
         }
+        self.capture_derived_ctor_this();
 
         self.bind_formal_params(items, rest)?;
 
@@ -6866,6 +6882,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_async = is_async;
+        self.capture_derived_ctor_this();
 
         self.bind_formal_params(items, rest)?;
 

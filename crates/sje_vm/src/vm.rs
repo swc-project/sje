@@ -6144,12 +6144,23 @@ impl Vm {
 
     /// Returns the `this` value of the frame `frame_idx` for a super property reference
     /// (ECMA-262 GetThisBinding), which throws in a derived constructor before `super()`.
-    fn super_receiver(&self, frame_idx: usize) -> JsResult<JsValue> {
+    ///
+    /// An arrow function created in a derived constructor before `super()` captured an
+    /// uninitialized `this`. Its upvalue 0 is the `this` binding of the constructor, which
+    /// `super()` initialized since then (see `Instr::SuperCallFrom`).
+    fn super_receiver(&self, heap: &Heap, frame_idx: usize) -> JsResult<JsValue> {
         let receiver = self.frames[frame_idx].this_val;
-        if receiver.is_empty() {
-            return Err(this_before_super());
+        if !receiver.is_empty() {
+            return Ok(receiver);
         }
-        Ok(receiver)
+        let lexical = self.frames[frame_idx]
+            .closure_id()
+            .map(|fid| heap.get_closure(fid))
+            .filter(|cl| cl.is_arrow)
+            .and_then(|cl| cl.upvalues.first())
+            .map(|&uv| heap.get_upvalue(uv))
+            .filter(|v| !v.is_empty());
+        lexical.ok_or_else(this_before_super)
     }
 
     /// Returns the base of a super property reference in the running function (ECMA-262
@@ -6178,7 +6189,7 @@ impl Vm {
         frame_idx: usize,
         key: JsValue,
     ) -> JsResult<JsValue> {
-        let receiver = self.super_receiver(frame_idx)?;
+        let receiver = self.super_receiver(heap, frame_idx)?;
         // ECMA-262 MakeSuperPropertyReference gets the base before GetValue converts the key.
         let Some(super_target) = self.super_base(heap, frame_idx)? else {
             return Ok(JsValue::UNDEFINED);
@@ -6220,7 +6231,7 @@ impl Vm {
             )));
         }
         let pkey = heap.to_prop_key_invoker(self, key)?;
-        let receiver = self.super_receiver(frame_idx)?;
+        let receiver = self.super_receiver(heap, frame_idx)?;
         let Some((val, strict)) = set else {
             return heap.get_prop_key_with_receiver_invoker(self, base, pkey, receiver);
         };

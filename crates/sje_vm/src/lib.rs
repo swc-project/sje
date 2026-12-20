@@ -2693,6 +2693,16 @@ mod tests {
             "var probe; class A {}\nclass B extends A { field = probe(); constructor() { probe = () => this; super(); } }\nconst b = new B(); b.field === b;",
         );
         assert_eq!(out, "true");
+
+        let out = run_js(
+            "class A { m() { return 1; } }\nclass B extends A { constructor() { const f = () => super.m(); super(); this.x = f(); } }\nnew B().x;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_err_name(
+            "class A { m() {} }\nclass B extends A { constructor() { const f = () => super.m(); f(); super(); } }\nnew B();",
+        );
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]
