@@ -234,7 +234,8 @@ impl Heap {
             }
             if elems.len() == 1 {
                 let first = elems[0];
-                if first.is_nullish() {
+                // A hole joins to the empty string, like `null` and `undefined`.
+                if first.is_nullish() || first.is_empty() {
                     return 0.0;
                 }
                 return self.to_number(first);

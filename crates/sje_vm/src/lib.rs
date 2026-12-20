@@ -6208,6 +6208,9 @@ mod tests {
         );
         assert_eq!(out, "p,true");
 
+        let out = run_js("[Number(Array(1)), Number([,]), Number(Array(2))].join(',');");
+        assert_eq!(out, "0,0,NaN");
+
         let out = run_js(
             "const a = [1, , 3];\n[Object.keys(a), Object.getOwnPropertyNames(a)].join(';');",
         );
