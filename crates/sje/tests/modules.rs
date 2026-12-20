@@ -3,14 +3,60 @@
 use std::{fs, path::Path, process::Command};
 
 fn run_module(dir: &Path, source: &str) -> String {
-    fs::write(dir.join("main.mjs"), source).unwrap();
+    run_entry(dir, "main.mjs", source)
+}
+
+fn run_entry(dir: &Path, filename: &str, source: &str) -> String {
+    fs::write(dir.join(filename), source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_sje"))
         .current_dir(dir)
-        .args(["run", "main.mjs"])
+        .args(["run", filename])
         .output()
         .unwrap();
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn typescript() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("typescript");
+    fs::create_dir_all(&dir).unwrap();
+    let out = run_entry(&dir, "main.ts", "console.log(this === undefined)");
+    assert_eq!(out, "true\n");
+
+    let out = run_entry(
+        &dir,
+        "main.mts",
+        "import type { Id } from './absent.ts'; console.log(42 as Id)",
+    );
+    assert_eq!(out, "42\n");
+
+    fs::write(
+        dir.join("math.ts"),
+        "export const twice = (x: number) => x * 2",
+    )
+    .unwrap();
+    let out = run_entry(
+        &dir,
+        "main.mts",
+        "import { twice } from './math.ts'; console.log(twice(21))",
+    );
+    assert_eq!(out, "42\n");
+
+    fs::write(
+        dir.join("options.mts"),
+        "export default { port: 3000 } satisfies { port: number }",
+    )
+    .unwrap();
+    let out = run_module(
+        &dir,
+        "import options from './options.mts'; console.log(options.port)",
+    );
+    assert_eq!(out, "3000\n");
+
+    let source = "const x: number = 1";
+    assert!(sje_compiler::compile_module_source(source, "main.js").is_err());
+    assert!(sje_compiler::compile_module_source("const x: = 1", "main.ts").is_err());
 }
 
 #[test]
@@ -98,6 +144,8 @@ fn module_artifacts() {
     reject(&["compile", "main.mjs", "-o", "out.sjec"]);
     reject(&["build", "--module", "input.js", "-o", "out"]);
     reject(&["build", "main.mjs", "-o", "out"]);
+    reject(&["compile", "main.ts"]);
+    reject(&["build", "main.mts"]);
 
     assert!(
         run(&["compile", "input.js", "-o", "script.sjec"])

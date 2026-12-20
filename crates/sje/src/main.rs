@@ -46,6 +46,13 @@ enum EngineMode {
     Jit,
 }
 
+fn module_path(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("mjs" | "ts" | "mts")
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -173,10 +180,7 @@ fn main() -> ExitCode {
             }
         },
         Some("compile" | "build")
-            if is_module
-                || positional.get(1).is_some_and(|path| {
-                    Path::new(path).extension().is_some_and(|ext| ext == "mjs")
-                }) =>
+            if is_module || positional.get(1).is_some_and(|path| module_path(path)) =>
         {
             eprintln!("error: module input requires `sje run`. Compilation only supports scripts.");
             ExitCode::FAILURE
@@ -454,7 +458,7 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
             return ExitCode::FAILURE;
         }
     };
-    let is_module = force_module || ext == Some("mjs");
+    let is_module = force_module || module_path(path);
     run_source(&source, path, engine_mode, profile, false, is_module)
 }
 
@@ -562,7 +566,9 @@ fn print_usage() {
     println!("sje {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage:");
-    println!("  sje run <file.js|file.mjs|file.sjec> [--module] [--engine=vm|jit] [--profile]");
+    println!(
+        "  sje run <file.js|file.mjs|file.ts|file.mts|file.sjec> [--module] [--engine=vm|jit] [--profile]"
+    );
     println!("  sje eval <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje -e <code> [--module] [--engine=vm|jit] [--profile]");
     println!("  sje compile <file.js> -o <out.sjec> [--profile]");

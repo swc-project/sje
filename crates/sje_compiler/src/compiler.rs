@@ -158,6 +158,8 @@ fn compile_eval(
 /// Parses, semantically checks, compiles, and optimizes an ECMAScript module
 /// (supporting `import`/`export`, live bindings, `import.meta`, dynamic `import()`,
 /// JSON import attributes, and top-level `await`) into a [`CompiledModule`].
+/// For `.ts` and `.mts` modules, SWC Next lowers TypeScript before bytecode
+/// generation. This does not check types.
 pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
     compile_with_source_type(source, filename, SourceType::Module, None, &[])
 }
@@ -372,35 +374,59 @@ fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
     (f.take().unwrap())(&alloc)
 }
 
+fn check_diagnostics(diagnostics: &[Diagnostic]) -> Result<(), CompileError> {
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    let messages: Vec<_> = diagnostics.iter().map(|d| d.message.to_string()).collect();
+    Err(CompileError {
+        message: format!("SyntaxError: {}", messages.join("; ")),
+    })
+}
+
 fn compile_with_source_type(
     source: &str,
-    _filename: &str,
+    filename: &str,
     source_type: SourceType,
     eval_ctx: Option<&DirectEvalContext>,
     unpaired: &[(usize, u16)],
 ) -> Result<CompiledModule, CompileError> {
     let mut module = with_parser_allocator(|allocator| {
+        let is_module = source_type == SourceType::Module;
+        let typescript = is_module && (filename.ends_with(".ts") || filename.ends_with(".mts"));
         let options = Options {
             source_type,
-            lang: Lang::Js,
+            lang: if typescript { Lang::Ts } else { Lang::Js },
             preserve_parens: false,
             comments: CommentMode::None,
             decode_jsx_html_entities: false,
         };
 
-        let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
-        if !parsed.diagnostics.is_empty() {
-            let msgs: Vec<String> = parsed
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
-            return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
-            });
-        }
+        let mut parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
+        check_diagnostics(&parsed.diagnostics)?;
+        if typescript {
+            use swc_next_ecma_transformer::{
+                Transformer, TransformerOptions, normalize::Normalizer,
+            };
 
-        let is_module = source_type == SourceType::Module;
+            Normalizer::normalize_runtime(&mut parsed.ast);
+            let analyzed = swc_next_ecma_semantic::analyze(
+                &mut parsed.ast,
+                AnalyzeOptions {
+                    check_syntax: SyntaxChecks::all(),
+                },
+            );
+            check_diagnostics(&analyzed.diagnostics)?;
+            let transformed = Transformer::transform(
+                analyzed.semantic,
+                TransformerOptions {
+                    filename: Some(filename.to_owned()),
+                    typescript: Some(Default::default()),
+                    ..Default::default()
+                },
+            );
+            check_diagnostics(&transformed.diagnostics)?;
+        }
 
         // Fast path for clean non-strict JS scripts: flat O(node_count) NodeKind
         // prefilter followed by single-pass compilation with inline early-error,
@@ -431,16 +457,7 @@ fn compile_with_source_type(
                 check_syntax: SyntaxChecks::all(),
             },
         );
-        if !sem_ret.diagnostics.is_empty() {
-            let msgs: Vec<String> = sem_ret
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
-            return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
-            });
-        }
+        check_diagnostics(&sem_ret.diagnostics)?;
 
         let semantic = sem_ret.semantic.semantic();
         // SAFETY: Only handles that `semantic` recorded for this same AST are read through
