@@ -5268,10 +5268,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 let save = self.cur().next_reg;
                 let cur = self.cur();
-                let direct_return = cur.finally_stack.is_empty()
-                    && cur.using_scopes.is_empty()
-                    && cur.return_unwind_stack.is_empty()
-                    && !cur.loops.iter().any(|l| l.iter_close.is_some())
+                let direct_return = cur.cold().is_none_or(|c| {
+                    c.finally_stack.is_empty()
+                        && c.using_scopes.is_empty()
+                        && c.return_unwind_stack.is_empty()
+                }) && !cur.loops.iter().any(|l| l.iter_close.is_some())
                     && !(cur.is_async && cur.is_generator);
                 if direct_return && let Some(arg) = ret.argument(self.ast) {
                     let val = self.compile_operand(arg)?;
@@ -9702,7 +9703,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let name = self.ast.get_utf8(ident.name(self.ast));
         if self.with_applies(name)
             || self.needs_tdz_check(node)
-            || (!self.param_tdz_refs.is_empty() && self.param_tdz_refs.contains(&node))
+            || self
+                .cold
+                .as_deref()
+                .is_some_and(|c| !c.param_tdz_refs.is_empty() && c.param_tdz_refs.contains(&node))
         {
             return None;
         }
@@ -9731,7 +9735,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let name = self.ast.get_utf8(ident.name(self.ast));
                     if self.with_applies(name)
                         || self.needs_tdz_check(node)
-                        || (!self.param_tdz_refs.is_empty() && self.param_tdz_refs.contains(&node))
+                        || self.cold.as_deref().is_some_and(|c| {
+                            !c.param_tdz_refs.is_empty() && c.param_tdz_refs.contains(&node)
+                        })
                     {
                         return None;
                     }
@@ -9766,14 +9772,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return match self.enclosing_derived_ctor() {
                         None => true,
                         Some(ctor) if !self.cur().is_arrow => ctor.this_initialized,
-                        Some(ctor) => ctor.derived_ctor_fn_var.is_none(),
+                        Some(ctor) => ctor.derived_ctor_fn_var().is_none(),
                     };
                 }
                 ExprData::IdentifierReference(ident) => {
                     let name = self.ast.get_utf8(ident.name(self.ast));
                     return !self.needs_tdz_check(ident.node_id().into_raw())
                         && !self.with_applies(name)
-                        && !self.imported_bindings.contains_key(name);
+                        && !self.has_imported_binding(name);
                 }
                 ExprData::UnaryExpression(un) => {
                     return matches!(
