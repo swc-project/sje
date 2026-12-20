@@ -4449,6 +4449,16 @@ mod tests {
             run_js("new Uint8Array([2, 1]).sort(undefined).join()"),
             "1,2"
         );
+
+        let out = run_js(
+            "let n = 0; const r = new Uint8Array([1, 2]).sort(() => ({ valueOf() { n++; return 1; } })); [r.join(), n].join('|')",
+        );
+        assert_eq!(out, "2,1|1");
+
+        let out = run_error_name(
+            "new Uint8Array([1, 2]).sort(() => ({ valueOf() { throw new RangeError(); } }))",
+        );
+        assert_eq!(out, "RangeError");
     }
 
     /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3]` whose `constructor` has

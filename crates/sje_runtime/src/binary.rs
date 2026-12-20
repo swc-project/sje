@@ -3058,9 +3058,11 @@ fn ta_sort_elems(
         for i in 1..elems.len() {
             let mut j = i;
             while j > 0 {
-                match inv.invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]]) {
-                    Ok(res) => {
-                        let d = h.to_number(res);
+                match inv
+                    .invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])
+                    .and_then(|res| h.to_number_checked(inv, res))
+                {
+                    Ok(d) => {
                         if d > 0.0 {
                             elems.swap(j - 1, j);
                             j -= 1;
