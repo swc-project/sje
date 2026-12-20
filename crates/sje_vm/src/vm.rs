@@ -1359,6 +1359,29 @@ impl Vm {
         Ok(ns)
     }
 
+    /// Loads the module that `spec` names for a source phase import, and returns the error of
+    /// the import. JavaScript and JSON modules have no source object (ECMA-262 GetModuleSource of
+    /// a Source Text Module Record), so the import fails with a `SyntaxError` when the module
+    /// loads. The module is not linked or evaluated.
+    fn load_module_source(&mut self, spec: &str) -> JsError {
+        let key = match self.resolve_module_key(spec, self.current_module_key()) {
+            Ok(key) => key,
+            Err(err) => return err,
+        };
+        if !self.module_cache.contains_key(&key) {
+            let source = match self.virtual_modules.get(&key) {
+                Some(source) => Ok(source),
+                None => self.module_loader.load(&key),
+            };
+            if let Err(err) = source {
+                return err;
+            }
+        }
+        JsError::syntax_error(format!(
+            "The module '{spec}' has no source representation for a source phase import"
+        ))
+    }
+
     fn call_module_proto(
         &mut self,
         heap: &mut Heap,
@@ -5628,6 +5651,21 @@ impl Vm {
                         heap.reject_promise(pid, ev);
                     }
                 }
+                Ok(None)
+            }
+            Instr::DynamicImportSource { dst, spec, .. } => {
+                let spec_val = self.regs[base + spec as usize];
+                let spec_res = heap
+                    .to_string_checked(self, spec_val)
+                    .map(|spec_sid| heap.get_str(spec_sid).to_owned());
+                let pid = heap.alloc_promise();
+                self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                let err = match spec_res {
+                    Ok(spec_str) => self.load_module_source(&spec_str),
+                    Err(e) => e,
+                };
+                let ev = error_to_js_value(heap, err);
+                heap.reject_promise(pid, ev);
                 Ok(None)
             }
             Instr::LoadImportMeta { dst } => {

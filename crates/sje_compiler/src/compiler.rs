@@ -8001,8 +8001,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst: opts });
                 }
-                self.cur_mut()
-                    .emit(Instr::DynamicImport { dst, spec, opts });
+                let instr = if ie.phase(self.ast) == Some(ImportPhase::Source) {
+                    Instr::DynamicImportSource { dst, spec, opts }
+                } else {
+                    Instr::DynamicImport { dst, spec, opts }
+                };
+                self.cur_mut().emit(instr);
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
