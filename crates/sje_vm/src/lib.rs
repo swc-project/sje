@@ -3771,6 +3771,33 @@ mod tests {
     }
 
     #[test]
+    fn json_numbers() {
+        let result = run_js_err_name("JSON.parse('01')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js_err_name("JSON.parse('[-01]')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js_err_name("JSON.parse('1.')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js_err_name("JSON.parse('-.5')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js_err_name("JSON.parse('1.e2')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js_err_name("JSON.parse('1e+')");
+        assert_eq!(result, "SyntaxError");
+
+        let result = run_js("JSON.parse('-0.1e+2')");
+        assert_eq!(result, "-10");
+
+        let result = run_js("Object.is(JSON.parse('-0'), -0)");
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn complete_es2025_and_es2026_builtins() {
         let out = run_js(
             "const d = new Date('2026-12-18T03:04:05.678Z'); [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(), d.toISOString(), Date.UTC(2026, 0, 1)].join('|');",
