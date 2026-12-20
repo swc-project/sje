@@ -3679,6 +3679,27 @@ mod tests {
     }
 
     #[test]
+    fn typed_array_callbacks() {
+        let result = run_js_err_name("new Uint8Array(0).map(1)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("new Float32Array().every()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("new Int16Array().reduce(null, 0)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("new Uint8Array([1]).reduceRight(0)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("new Uint8Array().findLastIndex({})");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js("new Uint8Array().map(x => x).length");
+        assert_eq!(result, "0");
+    }
+
+    #[test]
     fn typed_array_intrinsic() {
         let out = run_typed_array_intrinsic(
             "[TA.name, TA.length, TAP.constructor === TA, Object.getPrototypeOf(Uint8Array.prototype) === TAP, TAP[Symbol.iterator] === TAP.values].join(',')",

@@ -2854,9 +2854,17 @@ fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
     Ok(JsValue::from_obj_id(dst))
 }
 
+fn ta_callback(heap: &Heap, args: &[JsValue]) -> JsResult<JsValue> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !heap.is_callable_val(callback) {
+        return Err(JsError::type_error("TypedArray callback must be callable"));
+    }
+    Ok(callback)
+}
+
 fn ta_map(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (oid, kind, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
     let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
@@ -2881,7 +2889,7 @@ fn ta_filter(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, kind, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let root_mark = h.temp_roots_mark();
     let kept_res = (|| -> JsResult<Vec<JsValue>> {
@@ -2919,7 +2927,7 @@ fn ta_for_each(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..len {
         let v = h.typed_array_get_elem(oid, i);
@@ -2935,7 +2943,7 @@ fn ta_reduce(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let (mut acc, start) = if a.len() >= 2 {
         (a[1], 0)
     } else {
@@ -2965,7 +2973,7 @@ fn ta_reduce_right(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let (mut acc, mut idx) = if a.len() >= 2 {
         (a[1], len)
     } else {
@@ -2991,7 +2999,7 @@ fn ta_reduce_right(
 
 fn ta_every(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..len {
         let v = h.typed_array_get_elem(oid, i);
@@ -3005,7 +3013,7 @@ fn ta_every(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) ->
 
 fn ta_some(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..len {
         let v = h.typed_array_get_elem(oid, i);
@@ -3019,7 +3027,7 @@ fn ta_some(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
 
 fn ta_find(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..len {
         let v = h.typed_array_get_elem(oid, i);
@@ -3038,7 +3046,7 @@ fn ta_find_index(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..len {
         let v = h.typed_array_get_elem(oid, i);
@@ -3057,7 +3065,7 @@ fn ta_find_last(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..len).rev() {
         let v = h.typed_array_get_elem(oid, i);
@@ -3076,7 +3084,7 @@ fn ta_find_last_index(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
-    let cb = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = ta_callback(h, a)?;
     let this_arg = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..len).rev() {
         let v = h.typed_array_get_elem(oid, i);
