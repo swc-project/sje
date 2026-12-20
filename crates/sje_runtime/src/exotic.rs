@@ -3,7 +3,6 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use rustc_hash::FxHashMap;
 use sje_value::{FuncId, JsValue, MapId, ObjId, SetId, StrId};
 use smallvec::SmallVec;
 
@@ -407,6 +406,9 @@ pub enum ExoticObject {
     WeakRef(Box<crate::weak::WeakRefState>),
     /// ECMAScript `FinalizationRegistry` cleanup registry.
     FinalizationRegistry(Box<crate::weak::FinalizationRegistryState>),
+    /// `[[DisposableState]]` and `[[DisposeCapability]]` of a `DisposableStack`, or
+    /// `[[AsyncDisposableState]]` and `[[DisposeCapability]]` of an `AsyncDisposableStack`.
+    DisposableStack(Box<crate::disposable::DisposableStackState>),
     /// ECMAScript `ArrayBuffer` or `SharedArrayBuffer`.
     ArrayBuffer(Box<crate::binary::ArrayBufferState>),
     /// ECMAScript `DataView`.
@@ -415,8 +417,8 @@ pub enum ExoticObject {
     TypedArray(Box<crate::binary::TypedArrayState>),
     /// ECMAScript `Date` storing UTC epoch milliseconds (`f64::NAN` for Invalid Date).
     Date(f64),
-    /// ECMAScript Module Namespace exotic object with live re-export forwarding.
-    ModuleNamespace(Box<ModuleNamespaceState>),
+    /// ECMAScript module namespace exotic object.
+    ModuleNamespace(Box<crate::module_namespace::ModuleNamespaceState>),
     /// A `Temporal` object (`Temporal.Duration`, `Temporal.PlainDate`, and so on).
     Temporal(Box<crate::temporal::Temporal>),
     /// A `Boolean`, `Number`, `String`, `Symbol`, or `BigInt` wrapper object. The value is
@@ -424,17 +426,6 @@ pub enum ExoticObject {
     /// `[[SymbolData]]`, or `[[BigIntData]]` internal slot. A `String` wrapper is also a
     /// String exotic object (ECMA-262 10.4.3) with read-only own index properties.
     PrimitiveWrapper(JsValue),
-}
-
-/// Forwarding state for an ES Module Namespace exotic object.
-#[derive(Clone, Debug, Default)]
-pub struct ModuleNamespaceState {
-    /// Explicit named re-exports: `exported_name -> (source_namespace, source_name)`.
-    pub forwards: FxHashMap<StrId, (ObjId, StrId)>,
-    /// Insertion-ordered keys in `forwards` for deterministic key enumeration.
-    pub forward_order: Vec<StrId>,
-    /// Source module namespaces registered via `export * from ...`.
-    pub star_sources: Vec<ObjId>,
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

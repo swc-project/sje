@@ -387,6 +387,7 @@ define_runtime_symbols!(
     sje_rt_call_method_1,
     sje_rt_call_known,
     sje_rt_call_spread,
+    sje_rt_construct_spread,
     sje_rt_construct,
     sje_rt_construct_1,
     sje_rt_construct_2,
@@ -394,6 +395,7 @@ define_runtime_symbols!(
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
     sje_rt_coerce_this,
+    sje_rt_declare_globals,
 );
 
 #[inline(always)]
@@ -879,22 +881,22 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         let key = vm.prepared().str_ids()[idx];
-        match heap.get_global(key) {
-            Some(val) => {
-                vm.global_cache_mut()[idx] = GlobalCacheEntry {
-                    version: ver,
-                    value: val,
-                };
-                val.raw_bits()
-            }
-            None => {
-                (*ctx).last_error = Some(JsError::reference_error(format!(
-                    "{} is not defined",
-                    heap.get_str(key)
-                )));
-                EXCEPTION_SENTINEL
-            }
+        if let Some(val) = heap.global_binding_cacheable(key) {
+            vm.global_cache_mut()[idx] = GlobalCacheEntry {
+                version: ver,
+                value: val,
+            };
+            return val.raw_bits();
         }
+        // Reading an accessor property of the global object can run JavaScript code.
+        let res = heap.get_global_binding(vm, key);
+        (*ctx).refresh_views();
+        let res = res.and_then(|val| {
+            val.ok_or_else(|| {
+                JsError::reference_error(format!("{} is not defined", heap.get_str(key)))
+            })
+        });
+        (*ctx).finish(res)
     }
 }
 
@@ -927,11 +929,48 @@ unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> 
     }
 }
 
+/// Runs `Instr::DeclareGlobals` for the declarations in module string `decls_idx`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) {
+unsafe extern "C" fn sje_rt_declare_globals(ctx: *mut AotContext, decls_idx: u32) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let res = (*ctx)
+            .vm()
+            .declare_globals(heap, decls_idx)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_set_global(
+    ctx: *mut AotContext,
+    name_idx: u32,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
-        (*ctx).heap().set_global_by_id(key, v(val));
+        let heap = (*ctx).heap();
+        if heap.try_set_global_binding_fast(key, v(val)) {
+            return JsValue::UNDEFINED.raw_bits();
+        }
+        set_global_slow(ctx, key, val, strict != 0)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64, strict: bool) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        // Assigning to an accessor property of the global object can run JavaScript code.
+        let res = heap
+            .set_global_binding(vm, key, v(val), strict)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
@@ -1402,10 +1441,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
                 .map(JsValue::from_str_id)
                 .collect()
         } else if let Some(aid) = target.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
-            (0..len)
-                .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                .collect()
+            heap.array_enumerable_index_keys(aid)
         } else {
             heap.extra_props_enumerable_keys(target)
                 .unwrap_or_default()
@@ -1519,6 +1555,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             length_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this,
             is_arrow,
@@ -2538,6 +2575,25 @@ unsafe extern "C" fn sje_rt_call_spread(
             None => Vec::new(),
         };
         let res = vm.invoke(heap, v(callee), v(this_val), &args);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct_spread(
+    ctx: *mut AotContext,
+    callee: u64,
+    args_arr: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let args = match v(args_arr).as_arr_id() {
+            Some(aid) => heap.get_array(aid).elements.clone(),
+            None => Vec::new(),
+        };
+        let res = vm.construct_value(heap, v(callee), &args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

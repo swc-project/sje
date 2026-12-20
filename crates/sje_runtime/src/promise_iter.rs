@@ -28,6 +28,7 @@ mod chunking;
 mod from_async;
 pub(crate) use from_async::array_from_async;
 mod promise;
+pub(crate) use promise::alloc_closure;
 pub use promise::invoke_promise_resolver;
 mod concat;
 mod includes;
@@ -1215,6 +1216,8 @@ impl Heap {
         // or overridden Iterator.prototype.next.
         if let Some(aid) = iterable.as_arr_id()
             && self.array_iterates_by_default(aid)
+            // A hole reads through the prototype chain below.
+            && !self.get_array(aid).elements.iter().any(|v| v.is_empty())
         {
             return Ok(self.get_array(aid).elements.clone());
         }
@@ -1382,6 +1385,10 @@ impl Heap {
                 }
                 idx += 1;
             }
+            if found.is_none() {
+                // An exhausted iterator stays done when the collection grows later.
+                idx = usize::MAX;
+            }
             found
         };
         if let Some(ExoticObject::MapIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
@@ -1421,6 +1428,10 @@ impl Heap {
                     break;
                 }
                 idx += 1;
+            }
+            if found.is_none() {
+                // An exhausted iterator stays done when the collection grows later.
+                idx = usize::MAX;
             }
             found
         };
@@ -1794,6 +1805,11 @@ fn string_iterator(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String.prototype[Symbol.iterator] called on null or undefined",
+        ));
+    }
     let sid = heap.to_string_checked(invoker, this_val)?;
     let it = heap.alloc_string_iterator(sid);
     Ok(JsValue::from_obj_id(it))

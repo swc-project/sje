@@ -137,12 +137,16 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::ToPropKey { .. }
             | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
+            // A global binding can be an accessor property of the global object.
+            | Instr::GetGlobal { .. }
+            | Instr::SetGlobal { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
             | Instr::DirectEval { .. }
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
+            | Instr::ConstructSpread { .. }
     )
 }
 
@@ -438,6 +442,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
                 return false;
             }
             Instr::GetGlobalOrUndef { .. }
+            | Instr::DeleteGlobal { .. }
             | Instr::ReboxLocalCell { .. }
             | Instr::LoadEmpty { .. }
             | Instr::CheckTdz { .. }
@@ -478,6 +483,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }
@@ -580,6 +586,7 @@ fn is_loop_call_instr(instr: Instr) -> bool {
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
+            | Instr::ConstructSpread { .. }
             | Instr::NewObject { .. }
             | Instr::NewArray { .. }
             | Instr::ArrayPush { .. }
@@ -1865,7 +1872,8 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::DirectEval { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallSpread { dst, .. }
-        | Instr::Construct { dst, .. } => set(state, dst, KnownVal::Any),
+        | Instr::Construct { dst, .. }
+        | Instr::ConstructSpread { dst, .. } => set(state, dst, KnownVal::Any),
         // A primitive key stays unchanged; an object key becomes a primitive.
         Instr::ToElemKey { key, .. } => {
             if !get(state, key).is_non_object_prim() {
@@ -2365,15 +2373,17 @@ enum Helper {
     CallKnown,
     CallSpread,
     Construct,
+    ConstructSpread,
     Construct1,
     Construct2,
     Throw,
     GcSafepoint,
     DirectEval,
     CoerceThis,
+    DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 70;
+const HELPER_COUNT: usize = 72;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2520,7 +2530,8 @@ impl HelperTable {
             Helper::InstanceOf => ("sje_rt_instanceof", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetGlobal => ("sje_rt_get_global", &[ptr_ty, i32t], Some(i64t)),
             Helper::CoerceThis => ("sje_rt_coerce_this", &[ptr_ty, i64t], Some(i64t)),
-            Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t], None),
+            Helper::DeclareGlobals => ("sje_rt_declare_globals", &[ptr_ty, i32t], Some(i64t)),
+            Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t, i32t], Some(i64t)),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
             Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::NewObjectLit2 => (
@@ -2609,6 +2620,9 @@ impl HelperTable {
                 &[ptr_ty, i64t, i64t, i64t],
                 Some(i64t),
             ),
+            Helper::ConstructSpread => {
+                ("sje_rt_construct_spread", &[ptr_ty, i64t, i64t], Some(i64t))
+            }
             Helper::Construct => (
                 "sje_rt_construct",
                 &[ptr_ty, i64t, ptr_ty, i32t],
@@ -2941,7 +2955,7 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
         let caller_has_loop = first_backedge_target != usize::MAX;
 
         // Track the contiguous hoisted declaration prologue at the start of
-        // `functions[0]`: optional `LoadUndef` at PC 0 followed by
+        // `functions[0]`: optional `LoadUndef` at PC 0 and `DeclareGlobals` followed by
         // `(MakeClosure { dst, proto_id }, SetGlobal { name, src: dst })` pairs.
         let mut in_hoisted_prologue = caller_id == 0;
         let mut expect_hoisted_set_global_pc = usize::MAX;
@@ -2952,7 +2966,9 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
                     expect_hoisted_set_global_pc = usize::MAX;
                     continue;
                 }
-                if pc == 0 && matches!(instr, Instr::LoadUndef { .. }) {
+                if pc == 0 && matches!(instr, Instr::LoadUndef { .. })
+                    || matches!(instr, Instr::DeclareGlobals { .. })
+                {
                     continue;
                 }
             }
@@ -7249,6 +7265,8 @@ fn lower_function(
             Instr::GetGlobal { dst, name } => {
                 let h = refs.helper(b.func, Helper::GetGlobal)?;
                 let name_v = b.ins().iconst(types::I32, name as i64);
+                // Reading an accessor property of the global object runs its getter.
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, name_v]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -7258,7 +7276,19 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::SetGlobal)?;
                 let name_v = b.ins().iconst(types::I32, name as i64);
                 let val = b.use_var(vars[src as usize]);
-                b.ins().call(h, &[ctx_val, name_v, val]);
+                let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
+                // Assigning to an accessor property of the global object runs its setter.
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, name_v, val, strict]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+            }
+            Instr::DeclareGlobals { decls } => {
+                let h = refs.helper(b.func, Helper::DeclareGlobals)?;
+                let decls_v = b.ins().iconst(types::I32, decls as i64);
+                let call = b.ins().call(h, &[ctx_val, decls_v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::Add { dst, lhs, rhs } => {
                 let h = refs.helper(b.func, Helper::Add)?;
@@ -8681,6 +8711,20 @@ fn lower_function(
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
+            Instr::ConstructSpread {
+                dst,
+                callee,
+                args_arr,
+            } => {
+                let h = refs.helper(b.func, Helper::ConstructSpread)?;
+                let c = b.use_var(vars[callee as usize]);
+                let a = b.use_var(vars[args_arr as usize]);
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, c, a]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
             Instr::Construct {
                 dst,
                 callee,
@@ -8779,6 +8823,7 @@ fn lower_function(
             Instr::GetLocalCell { .. }
             | Instr::SetLocalCell { .. }
             | Instr::GetGlobalOrUndef { .. }
+            | Instr::DeleteGlobal { .. }
             | Instr::ReboxLocalCell { .. }
             | Instr::LoadEmpty { .. }
             | Instr::CheckTdz { .. }
@@ -8819,6 +8864,7 @@ fn lower_function(
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }
@@ -9343,7 +9389,12 @@ fn emit_get_elem_inline(
     let val = b
         .ins()
         .load(types::I64, MachMemFlags::trusted(), elem_addr, 0);
-    b.ins().jump(merge_blk, &[val.into()]);
+    // A hole has no own property, so the helper reads it through the prototype chain.
+    let is_hole = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, val, JsValue::EMPTY.raw_bits() as i64);
+    b.ins()
+        .brif(is_hole, slow_blk, &[], merge_blk, &[val.into()]);
 
     b.switch_to_block(slow_blk);
     roots.spill(b);

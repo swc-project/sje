@@ -5,11 +5,14 @@ mod array_proto;
 pub mod binary;
 pub mod builtins;
 pub mod builtins_ext;
+pub mod disposable;
 pub mod error;
 pub mod exotic;
+pub mod global_env;
 pub mod heap;
 pub mod json;
 mod limits;
+mod module_namespace;
 pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
@@ -18,6 +21,7 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod string_proto;
 pub mod temporal;
 pub mod weak;
 pub mod wrapper;
@@ -27,9 +31,10 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 pub use error::{JsError, JsResult};
 pub use exotic::{
     AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
-    ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
+    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
+    PromiseState, PromiseStatus,
 };
+pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
     JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
@@ -37,6 +42,7 @@ pub use heap::{
     PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
+pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
@@ -293,6 +299,7 @@ mod tests {
             length_slot: FnNameSlot::Builtin,
             arity: 0,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this: None,
             is_arrow: false,
@@ -1090,8 +1097,7 @@ mod tests {
         assert_eq!(heap.get_str(obj_res), "item99");
 
         heap.globals_version = u64::MAX;
-        let gk = heap.intern("wrap_test");
-        heap.set_global_by_id(gk, JsValue::from_i32(1));
+        heap.set_global("wrap_test", JsValue::from_i32(1));
         assert_eq!(heap.globals_version, 1);
     }
 

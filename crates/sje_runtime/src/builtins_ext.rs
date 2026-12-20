@@ -16,8 +16,8 @@ use crate::{
     array_proto,
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
-    exotic::{BoundFunctionState, ExoticObject},
-    heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey},
+    exotic::{BoundFunctionState, ExoticObject, IteratorRecord},
+    heap::{Heap, JsInvoker, JsSet, NativeCallSlots, NativeFn, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
     ops::PrimitiveHint,
 };
@@ -169,8 +169,18 @@ pub(crate) fn make_date_ms(
     time_clip(day_ms)
 }
 
-/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the formats
+/// of `Date.prototype.toString` and `Date.prototype.toUTCString`.
 fn parse_date_string(s: &str) -> f64 {
+    let iso = parse_iso_date_string(s);
+    if !iso.is_nan() {
+        return iso;
+    }
+    parse_display_date_string(s).unwrap_or(f64::NAN)
+}
+
+/// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
+fn parse_iso_date_string(s: &str) -> f64 {
     let s = s.trim();
     if s.is_empty() {
         return f64::NAN;
@@ -196,6 +206,10 @@ fn parse_date_string(s: &str) -> f64 {
     let Ok(year_abs) = dparts[0].parse::<i64>() else {
         return f64::NAN;
     };
+    if sign < 0 && year_abs == 0 {
+        // `-000000` is not a valid expanded year.
+        return f64::NAN;
+    }
     let year = sign * year_abs;
     let month: i64 = if dparts.len() >= 2 {
         match dparts[1].parse::<i64>() {
@@ -306,18 +320,163 @@ fn format_iso(ms: f64) -> JsResult<String> {
     ))
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Formats a year as `DateString` and `toUTCString` do: a `-` sign for
+/// negative years and at least four digits.
+fn format_display_year(y: i64) -> String {
+    let sign = if y < 0 { "-" } else { "" };
+    format!("{sign}{:04}", y.unsigned_abs())
+}
+
+/// `DateString(tv)` (ECMA-262 §21.4.4.41.2) of a local time value: `Www Mmm DD YYYY`.
+fn format_date_part(local: f64) -> Option<String> {
+    let (y, m, d, wd, ..) = decompose_ms(local)?;
+    Some(format!(
+        "{} {} {d:02} {}",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
+    ))
+}
+
+/// `TimeString(tv)` followed by `TimeZoneString(tv)` (ECMA-262 §21.4.4.41.1, §21.4.4.41.3):
+/// `HH:mm:ss GMT±HHmm`.
+fn format_time_part(ms: f64, local: f64) -> Option<String> {
+    let (.., hh, mm, ss, _) = decompose_ms(local)?;
+    let offset_min = ((local - ms) / 60_000.0) as i64;
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let offset_min = offset_min.unsigned_abs();
+    Some(format!(
+        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02}",
+        offset_min / 60,
+        offset_min % 60
+    ))
+}
+
+/// Which parts of a time value `format_display_string` includes.
+#[derive(Clone, Copy)]
+enum DisplayParts {
+    DateAndTime,
+    Date,
+    Time,
+}
+
+/// `ToDateString(tv)` (ECMA-262 §21.4.4.41.4) and the date or time part of it.
+fn format_display_string(ms: f64, parts: DisplayParts) -> String {
+    let local = local_time(ms);
+    let formatted = match parts {
+        DisplayParts::DateAndTime => format_date_part(local)
+            .zip(format_time_part(ms, local))
+            .map(|(date, time)| format!("{date} {time}")),
+        DisplayParts::Date => format_date_part(local),
+        DisplayParts::Time => format_time_part(ms, local),
+    };
+    formatted.unwrap_or_else(|| "Invalid Date".to_owned())
+}
+
 fn format_utc_string(ms: f64) -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let Some((y, m, d, wd, hh, mm, ss, _)) = decompose_ms(ms) else {
         return "Invalid Date".to_owned();
     };
     format!(
-        "{}, {d:02} {} {y:04} {hh:02}:{mm:02}:{ss:02} GMT",
-        DAYS[wd as usize], MONTHS[m as usize]
+        "{}, {d:02} {} {} {hh:02}:{mm:02}:{ss:02} GMT",
+        WEEKDAY_NAMES[wd as usize],
+        MONTH_NAMES[m as usize],
+        format_display_year(y)
     )
+}
+
+/// Parses the strings that `Date.prototype.toString` (`Www Mmm DD YYYY HH:mm:ss GMT±HHmm`
+/// with an optional ` (zone name)`), `toDateString`, and `toUTCString`
+/// (`Www, DD Mmm YYYY HH:mm:ss GMT`) produce.
+fn parse_display_date_string(s: &str) -> Option<f64> {
+    let s = s.trim();
+    // Drop the optional time zone name.
+    let s = match s.find(" (") {
+        Some(idx) if s.ends_with(')') => &s[..idx],
+        _ => s,
+    };
+    let mut tokens = s.split_ascii_whitespace();
+    let weekday = tokens.next()?;
+    let (weekday, utc_form) = match weekday.strip_suffix(',') {
+        Some(name) => (name, true),
+        None => (weekday, false),
+    };
+    if !WEEKDAY_NAMES.contains(&weekday) {
+        return None;
+    }
+    let parse_month = |name: &str| MONTH_NAMES.iter().position(|&m| m == name);
+    let parse_day = |day: &str| {
+        (day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| day.parse::<u32>().ok())
+            .flatten()
+            .filter(|day| (1..=31).contains(day))
+    };
+    let (month, day) = if utc_form {
+        let day = parse_day(tokens.next()?)?;
+        (parse_month(tokens.next()?)?, day)
+    } else {
+        let month = parse_month(tokens.next()?)?;
+        (month, parse_day(tokens.next()?)?)
+    };
+    let year = tokens.next()?;
+    let digits = year.strip_prefix('-').unwrap_or(year);
+    if !(4..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let (mut hour, mut min, mut sec) = (0, 0, 0);
+    let mut offset_ms = None;
+    if let Some(time) = tokens.next() {
+        let mut fields = time.split(':').map(|field| {
+            (field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| field.parse::<u32>().ok())
+                .flatten()
+        });
+        hour = fields.next()??;
+        min = fields.next()??;
+        sec = fields.next()??;
+        if fields.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let zone = tokens.next()?;
+        let offset = zone.strip_prefix("GMT")?;
+        offset_ms = Some(if offset.is_empty() {
+            0.0
+        } else {
+            let (sign, digits) = match offset.as_bytes()[0] {
+                b'+' => (1.0, &offset[1..]),
+                b'-' => (-1.0, &offset[1..]),
+                _ => return None,
+            };
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hours: f64 = digits[..2].parse().ok()?;
+            let minutes: f64 = digits[2..].parse().ok()?;
+            sign * (hours * 60.0 + minutes) * 60_000.0
+        });
+    }
+    if tokens.next().is_some() || (utc_form && offset_ms != Some(0.0)) {
+        return None;
+    }
+    let date = make_date_ms(
+        year as f64,
+        month as f64,
+        f64::from(day),
+        f64::from(hour),
+        f64::from(min),
+        f64::from(sec),
+        0.0,
+    );
+    Some(match offset_ms {
+        Some(offset_ms) => time_clip(date - offset_ms),
+        None => utc_from_local(date),
+    })
 }
 
 fn install_full_date(heap: &mut Heap) {
@@ -359,8 +518,14 @@ fn install_full_date(heap: &mut Heap) {
         ("setMilliseconds", 1, date_set_ms::<true>),
         ("toISOString", 0, date_to_iso_string),
         ("toUTCString", 0, date_to_utc_string),
-        ("toString", 0, date_to_utc_string),
+        ("toString", 0, date_to_string),
+        ("toDateString", 0, date_to_date_string),
+        ("toTimeString", 0, date_to_time_string),
+        ("toLocaleString", 0, date_to_string),
+        ("toLocaleDateString", 0, date_to_date_string),
+        ("toLocaleTimeString", 0, date_to_time_string),
         ("toJSON", 1, date_to_json),
+        ("toTemporalInstant", 0, date_to_temporal_instant),
     ];
     heap.install_methods(proto, methods);
     let sym_tag = heap.well_known_symbols.to_string_tag;
@@ -438,7 +603,7 @@ fn date_call(
     _: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let s = format_utc_string(now_epoch_ms());
+    let s = format_display_string(now_epoch_ms(), DisplayParts::DateAndTime);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -664,6 +829,12 @@ fn date_get_ms<const LOCAL: bool>(
         decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.7 as f64),
     ))
 }
+/// The shared steps of the `Date.prototype.set*` methods other than `setTime`.
+///
+/// `field` is the first calendar field that the method sets: 0 year, 1 month,
+/// 2 date, 3 hours, 4 minutes, 5 seconds, and 6 milliseconds. The method reads
+/// the time value first, then converts each present argument with `ToNumber`
+/// in order, even when the time value is NaN.
 fn set_date_field<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -671,62 +842,34 @@ fn set_date_field<const LOCAL: bool>(
     a: &[JsValue],
     field: u8,
 ) -> JsResult<JsValue> {
+    const ARG_COUNTS: [usize; 7] = [3, 2, 1, 4, 3, 2, 1];
     let (oid, cur) = require_date(h, t)?;
-    let cur = if LOCAL { local_time(cur) } else { cur };
-    let (mut y, mut mo, mut d, _, mut hh, mut mm, mut ss, mut ms) = match decompose_ms(cur) {
-        Some(c) => (
-            c.0 as f64, c.1 as f64, c.2 as f64, c.3, c.4 as f64, c.5 as f64, c.6 as f64, c.7 as f64,
-        ),
-        None if field == 0 => (1970.0, 0.0, 1.0, 4, 0.0, 0.0, 0.0, 0.0),
-        None => return Ok(JsValue::NAN),
-    };
-    let n0 = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
-    match field {
-        0 => {
-            y = n0;
-            if a.len() >= 2 {
-                mo = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                d = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        1 => {
-            mo = n0;
-            if a.len() >= 2 {
-                d = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        2 => d = n0,
-        3 => {
-            hh = n0;
-            if a.len() >= 2 {
-                mm = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ss = h.to_number_checked(inv, a[2])?;
-            }
-            if a.len() >= 4 {
-                ms = h.to_number_checked(inv, a[3])?;
-            }
-        }
-        4 => {
-            mm = n0;
-            if a.len() >= 2 {
-                ss = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ms = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        5 => {
-            ss = n0;
-            if a.len() >= 2 {
-                ms = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        _ => ms = n0,
+    let field = usize::from(field);
+    let arg_count = a.len().clamp(1, ARG_COUNTS[field]);
+    let mut values = [0.0; 4];
+    for (i, value) in values.iter_mut().enumerate().take(arg_count) {
+        *value = h.to_number_checked(inv, a.get(i).copied().unwrap_or(JsValue::UNDEFINED))?;
     }
+    let cur = if !cur.is_nan() {
+        if LOCAL { local_time(cur) } else { cur }
+    } else if field == 0 {
+        // `setFullYear` and `setUTCFullYear` start from +0 for an invalid date.
+        0.0
+    } else {
+        return Ok(JsValue::NAN);
+    };
+    let (y, mo, d, _, hh, mm, ss, ms) = decompose_ms(cur).expect("finite time value");
+    let mut fields = [
+        y as f64,
+        f64::from(mo),
+        f64::from(d),
+        f64::from(hh),
+        f64::from(mm),
+        f64::from(ss),
+        f64::from(ms),
+    ];
+    fields[field..field + arg_count].copy_from_slice(&values[..arg_count]);
+    let [y, mo, d, hh, mm, ss, ms] = fields;
     let next = make_date_ms(y, mo, d, hh, mm, ss, ms);
     let next = if LOCAL { utc_from_local(next) } else { next };
     if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {
@@ -810,17 +953,80 @@ fn date_to_utc_string(
     let s = format_utc_string(ms);
     Ok(JsValue::from_str_id(h.alloc_string(s)))
 }
+fn date_to_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::DateAndTime);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_date_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Date);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+fn date_to_time_string(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    let s = format_display_string(ms, DisplayParts::Time);
+    Ok(JsValue::from_str_id(h.alloc_string(s)))
+}
+/// `Date.prototype.toJSON(key)` (ECMA-262 §21.4.4.37). It is generic: it calls
+/// `toISOString` of any object whose time value primitive is finite.
 fn date_to_json(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    let o = h.to_object(t)?;
+    let root_mark = h.temp_roots_mark();
+    h.push_temp_root(o);
+    let result = (|| {
+        let tv = h.to_primitive(inv, o, PrimitiveHint::Number)?;
+        if let Some(n) = tv.as_number()
+            && !n.is_finite()
+        {
+            return Ok(JsValue::NULL);
+        }
+        let key = h.intern("toISOString");
+        let func = h.get_property_invoker(inv, o, key)?;
+        if !h.is_callable_val(func) {
+            return Err(JsError::type_error("toISOString is not a function"));
+        }
+        inv.invoke(h, func, o, &[])
+    })();
+    h.truncate_temp_roots(root_mark);
+    result
+}
+/// `Date.prototype.toTemporalInstant()`: a `Temporal.Instant` at the time value.
+fn date_to_temporal_instant(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
-    if !ms.is_finite() {
-        return Ok(JsValue::NULL);
+    if ms.is_nan() {
+        return Err(JsError::range_error("Invalid time value"));
     }
-    date_to_iso_string(h, inv, t, &[])
+    let ns = i128::from(ms as i64) * 1_000_000;
+    Ok(crate::temporal::alloc(
+        h,
+        crate::temporal::Temporal::Instant(ns),
+    ))
 }
 
 // ============================================================================
@@ -1118,12 +1324,9 @@ fn install_extended_array(heap: &mut Heap) {
 fn install_extended_string(heap: &mut Heap) {
     let proto = heap.protos.string_proto;
     let extra: &[(&str, u16, NativeFn)] = &[
-        ("isWellFormed", 0, |_, _, _, _| Ok(JsValue::TRUE)),
-        ("toWellFormed", 0, |h, inv, t, _| {
-            let sid = h.to_string_checked(inv, t)?;
-            Ok(JsValue::from_str_id(sid))
-        }),
-        ("normalize", 1, |h, inv, t, a| {
+        ("isWellFormed", 0, crate::string_proto::is_well_formed),
+        ("toWellFormed", 0, crate::string_proto::to_well_formed),
+        ("normalize", 0, |h, inv, t, a| {
             if t.is_nullish() {
                 return Err(JsError::type_error(
                     "String.prototype.normalize called on null or undefined",
@@ -1158,20 +1361,7 @@ fn install_extended_string(heap: &mut Heap) {
             };
             Ok(JsValue::from_str_id(h.alloc_string(normalized)))
         }),
-        ("localeCompare", 1, |h, inv, t, a| {
-            let s1 = h.to_string_checked(inv, t)?;
-            let root_len = h.temp_roots.len();
-            h.temp_roots.push(JsValue::from_str_id(s1));
-            let s2_res = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED));
-            h.temp_roots.truncate(root_len);
-            let s2 = s2_res?;
-            let ord = match h.get_str(s1).cmp(h.get_str(s2)) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            };
-            Ok(JsValue::from_i32(ord))
-        }),
+        ("localeCompare", 1, crate::string_proto::locale_compare),
         ("valueOf", 0, |h, _, t, _| {
             Ok(JsValue::from_str_id(
                 h.this_string_value(t, "String.prototype.valueOf")?,
@@ -1202,17 +1392,18 @@ fn string_raw(
     let res = (|| -> JsResult<JsValue> {
         let k_len = h.well_known.length;
         let len_v = h.get_property_invoker(inv, raw, k_len)?;
-        let lit_count = h.to_uint32_val(len_v) as usize;
+        let lit_count = crate::regexp_protocol::to_length(h, inv, len_v)?;
         if lit_count == 0 {
             return Ok(JsValue::from_str_id(h.well_known.empty));
         }
         let mut out = String::new();
         for i in 0..lit_count {
-            let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
+            let seg = h.get_element_invoker(inv, raw, JsValue::from_number(i as f64))?;
             let sid = h.to_string_checked(inv, seg)?;
             out.push_str(h.get_str(sid));
-            if i + 1 < lit_count && i + 1 < a.len() {
-                let sub_sid = h.to_string_checked(inv, a[i + 1])?;
+            let next = (i + 1) as usize;
+            if i + 1 < lit_count && next < a.len() {
+                let sub_sid = h.to_string_checked(inv, a[next])?;
                 out.push_str(h.get_str(sub_sid));
             }
         }
@@ -1403,34 +1594,116 @@ fn number_to_precision(
 // ============================================================================
 
 /// Replaces the native function `ctor` of the global `name` with a built-in
-/// function object, which can have static methods.
+/// function object, which can have static methods. The object runs `ctor` for `new`
+/// and throws a `TypeError` for a call without `new`.
 fn wrap_native_ctor(heap: &mut Heap, name: &str, ctor: JsValue, proto: ObjId) -> ObjId {
-    let call_fn = ctor
+    let construct = ctor
         .as_native_fn_id()
         .expect("a built-in constructor is a native function");
+    let arity = heap.native_fn(construct).arity;
+    let slots = NativeCallSlots {
+        call: heap.register_native_fn(name, arity, throw_collection_ctor_requires_new),
+        construct: Some(construct),
+        is_constructor: true,
+    };
     let obj = heap.alloc_object();
-    heap.init_builtin_function(obj, NativeCallSlots::constructor(call_fn), Some(proto));
+    heap.init_builtin_function(obj, slots, Some(proto));
     heap.set_global(name, JsValue::from_obj_id(obj));
     obj
+}
+
+fn throw_collection_ctor_requires_new(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Constructor requires 'new'"))
+}
+
+/// Defines a non-enumerable, configurable getter named `fn_name` for `key` on `obj`.
+fn define_builtin_getter(heap: &mut Heap, obj: ObjId, key: PropKey, fn_name: &str, func: NativeFn) {
+    let getter = JsValue::from_native_fn_id(heap.register_native_fn(fn_name, 0, func));
+    heap.object_define_own_property(
+        obj,
+        key,
+        None,
+        None,
+        Some(getter),
+        Some(JsValue::UNDEFINED),
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in accessor property definition");
+}
+
+/// Defines the `Symbol.species` getter on `ctor`, the `size` getter and the
+/// `Symbol.toStringTag` property on `proto` of `Map` or `Set`.
+fn install_collection_accessors(
+    heap: &mut Heap,
+    ctor: ObjId,
+    proto: ObjId,
+    tag: &str,
+    size_getter: NativeFn,
+) {
+    let species = PropKey::Sym(heap.well_known_symbols.species);
+    define_builtin_getter(
+        heap,
+        ctor,
+        species,
+        "get [Symbol.species]",
+        array_proto::species_getter,
+    );
+    let size = PropKey::Str(heap.intern("size"));
+    define_builtin_getter(heap, proto, size, "get size", size_getter);
+    crate::temporal::define_to_string_tag(heap, proto, tag);
+}
+
+fn map_size_getter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    match this_val.as_map_id() {
+        Some(mid) => Ok(JsValue::from_number(heap.get_map(mid).len as f64)),
+        None => Err(JsError::type_error("Map.prototype.size requires a Map")),
+    }
+}
+
+fn set_size_getter(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    match this_val.as_set_id() {
+        Some(sid) => Ok(JsValue::from_number(heap.get_set(sid).len as f64)),
+        None => Err(JsError::type_error("Set.prototype.size requires a Set")),
+    }
 }
 
 fn install_extended_map_and_set(heap: &mut Heap) {
     let k_map = heap.intern("Map");
     if let Some(old_map) = heap.get_global(k_map) {
+        let proto = heap.protos.map_proto;
         let map_ctor = if let Some(oid) = old_map.as_obj_id() {
             oid
         } else {
-            let proto = heap.protos.map_proto;
             wrap_native_ctor(heap, "Map", old_map, proto)
         };
         install_method(heap, map_ctor, "groupBy", 2, map_group_by);
+        install_collection_accessors(heap, map_ctor, proto, "Map", map_size_getter);
     }
     let k_set = heap.intern("Set");
-    if let Some(old_set) = heap.get_global(k_set)
-        && old_set.as_obj_id().is_none()
-    {
+    if let Some(old_set) = heap.get_global(k_set) {
         let proto = heap.protos.set_proto;
-        wrap_native_ctor(heap, "Set", old_set, proto);
+        let set_ctor = if let Some(oid) = old_set.as_obj_id() {
+            oid
+        } else {
+            wrap_native_ctor(heap, "Set", old_set, proto)
+        };
+        install_collection_accessors(heap, set_ctor, proto, "Set", set_size_getter);
     }
     let mproto = heap.protos.map_proto;
     let m_goi = install_method(heap, mproto, "getOrInsert", 2, map_get_or_insert);
@@ -1541,15 +1814,6 @@ fn map_group_by(
     Ok(JsValue::from_map_id(mid))
 }
 
-/// `CanonicalizeKeyedCollectionKey(key)`: converts `-0` to `+0`.
-fn canonicalize_collection_key(key: JsValue) -> JsValue {
-    if key.as_number() == Some(0.0) {
-        JsValue::ZERO
-    } else {
-        key
-    }
-}
-
 fn map_get_or_insert(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1617,38 +1881,177 @@ fn map_get_or_insert_computed(
     Ok(computed)
 }
 
-fn extract_set_like(h: &mut Heap, inv: &mut dyn JsInvoker, val: JsValue) -> JsResult<Vec<JsValue>> {
-    if let Some(sid) = val.as_set_id() {
-        return Ok(h.get_set(sid).entries.iter().flatten().copied().collect());
+/// A Set Record (ECMA-262 `GetSetRecord`): a set-like object, its integral size, and its
+/// `has` and `keys` methods.
+#[derive(Clone, Copy)]
+struct SetRecord {
+    obj: JsValue,
+    size: f64,
+    has: JsValue,
+    keys: JsValue,
+    /// The target of `obj` when `obj` is a `Set` and `has` is the built-in
+    /// `Set.prototype.has`, whose call has no observable effect.
+    builtin_has: Option<sje_value::SetId>,
+}
+
+/// `CanonicalizeKeyedCollectionKey(key)`: converts `-0` to `+0`.
+fn canonicalize_collection_key(key: JsValue) -> JsValue {
+    if key.as_number() == Some(0.0) {
+        JsValue::ZERO
+    } else {
+        key
     }
-    if !val.is_object_like() {
+}
+
+/// `GetSetRecord(obj)`.
+///
+/// Pushes the methods on the temporary root stack; the caller truncates it.
+fn get_set_record(h: &mut Heap, inv: &mut dyn JsInvoker, obj: JsValue) -> JsResult<SetRecord> {
+    if !obj.is_object_like() {
         return Err(JsError::type_error(
             "Set method argument must be a Set-like object",
         ));
     }
+    let k_size = h.intern("size");
+    let raw_size = h.get_property_invoker(inv, obj, k_size)?;
+    h.push_temp_root(raw_size);
+    let num_size = h.to_number_checked(inv, raw_size)?;
+    if num_size.is_nan() {
+        return Err(JsError::type_error("Set-like size must be a number"));
+    }
+    let size = num_size.trunc();
+    if size < 0.0 {
+        return Err(JsError::range_error("Set-like size must be non-negative"));
+    }
+    let k_has = h.intern("has");
+    let has = h.get_property_invoker(inv, obj, k_has)?;
+    if !h.is_callable_val(has) {
+        return Err(JsError::type_error(
+            "Set-like object must have a has() method",
+        ));
+    }
+    h.push_temp_root(has);
     let k_keys = h.intern("keys");
-    let keys_fn = h.get_property_invoker(inv, val, k_keys)?;
-    if !h.is_callable_val(keys_fn) {
+    let keys = h.get_property_invoker(inv, obj, k_keys)?;
+    if !h.is_callable_val(keys) {
         return Err(JsError::type_error(
             "Set-like object must have a keys() method",
         ));
     }
-    let iter = inv.invoke(h, keys_fn, val, &[])?;
-    let root_mark = h.push_gc_root(iter);
-    let res = (|| -> JsResult<Vec<JsValue>> {
-        let mut out = Vec::new();
-        loop {
-            let (v, done) = h.iterator_step(inv, iter)?;
-            if done {
-                break;
-            }
-            h.push_gc_root(v);
-            out.push(v);
+    h.push_temp_root(keys);
+    let builtin_has = obj.as_set_id().filter(|_| {
+        has.as_native_fn_id()
+            .is_some_and(|f| h.set_methods.get(&k_has) == Some(&f))
+    });
+    Ok(SetRecord {
+        obj,
+        size,
+        has,
+        keys,
+        builtin_has,
+    })
+}
+
+/// Calls `rec.has(value)` and converts the result to a boolean.
+fn set_record_has(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    rec: &SetRecord,
+    value: JsValue,
+) -> JsResult<bool> {
+    if let Some(sid) = rec.builtin_has {
+        return Ok(set_has_elem(h, sid, value));
+    }
+    let mark = h.temp_roots_mark();
+    h.push_temp_root(value);
+    let res = inv.invoke(h, rec.has, rec.obj, &[value]);
+    h.truncate_temp_roots(mark);
+    Ok(h.to_boolean(res?))
+}
+
+/// `GetIteratorFromMethod(rec.obj, rec.keys)`.
+///
+/// Pushes the iterator on the temporary root stack; the caller truncates it.
+fn set_record_keys(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    rec: &SetRecord,
+) -> JsResult<IteratorRecord> {
+    let iterator = inv.invoke(h, rec.keys, rec.obj, &[])?;
+    if !iterator.is_object_like() {
+        return Err(JsError::type_error(
+            "keys() of a Set-like object must return an object",
+        ));
+    }
+    h.push_temp_root(iterator);
+    let record = h.get_iterator_direct(inv, iterator)?;
+    if let Some(next) = record.next_method {
+        h.push_temp_root(next);
+    }
+    Ok(record)
+}
+
+/// Returns the next entry of the `[[SetData]]` list of `sid` at or after the list index
+/// `*idx`, and advances `*idx` past it. Returns `None` at the end of the list and
+/// `Some(None)` for an empty slot.
+///
+/// `*idx` is an index into the spec's `[[SetData]]` list, so elements that a callback adds
+/// after `clear()` are still visited.
+fn set_data_next(h: &Heap, sid: sje_value::SetId, idx: &mut usize) -> Option<Option<JsValue>> {
+    let set = h.get_set(sid);
+    let pos = idx.saturating_sub(set.cleared_slots);
+    let entry = *set.entries.get(pos)?;
+    *idx = set.cleared_slots + pos + 1;
+    Some(entry)
+}
+
+/// Returns `true` when `rec.has` returns `want` for some element of the set `sid`, visiting
+/// the elements in order. The set may change during the calls.
+fn set_any_in_record(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    sid: sje_value::SetId,
+    rec: &SetRecord,
+    want: bool,
+) -> JsResult<bool> {
+    let mut idx = 0;
+    while let Some(entry) = set_data_next(h, sid, &mut idx) {
+        if let Some(v) = entry
+            && set_record_has(h, inv, rec, v)? == want
+        {
+            return Ok(true);
         }
-        Ok(out)
-    })();
-    h.truncate_gc_roots(root_mark);
-    res
+    }
+    Ok(false)
+}
+
+/// Allocates a new `Set` with the elements of `sid` and pushes it on the temporary root
+/// stack.
+fn copy_set(h: &mut Heap, sid: sje_value::SetId) -> sje_value::SetId {
+    let out = h.alloc_set();
+    h.push_temp_root(JsValue::from_set_id(out));
+    let src = h.get_set(sid);
+    let copy = if src.len == src.entries.len() {
+        JsSet {
+            entries: src.entries.clone(),
+            index: src.index.clone(),
+            len: src.len,
+            ..JsSet::default()
+        }
+    } else {
+        let mut copy = JsSet::default();
+        for v in src.entries.iter().flatten() {
+            copy.index
+                .insert(h.to_collection_key(*v), copy.entries.len());
+            copy.entries.push(Some(*v));
+        }
+        copy.len = copy.entries.len();
+        copy
+    };
+    let bytes = copy.len * size_of::<Option<JsValue>>();
+    *h.get_set_mut(out) = copy;
+    h.charge_heap(bytes);
+    out
 }
 
 fn set_has_elem(h: &Heap, sid: sje_value::SetId, v: JsValue) -> bool {
@@ -1668,22 +2071,55 @@ fn set_insert_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
     }
 }
 
+fn set_remove_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
+    let ck = h.to_collection_key(v);
+    let s = h.get_set_mut(sid);
+    if let Some(slot) = s.index.remove(&ck) {
+        s.entries[slot] = None;
+        s.len -= 1;
+    }
+}
+
+/// Runs the body of a set method of the `Set` `this_val` with the argument `other`, and
+/// releases the temporary roots that the body pushes.
+fn with_set_method<T>(
+    h: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    name: &str,
+    body: impl FnOnce(&mut Heap, &mut dyn JsInvoker, sje_value::SetId, SetRecord) -> JsResult<T>,
+) -> JsResult<T> {
+    let Some(sid) = this_val.as_set_id() else {
+        return Err(JsError::type_error(format!(
+            "Set.prototype.{name} requires a Set"
+        )));
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mark = h.temp_roots_mark();
+    let res = get_set_record(h, inv, other).and_then(|rec| body(h, inv, sid, rec));
+    h.truncate_temp_roots(mark);
+    res
+}
+
 fn set_union(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error("Set.prototype.union requires a Set"));
-    };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let out = h.alloc_set();
-    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
-    for v in mine.into_iter().chain(other) {
-        set_insert_elem(h, out, v);
-    }
-    Ok(JsValue::from_set_id(out))
+    with_set_method(h, inv, t, a, "union", |h, inv, sid, rec| {
+        let keys = set_record_keys(h, inv, &rec)?;
+        let out = copy_set(h, sid);
+        loop {
+            let (v, done) = h.iterator_record_step(inv, keys)?;
+            if done {
+                break;
+            }
+            set_insert_elem(h, out, canonicalize_collection_key(v));
+        }
+        Ok(JsValue::from_set_id(out))
+    })
 }
 
 fn set_intersection(
@@ -1692,107 +2128,32 @@ fn set_intersection(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.intersection requires a Set",
-        ));
-    };
-    let other_val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(other_sid) = other_val.as_set_id() {
+    with_set_method(h, inv, t, a, "intersection", |h, inv, sid, rec| {
         let out = h.alloc_set();
-        if h.get_set(sid).len <= h.get_set(other_sid).len {
-            let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
-            for v in mine {
-                if set_has_elem(h, other_sid, v) {
-                    set_insert_elem(h, out, v);
-                }
-            }
-        } else {
-            let theirs: Vec<JsValue> = h
-                .get_set(other_sid)
-                .entries
-                .iter()
-                .flatten()
-                .copied()
-                .collect();
-            for v in theirs {
-                if set_has_elem(h, sid, v) {
-                    set_insert_elem(h, out, v);
-                }
-            }
-        }
-        return Ok(JsValue::from_set_id(out));
-    }
-
-    if !other_val.is_object_like() {
-        return Err(JsError::type_error(
-            "Set method argument must be a Set-like object",
-        ));
-    }
-    let k_size = h.intern("size");
-    let raw_size = h.get_property_invoker(inv, other_val, k_size)?;
-    let num_size = h.to_number_checked(inv, raw_size)?;
-    if num_size.is_nan() {
-        return Err(JsError::type_error("Set-like size must not be NaN"));
-    }
-    let other_size = if num_size.is_infinite() {
-        num_size
-    } else {
-        num_size.trunc()
-    };
-    if other_size < 0.0 {
-        return Err(JsError::range_error("Set-like size must be non-negative"));
-    }
-    let k_has = h.intern("has");
-    let has_fn = h.get_property_invoker(inv, other_val, k_has)?;
-    if !h.is_callable_val(has_fn) {
-        return Err(JsError::type_error(
-            "Set-like object must have a has() method",
-        ));
-    }
-    let root_mark = h.push_gc_root(has_fn);
-    let result = (|| -> JsResult<JsValue> {
-        let k_keys = h.intern("keys");
-        let keys_fn = h.get_property_invoker(inv, other_val, k_keys)?;
-        if !h.is_callable_val(keys_fn) {
-            return Err(JsError::type_error(
-                "Set-like object must have a keys() method",
-            ));
-        }
-
-        let out = h.alloc_set();
-        let out_val = JsValue::from_set_id(out);
-        h.push_gc_root(out_val);
-        if (h.get_set(sid).len as f64) <= other_size {
+        h.push_temp_root(JsValue::from_set_id(out));
+        if h.get_set(sid).len as f64 <= rec.size {
             let mut idx = 0;
-            while idx < h.get_set(sid).entries.len() {
-                if let Some(v) = h.get_set(sid).entries[idx] {
-                    let elem_mark = h.push_gc_root(v);
-                    let in_other = inv.invoke(h, has_fn, other_val, &[v])?;
-                    if h.to_boolean(in_other) {
-                        set_insert_elem(h, out, v);
-                    }
-                    h.truncate_gc_roots(elem_mark);
+            while let Some(entry) = set_data_next(h, sid, &mut idx) {
+                if let Some(v) = entry
+                    && set_record_has(h, inv, &rec, v)?
+                {
+                    set_insert_elem(h, out, v);
                 }
-                idx += 1;
             }
         } else {
-            let iter = inv.invoke(h, keys_fn, other_val, &[])?;
-            h.push_gc_root(iter);
+            let keys = set_record_keys(h, inv, &rec)?;
             loop {
-                let (v, done) = h.iterator_step(inv, iter)?;
+                let (v, done) = h.iterator_record_step(inv, keys)?;
                 if done {
                     break;
                 }
                 if set_has_elem(h, sid, v) {
-                    set_insert_elem(h, out, v);
+                    set_insert_elem(h, out, canonicalize_collection_key(v));
                 }
             }
         }
-        Ok(out_val)
-    })();
-    h.truncate_gc_roots(root_mark);
-    result
+        Ok(JsValue::from_set_id(out))
+    })
 }
 
 fn set_difference(
@@ -1801,24 +2162,29 @@ fn set_difference(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.difference requires a Set",
-        ));
-    };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let other_set = h.alloc_set();
-    for v in other {
-        set_insert_elem(h, other_set, v);
-    }
-    let out = h.alloc_set();
-    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
-    for v in mine {
-        if !set_has_elem(h, other_set, v) {
-            set_insert_elem(h, out, v);
+    with_set_method(h, inv, t, a, "difference", |h, inv, sid, rec| {
+        let out = copy_set(h, sid);
+        if h.get_set(sid).len as f64 <= rec.size {
+            // Only this function changes `out`, so its length does not grow.
+            for pos in 0..h.get_set(out).entries.len() {
+                if let Some(v) = h.get_set(out).entries[pos]
+                    && set_record_has(h, inv, &rec, v)?
+                {
+                    set_remove_elem(h, out, v);
+                }
+            }
+        } else {
+            let keys = set_record_keys(h, inv, &rec)?;
+            loop {
+                let (v, done) = h.iterator_record_step(inv, keys)?;
+                if done {
+                    break;
+                }
+                set_remove_elem(h, out, v);
+            }
         }
-    }
-    Ok(JsValue::from_set_id(out))
+        Ok(JsValue::from_set_id(out))
+    })
 }
 
 fn set_symmetric_difference(
@@ -1827,29 +2193,26 @@ fn set_symmetric_difference(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.symmetricDifference requires a Set",
-        ));
-    };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let other_set = h.alloc_set();
-    for v in &other {
-        set_insert_elem(h, other_set, *v);
-    }
-    let out = h.alloc_set();
-    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
-    for v in mine {
-        if !set_has_elem(h, other_set, v) {
-            set_insert_elem(h, out, v);
+    with_set_method(h, inv, t, a, "symmetricDifference", |h, inv, sid, rec| {
+        let keys = set_record_keys(h, inv, &rec)?;
+        let out = copy_set(h, sid);
+        loop {
+            let (v, done) = h.iterator_record_step(inv, keys)?;
+            if done {
+                break;
+            }
+            let v = canonicalize_collection_key(v);
+            let in_result = set_has_elem(h, out, v);
+            if set_has_elem(h, sid, v) {
+                if in_result {
+                    set_remove_elem(h, out, v);
+                }
+            } else if !in_result {
+                set_insert_elem(h, out, v);
+            }
         }
-    }
-    for v in other {
-        if !set_has_elem(h, sid, v) {
-            set_insert_elem(h, out, v);
-        }
-    }
-    Ok(JsValue::from_set_id(out))
+        Ok(JsValue::from_set_id(out))
+    })
 }
 
 fn set_is_subset_of(
@@ -1858,80 +2221,31 @@ fn set_is_subset_of(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.isSubsetOf requires a Set",
-        ));
-    };
-    let other = extract_set_like(h, inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let other_set = h.alloc_set();
-    for v in other {
-        set_insert_elem(h, other_set, v);
-    }
-    let mine: Vec<JsValue> = h.get_set(sid).entries.iter().flatten().copied().collect();
-    Ok(JsValue::from_bool(
-        mine.into_iter().all(|v| set_has_elem(h, other_set, v)),
-    ))
+    with_set_method(h, inv, t, a, "isSubsetOf", |h, inv, sid, rec| {
+        if h.get_set(sid).len as f64 > rec.size {
+            return Ok(JsValue::FALSE);
+        }
+        let missing = set_any_in_record(h, inv, sid, &rec, false)?;
+        Ok(JsValue::from_bool(!missing))
+    })
 }
 
-/// `GetSetRecord(val)`: returns the size, `has`, and `keys` of a set-like object.
-fn get_set_record(
+/// Returns `true` when `pred(value)` is `true` for some value of the `keys()` iterator of
+/// `rec`, and closes the iterator in that case.
+fn set_record_keys_any(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
-    val: JsValue,
-) -> JsResult<(f64, JsValue, JsValue)> {
-    if !val.is_object_like() {
-        return Err(JsError::type_error(
-            "Set method argument must be a Set-like object",
-        ));
-    }
-    let k_size = h.intern("size");
-    let raw_size = h.get_property_invoker(inv, val, k_size)?;
-    let num_size = h.to_number_checked(inv, raw_size)?;
-    if num_size.is_nan() {
-        return Err(JsError::type_error("Set-like size must not be NaN"));
-    }
-    let size = num_size.trunc();
-    if size < 0.0 {
-        return Err(JsError::range_error("Set-like size must be non-negative"));
-    }
-    let k_has = h.intern("has");
-    let has_fn = h.get_property_invoker(inv, val, k_has)?;
-    if !h.is_callable_val(has_fn) {
-        return Err(JsError::type_error(
-            "Set-like object must have a has() method",
-        ));
-    }
-    h.push_gc_root(has_fn);
-    let k_keys = h.intern("keys");
-    let keys_fn = h.get_property_invoker(inv, val, k_keys)?;
-    if !h.is_callable_val(keys_fn) {
-        return Err(JsError::type_error(
-            "Set-like object must have a keys() method",
-        ));
-    }
-    h.push_gc_root(keys_fn);
-    Ok((size, has_fn, keys_fn))
-}
-
-/// Iterates the `keys()` iterator of a set-like object and returns `true` as soon
-/// as `stop(value)` is `true`, closing the iterator.
-fn set_like_keys_any(
-    h: &mut Heap,
-    inv: &mut dyn JsInvoker,
-    other: JsValue,
-    keys_fn: JsValue,
-    stop: impl Fn(&Heap, JsValue) -> bool,
+    rec: &SetRecord,
+    pred: impl Fn(&Heap, JsValue) -> bool,
 ) -> JsResult<bool> {
-    let iter = inv.invoke(h, keys_fn, other, &[])?;
-    h.push_gc_root(iter);
+    let keys = set_record_keys(h, inv, rec)?;
     loop {
-        let (v, done) = h.iterator_step(inv, iter)?;
+        let (v, done) = h.iterator_record_step(inv, keys)?;
         if done {
             return Ok(false);
         }
-        if stop(h, v) {
-            h.iterator_close(inv, iter)?;
+        if pred(h, v) {
+            h.iterator_close_normal(inv, keys.iterator)?;
             return Ok(true);
         }
     }
@@ -1943,23 +2257,13 @@ fn set_is_superset_of(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.isSupersetOf requires a Set",
-        ));
-    };
-    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let root_mark = h.temp_roots_mark();
-    let res = (|| -> JsResult<bool> {
-        let (other_size, _, keys_fn) = get_set_record(h, inv, other)?;
-        if (h.get_set(sid).len as f64) < other_size {
-            return Ok(false);
+    with_set_method(h, inv, t, a, "isSupersetOf", |h, inv, sid, rec| {
+        if (h.get_set(sid).len as f64) < rec.size {
+            return Ok(JsValue::FALSE);
         }
-        let missing = set_like_keys_any(h, inv, other, keys_fn, |h, v| !set_has_elem(h, sid, v))?;
-        Ok(!missing)
-    })();
-    h.truncate_gc_roots(root_mark);
-    Ok(JsValue::from_bool(res?))
+        let missing = set_record_keys_any(h, inv, &rec, |h, v| !set_has_elem(h, sid, v))?;
+        Ok(JsValue::from_bool(!missing))
+    })
 }
 
 fn set_is_disjoint_from(
@@ -1968,41 +2272,14 @@ fn set_is_disjoint_from(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(sid) = t.as_set_id() else {
-        return Err(JsError::type_error(
-            "Set.prototype.isDisjointFrom requires a Set",
-        ));
-    };
-    let other = a.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let root_mark = h.temp_roots_mark();
-    let res = (|| -> JsResult<bool> {
-        let (other_size, has_fn, keys_fn) = get_set_record(h, inv, other)?;
-        if (h.get_set(sid).len as f64) <= other_size {
-            // `idx` is an index into the spec's `[[SetData]]` list, so elements
-            // that `has()` adds after `clear()` are still visited.
-            let mut idx = h.get_set(sid).cleared_slots;
-            loop {
-                let set = h.get_set(sid);
-                let pos = idx.saturating_sub(set.cleared_slots);
-                let Some(&entry) = set.entries.get(pos) else {
-                    return Ok(true);
-                };
-                idx = set.cleared_slots + pos + 1;
-                if let Some(v) = entry {
-                    let elem_mark = h.push_gc_root(v);
-                    let in_other = inv.invoke(h, has_fn, other, &[v])?;
-                    h.truncate_gc_roots(elem_mark);
-                    if h.to_boolean(in_other) {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        let shared = set_like_keys_any(h, inv, other, keys_fn, |h, v| set_has_elem(h, sid, v))?;
-        Ok(!shared)
-    })();
-    h.truncate_gc_roots(root_mark);
-    Ok(JsValue::from_bool(res?))
+    with_set_method(h, inv, t, a, "isDisjointFrom", |h, inv, sid, rec| {
+        let shared = if h.get_set(sid).len as f64 <= rec.size {
+            set_any_in_record(h, inv, sid, &rec, true)?
+        } else {
+            set_record_keys_any(h, inv, &rec, |h, v| set_has_elem(h, sid, v))?
+        };
+        Ok(JsValue::from_bool(!shared))
+    })
 }
 
 // ============================================================================
@@ -2073,6 +2350,65 @@ fn error_proto_to_string(
     heap.truncate_temp_roots(root_mark);
     heap.error_to_string_depth -= 1;
     res
+}
+
+/// `get Error.prototype.stack`: an empty string for an object with an
+/// `[[ErrorData]]` internal slot, because the engine does not capture stack
+/// frames, and `undefined` for other objects.
+fn error_proto_get_stack(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack getter called on non-object",
+        ));
+    }
+    let has_error_data = this_val.is_error()
+        || this_val
+            .as_obj_id()
+            .is_some_and(|oid| heap.is_branded_error(oid));
+    Ok(if has_error_data {
+        JsValue::from_str_id(heap.well_known.empty)
+    } else {
+        JsValue::UNDEFINED
+    })
+}
+
+/// `set Error.prototype.stack`: defines or sets an own `stack` property on the
+/// receiver (`SetterThatIgnoresPrototypeProperties`).
+fn error_proto_set_stack(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Error.prototype.stack setter called on non-object",
+        ));
+    }
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !value.is_string() {
+        return Err(JsError::type_error("Error stack must be a string"));
+    }
+    if this_val == JsValue::from_obj_id(heap.protos.error_proto) {
+        return Err(JsError::type_error(
+            "Cannot assign to stack of Error.prototype",
+        ));
+    }
+    let key = PropKey::Str(heap.well_known.stack);
+    let desc = heap.get_own_property_descriptor_val(invoker, this_val, key)?;
+    if desc.is_undefined() {
+        heap.create_data_property(invoker, this_val, key, value)?;
+    } else if !heap.set_prop_key_invoker(invoker, this_val, key, value)? {
+        return Err(JsError::type_error(
+            "Cannot assign to read only property 'stack'",
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 /// Defines a data property with explicit attributes on a built-in object during setup.
@@ -2161,6 +2497,20 @@ fn install_error_constructors(heap: &mut Heap) {
     let to_string = install_method(heap, err_proto, "toString", 0, error_proto_to_string);
     let to_string = JsValue::from_native_fn_id(to_string);
     define_builtin_prop(heap, err_proto, "toString", to_string, true, false);
+    let get_stack = heap.register_native_fn("get stack", 0, error_proto_get_stack);
+    let set_stack = heap.register_native_fn("set stack", 1, error_proto_set_stack);
+    let k_stack = PropKey::Str(heap.well_known.stack);
+    heap.object_define_own_property(
+        err_proto,
+        k_stack,
+        None,
+        None,
+        Some(JsValue::from_native_fn_id(get_stack)),
+        Some(JsValue::from_native_fn_id(set_stack)),
+        Some(false),
+        Some(true),
+    )
+    .expect("Error.prototype accepts new properties");
     let is_error = install_method(heap, error, "isError", 1, error_is_error);
     let is_error = JsValue::from_native_fn_id(is_error);
     define_builtin_prop(heap, error, "isError", is_error, true, false);
@@ -2441,6 +2791,24 @@ fn install_extended_function_and_json(heap: &mut Heap) {
     let k_tostr = heap.intern("toString");
     heap.function_methods.insert(k_bind, f_bind);
     heap.function_methods.insert(k_tostr, f_tostr);
+    // `caller` and `arguments` (ECMA-262 §10.2.4 AddRestrictedFunctionProperties) share
+    // one getter and setter function.
+    let restricted = heap.register_native_fn("", 0, function_restricted_property);
+    let restricted = JsValue::from_native_fn_id(restricted);
+    for name in ["caller", "arguments"] {
+        let key = PropKey::Str(heap.intern(name));
+        heap.object_define_own_property(
+            fproto,
+            key,
+            None,
+            None,
+            Some(restricted),
+            Some(restricted),
+            Some(false),
+            Some(true),
+        )
+        .expect("Function.prototype accepts new properties");
+    }
 
     let k_json = heap.intern("JSON");
     if let Some(json_oid) = heap.get_global(k_json).and_then(JsValue::as_obj_id) {
@@ -2449,6 +2817,27 @@ fn install_extended_function_and_json(heap: &mut Heap) {
         install_method(heap, json_oid, "rawJSON", 1, json_raw_json);
         install_method(heap, json_oid, "isRawJSON", 1, json_is_raw_json);
     }
+}
+
+/// The getter and setter of `Function.prototype.caller` and
+/// `Function.prototype.arguments`. They throw a TypeError like `%ThrowTypeError%`,
+/// except for a non-arrow sloppy mode function: SJE does not track callers, so the
+/// getter returns `null` and the setter does nothing for such a function.
+fn function_restricted_property(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(fid) = this_val.as_func_id()
+        && !heap.get_closure(fid).is_arrow
+        && invoker.closure_is_strict(heap, fid) != Some(true)
+    {
+        return Ok(JsValue::NULL);
+    }
+    Err(JsError::type_error(
+        "'caller' and 'arguments' are restricted function properties and cannot be accessed in this context",
+    ))
 }
 
 fn function_bind(
@@ -2571,8 +2960,25 @@ fn function_to_string(
     } else {
         String::new()
     };
+    let name = native_function_name(&name);
     let s = format!("function {name}() {{ [native code] }}");
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
+}
+
+/// Returns the part of the function name `name` that the `NativeFunction` syntax
+/// (ECMA-262 §20.2.3.5) can hold: an optional `get` or `set` prefix and a
+/// property name. A name that is not a property name, such as the private name
+/// `#f`, is omitted.
+fn native_function_name(name: &str) -> &str {
+    let rest = name
+        .strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name);
+    let is_property_name = (rest.starts_with('[') && rest.ends_with(']'))
+        || rest
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if is_property_name { name } else { "" }
 }
 
 // --- Full JSON (reviver, replacer, toJSON, space, rawJSON/isRawJSON) ---

@@ -833,6 +833,14 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function churn() { let x; for (let i = 0; i < 100; i++) x = { v: i }; return x.v; }\nObject.defineProperty(globalThis, 'g', { get: churn, set: churn });\nfunction main() { const keep = { n: 42 }; g = 1; return keep.n + g; }\nmain();",
+            1,
+        );
+        assert_eq!(out, "141");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
         // A primitive `this` becomes a wrapper object that the callee roots itself.
         let (out, mut heap) = run_all_native_with_gc_threshold(
             "const h = { churn() { let x; for (let i = 0; i < 100; i++) x = { v: i }; return x.v; } };\nfunction m() { h.churn(); return this.toFixed(1); }\nNumber.prototype.m = m;\nlet s = ''; for (let i = 0; i < 3; i++) s += i.m(); s;",
@@ -1085,6 +1093,25 @@ mod tests {
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
         engine.execute(&mut vm, &mut heap)
+    }
+
+    #[test]
+    fn construct_spread_parity() {
+        let (vm, aot) = run_both_native(
+            "function C(a, b, c) { this.s = [a, b, c].join(); }\nfunction f(xs) { return new C(0, ...xs).s; }\nf([1, 2]);",
+        );
+        assert_eq!(vm, "0,1,2");
+        assert_eq!(vm, aot);
+
+        let err =
+            run_native_aot("function f(xs) { return new Math.max(...xs); }\nf([]);").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3203,6 +3230,12 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
+            "Array.prototype[1] = 'p';\nfunction f(a) { let r = ''; for (let i = 0; i < a.length; i++) r += String(a[i]); return r; }\nconst a = [1, , 3, 4]; delete a[3];\nf(a);",
+        );
+        assert_eq!(vm, "1p3undefined");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
             "function f(a) { for (let i = 0; i < 2; i++) a[0] = 99; return [a.length, a[0]].join(','); }\nf(Object.freeze([10, 20]));",
         );
         assert_eq!(vm, "2,10");
@@ -3425,7 +3458,7 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
-            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4);\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[p1 instanceof Point, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.getPrototypeOf(p2)].join(',');",
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4); const inst = p1 instanceof Point;\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[inst, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.prototype].join(',');",
         );
         assert_eq!(vm, "false,n,true,5,6,true");
         assert_eq!(vm, aot);

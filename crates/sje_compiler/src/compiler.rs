@@ -14,9 +14,10 @@ use swc_next_ecma_semantic::{
 use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
-        ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
+        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
+        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
+        UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -364,6 +365,7 @@ fn compile_with_source_type(
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                ctx.set_eval_context(eval_ctx);
                 ctx.compile_program(ast.root_program())
                     .ok()
                     .map(|()| ctx.finish())
@@ -398,7 +400,9 @@ fn compile_with_source_type(
             check_direct_eval_early_errors(raw_ast, semantic, eval_ctx)?;
         }
         parsed.ast.with(|ast| {
-            let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
+            let mut ctx =
+                ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
+            ctx.set_eval_context(eval_ctx);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -1823,12 +1827,34 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
+    /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
+    is_eval: bool,
+    /// Whether this compilation unit is eval code that keeps its `var` and function bindings
+    /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
+    /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
+    /// code that contains a direct eval call.
+    eval_in_function: bool,
+    /// Whether this compilation unit is eval code that contains a direct eval call. The
+    /// nested eval code cannot access local bindings of this code, so its lexical bindings
+    /// are in `Heap::eval_bindings`.
+    eval_has_nested_eval: bool,
+    /// Whether the top-level code of this eval code keeps its declarations in its own
+    /// environment at scope depth 1. Its `let`, `const`, and `class` declarations are always
+    /// there, and its `var` and function declarations are there when `local_var_env` is set.
+    eval_top_scope: bool,
+    /// Whether this eval code is strict mode code, which keeps its `var` and function
+    /// declarations in its own variable environment.
+    local_var_env: bool,
     /// Identifier nodes of the references to `let`, `const`, and `class` bindings that can run
     /// while the binding is in its temporal dead zone. Each one gets a `CheckTdz`.
     tdz_refs: FxHashSet<NodeId>,
     /// Binding identifier nodes of the lexical declarations whose bindings are created
     /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
     tdz_bindings: FxHashSet<NodeId>,
+    /// Identifier nodes of the references to a parameter that run before the parameter is
+    /// initialized: references in the same parameter or an earlier one, outside nested
+    /// functions. Each one throws a `ReferenceError`.
+    param_tdz_refs: FxHashSet<NodeId>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1860,8 +1886,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_has_nested_eval: false,
+            eval_top_scope: false,
+            local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            param_tdz_refs: FxHashSet::default(),
         }
     }
 
@@ -1870,8 +1902,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         raw_ast: &'s Ast<'a>,
         semantic: &'s Semantic<'a>,
         is_module: bool,
+        is_eval: bool,
     ) -> Self {
-        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
+        // The top-level lexical declarations of a module or of eval code are local bindings.
+        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module || is_eval);
         let fn_scope_count = semantic
             .iter_scopes()
             .filter(|entry| entry.scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Function)
@@ -1907,8 +1941,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_has_nested_eval: false,
+            eval_top_scope: false,
+            local_var_env: false,
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            param_tdz_refs: FxHashSet::default(),
         }
     }
 
@@ -2046,6 +2086,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             top.insert(name, id);
         }
         id
+    }
+
+    /// Returns the `Instr::DefinePrivate` kind of the private method or accessor `md`.
+    fn private_method_kind(&self, md: MethodDefinition<B>) -> u8 {
+        match md.kind(self.ast) {
+            MethodDefinitionKind::Get => 2,
+            MethodDefinitionKind::Set => 3,
+            _ => 1,
+        }
     }
 
     fn emit_define_private(&mut self, obj: u16, pname: &str, val: u16, kind: u8) {
@@ -2229,21 +2278,50 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Records that the code is the eval code of a call with the static context `eval_ctx`,
+    /// or of an indirect eval call when it is the default context.
+    fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
+        self.is_eval = eval_ctx.is_some();
+        self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
+    }
+
     fn compile_program(&mut self, program: Program<B>) -> CompileResult {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
         let strict = self.has_use_strict(program.directives(self.ast));
+        let body_stmts = program.body(self.ast);
+        if self.is_eval {
+            // Eval code has its own lexical environment (ECMA-262 PerformEval), and strict eval
+            // code also has its own variable environment.
+            if self.is_fast() {
+                if strict || self.has_top_level_lexical_decl(body_stmts) {
+                    return Err(CompileFailure::Bail);
+                }
+            } else {
+                // The code of a nested direct eval call cannot access the local bindings of this
+                // eval code. Such eval code keeps its bindings in `Heap::eval_bindings`, so the
+                // nested eval code can access them.
+                self.eval_has_nested_eval = self.references_name("eval");
+                self.eval_top_scope = !self.eval_has_nested_eval;
+                if strict {
+                    if self.eval_has_nested_eval {
+                        self.eval_in_function = true;
+                    } else {
+                        self.local_var_env = true;
+                    }
+                }
+            }
+        }
+        let eval_top_scope = self.eval_top_scope;
         let builder = self.push_builder(main_name, 0, false, false, true);
         builder.strict |= strict;
-        if is_module {
+        if is_module || eval_top_scope {
             builder.scope_depth = 1;
         }
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
-
-        let body_stmts = program.body(self.ast);
 
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
@@ -2252,6 +2330,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
+        // The last field is the inferred name of an anonymous `export default function`.
         type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
         let mut hoisted_fns: Vec<HoistedFn<'a, B>> =
             Vec::with_capacity(self.fn_scope_count.min(body_stmts.len()).min(16));
@@ -2293,8 +2372,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
                     // Eligible for CallKnown if script top-level & never written to.
                     // On the fast path, speculatively register every top-level function
-                    // and bail if any global write targets a registered name.
-                    if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
+                    // and bail if any global write targets a registered name. A function of
+                    // full-path eval code can capture the lexical bindings of the eval code,
+                    // which `CallKnown` does not provide.
+                    if !self.is_module
+                        && !self.eval_top_scope
+                        && !func.generator(self.ast)
+                        && !func.r#async(self.ast)
+                    {
                         match &self.semantic {
                             SemanticData::Fast(_) => {
                                 self.known_functions.insert(None, name, proto_id);
@@ -2316,9 +2401,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     }
-                    hoisted_fns.push((func, proto_id, name, default_export_name));
+                    hoisted_fns.push((func, proto_id, name, None));
                 } else if self.is_fast() {
                     return Err(CompileFailure::Bail);
+                } else if let Some(default_name) = default_export_name {
+                    // An anonymous `export default function` is hoisted like a declaration
+                    // and binds the local name `*default*`.
+                    let proto_id = self.reserve_proto();
+                    hoisted_fns.push((func, proto_id, "*default*", Some(default_name)));
                 }
             }
         }
@@ -2346,40 +2436,59 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.predeclare_module_bindings(body_stmts);
-            for id in body_stmts.iter() {
-                let stmt = self.ast.get_node_in_sub_range(id);
-                if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt)
-                    && exp.source(self.ast).is_none()
-                    && exp.declaration(self.ast).is_none()
-                {
-                    self.compile_export_named(exp)?;
+        }
+
+        // GlobalDeclarationInstantiation (or EvalDeclarationInstantiation): check the
+        // declarations against the existing global bindings and create their bindings,
+        // including the `var` binding of each eligible block-level function (Annex B.3.2.2).
+        if !self.is_module && !self.local_var_env {
+            let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
+            let decls = self.global_declarations(body_stmts, &fn_names);
+            if !decls.is_empty() {
+                let decls = self.intern_cow(Cow::Owned(decls.encode()));
+                self.cur_mut().emit(Instr::DeclareGlobals { decls });
+            }
+        }
+        if self.local_var_env {
+            // EvalDeclarationInstantiation with a variable environment of the eval code.
+            self.hoist_var_declarations(body_stmts);
+            for &(_, _, name, _) in &hoisted_fns {
+                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+            }
+        }
+        // Bind the lexical names of eval code before compiling the functions that can
+        // reference them, as a function body does.
+        if self.eval_top_scope {
+            self.predeclare_tdz_stmts(body_stmts, false);
+        }
+        let mut lexical_stmts = body_stmts.iter();
+        let mut bind_lexical_names_before = |this: &mut Self, func: Function<B>| {
+            if !this.eval_top_scope {
+                return;
+            }
+            for id in lexical_stmts.by_ref() {
+                let stmt = this.ast.get_node_in_sub_range(id);
+                let is_func = this.block_function_decl(stmt).is_some_and(|(_, id)| {
+                    func.id(this.ast)
+                        .is_some_and(|func_id| func_id.node_id() == id.node_id())
+                });
+                if is_func {
+                    break;
                 }
+                this.predeclare_lexical_stmt(stmt);
             }
-        }
+        };
 
-        // Annex B.3.2.2: create the global `var` binding of each eligible block-level function,
-        // initialized to `undefined` unless the global already exists.
-        if !self.is_module && self.has_any_var {
-            let mut hoisted_vars = Vec::new();
-            self.collect_hoisted_vars(body_stmts, &mut hoisted_vars);
-            let tmp = self.cur_mut().alloc_reg();
-            for var in hoisted_vars.into_iter().filter(|var| var.annex_b) {
-                let name_id = self.intern_str(var.name);
-                self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                    dst: tmp,
-                    name: name_id,
-                });
-                self.cur_mut().emit(Instr::SetGlobal {
-                    name: name_id,
-                    src: tmp,
-                });
-            }
-            self.cur_mut().next_reg = tmp;
-        }
-
-        // Compile hoisted top-level functions and bind them to globals (script) or module locals.
-        for (func, proto_id, name, default_exp) in hoisted_fns {
-            self.compile_function_into(func, Some(proto_id), false, None)?;
+        // Compile hoisted top-level functions and bind them to globals (script), module
+        // locals, or eval code locals.
+        for (func, proto_id, name, inferred_name) in hoisted_fns {
+            bind_lexical_names_before(self, func);
+            self.compile_function_into(
+                func,
+                Some(proto_id),
+                false,
+                inferred_name.map(Cow::Borrowed),
+            )?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
                 .emit(Instr::MakeClosure { dst: tmp, proto_id });
@@ -2387,13 +2496,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let storage = self.cur_mut().declare_local(Cow::Borrowed(name), true);
                 self.emit_store_storage(storage, tmp);
                 self.emit_live_export_sync(name, tmp);
-                if let Some(dname) = default_exp {
-                    let did = self.intern_str(dname);
-                    self.cur_mut().emit(Instr::ExportBinding {
-                        name: did,
-                        val: tmp,
-                    });
-                }
+            } else if self.local_var_env {
+                let storage = self
+                    .cur()
+                    .lookup_local(name)
+                    .expect("eval code function binding must be declared");
+                self.emit_store_storage(storage, tmp);
             } else {
                 let name_str = self.intern_str(name);
                 self.cur_mut().emit(Instr::SetGlobal {
@@ -2435,7 +2543,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if matches!(
                             self.ast
                                 .export_default_declaration_kind_data(exp.declaration(self.ast)),
-                            ExportDefaultDeclarationKindData::Function(f) if f.id(self.ast).is_some()
+                            ExportDefaultDeclarationKindData::Function(_)
                         ) =>
                     {
                         continue;
@@ -2799,6 +2907,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn predeclare_module_bindings(&mut self, stmts: SubRange<Stmt<B>>) {
+        // `var` declarations of `export var`, which `collect_hoisted_vars` does not visit.
+        let mut exported_vars = Vec::new();
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             let decl_opt = match self.ast.stmt_data(stmt) {
@@ -2836,6 +2946,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             vd.kind(self.ast),
                             VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
                         );
+                        let is_exported_var = vd.kind(self.ast) == VariableKind::Var
+                            && matches!(
+                                self.ast.stmt_data(stmt),
+                                StmtData::ExportNamedDeclaration(_)
+                            );
                         for id in vd.declarators(self.ast).iter() {
                             let d = self.ast.get_node_in_sub_range(id);
                             let mut names = Vec::new();
@@ -2846,6 +2961,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     true,
                                     is_const,
                                 );
+                                if is_exported_var {
+                                    exported_vars.push(name);
+                                }
                             }
                         }
                     }
@@ -2865,6 +2983,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 self.predeclare_tdz_decl(decl, init_end, false);
             }
+        }
+        // A `var` binding is initialized to `undefined` when the module is instantiated.
+        if !exported_vars.is_empty() {
+            let save = self.cur().next_reg;
+            let reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: reg });
+            for name in exported_vars {
+                self.emit_live_export_sync(name, reg);
+            }
+            self.cur_mut().next_reg = save;
         }
         if self.has_any_var {
             let mut hoisted_vars = Vec::new();
@@ -2889,6 +3017,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt)
+                && let ExportDefaultDeclarationKindData::Function(f) = self
+                    .ast
+                    .export_default_declaration_kind_data(exp.declaration(self.ast))
+            {
+                // A hoisted default function updates the default export when its local
+                // binding changes.
+                let local = f
+                    .id(self.ast)
+                    .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
+                self.exported_locals
+                    .entry(Cow::Borrowed(local))
+                    .or_default()
+                    .push(Cow::Borrowed("default"));
+            }
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
                     match self.ast.decl_data(decl) {
@@ -3173,64 +3316,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles `export` with a declaration, `export { ... }`, or `export { ... } from "m"`.
+    /// Module linking resolves the exported names, so only a declaration emits code.
     fn compile_export_named(&mut self, exp: ExportNamedDeclaration<B>) -> CompileResult {
         if let Some(decl) = exp.declaration(self.ast) {
             return self.compile_decl(decl);
         }
-
         if let Some(src_lit) = exp.source(self.ast) {
             let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-            let spec_id = self.intern_cow(spec_str);
-            self.module_deps.push(ModuleDep {
-                spec: spec_id,
-                is_json,
-            });
-            let save = self.cur().next_reg;
-            let ns_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::ImportModule {
-                dst: ns_reg,
-                spec: spec_id,
-                is_json,
-            });
-            for id in exp.specifiers(self.ast).iter() {
-                let sp = self.ast.get_node_in_sub_range(id);
-                let local = self.module_export_name_str(sp.local(self.ast));
-                let exported = self.module_export_name_str(sp.exported(self.ast));
-                let src_id = self.intern_cow(local);
-                let exp_id = self.intern_cow(exported);
-                self.cur_mut().emit(Instr::ReexportBinding {
-                    name: exp_id,
-                    ns: ns_reg,
-                    src_name: src_id,
-                });
-            }
-            self.cur_mut().next_reg = save;
-            return Ok(());
-        }
-
-        // Local `export { a, b as c }` (or re-export of an imported binding).
-        // Local declarations are synchronized when their declarations initialize
-        // via `prescan_module_exports` + `emit_live_export_sync`, so only
-        // re-exports of imported bindings emit instructions here.
-        for id in exp.specifiers(self.ast).iter() {
-            let sp = self.ast.get_node_in_sub_range(id);
-            let local = self.module_export_name_str(sp.local(self.ast));
-            let exported = self.module_export_name_str(sp.exported(self.ast));
-            if let Some((ns_local, src_name)) = self.imported_bindings.get(local.as_ref()).cloned()
-            {
-                let save = self.cur().next_reg;
-                let exp_id = self.intern_cow(exported);
-                let ns_reg = self.cur_mut().alloc_reg();
-                self.emit_load_lexical_var(ns_reg, &ns_local);
-                let src_id = self.intern_cow(src_name);
-                self.cur_mut().emit(Instr::ReexportBinding {
-                    name: exp_id,
-                    ns: ns_reg,
-                    src_name: src_id,
-                });
-                self.cur_mut().next_reg = save;
-            }
+            let spec = self.intern_cow(spec_str);
+            self.module_deps.push(ModuleDep { spec, is_json });
         }
         Ok(())
     }
@@ -3272,35 +3368,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles `export * from "m"` or `export * as ns from "m"`. Module linking resolves
+    /// the exported names, so the declaration only records the module request.
     fn compile_export_all(&mut self, exp: ExportAllDeclaration<B>) -> CompileResult {
         let spec_str = self
             .ast
             .get_wtf8(exp.source(self.ast).value(self.ast))
             .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-        let spec_id = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep {
-            spec: spec_id,
-            is_json,
-        });
-        let save = self.cur().next_reg;
-        let ns_reg = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::ImportModule {
-            dst: ns_reg,
-            spec: spec_id,
-            is_json,
-        });
-        if let Some(exported) = exp.exported(self.ast) {
-            let ename = self.module_export_name_str(exported);
-            let eid = self.intern_cow(ename);
-            self.cur_mut().emit(Instr::ExportBinding {
-                name: eid,
-                val: ns_reg,
-            });
-        } else {
-            self.cur_mut().emit(Instr::ExportStar { ns: ns_reg });
-        }
-        self.cur_mut().next_reg = save;
+        let spec = self.intern_cow(spec_str);
+        self.module_deps.push(ModuleDep { spec, is_json });
         Ok(())
     }
 
@@ -3690,6 +3767,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         found
     }
 
+    /// Emits a throw of a `ReferenceError` when the reference `node` to `name` uses a
+    /// parameter before the parameter is initialized (see [`Self::collect_param_tdz_refs`]).
+    /// The code after the throw does not run.
+    fn emit_param_tdz_throw(&mut self, node: NodeId, name: &str) {
+        if self.param_tdz_refs.is_empty() || !self.param_tdz_refs.contains(&node) {
+            return;
+        }
+        let msg = self.intern_cow(Cow::Owned(format!(
+            "Cannot access '{name}' before initialization"
+        )));
+        self.cur_mut().emit(Instr::ThrowReferenceError { msg });
+    }
+
     /// Returns whether the reference at `node` can use a binding in its temporal dead zone.
     #[inline]
     fn needs_tdz_check(&self, node: NodeId) -> bool {
@@ -3706,6 +3796,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Emits a check that throws a `ReferenceError` if the binding that the reference `node`
     /// to `name` uses is in its temporal dead zone, when the reference can run there.
     fn emit_ref_tdz_check(&mut self, node: NodeId, name: &'a str) {
+        self.emit_param_tdz_throw(node, name);
         if !self.needs_tdz_check(node) {
             return;
         }
@@ -3844,8 +3935,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let SemanticData::Full { semantic, .. } = &self.semantic else {
             return;
         };
-        let is_global = semantic.scope(semantic.scope_of_symbol(companion)).kind
-            == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        let is_global = !self.local_var_env
+            && semantic.scope(semantic.scope_of_symbol(companion)).kind
+                == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        // The `var` bindings of eval code are in its top-level scope.
+        let var_depth = u32::from(self.cur().is_top_level && self.eval_top_scope);
         let name = self.ast.get_utf8(id.name(self.ast));
         let Some(src) = self.cur().lookup_local(name) else {
             return;
@@ -3874,7 +3968,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .cur()
             .locals
             .iter()
-            .find(|b| b.scope_depth == 0 && b.name == name)
+            .find(|b| b.scope_depth == var_depth && b.name == name)
             .map(|b| b.storage)
         {
             self.emit_store_storage(target, val);
@@ -4671,6 +4765,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// code outside functions, unless a binding such as a catch parameter shadows the name.
     fn script_var_is_global(&self, name: &str) -> bool {
         !self.is_module
+            && !self.local_var_env
             && self.fn_stack.len() == 1
             && self.cur().is_top_level
             && self.cur().lookup_local(name).is_none()
@@ -4730,11 +4825,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if let Some(expr) = init {
                         self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
                     } else if kind == VariableKind::Var {
-                        // `var x;` keeps the value of an existing global.
-                        self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                            dst: tmp,
-                            name: name_id,
-                        });
+                        // `var x;` does nothing: the instantiation of the script created the
+                        // binding, and an existing global keeps its value.
+                        self.cur_mut().next_reg = save;
+                        continue;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
@@ -6308,6 +6402,97 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Whether the code references an identifier named `name`. Always `true` on the fast path.
+    fn references_name(&self, name: &str) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return true;
+        };
+        semantic
+            .iter_references()
+            .any(|entry| raw_ast.get_utf8(entry.reference.name) == name)
+    }
+
+    /// Whether `stmts` declare a `let`, `const`, or `class` binding at their top level.
+    fn has_top_level_lexical_decl(&self, stmts: SubRange<Stmt<B>>) -> bool {
+        stmts.iter().any(|id| {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                return false;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) => vd.kind(self.ast) != VariableKind::Var,
+                DeclData::Class(_) => true,
+                _ => false,
+            }
+        })
+    }
+
+    /// Collects the top-level declarations of a script or eval code `stmts` whose top-level
+    /// function declarations are named `fn_names`.
+    fn global_declarations(
+        &self,
+        stmts: SubRange<Stmt<B>>,
+        fn_names: &[&'a str],
+    ) -> GlobalDeclarations {
+        let mut decls = GlobalDeclarations {
+            eval: self.is_eval,
+            in_function: self.eval_in_function,
+            ..GlobalDeclarations::default()
+        };
+        // The lexical declarations of eval code are in its own lexical environment, unless the
+        // eval code contains a direct eval call.
+        let lexical_is_global = !self.is_eval || self.eval_has_nested_eval;
+        let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                continue;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) if vd.kind(self.ast) != VariableKind::Var => {
+                    let is_const = vd.kind(self.ast) != VariableKind::Let;
+                    let mut names = Vec::new();
+                    self.collect_var_decl_idents(vd, &mut names);
+                    for var in names {
+                        if seen.insert(var.name) && lexical_is_global {
+                            decls.lexical.push((var.name.to_owned(), is_const));
+                        }
+                    }
+                }
+                DeclData::Class(cls) => {
+                    if let Some(id) = cls.id(self.ast) {
+                        let name = self.ast.get_utf8(id.name(self.ast));
+                        if seen.insert(name) && lexical_is_global {
+                            decls.lexical.push((name.to_owned(), false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &name in fn_names {
+            if seen.insert(name) {
+                decls.functions.push(name.to_owned());
+            }
+        }
+        let mut hoisted_vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for var in &hoisted_vars {
+            if !var.annex_b && seen.insert(var.name) {
+                decls.vars.push(var.name.to_owned());
+            }
+        }
+        for var in &hoisted_vars {
+            if var.annex_b && seen.insert(var.name) {
+                decls.annex_b_functions.push(var.name.to_owned());
+            }
+        }
+        decls
+    }
+
     fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
@@ -6437,6 +6622,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.collect_pat_idents(el, out);
                     }
                 }
+                if let Some(rest) = ap.rest(self.ast) {
+                    self.collect_pat_idents(rest.argument(self.ast), out);
+                }
             }
             BindingPatternData::ObjectPattern(op) => {
                 for id in op.properties(self.ast).iter() {
@@ -6545,10 +6733,157 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             })
             .unwrap_or(items.len());
         self.cur_mut().length = length as u16;
+        self.collect_param_tdz_refs(items, rest);
         self.cur_mut().in_formal_params = true;
         let res = self.bind_formal_params_inner(items, rest);
         self.cur_mut().in_formal_params = false;
         res
+    }
+
+    /// Records in [`Self::param_tdz_refs`] the references in the formal parameters `items` and
+    /// `rest` that use a parameter binding before it is initialized (ECMA-262
+    /// IteratorBindingInitialization of FormalParameters). The parameters bind their names in
+    /// source order, so such a reference is before the binding identifier, or in the
+    /// initializer of a pattern that contains the binding identifier. References in nested
+    /// functions can run later and are skipped.
+    fn collect_param_tdz_refs(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        // Only parameter initializers and patterns contain references.
+        let has_expressions = items.iter().any(|id| {
+            let item = self.ast.get_node_in_sub_range(id);
+            match self.ast.formal_parameter_item_data(item) {
+                FormalParameterItemData::FormalParameter(fp) => {
+                    fp.initializer(self.ast).is_some()
+                        || !matches!(
+                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
+                            FormalParameterPatternData::BindingIdentifier(_)
+                        )
+                }
+                _ => false,
+            }
+        }) || rest.is_some_and(|r| {
+            !matches!(
+                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
+                FormalParameterPatternData::BindingIdentifier(_)
+            )
+        });
+        if !has_expressions {
+            return;
+        }
+        let mut params: Vec<(FormalParameterPattern<B>, Option<Span>)> = Vec::new();
+        for id in items.iter() {
+            let item = self.ast.get_node_in_sub_range(id);
+            if let FormalParameterItemData::FormalParameter(fp) =
+                self.ast.formal_parameter_item_data(item)
+            {
+                let init = fp.initializer(self.ast).map(|e| self.ast.span(e.node_id()));
+                params.push((fp.pattern(self.ast), init));
+            }
+        }
+        if let Some(r) = rest {
+            params.push((r.argument(self.ast), None));
+        }
+        let mut bindings = Vec::new();
+        let mut initializers = Vec::new();
+        for (pat, init) in params {
+            bindings.clear();
+            initializers.clear();
+            initializers.extend(init);
+            // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
+            // `bind_formal_param_pattern`.
+            let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
+            self.collect_param_bindings(pat, &mut initializers, &mut bindings);
+            for (ident, ident_start, inits) in &bindings {
+                let Some(sym) = semantic.symbol_of(*ident) else {
+                    continue;
+                };
+                let decl_scope = semantic.scope_of_symbol(sym);
+                for &ref_id in semantic.uses(sym) {
+                    let reference = semantic.reference(ref_id);
+                    let start = raw_ast.span(reference.node).start;
+                    if start >= *ident_start
+                        && !inits
+                            .iter()
+                            .any(|span| span.start <= start && start < span.end)
+                    {
+                        continue;
+                    }
+                    let mut scope = reference.scope;
+                    let mut nested = false;
+                    while scope != decl_scope {
+                        let s = semantic.scope(scope);
+                        if matches!(
+                            s.kind,
+                            ScopeKind::Function | ScopeKind::Class | ScopeKind::StaticBlock
+                        ) {
+                            nested = true;
+                            break;
+                        }
+                        let Some(parent) = s.parent else {
+                            nested = true;
+                            break;
+                        };
+                        scope = parent;
+                    }
+                    if !nested {
+                        self.param_tdz_refs.insert(reference.node);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects the binding identifiers of the parameter pattern `pat` into `out`, each with
+    /// its start position and the spans of the initializers of the patterns that contain it.
+    /// `initializers` holds the initializer spans of the patterns around `pat`.
+    fn collect_param_bindings(
+        &self,
+        pat: BindingPattern<B>,
+        initializers: &mut Vec<Span>,
+        out: &mut Vec<(NodeId, u32, Vec<Span>)>,
+    ) {
+        match self.ast.binding_pattern_data(pat) {
+            BindingPatternData::BindingIdentifier(ident) => {
+                let node = ident.node_id().into_raw();
+                let start = self.ast.span(ident.node_id()).start;
+                out.push((node, start, initializers.clone()));
+            }
+            BindingPatternData::AssignmentPattern(ap) => {
+                initializers.push(self.ast.span(ap.right(self.ast).node_id()));
+                self.collect_param_bindings(ap.left(self.ast), initializers, out);
+                initializers.pop();
+            }
+            BindingPatternData::BindingRestElement(re) => {
+                self.collect_param_bindings(re.argument(self.ast), initializers, out);
+            }
+            BindingPatternData::ArrayPattern(ap) => {
+                for id in ap.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id) {
+                        self.collect_param_bindings(el, initializers, out);
+                    }
+                }
+            }
+            BindingPatternData::ObjectPattern(op) => {
+                for id in op.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    self.collect_param_bindings(prop.value(self.ast), initializers, out);
+                }
+                if let Some(rest) = op.rest(self.ast) {
+                    self.collect_param_bindings(rest.argument(self.ast), initializers, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn bind_formal_params_inner(
@@ -6970,6 +7305,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             id
         };
 
+        // The class evaluation creates each instance private method or accessor function
+        // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The
+        // functions live in synthetic bindings that the field initializer captures.
+        let instance_private_method_vars: Vec<String> = instance_private_methods
+            .iter()
+            .map(|_| {
+                let synth_id = self.next_synth_id;
+                self.next_synth_id += 1;
+                let var = format!("<priv_method:{synth_id}>");
+                self.cur_mut()
+                    .declare_local_with_const(Cow::Owned(var.clone()), true, true);
+                var
+            })
+            .collect();
+
         // Compile instance field + private method initializer function if needed.
         let field_init_proto_id =
             if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
@@ -6982,22 +7332,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
 
                 // Install instance private methods & accessors first.
-                for md in &instance_private_methods {
+                for (md, var) in instance_private_methods
+                    .iter()
+                    .zip(&instance_private_method_vars)
+                {
                     let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let mname = self.method_fn_name(*md);
-                    let mvalue = md.value(self.ast);
-                    let mproto = self.compile_function_into(mvalue, None, false, mname)?;
                     let mreg = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::MakeClosure {
-                        dst: mreg,
-                        proto_id: mproto,
-                    });
-                    let kind = match md.kind(self.ast) {
-                        MethodDefinitionKind::Get => 2u8,
-                        MethodDefinitionKind::Set => 3u8,
-                        _ => 1u8,
-                    };
-                    self.emit_define_private(this_reg, pname, mreg, kind);
+                    self.emit_load_lexical_var(mreg, var);
+                    self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
                 }
 
                 // Initialize instance fields (public and private).
@@ -7074,6 +7416,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             home: proto_reg,
         });
 
+        for (md, var) in instance_private_methods
+            .iter()
+            .zip(&instance_private_method_vars)
+        {
+            let mname = self.method_fn_name(*md);
+            let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            let fn_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::MakeClosure {
+                dst: fn_reg,
+                proto_id: mproto,
+            });
+            self.cur_mut().emit(Instr::SetHomeObject {
+                func: fn_reg,
+                home: proto_reg,
+            });
+            let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+                unreachable!("private method binding is a local cell")
+            };
+            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+            self.cur_mut()
+                .emit(Instr::SetLocalCell { slot, src: fn_reg });
+            self.cur_mut().next_reg = proto_reg + 1;
+        }
+
         if let Some(init_proto) = field_init_proto_id {
             let init_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -7144,12 +7510,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                let kind = match md.kind(self.ast) {
-                    MethodDefinitionKind::Get => 2u8,
-                    MethodDefinitionKind::Set => 3u8,
-                    _ => 1u8,
-                };
-                self.emit_define_private(dst, pname, fn_reg, kind);
+                self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
             } else {
                 self.emit_install_class_method(
                     dst,
@@ -7534,6 +7895,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if name == "undefined" && self.resolve_variable("undefined").is_none() {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
+                    self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
                     self.emit_load_var(dst, name);
                     if self.needs_tdz_check(ident.node_id().into_raw()) {
                         self.emit_check_tdz(dst, name);
@@ -7644,7 +8006,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 key: key_reg,
                             });
                             self.cur_mut().next_reg = save;
+                        } else if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
+                        {
+                            let name = self.ast.get_utf8(ident.name(self.ast));
+                            if self.cur().inner_with_count(name) > 0 {
+                                self.cur_mut().emit(Instr::LoadTrue { dst });
+                            } else if self.resolve_variable(name).is_some()
+                                || self.imported_bindings.contains_key(name)
+                                || (name == "arguments"
+                                    && !self.cur().is_arrow
+                                    && !self.cur().is_top_level)
+                            {
+                                // A declarative binding cannot be deleted.
+                                self.cur_mut().emit(Instr::LoadFalse { dst });
+                            } else {
+                                let name = self.intern_str(name);
+                                self.cur_mut().emit(Instr::DeleteGlobal { dst, name });
+                            }
                         } else {
+                            self.compile_expr_into(arg, dst)?;
                             self.cur_mut().emit(Instr::LoadTrue { dst });
                         }
                         Ok(())
@@ -7655,7 +8035,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
                             let name = self.ast.get_utf8(ident.name(self.ast));
+                            self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
                             if self.resolve_variable(name).is_none()
+                                && !self.imported_bindings.contains_key(name)
                                 && !(name == "arguments"
                                     && !self.cur().is_arrow
                                     && !self.cur().is_top_level)
@@ -7788,8 +8170,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst: opts });
                 }
-                self.cur_mut()
-                    .emit(Instr::DynamicImport { dst, spec, opts });
+                let instr = if ie.phase(self.ast) == Some(ImportPhase::Source) {
+                    Instr::DynamicImportSource { dst, spec, opts }
+                } else {
+                    Instr::DynamicImport { dst, spec, opts }
+                };
+                self.cur_mut().emit(instr);
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
@@ -7970,6 +8356,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_operand(&mut self, expr: Expr<B>) -> CompileResult<u16> {
         if let ExprData::IdentifierReference(ident) = self.ast.expr_data(expr) {
             let name = self.ast.get_utf8(ident.name(self.ast));
+            self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
             // A `with` object inside the binding's scope can shadow the local.
             if self.cur().inner_with_count(name) == 0
                 && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
@@ -8933,6 +9320,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ParenthesizedExpression(p) => {
                 self.compile_chain_step(p.expression(self.ast), dst, short_jumps)
             }
+            // A super property cannot be optional, so it starts a chain like any other operand.
+            ExprData::MemberExpression(mem) if self.is_super_member(mem) => {
+                self.compile_member_get(mem, dst)
+            }
             ExprData::MemberExpression(mem) => {
                 let save = self.cur().next_reg;
                 let obj_reg = self.cur_mut().alloc_reg();
@@ -8971,6 +9362,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().next_reg = save;
                 Ok(())
             }
+            // `super(...)` cannot be optional either.
+            ExprData::CallExpression(call)
+                if matches!(
+                    self.ast.expr_data(call.callee(self.ast)),
+                    ExprData::Super(_)
+                ) =>
+            {
+                self.compile_call(call, dst)
+            }
             ExprData::CallExpression(call) => {
                 let callee = call.callee(self.ast);
                 if self.is_fast()
@@ -8982,7 +9382,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let save = self.cur().next_reg;
                 let this_reg = self.cur_mut().alloc_reg();
                 let callee_reg = self.cur_mut().alloc_reg();
-                if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
+                if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee)
+                    && self.is_super_member(mem)
+                {
+                    self.compile_member_callee(mem, this_reg, callee_reg)?;
+                } else if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
                     self.compile_chain_step(mem.object(self.ast), this_reg, short_jumps)?;
                     if mem.optional(self.ast) {
                         let jp = self.cur_mut().emit(Instr::JumpIfNullish {
@@ -9104,27 +9508,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let callee_reg = self.cur_mut().alloc_reg();
 
         if let ExprData::MemberExpression(mem) = self.ast.expr_data(tag_expr) {
-            self.compile_expr_into(mem.object(self.ast), this_reg)?;
-            if !mem.computed(self.ast)
-                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-            {
-                let key_id = self.intern_cow(kname);
-                let ic = self.cur_mut().alloc_ic();
-                self.cur_mut().emit(Instr::GetProp {
-                    dst: callee_reg,
-                    obj: this_reg,
-                    key: key_id,
-                    ic,
-                });
-            } else {
-                let kreg = self.cur_mut().alloc_reg();
-                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                self.cur_mut().emit(Instr::GetElem {
-                    dst: callee_reg,
-                    obj: this_reg,
-                    key: kreg,
-                });
-            }
+            self.compile_member_callee(mem, this_reg, callee_reg)?;
         } else {
             self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
             self.compile_expr_into(tag_expr, callee_reg)?;
@@ -9164,6 +9548,62 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             argc,
         });
         self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
+    /// Evaluates the object of the method callee `mem` into `this_reg` and the method into
+    /// `callee_reg`. A super property (`super.m`, `super[k]`) uses the current `this` value.
+    fn compile_member_callee(
+        &mut self,
+        mem: MemberExpression<B>,
+        this_reg: u16,
+        callee_reg: u16,
+    ) -> CompileResult {
+        if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
+            self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+            if !mem.computed(self.ast)
+                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
+            {
+                let key_id = self.intern_cow(kname);
+                self.cur_mut().emit(Instr::GetSuperProp {
+                    dst: callee_reg,
+                    key: key_id,
+                });
+            } else {
+                let kreg = self.cur_mut().alloc_reg();
+                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
+                self.cur_mut().emit(Instr::GetSuperElem {
+                    dst: callee_reg,
+                    key: kreg,
+                });
+            }
+        } else {
+            self.compile_expr_into(mem.object(self.ast), this_reg)?;
+            if !mem.computed(self.ast)
+                && let Some(pname) = self.private_key_name(mem.property(self.ast))
+            {
+                self.emit_get_private(callee_reg, this_reg, pname)?;
+            } else if !mem.computed(self.ast)
+                && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
+            {
+                let key_id = self.intern_cow(kname);
+                let ic = self.cur_mut().alloc_ic();
+                self.cur_mut().emit(Instr::GetProp {
+                    dst: callee_reg,
+                    obj: this_reg,
+                    key: key_id,
+                    ic,
+                });
+            } else {
+                let kreg = self.cur_mut().alloc_reg();
+                self.compile_property_key_expr(mem.property(self.ast), kreg)?;
+                self.cur_mut().emit(Instr::GetElem {
+                    dst: callee_reg,
+                    obj: this_reg,
+                    key: kreg,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -9243,27 +9683,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let this_reg = self.cur_mut().alloc_reg();
             let callee_reg = self.cur_mut().alloc_reg();
             if let ExprData::MemberExpression(mem) = self.ast.expr_data(callee) {
-                self.compile_expr_into(mem.object(self.ast), this_reg)?;
-                if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: key_id,
-                        ic,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetElem {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: kreg,
-                    });
-                }
+                self.compile_member_callee(mem, this_reg, callee_reg)?;
             } else {
                 self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
                 self.compile_expr_into(callee, callee_reg)?;
@@ -9391,51 +9811,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let save = self.cur().next_reg;
             let this_reg = self.cur_mut().alloc_reg();
             let callee_reg = self.cur_mut().alloc_reg();
-            if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
-                self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
-                if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    self.cur_mut().emit(Instr::GetSuperProp {
-                        dst: callee_reg,
-                        key: key_id,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetSuperElem {
-                        dst: callee_reg,
-                        key: kreg,
-                    });
-                }
-            } else {
-                self.compile_expr_into(mem.object(self.ast), this_reg)?;
-                if !mem.computed(self.ast)
-                    && let Some(pname) = self.private_key_name(mem.property(self.ast))
-                {
-                    self.emit_get_private(callee_reg, this_reg, pname)?;
-                } else if !mem.computed(self.ast)
-                    && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
-                {
-                    let key_id = self.intern_cow(kname);
-                    let ic = self.cur_mut().alloc_ic();
-                    self.cur_mut().emit(Instr::GetProp {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: key_id,
-                        ic,
-                    });
-                } else {
-                    let kreg = self.cur_mut().alloc_reg();
-                    self.compile_property_key_expr(mem.property(self.ast), kreg)?;
-                    self.cur_mut().emit(Instr::GetElem {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: kreg,
-                    });
-                }
-            }
+            self.compile_member_callee(mem, this_reg, callee_reg)?;
             let argc = args.len() as u16;
             let args_start = self.cur_mut().alloc_regs(argc);
             for (i, id) in args.iter().enumerate() {
@@ -9533,6 +9909,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|b| b.is_field_init);
         let mut ctx = DirectEvalContext {
             in_class_field_initializer,
+            function_var_env: self.fn_stack.len() > 1
+                || self.local_var_env
+                || self.eval_in_function,
             ..DirectEvalContext::default()
         };
         let SemanticData::Full {
@@ -9612,14 +9991,53 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.compile_expr_into(new_expr.callee(self.ast), callee_reg)?;
 
         let args = new_expr.arguments(self.ast);
+        let has_spread = args.iter().any(|id| {
+            matches!(
+                self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                ArgumentData::SpreadElement(_)
+            )
+        });
+        if has_spread {
+            let arr_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::NewArray {
+                dst: arr_reg,
+                start: 0,
+                count: 0,
+            });
+            let tmp = self.cur_mut().alloc_reg();
+            for id in args.iter() {
+                let arg = self.ast.get_node_in_sub_range(id);
+                match self.ast.argument_data(arg) {
+                    ArgumentData::Expr(e) => {
+                        self.compile_expr_into(e, tmp)?;
+                        self.cur_mut().emit(Instr::ArrayPush {
+                            arr: arr_reg,
+                            val: tmp,
+                        });
+                    }
+                    ArgumentData::SpreadElement(sp) => {
+                        self.compile_expr_into(sp.argument(self.ast), tmp)?;
+                        self.cur_mut().emit(Instr::ArraySpread {
+                            arr: arr_reg,
+                            src: tmp,
+                        });
+                    }
+                }
+            }
+            self.cur_mut().emit(Instr::ConstructSpread {
+                dst,
+                callee: callee_reg,
+                args_arr: arr_reg,
+            });
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
         let argc = args.len() as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
         for (i, id) in args.iter().enumerate() {
             let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
-            } else if self.is_fast() {
-                return Err(CompileFailure::Bail);
             }
         }
         self.cur_mut().emit(Instr::Construct {
@@ -9644,6 +10062,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !has_spread && elements.len() <= 32 {
             let count = elements.len() as u16;
             let start = self.cur_mut().alloc_regs(count);
+            let mut has_elision = false;
             for (i, id) in elements.iter().enumerate() {
                 let el = self.ast.get_node_in_sub_range(id);
                 match el {
@@ -9653,6 +10072,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                     None => {
+                        has_elision = true;
                         self.cur_mut().emit(Instr::LoadUndef {
                             dst: start + i as u16,
                         });
@@ -9660,6 +10080,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.cur_mut().emit(Instr::NewArray { dst, start, count });
+            if has_elision {
+                // An elision leaves a hole: the array has no own property at that index.
+                let index = self.cur_mut().alloc_reg();
+                let deleted = self.cur_mut().alloc_reg();
+                for (i, id) in elements.iter().enumerate() {
+                    if self.ast.get_node_in_sub_range(id).is_none() {
+                        self.cur_mut().emit(Instr::LoadInt {
+                            dst: index,
+                            imm: i as i32,
+                        });
+                        self.cur_mut().emit(Instr::DeleteElem {
+                            dst: deleted,
+                            obj: dst,
+                            key: index,
+                        });
+                    }
+                }
+            }
         } else {
             self.cur_mut().emit(Instr::NewArray {
                 dst,
@@ -9682,8 +10120,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     },
                     None => {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
-                        self.cur_mut().emit(Instr::ArrayPush { arr: dst, val: tmp });
+                        // An elision only increases `length`, which leaves a hole.
+                        let length = self.intern_str("length");
+                        let ic = self.cur_mut().alloc_ic();
+                        self.cur_mut().emit(Instr::GetProp {
+                            dst: tmp,
+                            obj: dst,
+                            key: length,
+                            ic,
+                        });
+                        self.cur_mut().emit(Instr::Inc { reg: tmp });
+                        let ic = self.cur_mut().alloc_ic();
+                        self.cur_mut().emit(Instr::SetProp {
+                            obj: dst,
+                            key: length,
+                            val: tmp,
+                            ic,
+                        });
                     }
                 }
             }
@@ -9985,8 +10438,9 @@ fn runs_before(
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol
 /// referenced across a function boundary so non-captured locals stay in flat
 /// registers, and reports whether the program contains any hoisting `var`
-/// declaration.
-fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols, bool) {
+/// declaration. Unless `local_top_level` is set, the top-level function, class,
+/// `let`, and `const` declarations of a script bind globals and are skipped.
+fn analyze_symbols(semantic: &Semantic<'_>, local_top_level: bool) -> (CapturedSymbols, bool) {
     let mut captured = CapturedSymbols::new();
     let mut has_any_var = false;
     let mut scope_cache = ScopeFnCache::new();
@@ -10002,7 +10456,7 @@ fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols
             continue;
         }
         let decl_scope = semantic.scope_of_symbol(sym_id);
-        if !is_module
+        if !local_top_level
             && decl_scope == ScopeId::ROOT
             && ((flags.contains(SymbolFlags::FUNCTION)
                 && !flags.contains(SymbolFlags::FUNCTION_SCOPED_VAR))
@@ -10373,7 +10827,7 @@ mod tests {
                 // SAFETY: Only handles from this AST are read, and it is not mutated.
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
-                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false);
+                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false, false);
                     ctx.compile_program(ast.root_program())
                         .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())

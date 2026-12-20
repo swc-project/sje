@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 use crate::{
     error::JsResult,
     exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
+    global_env::GlobalLexical,
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -43,10 +44,22 @@ pub trait JsInvoker {
         args: &[JsValue],
     ) -> JsResult<JsValue>;
 
+    /// Returns whether the code of the closure `fid` is strict mode code, or
+    /// `None` when the engine does not record it.
+    fn closure_is_strict(&self, _heap: &Heap, _fid: FuncId) -> Option<bool> {
+        None
+    }
+
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
         ))
+    }
+
+    /// Evaluates `source` as the eval code of an indirect eval call (ECMA-262 PerformEval
+    /// with `direct = false`).
+    fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        self.eval_source(heap, source)
     }
 
     fn resume_generator(
@@ -1246,6 +1259,32 @@ pub enum FnNameSlot {
     Removed,
 }
 
+/// Number of entries in [`Heap::proto_slot_cache`]. A power of two.
+const PROTO_SLOT_CACHE_LEN: usize = 256;
+
+/// Location of the own data property `key` of the prototype object `proto`, valid
+/// while the object keeps `shape_id` and [`Heap::proto_set_version`] equals
+/// `version`.
+///
+/// A value write keeps the property in its slot, so a cache hit reads the current
+/// value. A property that is added or deleted changes the shape, and a change of
+/// property attributes bumps the version. `version` is `0` in an empty entry, and
+/// [`Heap::proto_set_version`] is never `0`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProtoSlotCache {
+    version: u64,
+    proto: ObjId,
+    key: StrId,
+    shape_id: u32,
+    slot: u32,
+}
+
+/// Returns the index in [`Heap::proto_slot_cache`] of the property `key` of `proto`.
+#[inline(always)]
+fn proto_slot_cache_index(proto: ObjId, key: StrId) -> usize {
+    (key.0 ^ proto.0.wrapping_mul(0x9E37_79B9)) as usize & (PROTO_SLOT_CACHE_LEN - 1)
+}
+
 /// Heap-allocated JavaScript closure.
 #[derive(Clone, Debug)]
 pub struct JsClosure {
@@ -1257,7 +1296,14 @@ pub struct JsClosure {
     /// State of the `length` own property.
     pub length_slot: FnNameSlot,
     pub arity: u16,
+    /// The `[[Prototype]]` of objects that `new` creates with this closure, or `None`
+    /// until the `prototype` object is lazily allocated.
     pub prototype: Option<ObjId>,
+    /// Value of the `prototype` own property when it is not an ordinary object, for
+    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
+    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
+    /// GetPrototypeFromConstructor).
+    pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
@@ -1291,6 +1337,11 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[MapData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1413,6 +1464,8 @@ pub struct BuiltinPrototypes {
     pub weak_set_proto: ObjId,
     pub weak_ref_proto: ObjId,
     pub finalization_registry_proto: ObjId,
+    pub disposable_stack_proto: ObjId,
+    pub async_disposable_stack_proto: ObjId,
     pub array_buffer_proto: ObjId,
     pub shared_array_buffer_proto: ObjId,
     pub data_view_proto: ObjId,
@@ -1625,9 +1678,25 @@ pub struct Heap {
     pub array_species_getter: Option<NativeFnId>,
     /// Native function of the intrinsic `%eval%`, which a direct eval call must target.
     pub eval_fn: Option<NativeFnId>,
+    /// The global object, which backs the object record of the global environment.
     pub global_obj: ObjId,
-    pub globals: FxHashMap<StrId, JsValue>,
-    /// Monotonic version counter bumped on every mutation to `globals`.
+    /// The declarative record of the global environment: the `let`, `const`, and `class`
+    /// declarations of scripts.
+    pub global_lexicals: FxHashMap<StrId, GlobalLexical>,
+    /// The bindings of eval code that cannot be local to the eval code, in one environment
+    /// that all code shares, before the global environment:
+    ///
+    /// - the `var` and function bindings that non-strict direct eval code in a function
+    ///   creates in the variable environment of the function, because eval code cannot
+    ///   access the environments of the function;
+    /// - the bindings of eval code that contains a direct eval call, whose code cannot access
+    ///   the local bindings of the eval code: its lexical bindings, and its `var` and
+    ///   function bindings when it is strict mode code.
+    pub eval_bindings: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every change to the global environment: to
+    /// `global_lexicals`, to `eval_bindings`, and to any state of the global object. A cached
+    /// value of a global
+    /// binding stays valid while the counter does not change.
     pub globals_version: u64,
     /// Monotonic version counter bumped whenever any object gains a prototype-set
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
@@ -1644,6 +1713,10 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    /// Direct-mapped slot caches of own data properties of the built-in prototypes
+    /// that a property read on a primitive or a function starts at, indexed by
+    /// [`proto_slot_cache_index`].
+    pub(crate) proto_slot_cache: Box<[ProtoSlotCache; PROTO_SLOT_CACHE_LEN]>,
     pub builtin_iter_fns: BuiltinIterFns,
 
     /// Next unique runtime brand ID for private class fields.
@@ -1787,6 +1860,8 @@ impl Heap {
         let weak_set_proto = alloc_proto(Some(object_proto));
         let weak_ref_proto = alloc_proto(Some(object_proto));
         let finalization_registry_proto = alloc_proto(Some(object_proto));
+        let disposable_stack_proto = alloc_proto(Some(object_proto));
+        let async_disposable_stack_proto = alloc_proto(Some(object_proto));
         let array_buffer_proto = alloc_proto(Some(object_proto));
         let shared_array_buffer_proto = alloc_proto(Some(object_proto));
         let data_view_proto = alloc_proto(Some(object_proto));
@@ -1896,6 +1971,8 @@ impl Heap {
                 weak_set_proto,
                 weak_ref_proto,
                 finalization_registry_proto,
+                disposable_stack_proto,
+                async_disposable_stack_proto,
                 array_buffer_proto,
                 shared_array_buffer_proto,
                 data_view_proto,
@@ -1918,7 +1995,8 @@ impl Heap {
             array_species_getter: None,
             eval_fn: None,
             global_obj,
-            globals: FxHashMap::default(),
+            global_lexicals: FxHashMap::default(),
+            eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
             array_methods: FxHashMap::default(),
@@ -1930,6 +2008,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
@@ -3071,6 +3150,10 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
+        if id == self.global_obj {
+            // Any change to the global object can change the value of a global binding.
+            self.bump_globals_version();
+        }
         self.objects[id.index()].as_mut().expect("valid ObjId")
     }
 
@@ -3177,9 +3260,8 @@ impl Heap {
             ));
         }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
-        self.get_array_mut(id)
-            .elements
-            .resize(len, JsValue::UNDEFINED);
+        // New slots have no own index property, so they start as holes.
+        self.get_array_mut(id).elements.resize(len, JsValue::EMPTY);
         self.sync_array_view(id);
         Ok(())
     }
@@ -3342,7 +3424,6 @@ impl Heap {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
         let val = JsValue::from_native_fn_id(id);
-        self.set_global_by_id(key, val);
         self.set_object_prop(self.global_obj, key, val);
         id
     }
@@ -3659,30 +3740,27 @@ impl Heap {
     }
 
     #[inline]
-    fn bump_globals_version(&mut self) {
+    pub(crate) fn bump_globals_version(&mut self) {
         let next = self.globals_version.wrapping_add(1);
         self.globals_version = if next == 0 { 1 } else { next };
     }
 
-    /// Defines a global binding both in the fast global map and on `globalThis`.
+    /// Defines the property `name` of the global object, which makes it a global binding.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
-        self.globals.insert(key, value);
-        self.bump_globals_version();
         self.set_object_prop(self.global_obj, key, value);
     }
 
-    /// Sets a global binding by interned key.
-    #[inline]
-    pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
-        self.globals.insert(key, value);
-        self.bump_globals_version();
-    }
-
-    /// Gets a global binding by interned key.
+    /// Returns the value of the global binding `key` without running JavaScript code: a
+    /// global lexical binding or a data property of the global object. Returns `None` when
+    /// no such binding exists or the lexical binding is not initialized.
     #[inline]
     pub fn get_global(&self, key: StrId) -> Option<JsValue> {
-        self.globals.get(&key).copied()
+        if let Some(binding) = self.global_lexicals.get(&key) {
+            return (binding.value != JsValue::EMPTY).then_some(binding.value);
+        }
+        let (_, attrs, value) = self.lookup_prop_in_chain(self.global_obj, PropKey::Str(key))?;
+        matches!(attrs.kind, PropKind::Data { .. }).then_some(value)
     }
 
     /// Converts a `JsValue` into a `SameValueZero` collection key for `Map`/`Set`.
@@ -3763,10 +3841,8 @@ impl Heap {
                 }
                 return obj.get_slot(slot as usize);
             }
-            if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
-            {
-                return val;
+            if let Some(value) = self.module_export_value(oid, key) {
+                return value.unwrap_or(JsValue::UNDEFINED);
             }
             cur = obj.prototype;
             is_own = false;
@@ -3922,6 +3998,11 @@ impl Heap {
     pub fn get_own_prop_attrs(&self, obj_id: ObjId, key: PropKey) -> Option<PropAttrs> {
         if self.string_wrapper_index(obj_id, key).is_some() {
             return Some(Self::string_index_attrs());
+        }
+        if let PropKey::Str(s) = key
+            && self.is_module_namespace(obj_id)
+        {
+            return self.module_namespace_attrs(obj_id, s);
         }
         let has = match key {
             PropKey::Str(s) => self.has_own_object_prop(obj_id, s),
@@ -4243,7 +4324,7 @@ impl Heap {
                 }
                 let elems = &mut arr.elements;
                 if idx >= elems.len() {
-                    elems.resize(idx + 1, JsValue::UNDEFINED);
+                    elems.resize(idx + 1, JsValue::EMPTY);
                 }
                 elems[idx] = value;
                 self.sync_array_view(aid);
@@ -4580,11 +4661,7 @@ impl Heap {
                     .lookup_slot(obj.shape_id, s)
                     .map(|slot| obj.get_slot(slot as usize))
             }
-            .or_else(|| {
-                matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-                    .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
-                    .flatten()
-            }),
+            .or_else(|| self.module_export_value(obj_id, s).flatten()),
             PropKey::Sym(sym) => obj
                 .rare()
                 .and_then(|r| r.symbol_props.as_ref())
@@ -4723,8 +4800,7 @@ impl Heap {
         if has_local {
             return true;
         }
-        matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-            && self.resolve_module_ns_forwarded_prop(obj_id, key).is_some()
+        self.is_module_export(obj_id, key)
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -4901,6 +4977,10 @@ impl Heap {
         if !self.has_own_object_prop(obj_id, key) {
             return true;
         }
+        if self.is_module_namespace(obj_id) {
+            // An export of a module namespace object is not configurable.
+            return false;
+        }
         if self
             .string_wrapper_index(obj_id, PropKey::Str(key))
             .is_some()
@@ -4934,7 +5014,7 @@ impl Heap {
         true
     }
 
-    fn convert_object_to_dict(&mut self, obj_id: ObjId) {
+    pub(crate) fn convert_object_to_dict(&mut self, obj_id: ObjId) {
         let shape_id = self.get_object(obj_id).shape_id;
         let keys = self.shapes.get(shape_id).keys.clone();
         let obj = self.get_object_mut(obj_id);
@@ -4954,9 +5034,7 @@ impl Heap {
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
-            let mut keys = Vec::new();
-            self.collect_module_ns_keys(obj_id, &mut keys);
-            return keys;
+            return self.module_export_names(obj_id).to_vec();
         }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
@@ -5088,6 +5166,26 @@ impl Heap {
         id
     }
 
+    /// Whether a private element can be added to `target` (ECMA-262 PrivateFieldAdd and
+    /// PrivateMethodOrAccessorAdd: the object must be extensible). A Proxy counts as
+    /// extensible, so that this check never runs user code.
+    fn can_add_private_element(&self, target: JsValue) -> bool {
+        if let Some(oid) = target.as_obj_id() {
+            let obj = self.get_object(oid);
+            return matches!(obj.exotic(), Some(ExoticObject::Proxy(_))) || obj.is_extensible();
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return self.get_array(aid).extensible;
+        }
+        if let Some(fid) = target.as_func_id() {
+            return self
+                .get_closure(fid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        true
+    }
+
     /// Defines a private field or method on `target`.
     pub fn define_private_slot(
         &mut self,
@@ -5095,6 +5193,7 @@ impl Heap {
         slot_id: u64,
         slot: PrivateSlot,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private member on primitive value",
@@ -5110,11 +5209,20 @@ impl Heap {
                 "Cannot declare same private member twice",
             ));
         }
+        if !can_add {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define private member on non-extensible object",
+            ));
+        }
         map.insert(slot_id, slot);
         Ok(())
     }
 
-    /// Defines or merges a private getter/setter accessor on `target`.
+    /// Defines a private getter or setter on `target`, merging it with the other half of
+    /// the same accessor when that half is already defined.
+    ///
+    /// Throws a `TypeError` when `target` already has this half, for example when the
+    /// constructor runs twice on the same object through a return override.
     pub fn define_private_accessor(
         &mut self,
         target: JsValue,
@@ -5122,6 +5230,7 @@ impl Heap {
         func: JsValue,
         is_setter: bool,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private accessor on primitive value",
@@ -5133,8 +5242,22 @@ impl Heap {
             .private_fields
             .get_or_insert_with(FxHashMap::default);
         let (mut get, mut set) = match map.get(&slot_id).copied() {
-            Some(PrivateSlot::Accessor { get, set }) => (get, set),
-            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            None if !can_add => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define private member on non-extensible object",
+                ));
+            }
+            None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            Some(PrivateSlot::Accessor { get, set })
+                if !(if is_setter { set } else { get }).is_callable() =>
+            {
+                (get, set)
+            }
+            Some(_) => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot declare same private member twice",
+                ));
+            }
         };
         if is_setter {
             set = func;
@@ -5244,152 +5367,6 @@ impl Heap {
         id
     }
 
-    /// Allocates a new ES Module Namespace exotic object with `Symbol.toStringTag = "Module"`.
-    pub fn alloc_module_namespace(&mut self) -> ObjId {
-        let ns = self.alloc_exotic_object(None, ExoticObject::ModuleNamespace(Box::default()));
-        let tag_sym = self.well_known_symbols.to_string_tag;
-        let mod_str = self.intern("Module");
-        self.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
-        ns
-    }
-
-    /// Registers an explicit named re-export forwarding entry on a module namespace.
-    pub fn add_module_reexport(
-        &mut self,
-        dst_ns: ObjId,
-        exported_name: StrId,
-        src_ns: ObjId,
-        src_name: StrId,
-    ) {
-        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
-            && state
-                .forwards
-                .insert(exported_name, (src_ns, src_name))
-                .is_none()
-        {
-            state.forward_order.push(exported_name);
-        }
-    }
-
-    /// Registers a live `export * from ...` source namespace on a module namespace.
-    pub fn add_module_export_star(&mut self, dst_ns: ObjId, src_ns: ObjId) {
-        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
-            && !state.star_sources.contains(&src_ns)
-        {
-            state.star_sources.push(src_ns);
-        }
-    }
-
-    pub(crate) fn resolve_module_ns_forwarded_prop(
-        &self,
-        oid: ObjId,
-        key: StrId,
-    ) -> Option<JsValue> {
-        let mut worklist = SmallVec::<[(ObjId, StrId); 8]>::new();
-        let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
-        let mut visited_set: Option<FxHashSet<(ObjId, StrId)>> = None;
-        visited.push((oid, key));
-
-        self.enqueue_module_ns_exotic(oid, key, &mut worklist);
-
-        while let Some((cur_oid, cur_key)) = worklist.pop() {
-            let is_new = if let Some(set) = &mut visited_set {
-                set.insert((cur_oid, cur_key))
-            } else if visited.contains(&(cur_oid, cur_key)) {
-                false
-            } else if visited.len() >= 16 {
-                let mut set: FxHashSet<(ObjId, StrId)> = visited.iter().copied().collect();
-                let inserted = set.insert((cur_oid, cur_key));
-                visited_set = Some(set);
-                inserted
-            } else {
-                visited.push((cur_oid, cur_key));
-                true
-            };
-            if !is_new {
-                continue;
-            }
-            let obj = self.get_object(cur_oid);
-            if let Some(dict) = obj.dict() {
-                if let Some(&val) = dict.get(&cur_key) {
-                    return Some(val);
-                }
-            } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
-                return Some(obj.get_slot(slot as usize));
-            }
-            self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
-        }
-        None
-    }
-
-    fn enqueue_module_ns_exotic(
-        &self,
-        oid: ObjId,
-        key: StrId,
-        worklist: &mut SmallVec<[(ObjId, StrId); 8]>,
-    ) {
-        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
-            return;
-        };
-        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
-            worklist.push((target_oid, src_key));
-            return;
-        }
-        if self.get_str(key) != "default" {
-            for &src_oid in ns.star_sources.iter().rev() {
-                worklist.push((src_oid, key));
-            }
-        }
-    }
-
-    fn collect_module_ns_keys(&self, root_oid: ObjId, out: &mut Vec<StrId>) {
-        let mut worklist = SmallVec::<[(ObjId, bool); 8]>::new();
-        let mut visited = SmallVec::<[ObjId; 8]>::new();
-        let mut visited_set: Option<FxHashSet<ObjId>> = None;
-        let mut seen_keys = FxHashSet::default();
-        worklist.push((root_oid, true));
-
-        while let Some((oid, include_default)) = worklist.pop() {
-            let is_new = if let Some(set) = &mut visited_set {
-                set.insert(oid)
-            } else if visited.contains(&oid) {
-                false
-            } else if visited.len() >= 16 {
-                let mut set: FxHashSet<ObjId> = visited.iter().copied().collect();
-                let inserted = set.insert(oid);
-                visited_set = Some(set);
-                inserted
-            } else {
-                visited.push(oid);
-                true
-            };
-            if !is_new {
-                continue;
-            }
-            let obj = self.get_object(oid);
-            let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-                order.as_slice()
-            } else {
-                self.shapes.get(obj.shape_id).keys.as_slice()
-            };
-            for &k in local_keys {
-                if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
-                    out.push(k);
-                }
-            }
-            if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
-                for &k in &ns.forward_order {
-                    if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
-                        out.push(k);
-                    }
-                }
-                for &src_oid in ns.star_sources.iter().rev() {
-                    worklist.push((src_oid, false));
-                }
-            }
-        }
-    }
-
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
     /// exotic callable such as `PromiseResolver`/`BoundNative`, or built-in function object
     /// with native call slots).
@@ -5447,6 +5424,54 @@ impl Heap {
         false
     }
 
+    /// Returns the value of the own data property `key` of the prototype object
+    /// `proto`, or `None` when `key` is not an own data property in a slot of `proto`.
+    ///
+    /// The result is cached until the shape of `proto` or [`Self::proto_set_version`]
+    /// changes, so a built-in method on a prototype is found without a property
+    /// lookup, and a user override of the method is still observed.
+    #[inline]
+    pub(crate) fn proto_own_data_prop(&mut self, proto: ObjId, key: StrId) -> Option<JsValue> {
+        let index = proto_slot_cache_index(proto, key);
+        let entry = self.proto_slot_cache[index];
+        let obj = self.get_object(proto);
+        if entry.version == self.proto_set_version
+            && entry.proto == proto
+            && entry.key == key
+            && entry.shape_id == obj.shape_id
+            && !obj.has_dict()
+        {
+            return Some(obj.get_slot(entry.slot as usize));
+        }
+        self.fill_proto_slot_cache(proto, key, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_proto_slot_cache(&mut self, proto: ObjId, key: StrId, index: usize) -> Option<JsValue> {
+        let obj = self.get_object(proto);
+        if obj.has_dict() {
+            return None;
+        }
+        let slot = self.shapes.lookup_slot(obj.shape_id, key)?;
+        if obj
+            .attrs()
+            .and_then(|attrs| attrs.get(&PropKey::Str(key)))
+            .is_some_and(|attrs| matches!(attrs.kind, PropKind::Accessor { .. }))
+        {
+            return None;
+        }
+        let value = obj.get_slot(slot as usize);
+        self.proto_slot_cache[index] = ProtoSlotCache {
+            version: self.proto_set_version,
+            proto,
+            key,
+            shape_id: obj.shape_id,
+            slot,
+        };
+        Some(value)
+    }
+
     /// Returns the lazily initialized `.prototype` object of a JS closure.
     #[inline]
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
@@ -5454,6 +5479,29 @@ impl Heap {
             return proto;
         }
         self.init_closure_prototype(func_id)
+    }
+
+    /// Returns the value of the `prototype` own property of a JS closure.
+    pub(crate) fn closure_prototype_value(&mut self, func_id: FuncId) -> JsValue {
+        if let Some(value) = self.get_closure(func_id).prototype_value {
+            return value;
+        }
+        JsValue::from_obj_id(self.closure_prototype(func_id))
+    }
+
+    /// Stores `value` in the `prototype` own property of a JS closure.
+    pub(crate) fn set_closure_prototype_value(&mut self, func_id: FuncId, value: JsValue) {
+        let object_proto = self.protos.object_proto;
+        let closure = self.get_closure_mut(func_id);
+        if let Some(proto) = value.as_obj_id() {
+            closure.prototype = Some(proto);
+            closure.prototype_value = None;
+        } else {
+            // Objects can only inherit from ordinary objects, so `new` uses
+            // `%Object.prototype%` for any other value.
+            closure.prototype = Some(object_proto);
+            closure.prototype_value = Some(value);
+        }
     }
 
     #[cold]
@@ -5517,7 +5565,12 @@ impl Heap {
         let mut marked = GcMarkSets::default();
 
         let mut worklist: Vec<JsValue> = Vec::with_capacity(
-            roots.len() + self.temp_roots.len() + root_upvalues.len() + self.globals.len() + 20,
+            roots.len()
+                + self.temp_roots.len()
+                + root_upvalues.len()
+                + self.global_lexicals.len()
+                + self.eval_bindings.len()
+                + 20,
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
@@ -5534,7 +5587,8 @@ impl Heap {
                 worklist.push(self.upvalues[uid.index()].value);
             }
         }
-        worklist.extend(self.globals.values().copied());
+        worklist.extend(self.global_lexicals.values().map(|binding| binding.value));
+        worklist.extend(self.eval_bindings.values().copied());
         for sym in &self.symbols {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
@@ -5583,6 +5637,10 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
         worklist.push(JsValue::from_obj_id(
             self.protos.finalization_registry_proto,
+        ));
+        worklist.push(JsValue::from_obj_id(self.protos.disposable_stack_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_disposable_stack_proto,
         ));
         worklist.push(JsValue::from_obj_id(self.protos.array_buffer_proto));
         worklist.push(JsValue::from_obj_id(self.protos.shared_array_buffer_proto));
@@ -5798,6 +5856,13 @@ impl Heap {
                                             worklist.push(c.held_value);
                                         }
                                     }
+                                    ExoticObject::DisposableStack(ds) => {
+                                        for r in &ds.resources {
+                                            worklist.push(r.value);
+                                            worklist.push(r.method);
+                                            worklist.extend(r.arg);
+                                        }
+                                    }
                                     ExoticObject::ArrayBuffer(_) => {}
                                     ExoticObject::DataView(dv) => {
                                         worklist.push(JsValue::from_obj_id(dv.buffer));
@@ -5810,14 +5875,7 @@ impl Heap {
                                         worklist.push(*prim);
                                     }
                                     ExoticObject::ModuleNamespace(ns) => {
-                                        for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
-                                            worklist.push(JsValue::from_str_id(exp_name));
-                                            worklist.push(JsValue::from_obj_id(target_oid));
-                                            worklist.push(JsValue::from_str_id(src_name));
-                                        }
-                                        for &src_oid in &ns.star_sources {
-                                            worklist.push(JsValue::from_obj_id(src_oid));
-                                        }
+                                        ns.for_each_value(|v| worklist.push(v));
                                     }
                                 }
                             }
@@ -5841,6 +5899,9 @@ impl Heap {
                         marked.strs.insert(cl.name.0);
                         if let Some(proto) = cl.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
+                        }
+                        if let Some(proto) = cl.prototype_value {
+                            worklist.push(proto);
                         }
                         if let Some(bt) = cl.bound_this {
                             worklist.push(bt);
