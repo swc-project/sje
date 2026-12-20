@@ -3031,6 +3031,13 @@ mod tests {
             ),
             "TypeError"
         );
+
+        assert_eq!(
+            run_js(
+                "'a,b'.split(/,/, { valueOf() { RegExp.prototype.exec = () => null; return 10; } }).length"
+            ),
+            "1"
+        );
     }
 
     #[test]

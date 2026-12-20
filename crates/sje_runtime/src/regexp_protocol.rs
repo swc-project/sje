@@ -474,6 +474,20 @@ pub(crate) fn sym_split(
             let n = heap.to_number_checked(inv, limit)?;
             heap.to_uint32_val(JsValue::from_number(n))
         };
+        split_with_splitter(heap, inv, splitter, s, lim, unicode_matching)
+    })
+}
+
+/// The steps of `RegExp.prototype[Symbol.split]` after `ToUint32(limit)`.
+pub(crate) fn split_with_splitter(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    splitter: JsValue,
+    s: StrId,
+    lim: u32,
+    unicode_matching: bool,
+) -> JsResult<JsValue> {
+    scoped(heap, |heap| {
         let mut out = Vec::new();
         if lim == 0 {
             return Ok(JsValue::from_arr_id(heap.alloc_array(out)));

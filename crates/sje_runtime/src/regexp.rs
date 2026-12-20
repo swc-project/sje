@@ -3542,11 +3542,19 @@ impl Heap {
         {
             return None;
         }
-        let exec_slot = self.regexp_pristine_accessors().exec_slot?;
-        if self.get_object(proto).get_slot(exec_slot) != pristine.exec.1 {
-            return None;
-        }
-        Some(state.compiled.clone())
+        self.regexp_proto_exec_is_builtin()
+            .then(|| state.compiled.clone())
+    }
+
+    /// Returns `true` if `RegExp.prototype.exec` is the original data property,
+    /// so that a new RegExp object uses the built-in `exec`.
+    pub(crate) fn regexp_proto_exec_is_builtin(&self) -> bool {
+        self.regexp_pristine_accessors()
+            .exec_slot
+            .is_some_and(|slot| {
+                self.get_object(self.protos.regexp_proto).get_slot(slot)
+                    == self.regexp_pristine.exec.1
+            })
     }
 
     /// Returns the matcher of `val` if `val` is a pristine RegExp object: in
@@ -4651,15 +4659,36 @@ pub fn regexp_sym_split(
         heap.temp_roots.push(JsValue::from_str_id(input_sid));
         match heap.pristine_regexp(this_val) {
             Some(compiled) if heap.regexp_species_is_pristine() => {
-                // The splitter is a copy of `this_val`; later changes to
-                // `this_val` do not affect it.
+                // The splitter is a copy of `this_val` with the `y` flag, so
+                // later changes to `this_val` do not affect it. It is created
+                // only when needed: user code cannot observe it before then.
                 let limit = if limit_arg.is_undefined() {
-                    u32::MAX as usize
+                    u32::MAX
                 } else {
                     let n = heap.to_number_checked(invoker, limit_arg)?;
-                    heap.to_uint32_val(JsValue::from_number(n)) as usize
+                    heap.to_uint32_val(JsValue::from_number(n))
                 };
-                Ok(sym_split_fast(heap, &compiled, input_sid, limit))
+                // `ToUint32(limit)` can run user code that replaces
+                // `RegExp.prototype.exec`, which the splitter inherits.
+                if heap.regexp_proto_exec_is_builtin() {
+                    return Ok(sym_split_fast(heap, &compiled, input_sid, limit as usize));
+                }
+                let flags = compiled.flags;
+                let mut new_flags = flags.canonical_string();
+                if !flags.sticky {
+                    new_flags.push('y');
+                }
+                let splitter =
+                    JsValue::from_obj_id(heap.alloc_regexp(&compiled.source, &new_flags)?);
+                heap.temp_roots.push(splitter);
+                regexp_protocol::split_with_splitter(
+                    heap,
+                    invoker,
+                    splitter,
+                    input_sid,
+                    limit,
+                    flags.unicode || flags.unicode_sets,
+                )
             }
             _ => regexp_protocol::sym_split(heap, invoker, this_val, input_sid, limit_arg),
         }
