@@ -1611,6 +1611,7 @@ enum ConstKey {
     Int(i32),
     FloatBits(u64),
     Str(u32),
+    Utf16(u32),
     Bool(bool),
     Null,
     Undefined,
@@ -1624,6 +1625,7 @@ impl ConstKey {
             ConstValue::Int(v) => Self::Int(v),
             ConstValue::Float(v) => Self::FloatBits(v.to_bits()),
             ConstValue::Str(id) => Self::Str(id),
+            ConstValue::Utf16(id) => Self::Utf16(id),
             ConstValue::Bool(b) => Self::Bool(b),
             ConstValue::Null => Self::Null,
             ConstValue::Undefined => Self::Undefined,
@@ -7214,6 +7216,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         scopes.get(&scope).copied()
     }
 
+    fn string_literal_const(&mut self, literal: StringLiteral<B>) -> u32 {
+        let text = self.ast.get_wtf8(literal.value(self.ast));
+        let literal = if let Some(utf8) = text.as_str() {
+            ConstValue::Str(self.intern_str(utf8))
+        } else {
+            use std::fmt::Write;
+            let mut encoded = String::new();
+            for unit in text.to_ill_formed_utf16() {
+                write!(encoded, "{unit:04x}").unwrap();
+            }
+            ConstValue::Utf16(self.intern_cow(Cow::Owned(encoded)))
+        };
+        self.add_const(literal)
+    }
+
     /// Stores the value of the last directive of a script in `comp_reg`. A directive is an
     /// expression statement, so it gives the completion value of the script unless a later
     /// statement gives one.
@@ -7224,9 +7241,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let directive = self.ast.get_node_in_sub_range(id);
         let literal = directive.expression(self.ast);
-        let text = self.ast.get_wtf8(literal.value(self.ast)).to_string_lossy();
-        let str_id = self.intern_cow(text);
-        let idx = self.add_const(ConstValue::Str(str_id));
+        let idx = self.string_literal_const(literal);
         self.cur_mut().emit(Instr::LoadConst { dst: comp_reg, idx });
     }
 
@@ -8819,9 +8834,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::StringLiteral(s) => {
-                let text = self.ast.get_wtf8(s.value(self.ast)).to_string_lossy();
-                let str_id = self.intern_cow(text);
-                let idx = self.add_const(ConstValue::Str(str_id));
+                let idx = self.string_literal_const(s);
                 self.cur_mut().emit(Instr::LoadConst { dst, idx });
                 Ok(())
             }

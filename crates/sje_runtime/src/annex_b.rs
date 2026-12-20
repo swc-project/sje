@@ -231,7 +231,6 @@ fn string_substr(
     let (start, length) = res?;
 
     let js = h.get_string(sid);
-    let is_ascii = js.is_ascii();
     let size = js.utf16_len() as f64;
     let start = integer_or_infinity(start);
     let start = if start < 0.0 {
@@ -245,14 +244,9 @@ fn string_substr(
         return Ok(JsValue::from_str_id(h.well_known.empty));
     }
     let (start, end) = (start as usize, end as usize);
-    let s = h.get_str(sid);
-    let out = if is_ascii {
-        s[start..end].to_owned()
-    } else {
-        let units: Vec<u16> = s.encode_utf16().skip(start).take(end - start).collect();
-        String::from_utf16_lossy(&units)
-    };
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
+    Ok(JsValue::from_str_id(
+        crate::string_proto::alloc_utf16_range(h, sid, start, end),
+    ))
 }
 
 /// `CreateHTML(string, tag, attribute, value)` (B.2.2.2.1).

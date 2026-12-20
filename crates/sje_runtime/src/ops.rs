@@ -3329,12 +3329,12 @@ impl Heap {
             }
             return JsValue::UNDEFINED;
         }
-        let unit = s.as_str().encode_utf16().nth(idx);
+        let unit = match self.unpaired_units(sid) {
+            Some(units) => units.get(idx).copied(),
+            None => s.as_str().encode_utf16().nth(idx),
+        };
         match unit {
-            Some(u) => {
-                let out = String::from_utf16_lossy(&[u]);
-                JsValue::from_str_id(self.alloc_string(out))
-            }
+            Some(u) => JsValue::from_str_id(self.alloc_utf16(&[u])),
             None => JsValue::UNDEFINED,
         }
     }

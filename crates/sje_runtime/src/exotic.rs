@@ -359,7 +359,8 @@ pub enum ExoticObject {
     },
     StringIterator {
         target: StrId,
-        byte_offset: usize,
+        /// UTF-16 unit offset for unpaired strings, UTF-8 byte offset otherwise.
+        offset: usize,
     },
     /// A RegExp String Iterator that calls the `exec` method of `matcher` on
     /// each step, for a matcher whose `exec` may be user code.

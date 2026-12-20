@@ -84,6 +84,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                 ConstValue::Null => w.write_u8(4),
                 ConstValue::Undefined => w.write_u8(5),
                 ConstValue::BigInt(idx) => w.write_op_u32(6, idx),
+                ConstValue::Utf16(idx) => w.write_op_u32(7, idx),
             }
         }
 
@@ -308,6 +309,18 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         }
         constants
     };
+
+    for constant in &constants {
+        if let ConstValue::Utf16(index) = *constant
+            && !strings.get(index as usize).is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.len().is_multiple_of(4)
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(DecodeErr::InvalidUtf16Literal);
+        }
+    }
 
     let fn_count = cur.read_u32()? as usize;
     if cur.rest.len() / FUNC_MIN_BYTES < fn_count {
@@ -2358,6 +2371,10 @@ unsafe fn decode_const_into(buf: &[u8; MAX_CONST_BYTES], dst: *mut ConstValue) -
             ConstValue::BigInt(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
             5
         ),
+        7 => emit!(
+            ConstValue::Utf16(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
+            5
+        ),
         _ => 0,
     }
 }
@@ -3215,6 +3232,7 @@ enum DecodeErr {
     InvalidMagic,
     UnsupportedVersion(u32),
     InvalidUtf8,
+    InvalidUtf16Literal,
     UnknownConstTag(u8),
     UnknownOpcode(u8),
 }
@@ -3229,6 +3247,7 @@ impl DecodeErr {
             Self::UnsupportedVersion(version) => {
                 format!("unsupported .sjec format version {version}")
             }
+            Self::InvalidUtf16Literal => "invalid UTF-16 literal in .sjec constant pool".to_owned(),
             Self::InvalidUtf8 => "invalid UTF-8 in .sjec string pool".to_owned(),
             Self::UnknownConstTag(tag) => format!("unknown constant tag {tag}"),
             Self::UnknownOpcode(op) => format!("unknown instruction opcode {op}"),
@@ -5458,10 +5477,10 @@ mod tests {
         let res = decode_rejection(&module_with_const_tag(99));
         assert_eq!(res, (Err(DecodeErr::UnknownConstTag(99)), true));
 
-        let mut fast_bad_const = module_with_const_tag(7);
+        let mut fast_bad_const = module_with_const_tag(8);
         fast_bad_const.extend_from_slice(&[0u8; 16]);
         let res = decode_rejection(&fast_bad_const);
-        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(7)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(8)), true));
 
         // Huge corrupt code_len must return EOF without OOMing
         let res = decode_rejection(&module_with_single_function_code(u32::MAX, &[]));

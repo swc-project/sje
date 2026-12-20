@@ -449,6 +449,24 @@ pub struct PreparedModule {
     pub(crate) template_cache: Vec<JsValue>,
 }
 
+fn intern_utf16_literal(heap: &mut Heap, encoded: &str) -> JsValue {
+    let units: Vec<u16> = encoded
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|hex| {
+            u16::from_str_radix(
+                std::str::from_utf8(hex).expect("validated hexadecimal digits"),
+                16,
+            )
+            .expect("valid compiled UTF-16 literal")
+        })
+        .collect();
+    let sid = heap.alloc_utf16(&units);
+    JsValue::from_str_id(heap.intern_str_id(sid))
+}
+
 impl PreparedModule {
     /// Returns the underlying compiled bytecode module.
     #[inline]
@@ -503,6 +521,7 @@ impl PreparedModule {
                 ConstValue::Int(i) => JsValue::from_i32(i),
                 ConstValue::Float(f) => JsValue::from_f64(f),
                 ConstValue::Str(idx) => JsValue::from_str_id(str_ids[idx as usize]),
+                ConstValue::Utf16(idx) => intern_utf16_literal(heap, &module.strings[idx as usize]),
                 ConstValue::Bool(b) => JsValue::from_bool(b),
                 ConstValue::Null => JsValue::NULL,
                 ConstValue::Undefined => JsValue::UNDEFINED,
@@ -1804,6 +1823,7 @@ impl Vm {
                 ConstValue::Int(i) => JsValue::from_i32(i),
                 ConstValue::Float(f) => JsValue::from_f64(f),
                 ConstValue::Str(idx) => JsValue::from_str_id(new_str_ids[idx as usize]),
+                ConstValue::Utf16(idx) => intern_utf16_literal(heap, &module.strings[idx as usize]),
                 ConstValue::Bool(b) => JsValue::from_bool(b),
                 ConstValue::Null => JsValue::NULL,
                 ConstValue::Undefined => JsValue::UNDEFINED,

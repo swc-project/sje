@@ -2237,7 +2237,8 @@ impl Heap {
         }
     }
 
-    pub(crate) fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
+    /// Allocates a string from exact JavaScript UTF-16 code units.
+    pub fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
         match String::from_utf16(units) {
             Ok(s) => self.alloc_string(s),
             Err(_) => self.alloc_unpaired_string(units.into()),

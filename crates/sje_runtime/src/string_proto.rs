@@ -171,9 +171,8 @@ fn code_unit_at(s: &JsString, idx: usize) -> Option<u16> {
 }
 
 /// Allocates the code units `start..end` of `sid`, which must satisfy
-/// `start < end <= length`. A surrogate pair that the range splits gives
-/// U+FFFD for its half, because a string cannot hold a lone surrogate.
-fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> StrId {
+/// 0 <= start < end <= length.
+pub(crate) fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> StrId {
     let js = heap.get_string(sid);
     if js.is_ascii() {
         if start == 0 && end == js.len() {
@@ -182,24 +181,21 @@ fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> S
         let out = js.as_str()[start..end].to_owned();
         return heap.alloc_string_with_ascii(out, true);
     }
+    if let Some(units) = heap.unpaired_units(sid) {
+        let slice = units[start..end].to_vec();
+        return heap.alloc_utf16(&slice);
+    }
     let s = js.as_str();
-    let (mut b_start, start_split) = utf16_to_byte(s, start);
+    let (b_start, start_split) = utf16_to_byte(s, start);
     let (b_end, end_split) = utf16_to_byte(s, end);
-    if b_start == 0 && b_end == s.len() && !start_split && !end_split {
+    if start_split || end_split {
+        let units: Vec<_> = s.encode_utf16().skip(start).take(end - start).collect();
+        return heap.alloc_utf16(&units);
+    }
+    if b_start == 0 && b_end == s.len() {
         return sid;
     }
-    let mut out = String::new();
-    if start_split {
-        out.push('\u{FFFD}');
-        b_start += 4;
-    }
-    if b_start < b_end {
-        out.push_str(&s[b_start..b_end]);
-    }
-    if end_split {
-        out.push('\u{FFFD}');
-    }
-    heap.alloc_string(out)
+    heap.alloc_string(s[b_start..b_end].to_owned())
 }
 
 /// `StringIndexOf(hay, needle, from)` for a `from` of at most the length of `hay`.
@@ -870,12 +866,24 @@ fn pad(
             + tail_end as u128
             + if tail_split { 3 } else { 0 };
         check_string_bytes(heap, usize::try_from(bytes).unwrap_or(usize::MAX))?;
+        if tail_split
+            || heap.unpaired_units(sid).is_some()
+            || fill.is_some_and(|f| heap.unpaired_units(f).is_some())
+        {
+            let filler = fill.map_or_else(|| vec![32], |f| heap.string_units(f));
+            let mut units = Vec::with_capacity(len + fill_units);
+            if !at_start {
+                units.extend(heap.string_units(sid));
+            }
+            units.extend(filler.iter().copied().cycle().take(fill_units));
+            if at_start {
+                units.extend(heap.string_units(sid));
+            }
+            return Ok(JsValue::from_str_id(heap.alloc_utf16(&units)));
+        }
         let fill_str = fill.map_or(" ", |f| heap.get_str(f));
         let mut filler = fill_str.repeat(reps);
         filler.push_str(&fill_str[..tail_end]);
-        if tail_split {
-            filler.push('\u{FFFD}');
-        }
         let s = heap.get_str(sid);
         let mut out = String::with_capacity(s.len() + filler.len());
         if at_start {

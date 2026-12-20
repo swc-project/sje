@@ -4621,6 +4621,12 @@ mod tests {
 
     #[test]
     fn regexp_matching_and_string_methods() {
+        let out = run_js(r"'😀'.match(/./)[0] === '\ud83d'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r#"eval("'a\\ude00'").charCodeAt(1)"#);
+        assert_eq!(out, "56832");
+
         let out = run_js(r"/\uD83D/u.test('😀'.match(/./)[0])");
         assert_eq!(out, "true");
 

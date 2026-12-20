@@ -663,10 +663,7 @@ impl Heap {
         let proto = self.protos.iterator_kind_protos.string;
         self.alloc_exotic_object(
             Some(proto),
-            ExoticObject::StringIterator {
-                target,
-                byte_offset: 0,
-            },
+            ExoticObject::StringIterator { target, offset: 0 },
         )
     }
 
@@ -1338,30 +1335,28 @@ impl Heap {
 
     fn step_string_iterator(&mut self, oid: ObjId) -> (JsValue, bool) {
         let (sid, offset) = match self.get_object(oid).exotic() {
-            Some(ExoticObject::StringIterator {
-                target,
-                byte_offset,
-            }) => (*target, *byte_offset),
+            Some(ExoticObject::StringIterator { target, offset }) => (*target, *offset),
             _ => return (JsValue::UNDEFINED, true),
         };
-        let ch = {
-            let s = self.get_str(sid);
-            if offset >= s.len() {
+        let (id, next) = if let Some(units) = self.unpaired_units(sid) {
+            let Some(point) = char::decode_utf16(units[offset..].iter().copied()).next() else {
                 return (JsValue::UNDEFINED, true);
+            };
+            match point {
+                Ok(ch) => (self.alloc_string(ch.to_string()), offset + ch.len_utf16()),
+                Err(err) => (self.alloc_utf16(&[err.unpaired_surrogate()]), offset + 1),
             }
-            s[offset..].chars().next()
+        } else {
+            let Some(ch) = self.get_str(sid)[offset..].chars().next() else {
+                return (JsValue::UNDEFINED, true);
+            };
+            (self.alloc_string(ch.to_string()), offset + ch.len_utf8())
         };
-        let Some(c) = ch else {
-            return (JsValue::UNDEFINED, true);
-        };
-        if let Some(ExoticObject::StringIterator { byte_offset, .. }) =
+        if let Some(ExoticObject::StringIterator { offset, .. }) =
             self.get_object_mut(oid).exotic_mut()
         {
-            *byte_offset = offset + c.len_utf8();
+            *offset = next;
         }
-        let mut buf = [0u8; 4];
-        let cs = c.encode_utf8(&mut buf);
-        let id = self.alloc_string(cs.to_owned());
         (JsValue::from_str_id(id), false)
     }
 
