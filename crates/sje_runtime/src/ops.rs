@@ -3011,7 +3011,7 @@ impl Heap {
                 rhs = bf.target;
                 continue;
             }
-            return self.instance_of(lhs, rhs);
+            return self.ordinary_has_instance(invoker, lhs, rhs);
         }
     }
 
@@ -3049,6 +3049,17 @@ impl Heap {
 
     /// Evaluates `lhs instanceof rhs`.
     pub fn instance_of(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
+        self.ordinary_has_instance(&mut crate::heap::NoopInvoker, lhs, rhs)
+    }
+
+    /// Runs `OrdinaryHasInstance(rhs, lhs)`. The prototype chain walk runs the
+    /// `getPrototypeOf` trap of a Proxy on the chain.
+    fn ordinary_has_instance(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        lhs: JsValue,
+        rhs: JsValue,
+    ) -> JsResult<bool> {
         if !rhs.is_callable() && !rhs.is_object() {
             return Err(JsError::type_error(
                 "Right-hand side of 'instanceof' is not callable",
@@ -3088,17 +3099,51 @@ impl Heap {
             return Ok(false);
         };
 
-        // The chain of a function can hold other functions before it reaches an
-        // ordinary object.
+        // The chain of a function can hold other functions and proxies before it
+        // reaches an ordinary object. Walk without traps until a Proxy appears.
         let target_proto = JsValue::from_obj_id(target_proto);
-        let mut cur = self.ordinary_prototype_of(lhs);
-        while !cur.is_null() {
+        let mut cur = lhs;
+        loop {
+            if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
+                return self.has_instance_through_proxy(invoker, cur, target_proto);
+            }
+            cur = self.ordinary_prototype_of(cur);
+            if cur.is_null() {
+                return Ok(false);
+            }
             if cur == target_proto {
                 return Ok(true);
             }
-            cur = self.ordinary_prototype_of(cur);
         }
-        Ok(false)
+    }
+
+    /// Continues the `OrdinaryHasInstance` chain walk at `start`, a Proxy, with
+    /// `[[GetPrototypeOf]]`.
+    #[cold]
+    fn has_instance_through_proxy(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        start: JsValue,
+        target_proto: JsValue,
+    ) -> JsResult<bool> {
+        let root_mark = self.push_gc_root(target_proto);
+        self.push_gc_root(start);
+        let res = (|| -> JsResult<bool> {
+            let mut cur = start;
+            loop {
+                cur = self.get_prototype_of_val(invoker, cur)?;
+                if cur.is_null() {
+                    return Ok(false);
+                }
+                if cur == target_proto {
+                    return Ok(true);
+                }
+                // A Proxy trap can return an object that nothing else holds.
+                self.push_gc_root(cur);
+            }
+        })();
+        self.truncate_gc_roots(root_mark);
+        res
     }
 
     pub(crate) fn string_char_at_value(&mut self, sid: StrId, idx: usize) -> JsValue {
