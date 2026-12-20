@@ -2995,6 +2995,63 @@ mod tests {
     }
 
     #[test]
+    fn binary_data_prototype_accessors() {
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength'); [d.get.name, d.set, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(out, "get byteLength,,false,true");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(2, { maxByteLength: 4 }); [Object.hasOwn(b, 'byteLength'), b.byteLength, b.maxByteLength, b.resizable, b.detached].join()",
+        );
+        assert_eq!(out, "false,2,4,true,false");
+
+        let out = run_js_err("ArrayBuffer.prototype.byteLength");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(new SharedArrayBuffer(1))",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const b = new SharedArrayBuffer(2, { maxByteLength: 4 }); [b.byteLength, b.maxByteLength, b.growable, 'detached' in b].join()",
+        );
+        assert_eq!(out, "2,4,true,false");
+
+        let out = run_js_err(
+            "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable').get.call(new ArrayBuffer(1))",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(0); r.push(dv.byteLength, dv.byteOffset); r.join()",
+        );
+        assert_eq!(out, "true,3,1,0,0");
+
+        let out = run_js_err("DataView.prototype.byteOffset");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "Object.defineProperty(ArrayBuffer.prototype, 'byteLength', { get() { return 7; } }); new ArrayBuffer(1).byteLength",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "[ArrayBuffer, SharedArrayBuffer].map(C => C[Symbol.species] === C && Object.getOwnPropertyDescriptor(C, Symbol.species).get.name).join()",
+        );
+        assert_eq!(out, "get [Symbol.species],get [Symbol.species]");
+
+        let out = run_js(
+            "[ArrayBuffer.prototype, SharedArrayBuffer.prototype, DataView.prototype, Atomics].map(o => { const d = Object.getOwnPropertyDescriptor(o, Symbol.toStringTag); return [d.value, d.writable, d.configurable].join(':'); }).join()",
+        );
+        assert_eq!(
+            out,
+            "ArrayBuffer:false:true,SharedArrayBuffer:false:true,DataView:false:true,Atomics:false:true"
+        );
+    }
+
+    #[test]
     fn binary_data_typed_arrays_and_atomics() {
         let out = run_js(
             "const ab = new ArrayBuffer(4, { maxByteLength: 8 }); const u8 = new Uint8Array(ab); u8[0] = 10; u8[3] = 40; ab.resize(6); u8[5] = 60; const ab2 = ab.transfer(8); [ab.detached, ab.byteLength, ab2.byteLength, new Uint8Array(ab2)[5], ArrayBuffer.isView(u8)].join(',');",

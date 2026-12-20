@@ -1218,11 +1218,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && matches!(
                     self.get_object(obj_id).exotic(),
-                    Some(
-                        crate::exotic::ExoticObject::ArrayBuffer(_)
-                            | crate::exotic::ExoticObject::DataView(_)
-                            | crate::exotic::ExoticObject::TypedArray(_)
-                    )
+                    Some(crate::exotic::ExoticObject::TypedArray(_))
                 )
             {
                 let ks = self.get_str(key).to_owned();
