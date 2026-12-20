@@ -1396,6 +1396,74 @@ mod tests {
     }
 
     #[test]
+    fn temporal_dead_zone() {
+        let out = run_js_err("function f() { let x = x; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { const x = [x]; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("{ typeof x; let x; }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { function g() { x = 1; }\ng(); let x; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { [x] = [1]; let x; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { x++; let x = 1; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { x = 2; const x = 1; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { let [a = b, b] = []; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { class C extends C {} }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { class C { [C]() {} } }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(v) { switch (v) { case 0: let y; case 1: y; } }\nf(1)");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { for (let x of [x]); }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { for (const k in { x: k }); }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f() { for (let i = i; ;) break; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out =
+            run_js("function f() { function g() { return x; } let x = 5; return g(); }\nf();");
+        assert_eq!(out, "5");
+
+        let out = run_js("let x = 'outer'; let get; { get = () => x; let x = 'inner'; }\nget();");
+        assert_eq!(out, "inner");
+
+        let out = run_js("function f(v) { switch (v) { case 0: let y = 1; return y; } }\nf(0);");
+        assert_eq!(out, "1");
+
+        let out = run_js("class C { static m() { return C; } }\nC.m() === C;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const fns = []; for (let [a, f = () => a] of [[1], [2]]) { fns.push(f); }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "const fns = []; for (let i = 0; i < 2; i++) { fns.push(g); function g() { return y; } let y = i; }\nfns.map(f => f()).join(',');",
+        );
+        assert_eq!(out, "0,1");
+    }
+
+    #[test]
     fn block_function_declarations() {
         let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
         assert_eq!(out, "function");

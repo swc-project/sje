@@ -64,8 +64,8 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
-/// layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `190..=191`) and the
+/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -135,6 +135,17 @@ pub enum Instr {
     ReboxLocalCell {
         slot: u16,
     } = 77,
+    /// Stores the uninitialized sentinel in `dst`, so that a later `CheckTdz` on a
+    /// `let`, `const`, or `class` binding before its declaration runs throws.
+    LoadEmpty {
+        dst: u16,
+    } = 190,
+    /// Throws a `ReferenceError` for the binding named by string `name` if `src` holds
+    /// the uninitialized sentinel (the binding is in its temporal dead zone).
+    CheckTdz {
+        src: u16,
+        name: u32,
+    } = 191,
     LoadNewTarget {
         dst: u16,
     } = 78,
