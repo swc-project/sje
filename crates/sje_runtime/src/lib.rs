@@ -82,6 +82,19 @@ mod tests {
     }
 
     #[test]
+    fn random_sequences() {
+        let mut first = Heap::new();
+        let mut second = Heap::new();
+        let a = std::array::from_fn::<_, 8, _>(|_| first.next_random());
+        let b = std::array::from_fn::<_, 8, _>(|_| second.next_random());
+        assert_ne!(a, b);
+        assert!(a.windows(2).any(|pair| pair[0] != pair[1]));
+        for value in a.into_iter().chain(b) {
+            assert!(value.is_sign_positive() && value < 1.0);
+        }
+    }
+
+    #[test]
     fn shape_transitions_and_inline_cache() {
         let mut heap = Heap::new();
         let kx = heap.intern("x");
