@@ -1854,6 +1854,8 @@ pub struct Heap {
 
     /// Optional captured stdout lines for testing.
     pub captured_output: Option<Vec<String>>,
+    pub(crate) console_groups: usize,
+    pub(crate) console_counts: FxHashMap<String, u64>,
     /// Active `console.time` timers.
     pub timers: FxHashMap<String, Instant>,
     /// Runtime start instant for `performance.now()`.
@@ -2160,6 +2162,8 @@ impl Heap {
             microtasks: VecDeque::new(),
             atomic_waiters: Vec::new(),
             captured_output: None,
+            console_groups: 0,
+            console_counts: FxHashMap::default(),
             timers: FxHashMap::default(),
             start_time: Instant::now(),
             rng_state: std::hash::BuildHasher::hash_one(

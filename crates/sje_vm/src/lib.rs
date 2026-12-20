@@ -324,6 +324,80 @@ mod tests {
     }
 
     #[test]
+    fn console_operations() {
+        let out = run_js("Object.prototype.toString.call(console)");
+        assert_eq!(out, "[object console]");
+
+        let out = run_js(
+            "console.group('g'); console.groupCollapsed(); console.debug('x'); console.groupEnd(); console.dir({a:1}); console.groupEnd(); console.dirxml('y')",
+        );
+        assert_eq!(out, "g\n    x\n  { a: 1 }\ny");
+
+        let out = run_js(
+            "console.count(); console.count(); console.count('x'); console.countReset(); console.count()",
+        );
+        assert_eq!(out, "default: 1\ndefault: 2\nx: 1\ndefault: 1");
+
+        let out = run_js("console.count({toString(){return 'x'}}); console.count('x')");
+        assert_eq!(out, "x: 1\nx: 2");
+
+        let out = run_js_err_name("console.countReset({toString(){throw new RangeError()}})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("console.timeLog(Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("console.time('t'); console.timeLog('t'); console.timeEnd('t')");
+        assert_eq!(out.lines().count(), 2);
+        assert!(
+            out.lines()
+                .all(|line| line.starts_with("t: ") && line.ends_with("ms"))
+        );
+
+        let out = run_js("console.table([42])");
+        assert!(out.contains("42"));
+
+        let out = run_js("console.table({get total(){return 42}})");
+        assert_eq!(out, "(index) | Values\ntotal | 42");
+
+        let out = run_js("console.table({get a(){delete this.b; return 1}, b: 2})");
+        assert_eq!(out, "(index) | Values\na | 1");
+
+        let out = run_js_err_name("console.table({get x(){throw new RangeError()}})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js("console.table(new Uint8Array([42, 7]))");
+        assert_eq!(out, "(index) | Values\n0 | 42\n1 | 7");
+
+        let out = run_js("console.table(Object.assign(new Int8Array([-1]), {tag: 3}))");
+        assert_eq!(out, "(index) | Values\n0 | -1\ntag | 3");
+
+        let out = run_js("console.table([{name:'Ada', age:36}], ['name'])");
+        assert_eq!(out, "(index) | name\n0 | Ada");
+
+        let out = run_js("console.table({r:{x:1, get y(){return 2}}}, ['y','z','x'])");
+        assert_eq!(out, "(index) | y | z | x\nr | 2 |  | 1");
+
+        let out = run_js("console.table([{get x(){throw 1}, y:2}], ['y','y'])");
+        assert_eq!(out, "(index) | y\n0 | 2");
+
+        let out = run_js("console.table([[1,2]], new Set([1]))");
+        assert_eq!(out, "(index) | 1\n0 | 2");
+
+        let (out, _) = run_js_gc("console.table({get a(){return {x:1}}}, ['x'])", 1);
+        assert_eq!(out, "(index) | x\na | 1");
+
+        let out = run_js("console.table([{x:1}], [])");
+        assert_eq!(out, "(index)\n0");
+
+        let out = run_js_err_name("console.table([], [Symbol()])");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("console.clear(); console.trace('m')");
+        assert!(out.starts_with("Trace"));
+    }
+
+    #[test]
     fn math_argument_conversion() {
         let out = run_js("Math.abs({valueOf() { return -2; }})");
         assert_eq!(out, "2");
