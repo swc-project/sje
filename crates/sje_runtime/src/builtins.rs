@@ -1573,19 +1573,16 @@ fn math_sign(
 
 fn math_hypot(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut sum = 0.0f64;
-    for &a in args {
-        let n = heap.to_number(a);
-        if n.is_infinite() {
-            return Ok(JsValue::from_f64(f64::INFINITY));
-        }
-        sum += n * n;
+    let mut norm = 0.0_f64;
+    for &arg in args {
+        let n = heap.to_number_checked(invoker, arg)?;
+        norm = norm.hypot(n);
     }
-    Ok(JsValue::from_number(sum.sqrt()))
+    Ok(JsValue::from_number(norm))
 }
 
 fn math_random(
