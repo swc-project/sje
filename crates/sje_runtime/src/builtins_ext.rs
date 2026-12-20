@@ -1505,6 +1505,20 @@ fn format_js_exp(n: f64, digits: usize) -> String {
         };
         return format!("{sign}0{frac}e+0");
     }
+    let (kept, exp) = rounded_significand(x, digits);
+    let (head, tail) = kept.split_at(1);
+    let frac = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(".{tail}")
+    };
+    let exp_sign = if exp < 0 { "-" } else { "+" };
+    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+}
+
+/// Returns the leading digit and `digits` fractional digits, with the
+/// exponent after rounding ties toward the larger magnitude.
+fn rounded_significand(x: f64, digits: usize) -> (String, i32) {
     // 800 digits hold the exact decimal expansion of any `f64`, so the first
     // dropped digit decides the rounding.
     let exact = format!("{x:.800e}");
@@ -1518,14 +1532,7 @@ fn format_js_exp(n: f64, digits: usize) -> String {
         exp += 1;
     }
     let kept = String::from_utf8(kept).expect("ASCII digits");
-    let (head, tail) = kept.split_at(1);
-    let frac = if tail.is_empty() {
-        String::new()
-    } else {
-        format!(".{tail}")
-    };
-    let exp_sign = if exp < 0 { "-" } else { "+" };
-    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+    (kept, exp)
 }
 
 /// Adds one unit in the last place to the ASCII decimal digits `digits`. Returns
@@ -1651,15 +1658,7 @@ fn number_to_precision(
         }
     } else {
         let sign = if n < 0.0 { "-" } else { "" };
-        let sci = format!("{:.*e}", p - 1, n.abs());
-        let (mant, exp_str) = sci.split_once('e').unwrap();
-        let exp: i32 = exp_str.parse().unwrap();
-        let mut digits = String::with_capacity(p);
-        for b in mant.bytes() {
-            if b != b'.' {
-                digits.push(b as char);
-            }
-        }
+        let (digits, exp) = rounded_significand(n.abs(), p - 1);
         if exp < -6 || exp >= p as i32 {
             let exp_sign = if exp >= 0 { "+" } else { "-" };
             let exp_abs = exp.unsigned_abs();

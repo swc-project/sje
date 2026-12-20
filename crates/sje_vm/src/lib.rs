@@ -10498,6 +10498,14 @@ mod tests {
 
     #[test]
     fn number_fixed_and_exponential_format() {
+        assert_eq!(run_js("(25).toPrecision(1)"), "3e+1");
+
+        assert_eq!(run_js("(-1.25).toPrecision(2)"), "-1.3");
+
+        assert_eq!(run_js("(9.99).toPrecision(2)"), "10");
+
+        assert_eq!(run_js("(1.005).toPrecision(3)"), "1.00");
+
         let out = run_js("(0.5).toFixed(0);");
         assert_eq!(out, "1");
 
