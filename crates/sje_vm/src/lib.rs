@@ -4189,6 +4189,59 @@ mod tests {
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
     }
 
+    /// Runs `expr` with `b` bound to an 8-byte `ArrayBuffer` whose `constructor` has
+    /// `species` as its `Symbol.species`.
+    fn run_array_buffer_species(species: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const b = new ArrayBuffer(8); b.constructor = {{ [Symbol.species]: {species} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn array_buffer_slice_species() {
+        let out = run_array_buffer_species(
+            "function (n) { return new ArrayBuffer(n + 2); }",
+            "b.slice(2, 6).byteLength",
+        );
+        assert_eq!(out, "6");
+
+        let out = run_array_buffer_species(
+            "function () { return b; }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species(
+            "function () { return new ArrayBuffer(2); }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species(
+            "function () { return {}; }",
+            "try { b.slice(); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_array_buffer_species("Object", "try { b.slice(); } catch (e) { e.name; }");
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_js_err("ArrayBuffer.prototype.slice.call(new SharedArrayBuffer(1))"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("SharedArrayBuffer.prototype.slice.call(new ArrayBuffer(1))"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("new SharedArrayBuffer(4).slice(1) instanceof SharedArrayBuffer"),
+            "true"
+        );
+    }
+
     #[test]
     fn typed_array_compare_fn() {
         assert_eq!(run_js_err("new Uint8Array(0).toSorted(null)"), "TypeError");

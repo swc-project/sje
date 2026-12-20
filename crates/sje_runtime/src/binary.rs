@@ -700,7 +700,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
 
     // --- SharedArrayBuffer ---
     let sab_proto = heap.protos.shared_array_buffer_proto;
-    install_method(heap, sab_proto, "slice", 2, ab_slice);
+    install_method(heap, sab_proto, "slice", 2, sab_slice);
     install_method(heap, sab_proto, "grow", 1, sab_grow);
     define_getters(
         heap,
@@ -1318,22 +1318,48 @@ fn ab_slice(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "slice requires an ArrayBuffer receiver",
-        ));
+    buffer_slice(heap, invoker, this_val, args, false)
+}
+
+fn sab_slice(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    buffer_slice(heap, invoker, this_val, args, true)
+}
+
+/// Returns the state of `val` if it is an `ArrayBuffer` (`shared == false`) or a
+/// `SharedArrayBuffer` (`shared == true`).
+fn buffer_of_kind(heap: &Heap, val: JsValue, shared: bool) -> Option<(ObjId, &ArrayBufferState)> {
+    let oid = val.as_obj_id()?;
+    match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared == shared => Some((oid, ab)),
+        _ => None,
+    }
+}
+
+/// ECMA-262 25.1.6.7 `ArrayBuffer.prototype.slice` and 25.2.5.6
+/// `SharedArrayBuffer.prototype.slice`.
+fn buffer_slice(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    shared: bool,
+) -> JsResult<JsValue> {
+    let Some((oid, ab)) = buffer_of_kind(heap, this_val, shared) else {
+        return Err(JsError::type_error(if shared {
+            "SharedArrayBuffer.prototype.slice requires a SharedArrayBuffer receiver"
+        } else {
+            "ArrayBuffer.prototype.slice requires an ArrayBuffer receiver"
+        }));
     };
-    let (len, shared, detached) = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::ArrayBuffer(ab)) => (ab.data.len(), ab.shared, ab.detached),
-        _ => {
-            return Err(JsError::type_error(
-                "slice requires an ArrayBuffer receiver",
-            ));
-        }
-    };
-    if detached {
+    if ab.detached {
         return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
     }
+    let len = ab.data.len();
     let start = args
         .first()
         .copied()
@@ -1351,17 +1377,48 @@ fn ab_slice(
         .map(|n| clamp_slice_index(n, len))
         .unwrap_or(len);
     let new_len = end.saturating_sub(start);
+    let dst = match species_constructor(heap, invoker, this_val)? {
+        None => heap.alloc_array_buffer(new_len, None, shared)?,
+        Some(ctor) => {
+            let created =
+                invoker.construct_value(heap, ctor, &[JsValue::from_number(new_len as f64)])?;
+            let Some((dst, new_ab)) = buffer_of_kind(heap, created, shared) else {
+                return Err(JsError::type_error(
+                    "Species constructor did not return a buffer of the same kind",
+                ));
+            };
+            if new_ab.detached {
+                return Err(JsError::type_error(
+                    "Species constructor returned a detached ArrayBuffer",
+                ));
+            }
+            if dst == oid {
+                return Err(JsError::type_error(
+                    "Species constructor returned the same buffer",
+                ));
+            }
+            if new_ab.data.len() < new_len {
+                return Err(JsError::type_error(
+                    "Species constructor returned a too small buffer",
+                ));
+            }
+            dst
+        }
+    };
     let copied = match heap.get_object(oid).exotic() {
         Some(ExoticObject::ArrayBuffer(ab)) => {
             if ab.detached {
                 return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
             }
+            // The species constructor can shrink the source buffer.
             let avail = ab.data.len().saturating_sub(start).min(new_len);
-            ab.data[start..start + avail].to_vec()
+            ab.data
+                .get(start..start + avail)
+                .unwrap_or_default()
+                .to_vec()
         }
-        _ => Vec::new(),
+        _ => unreachable!(),
     };
-    let dst = heap.alloc_array_buffer(new_len, None, shared)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data[..copied.len()].copy_from_slice(&copied);
     }
