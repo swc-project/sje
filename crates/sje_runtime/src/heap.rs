@@ -1259,6 +1259,32 @@ pub enum FnNameSlot {
     Removed,
 }
 
+/// Number of entries in [`Heap::proto_slot_cache`]. A power of two.
+const PROTO_SLOT_CACHE_LEN: usize = 256;
+
+/// Location of the own data property `key` of the prototype object `proto`, valid
+/// while the object keeps `shape_id` and [`Heap::proto_set_version`] equals
+/// `version`.
+///
+/// A value write keeps the property in its slot, so a cache hit reads the current
+/// value. A property that is added or deleted changes the shape, and a change of
+/// property attributes bumps the version. `version` is `0` in an empty entry, and
+/// [`Heap::proto_set_version`] is never `0`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProtoSlotCache {
+    version: u64,
+    proto: ObjId,
+    key: StrId,
+    shape_id: u32,
+    slot: u32,
+}
+
+/// Returns the index in [`Heap::proto_slot_cache`] of the property `key` of `proto`.
+#[inline(always)]
+fn proto_slot_cache_index(proto: ObjId, key: StrId) -> usize {
+    (key.0 ^ proto.0.wrapping_mul(0x9E37_79B9)) as usize & (PROTO_SLOT_CACHE_LEN - 1)
+}
+
 /// Heap-allocated JavaScript closure.
 #[derive(Clone, Debug)]
 pub struct JsClosure {
@@ -1680,6 +1706,10 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    /// Direct-mapped slot caches of own data properties of the built-in prototypes
+    /// that a property read on a primitive or a function starts at, indexed by
+    /// [`proto_slot_cache_index`].
+    pub(crate) proto_slot_cache: Box<[ProtoSlotCache; PROTO_SLOT_CACHE_LEN]>,
     pub builtin_iter_fns: BuiltinIterFns,
 
     /// Next unique runtime brand ID for private class fields.
@@ -1967,6 +1997,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
@@ -5380,6 +5411,54 @@ impl Heap {
                 .is_some_and(|slots| slots.is_constructor);
         }
         false
+    }
+
+    /// Returns the value of the own data property `key` of the prototype object
+    /// `proto`, or `None` when `key` is not an own data property in a slot of `proto`.
+    ///
+    /// The result is cached until the shape of `proto` or [`Self::proto_set_version`]
+    /// changes, so a built-in method on a prototype is found without a property
+    /// lookup, and a user override of the method is still observed.
+    #[inline]
+    pub(crate) fn proto_own_data_prop(&mut self, proto: ObjId, key: StrId) -> Option<JsValue> {
+        let index = proto_slot_cache_index(proto, key);
+        let entry = self.proto_slot_cache[index];
+        let obj = self.get_object(proto);
+        if entry.version == self.proto_set_version
+            && entry.proto == proto
+            && entry.key == key
+            && entry.shape_id == obj.shape_id
+            && !obj.has_dict()
+        {
+            return Some(obj.get_slot(entry.slot as usize));
+        }
+        self.fill_proto_slot_cache(proto, key, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_proto_slot_cache(&mut self, proto: ObjId, key: StrId, index: usize) -> Option<JsValue> {
+        let obj = self.get_object(proto);
+        if obj.has_dict() {
+            return None;
+        }
+        let slot = self.shapes.lookup_slot(obj.shape_id, key)?;
+        if obj
+            .attrs()
+            .and_then(|attrs| attrs.get(&PropKey::Str(key)))
+            .is_some_and(|attrs| matches!(attrs.kind, PropKind::Accessor { .. }))
+        {
+            return None;
+        }
+        let value = obj.get_slot(slot as usize);
+        self.proto_slot_cache[index] = ProtoSlotCache {
+            version: self.proto_set_version,
+            proto,
+            key,
+            shape_id: obj.shape_id,
+            slot,
+        };
+        Some(value)
     }
 
     /// Returns the lazily initialized `.prototype` object of a JS closure.

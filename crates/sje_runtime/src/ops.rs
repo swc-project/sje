@@ -1732,11 +1732,11 @@ impl Heap {
                 let len = self.get_string(sid).utf16_len();
                 return Ok(from_usize_len(len));
             }
-            if let Some(&method) = self.string_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
-            }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 return Ok(self.string_char_at_value(sid, idx));
+            }
+            if let Some(value) = self.proto_own_data_prop(self.protos.string_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1748,8 +1748,8 @@ impl Heap {
         }
 
         if target.is_number() {
-            if let Some(&method) = self.number_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.number_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1761,8 +1761,8 @@ impl Heap {
         }
 
         if target.is_bool() {
-            if let Some(&method) = self.boolean_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.boolean_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1774,8 +1774,8 @@ impl Heap {
         }
 
         if target.is_bigint() {
-            if let Some(&method) = self.bigint_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.bigint_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1794,8 +1794,8 @@ impl Heap {
                     .map(JsValue::from_str_id)
                     .unwrap_or(JsValue::UNDEFINED));
             }
-            if let Some(&method) = self.symbol_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.symbol_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1821,8 +1821,8 @@ impl Heap {
             if let Some(proto) = self.get_closure(fid).proto_override {
                 return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
             }
-            if let Some(&method) = self.function_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1845,8 +1845,8 @@ impl Heap {
             if let Some(proto) = self.native_fn(nid).proto_override {
                 return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
             }
-            if let Some(&method) = self.function_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -2785,8 +2785,7 @@ impl Heap {
                     JsValue::from_str_id(key_id),
                 );
             }
-            return Ok(self.function_methods.contains_key(&key_id)
-                || self.has_object_prop(self.protos.function_proto, key_id));
+            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
         if let Some(nid) = target.as_native_fn_id() {
             if key_id == self.well_known.name || key_id == self.well_known.length {
@@ -2804,8 +2803,7 @@ impl Heap {
                     JsValue::from_str_id(key_id),
                 );
             }
-            return Ok(self.function_methods.contains_key(&key_id)
-                || self.has_object_prop(self.protos.function_proto, key_id));
+            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
         Ok(false)
     }
