@@ -1985,6 +1985,62 @@ mod tests {
     }
 
     #[test]
+    fn statement_completion_values() {
+        assert_eq!(run_js("'a'; 'b';"), "b");
+
+        assert_eq!(run_js("'a'; var x;"), "a");
+
+        assert_eq!(run_js("1; if (true) {}"), "undefined");
+
+        assert_eq!(run_js("1; if (false) 2;"), "undefined");
+
+        assert_eq!(run_js("1; while (false) 2;"), "undefined");
+
+        assert_eq!(
+            run_js("1; do { 2; if (true) break; } while (false);"),
+            "undefined"
+        );
+
+        assert_eq!(run_js("1; do { 2; break; } while (false);"), "2");
+
+        assert_eq!(
+            run_js("1; for (var i = 0; i < 2; i++) { if (i) continue; 3; }"),
+            "undefined"
+        );
+
+        assert_eq!(run_js("1; for (var k in {}) 2;"), "undefined");
+
+        assert_eq!(run_js("1; for (var v of [2, 3]) v;"), "3");
+
+        assert_eq!(run_js("1; switch (0) { case 0: }"), "undefined");
+
+        assert_eq!(run_js("1; l: { 2; break l; }"), "2");
+
+        assert_eq!(run_js("1; try { 2; } finally { 3; }"), "2");
+
+        assert_eq!(run_js("1; try { 2; throw 0; } catch (e) {}"), "undefined");
+
+        assert_eq!(
+            run_js("1; do { try { 2; } finally { 3; break; } } while (false);"),
+            "3"
+        );
+
+        assert_eq!(
+            run_js("1; do { try { 2; } finally { break; } } while (false);"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("1; do { try { 2; break; } finally { 3; } } while (false);"),
+            "2"
+        );
+
+        assert_eq!(run_js("'use strict'; eval('');"), "undefined");
+
+        assert_eq!(run_js("'use strict'; eval(\"'a'\");"), "a");
+    }
+
+    #[test]
     fn default_parameter_values() {
         let out = run_js("function f(a, b = 23) { return b; }\nf(1);");
         assert_eq!(out, "23");
