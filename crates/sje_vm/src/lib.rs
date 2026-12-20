@@ -1747,6 +1747,16 @@ mod tests {
             "const p = new Proxy({}, { ownKeys: () => ['a', 'b'], getOwnPropertyDescriptor: (t, k) => k === 'a' ? undefined : { value: 1, enumerable: false, configurable: true } }); for (const k in p) ks.push(k);",
         );
         assert_eq!(out, "");
+
+        let out = keys(
+            "function f() {} Object.setPrototypeOf(f, new Proxy({ a: 1 }, { getOwnPropertyDescriptor: () => ({ value: 1, enumerable: false, configurable: true }) })); for (const k in f) ks.push(k);",
+        );
+        assert_eq!(out, "");
+
+        let out = keys(
+            "const t = { a: 1, b: 2 }; function f() {} Object.setPrototypeOf(f, new Proxy(t, {})); for (const k in f) { delete t.b; ks.push(k); }",
+        );
+        assert_eq!(out, "a");
     }
 
     #[test]

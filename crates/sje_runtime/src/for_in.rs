@@ -7,7 +7,7 @@ use sje_value::{ArrId, JsValue, ObjId, StrId};
 use crate::{
     error::JsResult,
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, PropKey},
+    heap::{Heap, JsInvoker, NoopInvoker, PropKey},
     proxy_reflect::parse_canonical_array_index,
 };
 
@@ -47,9 +47,7 @@ impl Heap {
             Some((keys, state)) => (keys, state, false),
             None => {
                 let keys = self.for_in_keys_slow(invoker, target)?;
-                let proxy = target
-                    .as_obj_id()
-                    .is_some_and(|oid| self.for_in_chain_has_proxy(oid));
+                let proxy = self.for_in_target_chain_has_proxy(target);
                 (keys, self.for_in_initial_state_of(target, proxy), proxy)
             }
         };
@@ -61,6 +59,9 @@ impl Heap {
     /// [`Heap::for_in_has`]. `proxy` tells whether the prototype chain of `target` has
     /// a `Proxy`.
     fn for_in_initial_state_of(&self, target: JsValue, proxy: bool) -> JsValue {
+        if proxy {
+            return JsValue::TRUE;
+        }
         if let Some(aid) = target.as_arr_id() {
             let arr = self.get_array(aid);
             if arr.extra_props.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
@@ -68,10 +69,9 @@ impl Heap {
             }
             return JsValue::TRUE;
         }
-        if proxy
-            || target
-                .as_obj_id()
-                .is_some_and(|oid| self.get_object(oid).has_exotic())
+        if target
+            .as_obj_id()
+            .is_some_and(|oid| self.get_object(oid).has_exotic())
         {
             return JsValue::TRUE;
         }
@@ -167,6 +167,25 @@ impl Heap {
         res.map(JsValue::from_bool)
     }
 
+    /// Returns `true` if an object on the prototype chain of the value `target` (a
+    /// function, an array, or a primitive, for example) is a `Proxy`.
+    fn for_in_target_chain_has_proxy(&mut self, target: JsValue) -> bool {
+        if let Some(oid) = target.as_obj_id() {
+            return self.for_in_chain_has_proxy(oid);
+        }
+        // Only an object with an `ObjId` can be a `Proxy`, so reading the prototype of
+        // `target` runs no trap.
+        let proto = if target.is_object_like() {
+            self.get_prototype_of_val(&mut NoopInvoker, target).ok()
+        } else {
+            self.primitive_wrapper_proto(target)
+                .map(JsValue::from_obj_id)
+        };
+        proto
+            .and_then(|proto| proto.as_obj_id())
+            .is_some_and(|proto| self.for_in_chain_has_proxy(proto))
+    }
+
     /// Returns `true` if `oid` or an object on its prototype chain is a `Proxy`.
     fn for_in_chain_has_proxy(&self, oid: ObjId) -> bool {
         let mut cur = Some(oid);
@@ -237,6 +256,9 @@ impl Heap {
                 .is_some_and(|v| !v.is_empty())
         {
             return Some(true);
+        }
+        if self.for_in_target_chain_has_proxy(target) {
+            return None;
         }
         if !target.is_object_like() {
             return Some(true);
