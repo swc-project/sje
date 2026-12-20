@@ -8427,6 +8427,12 @@ mod tests {
 
     #[test]
     fn object_own_property_reflection() {
+        let out = run_js("let [a,b]='😀'.match(/./g); Object.keys({[a]:1,[b]:2,'�':3}).length");
+        assert_eq!(out, "3");
+
+        let out = run_js("let a='😀'.match(/./)[0]; ({[a]:1})['😀'.match(/./)[0]]");
+        assert_eq!(out, "1");
+
         let out =
             run_js("const o = { z: 1, a: 2, 1: 3 }; o[0] = 4; o['-1'] = 5; Object.keys(o).join();");
         assert_eq!(out, "0,1,z,a,-1");

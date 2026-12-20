@@ -1664,7 +1664,8 @@ pub struct Heap {
     free_strings: Vec<u32>,
     /// Exact code units for strings with unpaired surrogates. Their UTF-8
     /// view has one replacement character per unpaired unit.
-    unpaired_strings: FxHashMap<StrId, Box<[u16]>>,
+    unpaired_strings: FxHashMap<StrId, Rc<[u16]>>,
+    interned_unpaired: FxHashMap<Rc<[u16]>, StrId>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
     /// The original `RegExp` built-ins that the RegExp fast paths check for.
@@ -1994,6 +1995,7 @@ impl Heap {
             intern_map,
             free_strings: Vec::new(),
             unpaired_strings: FxHashMap::default(),
+            interned_unpaired: FxHashMap::default(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
             regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
@@ -2189,6 +2191,20 @@ impl Heap {
         if s.is_interned() {
             return sid;
         }
+        if !s.is_ascii()
+            && let Some(units) = self.unpaired_strings.get(&sid)
+        {
+            // alloc_unpaired_string always uses owned storage.
+            debug_assert!(!s.is_arena());
+            let id = *self.interned_unpaired.entry(units.clone()).or_insert(sid);
+            if id == sid {
+                self.strings[sid.index()]
+                    .as_mut()
+                    .expect("valid StrId")
+                    .set_interned();
+            }
+            return id;
+        }
         if let Some(&id) = self.intern_map.get(s.as_str()) {
             return id;
         }
@@ -2211,7 +2227,7 @@ impl Heap {
     }
 
     pub(crate) fn unpaired_units(&self, sid: StrId) -> Option<&[u16]> {
-        self.unpaired_strings.get(&sid).map(Box::as_ref)
+        self.unpaired_strings.get(&sid).map(Rc::as_ref)
     }
 
     pub(crate) fn string_units(&self, sid: StrId) -> Vec<u16> {
@@ -2228,7 +2244,7 @@ impl Heap {
         }
     }
 
-    pub(crate) fn alloc_unpaired_string(&mut self, units: Box<[u16]>) -> StrId {
+    pub(crate) fn alloc_unpaired_string(&mut self, units: Rc<[u16]>) -> StrId {
         let sid = self.alloc_string(String::from_utf16_lossy(&units));
         self.charge_heap(size_of_val(&*units));
         self.unpaired_strings.insert(sid, units);
