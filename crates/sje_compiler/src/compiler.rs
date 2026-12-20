@@ -2789,9 +2789,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return false;
         };
         let name = self.ast.get_utf8(ident.name(self.ast));
-        if !self.emit_resolve_with_into(name, this_reg) {
+        if !self.with_applies(name) {
             return false;
         }
+        self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
+        self.emit_resolve_with_into(name, this_reg);
         self.emit_load_resolved_var(this_reg, callee_reg, name);
         if self.needs_tdz_check(ident.node_id().into_raw()) {
             self.emit_check_tdz(callee_reg, name);
@@ -9030,6 +9032,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 let save = self.cur().next_reg;
+                if self.with_applies(name) {
+                    self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
+                }
                 if let Some(base) = self.emit_resolve_with(name) {
                     self.compile_named_expr_into(right, dst, fn_name)?;
                     let node = ident.node_id().into_raw();

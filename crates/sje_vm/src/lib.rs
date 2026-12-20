@@ -2547,6 +2547,22 @@ mod tests {
             "var x = 1, r; function g() { with ({ x: 2 }) { try { return; } finally { r = x; } } }\ng(); r;",
         );
         assert_eq!(out, "2");
+
+        let out = run_js_err_name("with ({}) { (function (a = (b = 1), b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("with ({}) { (function (a = b(), b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("with ({}) { (function (a = b``, b) {})(); }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name("function f() { const k = 1; with ({}) { k = 2; } }\nf();");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("with ({}) { (function () { 'use strict'; undeclared = 1; })(); }");
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]
