@@ -1243,11 +1243,12 @@ macro_rules! math_unary {
     ($fn_name:ident, $op:expr) => {
         fn $fn_name(
             heap: &mut Heap,
-            _: &mut dyn JsInvoker,
+            invoker: &mut dyn JsInvoker,
             _: JsValue,
             args: &[JsValue],
         ) -> JsResult<JsValue> {
-            let x = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+            let x = heap
+                .to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
             let f: fn(f64) -> f64 = $op;
             Ok(JsValue::from_number(f(x)))
         }
@@ -1289,28 +1290,25 @@ fn math_round(
 
 fn math_pow(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let a = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let b = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    Ok(heap.pow(a, b))
+    let a = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let b = heap.to_number_checked(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    Ok(heap.pow(JsValue::from_number(a), JsValue::from_number(b)))
 }
 
 fn math_min(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mut best = f64::INFINITY;
     for &arg in args {
-        let n = heap.to_number(arg);
-        if n.is_nan() {
-            return Ok(JsValue::NAN);
-        }
-        if n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative()) {
+        let n = heap.to_number_checked(invoker, arg)?;
+        if n.is_nan() || n < best || (n == 0.0 && best == 0.0 && n.is_sign_negative()) {
             best = n;
         }
     }
@@ -1319,17 +1317,14 @@ fn math_min(
 
 fn math_max(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mut best = f64::NEG_INFINITY;
     for &arg in args {
-        let n = heap.to_number(arg);
-        if n.is_nan() {
-            return Ok(JsValue::NAN);
-        }
-        if n > best || (n == 0.0 && best == 0.0 && n.is_sign_positive()) {
+        let n = heap.to_number_checked(invoker, arg)?;
+        if n.is_nan() || n > best || (n == 0.0 && best == 0.0 && n.is_sign_positive()) {
             best = n;
         }
     }
@@ -1338,53 +1333,59 @@ fn math_max(
 
 fn math_atan2(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let y = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let x = heap.to_number(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let y = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let x = heap.to_number_checked(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     Ok(JsValue::from_number(y.atan2(x)))
 }
 
 fn math_imul(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let a = heap.to_int32_val(args.first().copied().unwrap_or(JsValue::ZERO));
-    let b = heap.to_int32_val(args.get(1).copied().unwrap_or(JsValue::ZERO));
+    let a = sje_value::to_int32(
+        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::ZERO))?,
+    );
+    let b = sje_value::to_int32(
+        heap.to_number_checked(invoker, args.get(1).copied().unwrap_or(JsValue::ZERO))?,
+    );
     Ok(JsValue::from_i32(a.wrapping_mul(b)))
 }
 
 fn math_clz32(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let x = heap.to_uint32_val(args.first().copied().unwrap_or(JsValue::ZERO));
+    let x = sje_value::to_uint32(
+        heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::ZERO))?,
+    );
     Ok(JsValue::from_i32(x.leading_zeros() as i32))
 }
 
 fn math_fround(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let x = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let x = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     Ok(JsValue::from_number((x as f32) as f64))
 }
 
 fn math_sign(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let x = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let x = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     if x.is_nan() || x == 0.0 {
         Ok(JsValue::from_number(x))
     } else if x > 0.0 {
