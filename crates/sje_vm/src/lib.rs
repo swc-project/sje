@@ -3842,6 +3842,16 @@ mod tests {
         assert_eq!(run_js("RegExp[Symbol.species] === RegExp"), "true");
 
         assert_eq!(
+            run_js("Object.prototype.toString.call(/a/)"),
+            "[object RegExp]"
+        );
+
+        assert_eq!(
+            run_js("Object.prototype.toString.call(RegExp.prototype)"),
+            "[object Object]"
+        );
+
+        assert_eq!(
             run_js(
                 "const d = Object.getOwnPropertyDescriptor(/a/, 'lastIndex'); [d.writable, d.enumerable, d.configurable].join()"
             ),

@@ -3821,7 +3821,6 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     let sym_replace = heap.well_known_symbols.replace;
     let sym_search = heap.well_known_symbols.search;
     let sym_split = heap.well_known_symbols.split;
-    let sym_tag = heap.well_known_symbols.to_string_tag;
 
     let fn_match = heap.register_native_fn("[Symbol.match]", 1, regexp_sym_match);
     let fn_match_all = heap.register_native_fn("[Symbol.matchAll]", 1, regexp_sym_match_all);
@@ -3838,8 +3837,6 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
     heap.set_object_symbol_prop(proto, sym_replace, JsValue::from_native_fn_id(fn_replace));
     heap.set_object_symbol_prop(proto, sym_search, JsValue::from_native_fn_id(fn_search));
     heap.set_object_symbol_prop(proto, sym_split, JsValue::from_native_fn_id(fn_split));
-    let tag_v = JsValue::from_str_id(heap.intern("RegExp"));
-    heap.set_object_symbol_prop(proto, sym_tag, tag_v);
 
     let getters: &[(&str, &str, crate::heap::NativeFn)] = &[
         ("dotAll", "get dotAll", regexp_get_dot_all),
