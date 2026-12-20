@@ -2292,6 +2292,93 @@ mod tests {
         assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
     }
 
+    fn pure_f64_ir(src: &str) -> String {
+        let module = compile_source(src, "pure_f64_ir.js").unwrap();
+        codegen::lower_pure_f64_ir(&module, 1)
+    }
+
+    #[test]
+    fn pure_f64_hoisted_consts_and_i32_counters_parity() {
+        let mandelbrot = "function mandelbrot(size) { let inside = 0; for (let y = 0; y < size; y++) { for (let x = 0; x < size; x++) { const cr = (2 * x) / size - 1.5; const ci = (2 * y) / size - 1; let zr = 0; let zi = 0; let escaped = false; for (let i = 0; i < 50; i++) { const t = zr * zr - zi * zi + cr; zi = 2 * zr * zi + ci; zr = t; if (zr * zr + zi * zi > 4) { escaped = true; break; } } if (!escaped) inside++; } } return inside; }";
+        let ir = pure_f64_ir(mandelbrot);
+        let entry_end = ir.find("block1").unwrap();
+        assert!(ir[..entry_end].contains("f64const"));
+        assert!(!ir[entry_end..].contains("f64const"));
+        assert!(ir.contains("iconst.i32 50"));
+        assert!(ir.contains("icmp slt"));
+        assert_eq!(ir.matches("sadd_overflow").count(), 1);
+        assert!(!ir.contains("fcvt_to_sint_sat"));
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(64);"));
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(8.5);"));
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(-0.0);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{mandelbrot}\nmandelbrot(NaN);"));
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let max_deopt = "function f(n) { let x = 2147483647; for (let i = 0; i < n; i++) { x++; } return x + 0.5; }";
+        assert_pure_f64(max_deopt, true);
+        let (vm, aot) = run_both_native(&format!("{max_deopt}\nf(1);"));
+        assert_eq!(vm, "2147483648.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{max_deopt}\nf(0);"));
+        assert_eq!(vm, "2147483647.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{max_deopt}\nf(2.5);"));
+        assert_eq!(vm, "2147483650.5");
+        assert_eq!(vm, aot);
+
+        let min_deopt = "function f(n) { let x = -2147483648; for (let i = 0; i < n; i++) { x--; } return x - 0.5; }";
+        assert_pure_f64(min_deopt, true);
+        let (vm, aot) = run_both_native(&format!("{min_deopt}\nf(1);"));
+        assert_eq!(vm, "-2147483649.5");
+        assert_eq!(vm, aot);
+
+        let zero_arity_deopt = "function f() { let x = 2147483647; for (let i = 0; i < 2; i++) { x++; } return x + 0.5; }";
+        assert_pure_f64(zero_arity_deopt, true);
+        let (vm, aot) = run_both_native(&format!("{zero_arity_deopt}\nf();"));
+        assert_eq!(vm, "2147483649.5");
+        assert_eq!(vm, aot);
+
+        let neg_zero_param =
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += 0.5; return n; }";
+        assert_pure_f64(neg_zero_param, true);
+        let (vm, aot) = run_both_native(&format!("{neg_zero_param}\nObject.is(f(-0.0), -0);"));
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let double_inc =
+            "function f(n) { let i = 2147483645; while (i < n) { i++; i++; } return i + 0.5; }";
+        assert_pure_f64(double_inc, true);
+        let (vm, aot) = run_both_native(&format!("{double_inc}\nf(2147483647);"));
+        assert_eq!(vm, "2147483647.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{double_inc}\nf(2147483648);"));
+        assert_eq!(vm, "2147483649.5");
+        assert_eq!(vm, aot);
+
+        let countdown =
+            "function f(n) { let s = 0; for (let i = n; i > 0; i--) s = s + i / 2; return s; }";
+        assert_pure_f64(countdown, true);
+        let (vm, aot) = run_both_native(&format!("{countdown}\nf(5);"));
+        assert_eq!(vm, "7.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(&format!("{countdown}\nf(4.5);"));
+        assert_eq!(vm, "6.25");
+        assert_eq!(vm, aot);
+    }
+
     #[test]
     fn one_shot_entry_and_known_val_parity() {
         let (vm, aot) =
