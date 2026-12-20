@@ -63,6 +63,8 @@ pub(super) fn install_promise(heap: &mut Heap) {
             ("allSettled", 1, promise_static_all_settled),
             ("race", 1, promise_static_race),
             ("any", 1, promise_static_any),
+            ("allKeyed", 1, promise_static_all_keyed),
+            ("allSettledKeyed", 1, promise_static_all_settled_keyed),
             ("withResolvers", 0, promise_static_with_resolvers),
             ("try", 1, promise_static_try),
         ],
@@ -704,13 +706,8 @@ fn promise_combinator(
     let mark = cap.root(heap);
     heap.push_gc_roots(&[c, iterable]);
     let res = (|| {
-        let k_resolve = heap.intern("resolve");
-        let promise_resolve = match heap.get_property_invoker(invoker, c, k_resolve) {
-            Ok(f) if heap.is_callable_val(f) => f,
-            Ok(_) => {
-                let err = JsError::type_error("Promise resolve is not a function");
-                return reject_capability(heap, invoker, cap, err);
-            }
+        let promise_resolve = match get_promise_resolve(heap, invoker, c) {
+            Ok(f) => f,
             Err(e) => return reject_capability(heap, invoker, cap, e),
         };
         heap.push_gc_root(promise_resolve);
@@ -744,6 +741,20 @@ fn promise_combinator(
     })();
     heap.truncate_gc_roots(mark);
     res
+}
+
+/// `GetPromiseResolve(C)`.
+fn get_promise_resolve(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    c: JsValue,
+) -> JsResult<JsValue> {
+    let k_resolve = heap.intern("resolve");
+    let f = heap.get_property_invoker(invoker, c, k_resolve)?;
+    if !heap.is_callable_val(f) {
+        return Err(JsError::type_error("Promise resolve is not a function"));
+    }
+    Ok(f)
 }
 
 /// `PerformPromiseAll`, `PerformPromiseAllSettled`, `PerformPromiseAny`, and
@@ -800,25 +811,7 @@ fn perform_combinator(
             }
             let next_promise = invoker.invoke(heap, promise_resolve, c, &[next])?;
             heap.push_gc_root(next_promise);
-            let then_args = match kind {
-                Combinator::Race => [cap.resolve, cap.reject],
-                Combinator::All => {
-                    let f = alloc_element_fn(heap, state, index, None, element_all_resolve);
-                    [f, cap.reject]
-                }
-                Combinator::Any => {
-                    let f = alloc_element_fn(heap, state, index, None, element_any_reject);
-                    [cap.resolve, f]
-                }
-                Combinator::AllSettled => {
-                    let called = heap.alloc_object();
-                    let on_f =
-                        alloc_element_fn(heap, state, index, Some(called), element_settled_fulfill);
-                    let on_r =
-                        alloc_element_fn(heap, state, index, Some(called), element_settled_reject);
-                    [on_f, on_r]
-                }
-            };
+            let then_args = element_then_args(heap, state, index, cap, kind);
             heap.push_gc_roots(&then_args);
             if kind != Combinator::Race {
                 remaining_add(heap, state, 1);
@@ -829,6 +822,176 @@ fn perform_combinator(
         step?;
         index += 1;
     }
+}
+
+/// The `onFulfilled` and `onRejected` arguments of `then` for the element at `index`.
+fn element_then_args(
+    heap: &mut Heap,
+    state: ObjId,
+    index: i32,
+    cap: PromiseCapability,
+    kind: Combinator,
+) -> [JsValue; 2] {
+    match kind {
+        Combinator::Race => [cap.resolve, cap.reject],
+        Combinator::All => {
+            let f = alloc_element_fn(heap, state, index, None, element_all_resolve);
+            [f, cap.reject]
+        }
+        Combinator::Any => {
+            let f = alloc_element_fn(heap, state, index, None, element_any_reject);
+            [cap.resolve, f]
+        }
+        Combinator::AllSettled => {
+            let called = heap.alloc_object();
+            let on_f = alloc_element_fn(heap, state, index, Some(called), element_settled_fulfill);
+            let on_r = alloc_element_fn(heap, state, index, Some(called), element_settled_reject);
+            [on_f, on_r]
+        }
+    }
+}
+
+fn promise_static_all_keyed(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    promise_keyed_combinator(heap, invoker, this_val, arg(args, 0), Combinator::All)
+}
+
+fn promise_static_all_settled_keyed(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    promise_keyed_combinator(
+        heap,
+        invoker,
+        this_val,
+        arg(args, 0),
+        Combinator::AllSettled,
+    )
+}
+
+/// Shared steps of `Promise.allKeyed` and `Promise.allSettledKeyed`.
+fn promise_keyed_combinator(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    c: JsValue,
+    promises: JsValue,
+    kind: Combinator,
+) -> JsResult<JsValue> {
+    let cap = new_promise_capability(heap, invoker, c)?;
+    let mark = cap.root(heap);
+    heap.push_gc_roots(&[c, promises]);
+    let res = (|| {
+        let promise_resolve = match get_promise_resolve(heap, invoker, c) {
+            Ok(f) => f,
+            Err(e) => return reject_capability(heap, invoker, cap, e),
+        };
+        heap.push_gc_root(promise_resolve);
+        if !promises.is_object_like() {
+            let err = JsError::type_error("Promise keyed combinator argument is not an object");
+            return reject_capability(heap, invoker, cap, err);
+        }
+        match perform_keyed_combinator(heap, invoker, promises, c, cap, promise_resolve, kind) {
+            Ok(v) => Ok(v),
+            Err(e) => reject_capability(heap, invoker, cap, e),
+        }
+    })();
+    heap.truncate_gc_roots(mark);
+    res
+}
+
+/// `PerformPromiseAllKeyed(variant, promises, constructor, resultCapability,
+/// promiseResolve)`.
+fn perform_keyed_combinator(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    promises: JsValue,
+    c: JsValue,
+    cap: PromiseCapability,
+    promise_resolve: JsValue,
+    kind: Combinator,
+) -> JsResult<JsValue> {
+    let all_keys = match promises.as_obj_id() {
+        Some(oid) if heap.is_proxy_obj(oid) => heap.proxy_own_keys(invoker, oid)?,
+        _ => heap.ordinary_own_keys(promises)?,
+    };
+    let all_keys: Vec<JsValue> = all_keys.into_iter().map(prop_key_value).collect();
+    let all_keys_arr = heap.alloc_array(all_keys.clone());
+    heap.push_gc_root(JsValue::from_arr_id(all_keys_arr));
+
+    let state = heap.alloc_object();
+    let list = heap.alloc_array(Vec::new());
+    let keys = heap.alloc_array(Vec::new());
+    state_set(heap, state, "__list__", JsValue::from_arr_id(list));
+    state_set(heap, state, "__keys__", JsValue::from_arr_id(keys));
+    state_set(heap, state, "__rem__", JsValue::from_i32(1));
+    state_set(heap, state, "__resolve__", cap.resolve);
+    state_set(heap, state, "__reject__", cap.reject);
+    heap.push_gc_root(JsValue::from_obj_id(state));
+    let k_enumerable = heap.intern("enumerable");
+    let mut index: i32 = 0;
+    for key_val in all_keys {
+        let key = heap.to_prop_key(key_val);
+        let desc = heap.get_own_property_descriptor_val(invoker, promises, key)?;
+        let Some(desc) = desc.as_obj_id() else {
+            continue;
+        };
+        let enumerable = heap.get_object_prop(desc, k_enumerable);
+        if !heap.to_boolean(enumerable) {
+            continue;
+        }
+        let value = heap.get_prop_key_invoker(invoker, promises, key)?;
+        for (arr, v) in [(keys, key_val), (list, JsValue::UNDEFINED)] {
+            heap.get_array_mut(arr).elements.push(v);
+            heap.sync_array_view(arr);
+        }
+        let iter_mark = heap.push_gc_root(value);
+        let step = (|| {
+            let next_promise = invoker.invoke(heap, promise_resolve, c, &[value])?;
+            heap.push_gc_root(next_promise);
+            let then_args = element_then_args(heap, state, index, cap, kind);
+            heap.push_gc_roots(&then_args);
+            remaining_add(heap, state, 1);
+            invoke_then(heap, invoker, next_promise, &then_args).map(drop)
+        })();
+        heap.truncate_gc_roots(iter_mark);
+        step?;
+        index += 1;
+    }
+    if remaining_add(heap, state, -1) == 0 {
+        let result = keyed_result(heap, invoker, keys, list)?;
+        invoker.invoke(heap, cap.resolve, JsValue::UNDEFINED, &[result])?;
+    }
+    Ok(cap.promise)
+}
+
+fn prop_key_value(key: PropKey) -> JsValue {
+    match key {
+        PropKey::Str(s) => JsValue::from_str_id(s),
+        PropKey::Sym(s) => JsValue::from_sym_id(s),
+    }
+}
+
+/// `CreateKeyedPromiseCombinatorResultObject(keys, values)`.
+fn keyed_result(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    keys: sje_value::ArrId,
+    list: sje_value::ArrId,
+) -> JsResult<JsValue> {
+    let obj = JsValue::from_obj_id(heap.alloc_object_with_proto(None));
+    let keys = heap.get_array(keys).elements.clone();
+    let values = heap.get_array(list).elements.clone();
+    for (key, value) in keys.into_iter().zip(values) {
+        let key = heap.to_prop_key(key);
+        heap.create_data_property(invoker, obj, key, value)?;
+    }
+    Ok(obj)
 }
 
 fn remaining_add(heap: &mut Heap, state: ObjId, delta: i32) -> i32 {
@@ -896,7 +1059,10 @@ fn finish_elements(
     let Some(list) = state_get(heap, state_v, "__list__").as_arr_id() else {
         return Ok(JsValue::UNDEFINED);
     };
-    let values = JsValue::from_arr_id(copy_list(heap, list));
+    let values = match state_get(heap, state_v, "__keys__").as_arr_id() {
+        Some(keys) => keyed_result(heap, invoker, keys, list)?,
+        None => JsValue::from_arr_id(copy_list(heap, list)),
+    };
     if is_any {
         let err = make_aggregate_error(heap, values);
         let reject = state_get(heap, state_v, "__reject__");
