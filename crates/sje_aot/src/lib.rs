@@ -4284,6 +4284,46 @@ mod tests {
             &mod_mixed_float,
             &mod_mixed_float.functions[1]
         ));
+
+        let uses_fast_str_loop = |src: &str, called_in_loop_or_escaped: bool| {
+            let module = compile_source(src, "t.js").unwrap();
+            codegen::should_use_fast_string_loop_profile(
+                &module,
+                &module.functions[1],
+                called_in_loop_or_escaped,
+            )
+        };
+
+        assert!(uses_fast_str_loop(
+            "function search(text, n) { let c = 0; for (let i = 0; i < n; i++) if (text.indexOf('token-' + (i * 7)) >= 0) c++; return c; }",
+            false
+        ));
+
+        assert!(!uses_fast_str_loop(
+            "function search(text, n) { let c = 0; for (let i = 0; i < n; i++) if (text.indexOf('token-' + (i * 7)) >= 0) c++; return c; }",
+            true
+        ));
+
+        assert!(!uses_fast_str_loop(
+            "function build(n) { const a = []; for (let i = 0; i < n; i++) a.push('token-' + i); return a.join(','); }",
+            false
+        ));
+
+        assert!(!uses_fast_str_loop(
+            "function mixed(text, a, n) { let c = 0; for (let i = 0; i < n; i++) if (text.indexOf('k-' + i) >= 0) c++; for (let i = 0; i < a.length; i++) c += a[i]; return c; }",
+            false
+        ));
+
+        assert!(!uses_fast_str_loop(
+            "function walk(p, step, n) { for (let i = 0; i < n; i++) p = p.add(step); return p; }",
+            false
+        ));
+
+        let (vm, aot) = run_both_native(
+            "function search(text, n) { let c = 0; for (let i = 0; i < n; i++) if (text.indexOf('token-' + (i * 3)) >= 0) c++; return c; }\nsearch('token-0,token-6,token-9', 5);",
+        );
+        assert_eq!(vm, "3");
+        assert_eq!(vm, aot);
     }
 
     #[test]
