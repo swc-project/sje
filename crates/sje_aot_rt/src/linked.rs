@@ -7,7 +7,7 @@ use sje_value::JsValue;
 use sje_vm::{Vm, VmIc};
 
 use crate::{
-    AotContext, EXCEPTION_SENTINEL, NativeCalleeMru, NativeFnEntry, ObjectLitShapeMru,
+    AotContext, EXCEPTION_SENTINEL, Method1Mru, NativeCalleeMru, NativeFnEntry, ObjectLitShapeMru,
     PureCtorMruCache, RUNTIME_SYMBOLS,
 };
 
@@ -233,6 +233,7 @@ pub unsafe fn execute_native(
         mru_call: NativeCalleeMru::EMPTY,
         mru_method: NativeCalleeMru::EMPTY,
         obj_lit_mru: ObjectLitShapeMru::EMPTY,
+        method1_mru: Method1Mru::EMPTY,
     };
 
     // SAFETY: The caller guarantees that `entry` is the native entry function

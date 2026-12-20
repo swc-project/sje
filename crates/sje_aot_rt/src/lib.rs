@@ -243,6 +243,44 @@ impl ObjectLitShapeMru {
     };
 }
 
+/// 1-entry MRU direct-method cache for monomorphic 1-argument prototype-chain
+/// method calls in `sje_rt_call_method_1`.
+///
+/// Populated only when a `VmIc::ProtoRead` hits a validated upvalue-free,
+/// `arity == 1` native method (`bound_this.is_none()`,
+/// `module_exports.is_none()`). Valid while `packed_ic`, `gc_epoch`,
+/// `proto_set_version`, receiver shape/prototype/fast-shape state, prototype
+/// shape/slot-backed state, and the prototype slot value all match.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Method1Mru {
+    pub(crate) packed_ic: u64,
+    pub(crate) gc_epoch: usize,
+    pub(crate) proto_set_version: u64,
+    pub(crate) expected_method_bits: u64,
+    pub(crate) fn_ptr: *const u8,
+    pub(crate) recv_shape: u32,
+    pub(crate) proto_oid: ObjId,
+    pub(crate) proto_shape: u32,
+    pub(crate) proto_slot: u32,
+    pub(crate) stack_bytes: u32,
+}
+
+impl Method1Mru {
+    pub(crate) const EMPTY: Self = Self {
+        packed_ic: u64::MAX,
+        gc_epoch: usize::MAX,
+        proto_set_version: 0,
+        expected_method_bits: 0,
+        fn_ptr: std::ptr::null(),
+        recv_shape: u32::MAX,
+        proto_oid: ObjId(u32::MAX),
+        proto_shape: u32::MAX,
+        proto_slot: 0,
+        stack_bytes: 0,
+    };
+}
+
 /// Execution context passed as the first argument to every Cranelift-compiled function.
 ///
 /// Field layout is fixed (`#[repr(C)]`) because Cranelift-generated code loads
@@ -295,6 +333,9 @@ pub struct AotContext {
     pub(crate) mru_method: NativeCalleeMru,
     /// 1-entry MRU hidden-class shape cache for `sje_rt_new_object_lit_1..4`.
     pub(crate) obj_lit_mru: ObjectLitShapeMru,
+    /// 1-entry MRU direct-method cache for monomorphic 1-argument prototype-chain
+    /// method calls in `sje_rt_call_method_1`.
+    pub(crate) method1_mru: Method1Mru,
 }
 
 impl AotContext {
@@ -2524,6 +2565,44 @@ unsafe fn sje_rt_call_method_upval_1_cached(
     }
 }
 
+#[inline(always)]
+unsafe fn try_store_method1_mru(
+    ctx: *mut AotContext,
+    packed_ic: u64,
+    heap: &Heap,
+    ic: &VmIc,
+    method: JsValue,
+    entry: NativeFnEntry,
+) {
+    if entry.arity == 1
+        && entry.has_upvalues == 0
+        && let VmIc::ProtoRead {
+            recv_shape,
+            proto_oid,
+            proto_shape,
+            proto_slot,
+            ..
+        } = *ic
+    {
+        debug_assert!(!entry.ptr.is_null());
+        debug_assert!(heap.proto_set_version != 0);
+        unsafe {
+            (*ctx).method1_mru = Method1Mru {
+                packed_ic,
+                gc_epoch: heap.gc_collections,
+                proto_set_version: heap.proto_set_version,
+                expected_method_bits: method.raw_bits(),
+                fn_ptr: entry.ptr,
+                recv_shape,
+                proto_oid,
+                proto_shape,
+                proto_slot,
+                stack_bytes: entry.stack_bytes,
+            };
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn sje_rt_call_method_1_miss(
@@ -2532,6 +2611,8 @@ unsafe fn sje_rt_call_method_1_miss(
     method: JsValue,
     fid: FuncId,
     arg0: u64,
+    packed_ic: u64,
+    ic: &VmIc,
 ) -> u64 {
     unsafe {
         let heap = &*(*ctx).heap;
@@ -2545,6 +2626,7 @@ unsafe fn sje_rt_call_method_1_miss(
                         ctx, entry, method, upvals, obj, arg0,
                     );
                 }
+                try_store_method1_mru(ctx, packed_ic, heap, ic, method, entry);
                 return invoke_native_entry_1(ctx, entry, obj, arg0);
             }
             return sje_rt_call_method_upval_1(ctx, entry, method, fid, obj, arg0);
@@ -2553,8 +2635,8 @@ unsafe fn sje_rt_call_method_1_miss(
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_call_method_1(
+#[inline(never)]
+unsafe fn sje_rt_call_method_1_fallback(
     ctx: *mut AotContext,
     obj: u64,
     key_idx: u32,
@@ -2583,6 +2665,7 @@ unsafe extern "C" fn sje_rt_call_method_1(
                             debug_assert!(!entry.ptr.is_null());
                             debug_assert_eq!(entry.has_upvalues != 0, mru.upval_len > 0);
                             if entry.has_upvalues == 0 {
+                                try_store_method1_mru(ctx, packed_ic, heap, ic, method, entry);
                                 return invoke_native_entry_1(ctx, entry, obj, arg0);
                             }
                             let upvals = mru.upvals;
@@ -2591,7 +2674,7 @@ unsafe extern "C" fn sje_rt_call_method_1(
                             );
                         }
                     }
-                    return sje_rt_call_method_1_miss(ctx, obj, method, fid, arg0);
+                    return sje_rt_call_method_1_miss(ctx, obj, method, fid, arg0, packed_ic, ic);
                 }
                 return sje_rt_call_method_dispatch_1(ctx, obj, method, arg0);
             }
@@ -2605,6 +2688,56 @@ unsafe extern "C" fn sje_rt_call_method_1(
             }
         }
         sje_rt_call_method_slow_1(ctx, obj, key_idx, arg0, proto_id, ic_idx)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_call_method_1(
+    ctx: *mut AotContext,
+    obj: u64,
+    key_idx: u32,
+    arg0: u64,
+    packed_ic: u64,
+) -> u64 {
+    unsafe {
+        let mru = &(*ctx).method1_mru;
+        if mru.packed_ic == packed_ic
+            && let Some(oid) = v(obj).as_obj_id()
+        {
+            let heap = &*(*ctx).heap;
+            if mru.gc_epoch == heap.gc_collections
+                && mru.proto_set_version == heap.proto_set_version
+                && heap.alloc_since_gc < heap.gc_threshold
+            {
+                let recv = heap.get_object(oid);
+                if recv.shape_id == mru.recv_shape
+                    && recv.prototype == Some(mru.proto_oid)
+                    && recv.is_fast_shape()
+                {
+                    let proto = heap.get_object(mru.proto_oid);
+                    if proto.shape_id == mru.proto_shape
+                        && proto.is_slot_backed()
+                        && proto.get_slot(mru.proto_slot as usize).raw_bits()
+                            == mru.expected_method_bits
+                    {
+                        let fn_ptr = mru.fn_ptr;
+                        let stack_bytes = mru.stack_bytes;
+                        let prev_stack = (*ctx).native_stack_bytes;
+                        let next_stack = prev_stack.saturating_add(stack_bytes);
+                        if next_stack <= MAX_NATIVE_STACK_BYTES {
+                            debug_assert!(!fn_ptr.is_null());
+                            let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
+                                std::mem::transmute(fn_ptr);
+                            (*ctx).native_stack_bytes = next_stack;
+                            let raw = f(ctx, obj, arg0);
+                            (*ctx).native_stack_bytes = prev_stack;
+                            return raw;
+                        }
+                    }
+                }
+            }
+        }
+        sje_rt_call_method_1_fallback(ctx, obj, key_idx, arg0, packed_ic)
     }
 }
 
