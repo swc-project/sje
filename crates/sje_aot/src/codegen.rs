@@ -135,6 +135,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::DefineOwnProp { .. }
             | Instr::DefineDataProp { .. }
             | Instr::ToPropKey { .. }
+            | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
@@ -1289,6 +1290,12 @@ fn analyze_i32_array_body(
                     let val_ty = *state.get(val as usize)?;
                     unify_elem(&mut elem_kinds, slot as usize, val_ty)?;
                 }
+                // An `i32` key stays unchanged.
+                Instr::ToElemKey { key, .. } => {
+                    if *state.get(key as usize)? != I32ArrRegTy::I32 {
+                        return None;
+                    }
+                }
                 Instr::Jump { target } => {
                     merge_into(target as usize, &state, &mut entry_states, &mut worklist);
                     break;
@@ -1841,6 +1848,12 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::CallMethod { dst, .. }
         | Instr::CallSpread { dst, .. }
         | Instr::Construct { dst, .. } => set(state, dst, KnownVal::Any),
+        // A primitive key stays unchanged; an object key becomes a primitive.
+        Instr::ToElemKey { key, .. } => {
+            if !get(state, key).is_non_object_prim() {
+                set(state, key, KnownVal::Any);
+            }
+        }
         Instr::Move { dst, src } => {
             let v = get(state, src);
             set(state, dst, v);
@@ -2006,6 +2019,7 @@ fn instr_may_run_js_with_known_slice(instr: Instr, known: &[KnownVal]) -> bool {
             !(get(lhs).is_non_object_prim() && get(rhs).is_non_object_prim())
         }
         Instr::LtIntImmJumpFalse { lhs, .. } => !get(lhs).is_non_object_prim(),
+        Instr::ToElemKey { key, .. } => !get(key).is_non_object_prim(),
         Instr::AddIntImm { lhs: src, .. }
         | Instr::SubIntImm { lhs: src, .. }
         | Instr::Neg { src, .. }
@@ -2097,7 +2111,8 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ObjectSpread { obj: a, src: b }
         | Instr::SetProp { obj: a, val: b, .. }
         | Instr::DefineOwnProp { obj: a, val: b, .. }
-        | Instr::SetProto { obj: a, proto: b } => a == reg || b == reg,
+        | Instr::SetProto { obj: a, proto: b }
+        | Instr::ToElemKey { obj: a, key: b } => a == reg || b == reg,
 
         Instr::SetElem { obj, key, val } | Instr::DefineDataProp { obj, key, val } => {
             obj == reg || key == reg || val == reg
@@ -2331,6 +2346,7 @@ enum Helper {
     SetProto,
     DefineAccessor,
     ToPropKey,
+    ToElemKey,
     SetFunctionName,
     MakeClosure,
     Call,
@@ -2348,7 +2364,7 @@ enum Helper {
     CoerceThis,
 }
 
-const HELPER_COUNT: usize = 69;
+const HELPER_COUNT: usize = 70;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2546,6 +2562,7 @@ impl HelperTable {
             Helper::ObjectKeys => ("sje_rt_object_keys", &[ptr_ty, i64t], Some(i64t)),
             Helper::SetProto => ("sje_rt_set_proto", &[ptr_ty, i64t, i64t], None),
             Helper::ToPropKey => ("sje_rt_to_prop_key", &[ptr_ty, i64t], Some(i64t)),
+            Helper::ToElemKey => ("sje_rt_to_elem_key", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::SetFunctionName => (
                 "sje_rt_set_function_name",
                 &[ptr_ty, i64t, i64t, i32t],
@@ -6387,7 +6404,7 @@ fn lower_i32_array_function(
                     b.ins().jump(ret_block, &[v.into()]);
                     break;
                 }
-                Instr::Nop => {}
+                Instr::Nop | Instr::ToElemKey { .. } => {}
                 _ => unreachable!("excluded by analyze_i32_array_body"),
             }
             pc += 1;
@@ -8400,6 +8417,31 @@ fn lower_function(
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
+            }
+            Instr::ToElemKey { obj, key } => {
+                if !known.get(key).is_non_object_prim() {
+                    let k = b.use_var(vars[key as usize]);
+                    let rel = b.ins().iadd_imm_s(k, (OBJECT_TAG as i64).wrapping_neg());
+                    let is_object = b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThan,
+                        rel,
+                        (SYMBOL_TAG - OBJECT_TAG) as i64,
+                    );
+                    let convert_blk = b.create_block();
+                    b.set_cold_block(convert_blk);
+                    let done_blk = b.create_block();
+                    b.ins().brif(is_object, convert_blk, &[], done_blk, &[]);
+                    b.switch_to_block(convert_blk);
+                    let h = refs.helper(b.func, Helper::ToElemKey)?;
+                    let o = b.use_var(vars[obj as usize]);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, o, k]);
+                    let res = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, res, &mut exc_block);
+                    b.def_var(vars[key as usize], res);
+                    b.ins().jump(done_blk, &[]);
+                    b.switch_to_block(done_blk);
+                }
             }
             Instr::SetFunctionName { func, key, prefix } => {
                 let h = refs.helper(b.func, Helper::SetFunctionName)?;

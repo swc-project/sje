@@ -118,6 +118,9 @@ pub(crate) const OP_ADD_LE_BACK: u8 = 87;
 pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 88;
 /// `CoerceThis`: falls back to the original instruction only when `this` is not an object.
 pub(crate) const OP_COERCE_THIS: u8 = 89;
+/// `ToElemKey`: falls back to the original instruction only when the key is an
+/// object and the base is not `null` or `undefined`.
+pub(crate) const OP_TO_ELEM_KEY: u8 = 90;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -802,6 +805,10 @@ fn lower_single(
             None => orig(),
         },
         Instr::CoerceThis => PackedInstr::new(OP_COERCE_THIS, 0, 0, 0, 0),
+        Instr::ToElemKey { obj, key } => match (fit_reg(obj, num_regs), fit_reg(key, num_regs)) {
+            (Some(a), Some(b)) => PackedInstr::new(OP_TO_ELEM_KEY, a, b, 0, 0),
+            _ => orig(),
+        },
         Instr::Move { dst, src } => match (fit_reg(dst, num_regs), fit_reg(src, num_regs)) {
             (Some(a), Some(b)) => PackedInstr::new(OP_MOVE, a, b, 0, 0),
             _ => orig(),
@@ -1447,6 +1454,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::ToElemKey { obj: lhs, key: rhs }
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
@@ -1910,6 +1918,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::ToElemKey { obj: lhs, key: rhs }
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
@@ -2166,6 +2175,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ObjectSpread { .. }
         | Instr::SetProp { .. }
         | Instr::SetElem { .. }
+        | Instr::ToElemKey { .. }
         | Instr::DefineOwnProp { .. }
         | Instr::DefineDataProp { .. }
         | Instr::SetProto { .. }

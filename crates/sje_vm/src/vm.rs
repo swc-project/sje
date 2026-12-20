@@ -37,7 +37,7 @@ use crate::packed::{
     OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM,
     OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP,
     OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB,
-    OP_SUB_INT_IMM, OP_USHR, PackedInstr, compute_needs_reg_init, lower_function,
+    OP_SUB_INT_IMM, OP_TO_ELEM_KEY, OP_USHR, PackedInstr, compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
@@ -2644,6 +2644,13 @@ impl Vm {
                                 break InnerExit::Orig((pc - 1) as u32);
                             }
                         }
+                        OP_TO_ELEM_KEY => {
+                            if regs[instr.b() as usize].is_object_like()
+                                && !regs[instr.a() as usize].is_nullish()
+                            {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -4988,6 +4995,14 @@ impl Vm {
                         sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
                     };
                     self.regs[base + dst as usize] = out;
+                    None
+                })
+            }
+            Instr::ToElemKey { obj, key } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                heap.to_elem_key_invoker(self, target, k).map(|k| {
+                    self.regs[base + key as usize] = k;
                     None
                 })
             }

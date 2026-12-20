@@ -1112,6 +1112,26 @@ mod tests {
         let out = run_js("try { Symbol() < 1; 'no error'; } catch (e) { e instanceof TypeError; }");
         assert_eq!(out, "true");
 
+        let out = run_js(
+            "const k = { toString() { return 'x'; } }; const o = { x: 1 }; [o[k], (o[k] = 2, o.x), k in o, delete o[k], 'x' in o].join(',');",
+        );
+        assert_eq!(out, "1,2,true,true,false");
+
+        let out = run_js(
+            "let n = 0; const k = { toString() { n++; return 'x'; } }; const o = { x: 1 }; o[k] += 2; o[k]++; o[k] ??= 0; [n, o.x].join(',');",
+        );
+        assert_eq!(out, "3,4");
+
+        let out = run_js(
+            "let r = 'none'; try { ({})[{ toString() { throw 'key'; } }] += (r = 'rhs'); } catch (e) { r + ':' + e; }",
+        );
+        assert_eq!(out, "none:key");
+
+        let out = run_js(
+            "try { null[{ toString() { throw 'key'; } }] += 1; } catch (e) { e instanceof TypeError; }",
+        );
+        assert_eq!(out, "true");
+
         let out = run_js("{ var x = 1; }\nx;");
         assert_eq!(out, "1");
 

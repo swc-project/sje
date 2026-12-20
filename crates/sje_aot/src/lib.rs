@@ -1908,6 +1908,27 @@ mod tests {
         assert!(native_roots_unlinked(&mut heap));
     }
 
+    #[test]
+    fn object_member_key_parity() {
+        let (vm, aot) = run_both_native(
+            "function f(o, k) { const t = { s: 0 }; k.t = t; o[k] += 2; o[k]++; return [o.x, t.s, k in o, delete o[k], 'x' in o].join(','); }\nf({ x: 1 }, { toString() { this.t.s++; return 'x'; } });",
+        );
+        assert_eq!(vm, "4,2,true,true,false");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function f(o) { o[{ toString() { throw 42; } }] += 1; return 0; }\nf({});",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
+
+        let (vm, aot) = run_both_i32_array(
+            "function acc(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); for (let i = 0; i < n; i++) a[i] += i; a[1]++; return a[n - 1] + a[1]; }\nacc(10);",
+        );
+        assert_eq!(vm, "21");
+        assert_eq!(vm, aot);
+    }
+
     fn compile_and_run_aot(src: &str) -> String {
         let module = compile_source(src, "reuse.js").unwrap();
         let engine = AotEngine::compile(&module).unwrap();

@@ -2303,8 +2303,46 @@ impl Heap {
         {
             return Ok(self.typed_array_get_elem(oid, idx as usize));
         }
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.get_element_invoker(invoker, target, key);
+        }
         let pkey = self.to_prop_key(key);
         self.get_prop_key_invoker(invoker, target, pkey)
+    }
+
+    /// Returns the key of the computed member reference `target[key]` with the
+    /// user code of `ToPropertyKey` applied: an object `key` is converted with
+    /// `ToPrimitive` when `target` is not `null` or `undefined`. Other keys are
+    /// returned unchanged, because a property access converts a primitive key
+    /// without running user code.
+    pub fn to_elem_key_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: JsValue,
+    ) -> JsResult<JsValue> {
+        if !key.is_object_like() || target.is_nullish() {
+            return Ok(key);
+        }
+        self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])
+    }
+
+    /// Converts the object key `key` of a computed member access with
+    /// `ToPrimitive` (the object step of ECMA-262 ToPropertyKey), rooting the
+    /// `roots` values across the user code that the conversion runs.
+    #[cold]
+    #[inline(never)]
+    fn element_key_to_primitive(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        key: JsValue,
+        roots: [JsValue; 2],
+    ) -> JsResult<JsValue> {
+        let mark = self.push_gc_roots(&roots);
+        let res = self.to_primitive(invoker, key, PrimitiveHint::String);
+        self.truncate_gc_roots(mark);
+        res
     }
 
     /// Indexed / computed property read (`target[key]`).
@@ -2350,6 +2388,10 @@ impl Heap {
         {
             return self.typed_array_set_elem(invoker, oid, idx as usize, value);
         }
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, value])?;
+            return self.set_element_invoker(invoker, target, key, value);
+        }
         let pkey = self.to_prop_key(key);
         self.set_prop_key_invoker(invoker, target, pkey, value)
     }
@@ -2367,6 +2409,10 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
+        if key.is_object_like() && target.is_object_like() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.has_property_invoker(invoker, target, key);
+        }
         if let Some(oid) = target.as_obj_id()
             && self.is_proxy_obj(oid)
         {
@@ -2562,6 +2608,10 @@ impl Heap {
         target: JsValue,
         key: JsValue,
     ) -> JsResult<bool> {
+        if key.is_object_like() && !target.is_nullish() {
+            let key = self.element_key_to_primitive(invoker, key, [target, JsValue::UNDEFINED])?;
+            return self.delete_element_invoker(invoker, target, key);
+        }
         if let Some(oid) = target.as_obj_id()
             && self.is_proxy_obj(oid)
         {

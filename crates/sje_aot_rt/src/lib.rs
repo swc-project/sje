@@ -378,6 +378,7 @@ define_runtime_symbols!(
     sje_rt_set_proto,
     sje_rt_define_accessor,
     sje_rt_to_prop_key,
+    sje_rt_to_elem_key,
     sje_rt_set_function_name,
     sje_rt_make_closure,
     sje_rt_call,
@@ -1456,6 +1457,20 @@ unsafe extern "C" fn sje_rt_to_prop_key(ctx: *mut AotContext, a: u64) -> u64 {
         if val.is_object_like() {
             (*ctx).refresh_views();
         }
+        (*ctx).finish(res)
+    }
+}
+
+/// Converts the object key `key` of the computed member reference `obj[key]`
+/// with `ToPrimitive`. Returns the key, or [`EXCEPTION_SENTINEL`] when the
+/// conversion throws.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_to_elem_key(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_elem_key_invoker(vm, v(obj), v(key));
+        (*ctx).refresh_views();
         (*ctx).finish(res)
     }
 }

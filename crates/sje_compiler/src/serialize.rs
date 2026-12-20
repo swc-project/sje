@@ -716,6 +716,21 @@ fn decode_function_tables_and_code_len(
 
 const OPCODE_COUNT: usize = 122;
 
+/// Wire opcodes outside the dense `0..OPCODE_COUNT` range.
+const EXT_OPCODES: [u8; 1] = [200];
+
+/// Returns `true` if `op` is one of [`EXT_OPCODES`].
+const fn is_ext_opcode(op: usize) -> bool {
+    let mut i = 0;
+    while i < EXT_OPCODES.len() {
+        if EXT_OPCODES[i] as usize == op {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum InstrShape {
@@ -740,7 +755,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=121` (and `200`) dispatch into a jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -769,7 +784,7 @@ macro_rules! dispatch_op_shape {
             | 113 => $u16,
             45 | 96 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
-            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
+            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 => $u16x3,
@@ -818,7 +833,7 @@ macro_rules! dispatch_le_decode_shape {
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
@@ -913,7 +928,8 @@ const _: () = {
         op += 1;
     }
     while op < 256 {
-        assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
+        let valid = shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8;
+        assert!(valid == is_ext_opcode(op));
         op += 1;
     }
 
@@ -1278,6 +1294,7 @@ const _: () = {
                 check_u16x3(&instr, 118, dst, src, excluded)
             }
             Instr::ToPropKey { dst, src } => check_u16x2(&instr, 112, dst, src),
+            Instr::ToElemKey { obj, key } => check_u16x2(&instr, 200, obj, key),
             Instr::AllocPrivateBrand { dst } => check_u16(&instr, 113, dst),
             Instr::GetTemplateObject { dst, site_id } => check_u16_u32(&instr, 114, dst, site_id),
             Instr::MakeSuppressedError {
@@ -1691,6 +1708,14 @@ const _: () = {
     while i < OPCODE_COUNT {
         assert!(tag_of(&SAMPLES[i]) == i as u8);
         verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+
+    const EXT_SAMPLES: [Instr; EXT_OPCODES.len()] = [Instr::ToElemKey { obj: 0, key: 0 }];
+    let mut i = 0;
+    while i < EXT_OPCODES.len() {
+        assert!(tag_of(&EXT_SAMPLES[i]) == EXT_OPCODES[i]);
+        verify_variant(EXT_SAMPLES[i]);
         i += 1;
     }
 };
@@ -3500,6 +3525,7 @@ mod tests {
                 val: 3,
             },
             Instr::ToPropKey { dst: 1, src: 2 },
+            Instr::ToElemKey { obj: 3, key: 4 },
             Instr::AllocPrivateBrand { dst: 5 },
             Instr::GetTemplateObject {
                 dst: 1,
@@ -5137,10 +5163,10 @@ mod tests {
                 rhs: 1,
             },
         ]);
-        mid_bad_op.push(200);
+        mid_bad_op.push(201);
         mid_bad_op.extend_from_slice(&[0u8; 8]);
         let res = decode_rejection(&module_with_single_function_code(4, &mid_bad_op));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(200)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(201)), true));
 
         // Truncated instructions at every distinct encoded length (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17)
         let prefix = [
@@ -6161,7 +6187,7 @@ mod tests {
 
         assert_unknown_opcode_boundaries(123);
 
-        assert_unknown_opcode_boundaries(200);
+        assert_unknown_opcode_boundaries(201);
 
         assert_unknown_opcode_boundaries(255);
     }
