@@ -752,6 +752,24 @@ mod tests {
     }
 
     #[test]
+    fn math_round() {
+        let result = run_js("Object.is(Math.round(-0.1), -0)");
+        assert_eq!(result, "true");
+
+        let result = run_js("Object.is(Math.round(-0.5), -0)");
+        assert_eq!(result, "true");
+
+        let result = run_js("Math.round(-1.5)");
+        assert_eq!(result, "-1");
+
+        let result = run_js("Math.round(0.49999999999999994)");
+        assert_eq!(result, "0");
+
+        let result = run_js("Math.round(4503599627370497)");
+        assert_eq!(result, "4503599627370497");
+    }
+
+    #[test]
     fn postfix_update_expressions() {
         assert_eq!(
             run_js("var x = '1'; var y = x++; typeof y + y + x;"),

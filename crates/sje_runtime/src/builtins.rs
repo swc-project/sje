@@ -1451,17 +1451,18 @@ math_unary!(math_exp, f64::exp);
 
 fn math_round(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let x = heap.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    if x.is_nan() || x.is_infinite() || x == 0.0 {
-        return Ok(JsValue::from_number(x));
-    }
-    // ECMA-262 Math.round rounds ties toward +Infinity.
-    let res = (x + 0.5).floor();
-    Ok(JsValue::from_number(res))
+    let x = heap.to_number_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    // Rust rounds ties away from zero. JavaScript rounds them toward +Infinity.
+    let rounded = if x.fract() == -0.5 {
+        x.ceil()
+    } else {
+        x.round()
+    };
+    Ok(JsValue::from_number(rounded))
 }
 
 fn math_pow(
