@@ -1951,12 +1951,11 @@ fn string_regexp_method(
     let mark = heap.push_gc_root(JsValue::from_str_id(s));
     let res = (|| -> JsResult<JsValue> {
         let pat = if re_arg.is_undefined() {
-            String::new()
+            heap.well_known.empty
         } else {
-            let sid = heap.to_string_checked(invoker, re_arg)?;
-            heap.get_str(sid).to_owned()
+            heap.to_string_checked(invoker, re_arg)?
         };
-        let rx = JsValue::from_obj_id(heap.alloc_regexp(&pat, flags)?);
+        let rx = JsValue::from_obj_id(heap.alloc_regexp_string(pat, flags)?);
         heap.temp_roots.push(rx);
         let method = heap.get_prop_key_invoker(invoker, rx, PropKey::Sym(key))?;
         invoker.invoke(heap, method, rx, &[JsValue::from_str_id(s)])

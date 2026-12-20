@@ -6232,7 +6232,7 @@ impl Vm {
                     .as_str_id()
                     .ok_or_else(|| JsError::syntax_error("Invalid RegExp pattern constant"))?;
                 let flg = &self.prepared.module.strings[flags as usize];
-                let oid = heap.alloc_regexp_literal(pat, flg)?;
+                let oid = heap.alloc_regexp_string(pat, flg)?;
                 self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
                 Ok(None)
             }

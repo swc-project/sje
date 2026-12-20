@@ -4546,6 +4546,24 @@ mod tests {
 
     #[test]
     fn regexp_constructor_pattern() {
+        let out = run_js(r"new RegExp('😀'.charAt(0)).test('\ud83d')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"new RegExp(RegExp('\ud83d'), 'u').test('�')");
+        assert_eq!(out, "false");
+
+        let out = run_js(r"new RegExp('/\ud83d\n').source === '\\/\ud83d\\n'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"String(new RegExp('\ud83d')) === '/\ud83d/'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"/x/.compile('\ude00').test('\ude00')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"'😀'.search('\ude00')");
+        assert_eq!(out, "1");
+
         assert_eq!(run_js("const re = /a/; RegExp(re) === re"), "true");
 
         assert_eq!(run_js("const re = /a/; new RegExp(re) === re"), "false");

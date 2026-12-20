@@ -546,6 +546,38 @@ impl CompiledRegExp {
         Self::compile_pattern(pattern, None, flags_str)
     }
 
+    /// RegExpInitialize converts the pattern before flags. Keep its string
+    /// rooted while a user-defined flags conversion can run JavaScript.
+    pub(crate) fn from_values(
+        heap: &mut Heap,
+        inv: &mut dyn JsInvoker,
+        pattern: JsValue,
+        flags: JsValue,
+    ) -> JsResult<Arc<Self>> {
+        let pattern = if pattern.is_undefined() {
+            heap.well_known.empty
+        } else {
+            heap.to_string_checked(inv, pattern)?
+        };
+        let mark = heap.push_gc_root(JsValue::from_str_id(pattern));
+        let flags = if flags.is_undefined() {
+            Ok(heap.well_known.empty)
+        } else {
+            heap.to_string_checked(inv, flags)
+        };
+        heap.truncate_gc_roots(mark);
+        Self::compile_pattern(
+            heap.get_str(pattern),
+            heap.unpaired_units(pattern),
+            heap.get_str(flags?),
+        )
+        .map(Arc::new)
+    }
+
+    fn with_flags(&self, flags: &str) -> JsResult<Arc<Self>> {
+        Self::compile_pattern(&self.source, self.unpaired_source.as_deref(), flags).map(Arc::new)
+    }
+
     fn compile_pattern(pattern: &str, raw: Option<&[u16]>, flags_str: &str) -> JsResult<Self> {
         let flags = RegExpFlags::parse(flags_str)?;
         let mut parser = Parser::new(pattern, raw, flags);
@@ -3422,8 +3454,8 @@ impl Heap {
         Ok(self.alloc_regexp_compiled(compiled))
     }
 
-    /// Allocates a RegExp from a literal body that may contain lone surrogates.
-    pub fn alloc_regexp_literal(&mut self, pattern: StrId, flags: &str) -> JsResult<ObjId> {
+    /// Allocates a RegExp from a heap string that may contain lone surrogates.
+    pub fn alloc_regexp_string(&mut self, pattern: StrId, flags: &str) -> JsResult<ObjId> {
         let compiled = CompiledRegExp::compile_pattern(
             self.get_str(pattern),
             self.unpaired_units(pattern),
@@ -4070,12 +4102,17 @@ fn regexp_get_source(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     if let Some(re) = heap.as_regexp(this_val) {
-        // A literal body already escapes slashes and line terminators.
-        if let Some(units) = &re.unpaired_source {
-            return Ok(JsValue::from_str_id(heap.alloc_utf16(units)));
-        }
-        let escaped = escape_regexp_pattern(&re.source);
-        return Ok(JsValue::from_str_id(heap.alloc_string(escaped)));
+        let sid = match &re.unpaired_source {
+            Some(units) => heap.alloc_utf16(&escape_regexp_pattern(units.iter().copied())),
+            None if !re
+                .source
+                .contains(['/', '\n', '\r', '\u{2028}', '\u{2029}']) =>
+            {
+                heap.alloc_str(&re.source)
+            }
+            None => heap.alloc_utf16(&escape_regexp_pattern(re.source.encode_utf16())),
+        };
+        return Ok(JsValue::from_str_id(sid));
     }
     if this_val.as_obj_id() == Some(heap.protos.regexp_proto) {
         return Ok(JsValue::from_str_id(heap.intern("(?:)")));
@@ -4085,43 +4122,38 @@ fn regexp_get_source(
     ))
 }
 
-/// EscapeRegExpPattern: returns `source` in a form that parses as a RegExp literal body.
-fn escape_regexp_pattern(source: &str) -> String {
-    if source.is_empty() {
-        return "(?:)".to_owned();
-    }
-    let mut out = String::with_capacity(source.len());
+/// EscapeRegExpPattern leaves lone surrogates and existing escapes intact.
+fn escape_regexp_pattern(source: impl Iterator<Item = u16>) -> Vec<u16> {
+    let mut out = Vec::with_capacity(source.size_hint().0);
     let mut in_class = false;
-    let mut chars = source.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                out.push('\\');
-                if let Some(next) = chars.next() {
-                    match next {
-                        '\n' => out.push('n'),
-                        '\r' => out.push('r'),
-                        '\u{2028}' => out.push_str("u2028"),
-                        '\u{2029}' => out.push_str("u2029"),
-                        _ => out.push(next),
-                    }
-                }
+    let mut escaped = false;
+    for unit in source {
+        let ch = char::from_u32(u32::from(unit));
+        let line_escape = match ch {
+            Some('\n') => Some("n"),
+            Some('\r') => Some("r"),
+            Some('\u{2028}') => Some("u2028"),
+            Some('\u{2029}') => Some("u2029"),
+            _ => None,
+        };
+        if let Some(text) = line_escape {
+            if !escaped {
+                out.push(u16::from(b'\\'));
             }
-            '/' if !in_class => out.push_str("\\/"),
-            '[' => {
-                in_class = true;
-                out.push(ch);
-            }
-            ']' => {
-                in_class = false;
-                out.push(ch);
-            }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
+            out.extend(text.encode_utf16());
+            escaped = false;
+            continue;
         }
+        if !escaped {
+            match ch {
+                Some('/') if !in_class => out.push(u16::from(b'\\')),
+                Some('[') => in_class = true,
+                Some(']') => in_class = false,
+                _ => {}
+            }
+        }
+        escaped = !escaped && ch == Some('\\');
+        out.push(unit);
     }
     out
 }
@@ -4191,14 +4223,13 @@ fn regexp_ctor(
         // `IsRegExp` and `Get(pattern, "constructor")` can call
         // `RegExp.prototype.compile`, so read the source after them.
         let (p, f) = if let Some(re) = heap.as_regexp(p_arg) {
-            if f_arg.is_undefined() {
-                let flags = re.flags.canonical_string();
-                return alloc_regexp_value(heap, &re.source, &flags);
-            }
-            let source = re.source.clone();
-            let sid = heap.to_string_checked(invoker, f_arg)?;
-            let flags = heap.get_str(sid).to_owned();
-            return alloc_regexp_value(heap, &source, &flags);
+            let compiled = if f_arg.is_undefined() {
+                re
+            } else {
+                let sid = heap.to_string_checked(invoker, f_arg)?;
+                re.with_flags(heap.get_str(sid))?
+            };
+            return Ok(JsValue::from_obj_id(heap.alloc_regexp_compiled(compiled)));
         } else if pattern_is_regexp {
             let k_source = heap.intern("source");
             let p = heap.get_property_invoker(invoker, p_arg, k_source)?;
@@ -4214,30 +4245,11 @@ fn regexp_ctor(
         } else {
             (p_arg, f_arg)
         };
-        let pattern = to_string_or_empty(heap, invoker, p)?;
-        let flags = to_string_or_empty(heap, invoker, f)?;
-        alloc_regexp_value(heap, &pattern, &flags)
+        let compiled = CompiledRegExp::from_values(heap, invoker, p, f)?;
+        Ok(JsValue::from_obj_id(heap.alloc_regexp_compiled(compiled)))
     })();
     heap.truncate_temp_roots(mark);
     res
-}
-
-/// `ToString(v)`, or the empty string if `v` is `undefined`.
-fn to_string_or_empty(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    v: JsValue,
-) -> JsResult<String> {
-    if v.is_undefined() {
-        return Ok(String::new());
-    }
-    let sid = heap.to_string_checked(invoker, v)?;
-    Ok(heap.get_str(sid).to_owned())
-}
-
-/// Allocates a RegExp object and returns it as a value.
-fn alloc_regexp_value(heap: &mut Heap, pattern: &str, flags: &str) -> JsResult<JsValue> {
-    Ok(JsValue::from_obj_id(heap.alloc_regexp(pattern, flags)?))
 }
 
 /// ES2025 `RegExp.escape(S)` escaping regex syntax characters and initial ASCII alphanumerics.
@@ -4294,11 +4306,17 @@ fn regexp_to_string(
     let flg_res = heap.get_property_invoker(invoker, this_val, k_flg);
     heap.truncate_gc_roots(root_mark);
     let flg_v = flg_res?;
-    let s1 = heap.value_to_string(src_v);
-    let s2 = heap.value_to_string(flg_v);
-    Ok(JsValue::from_str_id(
-        heap.alloc_string(format!("/{s1}/{s2}")),
-    ))
+    let src = heap.to_js_string(src_v);
+    let flags = heap.to_js_string(flg_v);
+    if heap.unpaired_units(src).is_some() || heap.unpaired_units(flags).is_some() {
+        let mut out = vec![u16::from(b'/')];
+        out.extend(heap.string_units(src));
+        out.push(u16::from(b'/'));
+        out.extend(heap.string_units(flags));
+        return Ok(JsValue::from_str_id(heap.alloc_utf16(&out)));
+    }
+    let text = format!("/{}/{}", heap.get_str(src), heap.get_str(flags));
+    Ok(JsValue::from_str_id(heap.alloc_string(text)))
 }
 
 fn build_match_array(
@@ -5064,8 +5082,9 @@ pub fn regexp_sym_split(
                 if !flags.sticky {
                     new_flags.push('y');
                 }
-                let splitter =
-                    JsValue::from_obj_id(heap.alloc_regexp(&compiled.source, &new_flags)?);
+                let splitter = JsValue::from_obj_id(
+                    heap.alloc_regexp_compiled(compiled.with_flags(&new_flags)?),
+                );
                 heap.temp_roots.push(splitter);
                 regexp_protocol::split_with_splitter(
                     heap,
