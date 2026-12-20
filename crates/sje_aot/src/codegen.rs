@@ -137,6 +137,9 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::ToPropKey { .. }
             | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
+            // A global binding can be an accessor property of the global object.
+            | Instr::GetGlobal { .. }
+            | Instr::SetGlobal { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
             | Instr::DirectEval { .. }
@@ -7248,6 +7251,8 @@ fn lower_function(
             Instr::GetGlobal { dst, name } => {
                 let h = refs.helper(b.func, Helper::GetGlobal)?;
                 let name_v = b.ins().iconst(types::I32, name as i64);
+                // Reading an accessor property of the global object runs its getter.
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, name_v]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -7258,6 +7263,8 @@ fn lower_function(
                 let name_v = b.ins().iconst(types::I32, name as i64);
                 let val = b.use_var(vars[src as usize]);
                 let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
+                // Assigning to an accessor property of the global object runs its setter.
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, name_v, val, strict]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
