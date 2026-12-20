@@ -144,6 +144,17 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn unicode_escape(&mut self) -> JsResult<u16> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .filter(|bytes| bytes.iter().all(u8::is_ascii_hexdigit))
+            .ok_or_else(|| JsError::syntax_error("Invalid Unicode escape in JSON"))?;
+        self.pos += 4;
+        let hex = std::str::from_utf8(hex).unwrap();
+        Ok(u16::from_str_radix(hex, 16).unwrap())
+    }
+
     fn parse_string(&mut self) -> JsResult<String> {
         self.pos += 1; // skip opening '"'
         let start = self.pos;
@@ -195,19 +206,21 @@ impl<'a> JsonParser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err(JsError::syntax_error("Invalid unicode escape in JSON"));
+                        let first = self.unicode_escape()?;
+                        let mut ch = char::from_u32(u32::from(first));
+                        if (0xd800..=0xdbff).contains(&first)
+                            && self.bytes[self.pos..].starts_with(b"\\u")
+                        {
+                            let next = self.pos;
+                            self.pos += 2;
+                            let second = self.unicode_escape()?;
+                            if (0xdc00..=0xdfff).contains(&second) {
+                                ch = char::decode_utf16([first, second]).next().unwrap().ok();
+                            } else {
+                                self.pos = next;
+                            }
                         }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| JsError::syntax_error("Invalid unicode escape"))?;
-                        let code = u16::from_str_radix(hex, 16)
-                            .map_err(|_| JsError::syntax_error("Invalid unicode escape"))?;
-                        self.pos += 4;
-                        if let Some(ch) = char::from_u32(code as u32) {
-                            out.push(ch);
-                        } else {
-                            out.push('\u{FFFD}');
-                        }
+                        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
                     }
                     _ => return Err(JsError::syntax_error("Invalid escape sequence in JSON")),
                 }
@@ -222,29 +235,32 @@ impl<'a> JsonParser<'a> {
         Err(JsError::syntax_error("Unterminated string in JSON"))
     }
 
+    fn parse_digits(&mut self) -> JsResult<()> {
+        let start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(JsError::syntax_error("Expected a digit in JSON number"));
+        }
+        Ok(())
+    }
+
     fn parse_number(&mut self) -> JsResult<JsValue> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut is_float = false;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+        } else {
+            self.parse_digits()?;
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.parse_digits()?;
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
@@ -252,13 +268,7 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.parse_digits()?;
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| JsError::syntax_error("Invalid number in JSON"))?;

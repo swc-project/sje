@@ -428,9 +428,9 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
                 return false;
             }
             Instr::GetGlobalOrUndef { .. }
-            | Instr::UninitLexical { .. }
-            | Instr::CheckInitialized { .. }
             | Instr::ReboxLocalCell { .. }
+            | Instr::LoadEmpty { .. }
+            | Instr::CheckTdz { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
@@ -2519,7 +2519,11 @@ impl HelperTable {
                 Some(i64t),
             ),
             Helper::GetElem => ("sje_rt_get_elem", &[ptr_ty, i64t, i64t], Some(i64t)),
-            Helper::SetElem => ("sje_rt_set_elem", &[ptr_ty, i64t, i64t, i64t], Some(i64t)),
+            Helper::SetElem => (
+                "sje_rt_set_elem",
+                &[ptr_ty, i64t, i64t, i64t, i32t],
+                Some(i64t),
+            ),
             Helper::DefineOwnProp => (
                 "sje_rt_define_own_prop",
                 &[ptr_ty, i64t, i32t, i64t],
@@ -8258,8 +8262,9 @@ fn lower_function(
                 let k = b.use_var(vars[key as usize]);
                 let v = b.use_var(vars[val as usize]);
                 if cold_site {
+                    let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
                     roots.spill(&mut b);
-                    let call = b.ins().call(h, &[ctx_val, o, k, v]);
+                    let call = b.ins().call(h, &[ctx_val, o, k, v, strict]);
                     let r = b.inst_results(call)[0];
                     emit_exc_check(&mut b, r, &mut exc_block);
                 } else {
@@ -8270,6 +8275,7 @@ fn lower_function(
                         o,
                         k,
                         v,
+                        proto.strict,
                         known.get(obj),
                         known.get(key),
                         fast_arrays_offset,
@@ -8627,9 +8633,9 @@ fn lower_function(
             Instr::GetLocalCell { .. }
             | Instr::SetLocalCell { .. }
             | Instr::GetGlobalOrUndef { .. }
-            | Instr::UninitLexical { .. }
-            | Instr::CheckInitialized { .. }
             | Instr::ReboxLocalCell { .. }
+            | Instr::LoadEmpty { .. }
+            | Instr::CheckTdz { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
@@ -9208,6 +9214,7 @@ fn emit_set_elem_inline(
     obj: Value,
     key: Value,
     val: Value,
+    strict: bool,
     obj_k: KnownVal,
     key_k: KnownVal,
     fast_arrays_offset: i32,
@@ -9267,8 +9274,9 @@ fn emit_set_elem_inline(
     b.ins().jump(merge_blk, &[]);
 
     b.switch_to_block(slow_blk);
+    let strict = b.ins().iconst(types::I32, i64::from(strict));
     roots.spill(b);
-    let call = b.ins().call(slow_fn, &[ctx, obj, key, val]);
+    let call = b.ins().call(slow_fn, &[ctx, obj, key, val, strict]);
     let res = b.inst_results(call)[0];
     emit_exc_check_or_jump(b, res, exc_block, merge_blk, &[]);
 
