@@ -3,6 +3,7 @@
 use std::mem::MaybeUninit;
 
 use crate::ir::{CompiledModule, FunctionProto, Instr};
+use crate::liveness::DeadRegQuery;
 
 /// Number of 64-bit words in the stack-allocated jump-target bitset.
 /// Covers functions up to 319 instructions (`len + 1 <= 320`).
@@ -15,6 +16,7 @@ const STACK_SCRATCH_LEN: usize = STACK_BITSET_WORDS * 64;
 const STACK_JUMP_PCS_CAP: usize = 32;
 
 struct OptimizerScratch {
+    dead: DeadRegQuery,
     is_target: Vec<u64>,
     pc_map: Vec<u32>,
 }
@@ -49,6 +51,7 @@ impl<'a> TargetBitset<'a> {
 /// Runs all AOT optimization passes over every function in `module`.
 pub fn optimize_module(module: &mut CompiledModule) {
     let mut scratch = OptimizerScratch {
+        dead: DeadRegQuery::default(),
         is_target: Vec::new(),
         pc_map: Vec::new(),
     };
@@ -68,11 +71,12 @@ fn optimize_function(func: &mut FunctionProto, scratch: &mut OptimizerScratch) {
         let mut is_target_words = [0u64; STACK_BITSET_WORDS];
         let mut targets = TargetBitset::new(&mut is_target_words, needed);
         let has_jumps = mark_targets(func, &mut targets);
+        fuse(func, &targets, &mut scratch.dead);
         if has_jumps || !func.handlers.is_empty() || !func.return_handlers.is_empty() {
             let mut pc_map = [MaybeUninit::<u32>::uninit(); STACK_SCRATCH_LEN];
-            peephole_compact_and_remap(func, &targets, &mut pc_map[..needed]);
+            compact_and_remap(func, &targets, &mut pc_map[..needed]);
         } else {
-            peephole_and_compact_without_targets(&mut func.code);
+            compact_without_targets(&mut func.code);
         }
     } else {
         let word_count = needed.div_ceil(64);
@@ -80,13 +84,14 @@ fn optimize_function(func: &mut FunctionProto, scratch: &mut OptimizerScratch) {
         scratch.is_target.resize(word_count, 0);
         let mut targets = TargetBitset::new(&mut scratch.is_target, needed);
         let has_jumps = mark_targets(func, &mut targets);
+        fuse(func, &targets, &mut scratch.dead);
         if has_jumps || !func.handlers.is_empty() || !func.return_handlers.is_empty() {
             scratch.pc_map.clear();
             scratch.pc_map.reserve(needed);
             let pc_map = &mut scratch.pc_map.spare_capacity_mut()[..needed];
-            peephole_compact_and_remap(func, &targets, pc_map);
+            compact_and_remap(func, &targets, pc_map);
         } else {
-            peephole_and_compact_without_targets(&mut func.code);
+            compact_without_targets(&mut func.code);
         }
     }
 }
@@ -114,71 +119,78 @@ fn mark_targets(func: &FunctionProto, targets: &mut TargetBitset<'_>) -> bool {
     has_jumps
 }
 
-/// Fused peephole optimization, dead-code elimination, and in-place compaction
-/// for functions with no jumps or exception/return handlers.
-fn peephole_and_compact_without_targets(code: &mut Vec<Instr>) {
-    let old_len = code.len();
-    let slice = code.as_mut_slice();
-    let mut write_pc = 0usize;
-    let mut old_pc = 0usize;
-    while old_pc < old_len {
-        match slice[old_pc] {
-            Instr::Nop => {
-                old_pc += 1;
-                continue;
+/// Keep the original PCs until all liveness queries have followed their back edges.
+/// Work backwards so a comparison can fuse with its branch before we fold its RHS.
+fn fuse(func: &mut FunctionProto, targets: &TargetBitset<'_>, dead: &mut DeadRegQuery) {
+    for pc in (0..func.code.len() - 1).rev() {
+        if targets.get(pc + 1) {
+            continue;
+        }
+        let first = func.code[pc];
+        let second = func.code[pc + 1];
+        let fused = match (first, second) {
+            (
+                Instr::Lt { dst, lhs, rhs } | Instr::Le { dst, lhs, rhs },
+                Instr::JumpIfFalse { cond, target },
+            ) if dst == cond && dead.is_reg_dead_from(func, cond, pc + 2, target as usize) => {
+                if matches!(first, Instr::Lt { .. }) {
+                    Instr::LtJumpFalse { lhs, rhs, target }
+                } else {
+                    Instr::LeJumpFalse { lhs, rhs, target }
+                }
             }
-            Instr::Move { dst, src } if dst == src => {
-                old_pc += 1;
-                continue;
-            }
-            Instr::LoadInt { dst: tmp, imm } => {
-                if old_pc + 1 < old_len
-                    && let Ok(imm16) = i16::try_from(imm)
-                {
-                    match slice[old_pc + 1] {
-                        // LoadInt { dst: t, imm } + Add { dst, lhs, rhs: t } -> AddIntImm
-                        Instr::Add { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            slice[write_pc] = Instr::AddIntImm {
-                                dst,
-                                lhs,
-                                imm: imm16,
-                            };
-                            write_pc += 1;
-                            old_pc += 2;
-                            continue;
+            (Instr::LoadInt { dst: tmp, imm }, op) => {
+                let Ok(imm) = i16::try_from(imm) else {
+                    continue;
+                };
+                let replacement = match op {
+                    Instr::Add { dst, lhs, rhs } | Instr::Sub { dst, lhs, rhs }
+                        if rhs == tmp
+                            && lhs != tmp
+                            && (tmp == dst || dead.is_reg_dead_at(func, tmp, pc + 2)) =>
+                    {
+                        if matches!(op, Instr::Add { .. }) {
+                            Instr::AddIntImm { dst, lhs, imm }
+                        } else {
+                            Instr::SubIntImm { dst, lhs, imm }
                         }
-                        // LoadInt { dst: t, imm } + Sub { dst, lhs, rhs: t } -> SubIntImm
-                        Instr::Sub { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            slice[write_pc] = Instr::SubIntImm {
-                                dst,
-                                lhs,
-                                imm: imm16,
-                            };
-                            write_pc += 1;
-                            old_pc += 2;
-                            continue;
-                        }
-                        _ => {}
                     }
+                    Instr::LtJumpFalse { lhs, rhs, target }
+                        if rhs == tmp
+                            && lhs != tmp
+                            && dead.is_reg_dead_from(func, tmp, pc + 2, target as usize) =>
+                    {
+                        Instr::LtIntImmJumpFalse { lhs, imm, target }
+                    }
+                    _ => continue,
+                };
+                // Coercion can throw before the operation writes its result.
+                if func.handlers.iter().any(|h| {
+                    (h.try_start..h.try_end).contains(&((pc + 1) as u32))
+                        && h.catch_reg != tmp
+                        && !dead.is_reg_dead_at(func, tmp, h.catch_pc as usize)
+                }) {
+                    continue;
                 }
+                replacement
             }
-            Instr::Return { .. } | Instr::Throw { .. } => {
-                if write_pc != old_pc {
-                    slice[write_pc] = slice[old_pc];
-                }
-                write_pc += 1;
-                break;
-            }
-            _ => {}
-        }
-
-        if write_pc != old_pc {
-            slice[write_pc] = slice[old_pc];
-        }
-        write_pc += 1;
-        old_pc += 1;
+            _ => continue,
+        };
+        func.code[pc] = fused;
+        func.code[pc + 1] = Instr::Nop;
     }
-    code.truncate(write_pc);
+}
+
+/// Remove redundant instructions and unreachable code without remapping PCs.
+fn compact_without_targets(code: &mut Vec<Instr>) {
+    let mut reachable = true;
+    code.retain(|instr| {
+        if !reachable {
+            return false;
+        }
+        reachable = !matches!(instr, Instr::Return { .. } | Instr::Throw { .. });
+        !matches!(instr, Instr::Nop) && !matches!(instr, Instr::Move { dst, src } if dst == src)
+    });
 }
 
 #[inline(always)]
@@ -193,9 +205,8 @@ fn record_jump(
     *jump_count += 1;
 }
 
-/// Fused peephole optimization, dead-code elimination, in-place compaction,
-/// and target remapping.
-fn peephole_compact_and_remap(
+/// Eliminate dead code, compact instructions in place, and remap targets.
+fn compact_and_remap(
     func: &mut FunctionProto,
     targets: &TargetBitset<'_>,
     pc_map: &mut [MaybeUninit<u32>],
@@ -231,101 +242,6 @@ fn peephole_compact_and_remap(
             Instr::Move { dst, src } if dst == src => {
                 old_pc += 1;
                 continue;
-            }
-            Instr::LoadInt { dst: tmp, imm } => {
-                if old_pc + 1 < old_len
-                    && !targets.get(old_pc + 1)
-                    && let Ok(imm16) = i16::try_from(imm)
-                {
-                    match code[old_pc + 1] {
-                        // 3-instruction pattern:
-                        //   LoadInt { dst: t, imm }
-                        //   Lt { dst: c, lhs, rhs: t }
-                        //   JumpIfFalse { cond: c, target }
-                        // -> LtIntImmJumpFalse { lhs, imm, target }
-                        Instr::Lt {
-                            dst: cond,
-                            lhs,
-                            rhs,
-                        } if rhs == tmp && lhs != tmp => {
-                            if old_pc + 2 < old_len
-                                && !targets.get(old_pc + 2)
-                                && let Instr::JumpIfFalse {
-                                    cond: jcond,
-                                    target,
-                                } = code[old_pc + 2]
-                                && jcond == cond
-                            {
-                                code[write_pc] = Instr::LtIntImmJumpFalse {
-                                    lhs,
-                                    imm: imm16,
-                                    target,
-                                };
-                                record_jump(&mut jump_pcs, &mut jump_count, write_pc);
-                                write_pc += 1;
-                                pc_map[old_pc + 1].write(write_pc as u32);
-                                pc_map[old_pc + 2].write(write_pc as u32);
-                                old_pc += 3;
-                                continue;
-                            }
-                        }
-                        // LoadInt { dst: t, imm } + Add { dst, lhs, rhs: t } -> AddIntImm
-                        Instr::Add { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            code[write_pc] = Instr::AddIntImm {
-                                dst,
-                                lhs,
-                                imm: imm16,
-                            };
-                            write_pc += 1;
-                            pc_map[old_pc + 1].write(write_pc as u32);
-                            old_pc += 2;
-                            continue;
-                        }
-                        // LoadInt { dst: t, imm } + Sub { dst, lhs, rhs: t } -> SubIntImm
-                        Instr::Sub { dst, lhs, rhs } if rhs == tmp && lhs != tmp => {
-                            code[write_pc] = Instr::SubIntImm {
-                                dst,
-                                lhs,
-                                imm: imm16,
-                            };
-                            write_pc += 1;
-                            pc_map[old_pc + 1].write(write_pc as u32);
-                            old_pc += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Lt + JumpIfFalse -> LtJumpFalse
-            Instr::Lt { dst: c, lhs, rhs } => {
-                if old_pc + 1 < old_len
-                    && !targets.get(old_pc + 1)
-                    && let Instr::JumpIfFalse { cond, target } = code[old_pc + 1]
-                    && c == cond
-                {
-                    code[write_pc] = Instr::LtJumpFalse { lhs, rhs, target };
-                    record_jump(&mut jump_pcs, &mut jump_count, write_pc);
-                    write_pc += 1;
-                    pc_map[old_pc + 1].write(write_pc as u32);
-                    old_pc += 2;
-                    continue;
-                }
-            }
-            // Le + JumpIfFalse -> LeJumpFalse
-            Instr::Le { dst: c, lhs, rhs } => {
-                if old_pc + 1 < old_len
-                    && !targets.get(old_pc + 1)
-                    && let Instr::JumpIfFalse { cond, target } = code[old_pc + 1]
-                    && c == cond
-                {
-                    code[write_pc] = Instr::LeJumpFalse { lhs, rhs, target };
-                    record_jump(&mut jump_pcs, &mut jump_count, write_pc);
-                    write_pc += 1;
-                    pc_map[old_pc + 1].write(write_pc as u32);
-                    old_pc += 2;
-                    continue;
-                }
             }
             Instr::Jump { .. } => {
                 dead = true;
@@ -486,7 +402,7 @@ mod tests {
                 },
                 Instr::JumpIfFalse { cond: 2, target: 5 },
                 Instr::Return { val: 0 },
-                Instr::Return { val: 1 },
+                Instr::Return { val: 0 },
             ],
             Vec::new(),
             Vec::new(),
@@ -500,7 +416,7 @@ mod tests {
                     target: 2,
                 },
                 Instr::Return { val: 0 },
-                Instr::Return { val: 1 },
+                Instr::Return { val: 0 },
             ]
         );
 
@@ -732,16 +648,52 @@ mod tests {
     }
 
     #[test]
+    fn live_registers_across_control_flow() {
+        let loop_body = vec![
+            Instr::Move { dst: 4, src: 1 },
+            Instr::LoadInt { dst: 1, imm: 5 },
+            Instr::Add {
+                dst: 0,
+                lhs: 0,
+                rhs: 1,
+            },
+            Instr::JumpIfTrue { cond: 0, target: 0 },
+            Instr::Return { val: 4 },
+        ];
+        let opt = optimize_one(loop_body.clone(), Vec::new(), Vec::new());
+        assert_eq!(opt.code, loop_body);
+
+        let protected = vec![
+            Instr::LoadInt { dst: 1, imm: 5 },
+            Instr::Sub {
+                dst: 1,
+                lhs: 0,
+                rhs: 1,
+            },
+            Instr::Return { val: 1 },
+            Instr::Return { val: 1 },
+        ];
+        let handler = ExceptionHandler {
+            try_start: 0,
+            try_end: 2,
+            catch_pc: 3,
+            catch_reg: 2,
+        };
+        let opt = optimize_one(protected.clone(), vec![handler], Vec::new());
+        assert_eq!(opt.code, protected);
+    }
+
+    #[test]
     fn remaps_jumps_at_and_above_stack_jump_cap() {
         fn build_and_verify(jump_count: usize) {
             let mut code = Vec::new();
             // Prefix instructions that shrink by 2 (1 self-move + 1 LoadInt+Add fusion).
             code.push(Instr::Move { dst: 0, src: 0 });
-            code.push(Instr::LoadInt { dst: 1, imm: 1 });
+            code.push(Instr::LoadInt { dst: 5, imm: 1 });
             code.push(Instr::Add {
                 dst: 0,
                 lhs: 0,
-                rhs: 1,
+                rhs: 5,
             });
 
             // Loop header at old_pc = 3 -> new_pc = 1.
